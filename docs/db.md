@@ -409,13 +409,13 @@ Pulse（注意活性化）の実行履歴。due 判定・重複防止・通知�
 | agent_id | TEXT | NOT NULL | エージェント識別子 |
 | intention_id | TEXT | NOT NULL | due になった intention の ID |
 | due_key | TEXT | NOT NULL, UNIQUE* | 重複実行防止キー |
-| chat_id | INTEGER | nullable | 通知先の通常 chat_id。silent の場合 null |
-| message_id | TEXT | nullable | 保存した assistant message ID。silent の場合 null |
+| chat_id | INTEGER | nullable | 通知先または失敗記録の通常 chat_id。silent / 未保存の場合 null |
+| message_id | TEXT | nullable | 保存した assistant message ID（通知または失敗記録）。silent / 未保存の場合 null |
 | status | TEXT | NOT NULL | 実行状態（running/success/failed/skipped） |
 | started_at | TEXT | NOT NULL | 開始時刻（RFC3339） |
 | finished_at | TEXT | nullable | 終了時刻（RFC3339） |
 | output_kind | TEXT | nullable | 出力種別（silent/notify） |
-| output_text | TEXT | nullable | LLM 出力テキスト |
+| output_text | TEXT | nullable | LLM 出力テキスト、または失敗記録の本文 |
 | error_message | TEXT | nullable | `failed` のエラー、`skipped` のスキップ理由 |
 | attention_snapshot | TEXT | nullable | run 開始時点の intention の attention。PULSE.yaml の変更後も当時の注意対象を監査できる |
 

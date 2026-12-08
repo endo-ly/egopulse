@@ -170,6 +170,52 @@ impl Database {
         Ok(())
     }
 
+    /// Marks a pulse run as failed and records the persisted failure message.
+    ///
+    /// A failed activation is part of the agent's conversation, so the run
+    /// points at the session row that carries the failure reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Conflict`] if the pulse run is not in the `Running` state.
+    /// Returns other [`StorageError`] variants on database connection or execution failures.
+    pub(crate) fn update_pulse_run_failed_with_record(
+        &self,
+        id: &str,
+        chat_id: Option<i64>,
+        message_id: Option<&str>,
+        output_text: Option<&str>,
+        error_message: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.get_conn()?;
+        let finished_at = chrono::Utc::now().to_rfc3339();
+        let status = PulseRunStatus::Failed.to_string();
+        let running = PulseRunStatus::Running.to_string();
+
+        let changed = conn.execute(
+            "UPDATE pulse_runs
+             SET status = ?1, finished_at = ?2, chat_id = ?3, message_id = ?4,
+                 output_text = ?5, error_message = ?6
+             WHERE id = ?7 AND status = ?8",
+            params![
+                status,
+                finished_at,
+                chat_id,
+                message_id,
+                output_text,
+                error_message,
+                id,
+                running
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::Conflict(format!(
+                "pulse_run:{id} is not running"
+            )));
+        }
+        Ok(())
+    }
+
     /// Marks a pulse run as skipped with a reason.
     ///
     /// # Errors
@@ -520,6 +566,32 @@ mod tests {
         // Assert
         let run = db.get_pulse_run("run-1").expect("get").expect("exists");
         assert_eq!(run.status, PulseRunStatus::Failed);
+        assert_eq!(run.error_message.as_deref(), Some("LLM timeout"));
+        assert!(run.finished_at.is_some());
+    }
+
+    #[test]
+    fn pulse_run_update_failed_with_record_stores_session_identity() {
+        // Arrange
+        let (db, _dir) = test_db();
+        create_test_pulse_run(&db, "run-1", "agent-a", "int-1", "2025-01-01");
+
+        // Act
+        db.update_pulse_run_failed_with_record(
+            "run-1",
+            Some(42),
+            Some("pulse:run-1:output"),
+            Some("[Pulse: int-1] failed."),
+            "LLM timeout",
+        )
+        .expect("update failed with record");
+
+        // Assert
+        let run = db.get_pulse_run("run-1").expect("get").expect("exists");
+        assert_eq!(run.status, PulseRunStatus::Failed);
+        assert_eq!(run.chat_id, Some(42));
+        assert_eq!(run.message_id.as_deref(), Some("pulse:run-1:output"));
+        assert_eq!(run.output_text.as_deref(), Some("[Pulse: int-1] failed."));
         assert_eq!(run.error_message.as_deref(), Some("LLM timeout"));
         assert!(run.finished_at.is_some());
     }

@@ -13,7 +13,7 @@ use crate::pulse::runner::ActivationResult;
 use crate::runtime::AppState;
 use crate::storage::Database;
 
-const PULSE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const PULSE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
 async fn guard_activation<Fut>(
     fut: Fut,
@@ -308,11 +308,20 @@ async fn process_intention_with_activation_timeout(
                 error = %e,
                 "pulse scan: activation failed"
             );
-            if let Err(e) = update_run_failed(&state.db, &pulse_run_id, &e.to_string()).await {
+            if let Err(record_error) = super::output::handle_failure(
+                state,
+                agent_id_str,
+                intention,
+                &home_surface,
+                &pulse_run_id,
+                &e,
+            )
+            .await
+            {
                 warn!(
                     pulse_run_id = %pulse_run_id,
-                    error = %e,
-                    "pulse scan: failed to mark pulse_run as failed"
+                    error = %record_error,
+                    "pulse scan: failed to record pulse failure"
                 );
             }
             return;
@@ -411,20 +420,6 @@ async fn update_run_skipped(
     let reason = reason.to_string();
     crate::storage::call_blocking(Arc::clone(db), move |db| {
         db.update_pulse_run_skipped(&pulse_run_id, &reason)
-    })
-    .await
-}
-
-/// Mark a pulse_run as failed.
-async fn update_run_failed(
-    db: &Arc<Database>,
-    pulse_run_id: &str,
-    error_message: &str,
-) -> Result<(), crate::error::StorageError> {
-    let pulse_run_id = pulse_run_id.to_string();
-    let error_message = error_message.to_string();
-    crate::storage::call_blocking(Arc::clone(db), move |db| {
-        db.update_pulse_run_failed(&pulse_run_id, &error_message)
     })
     .await
 }
@@ -1586,7 +1581,7 @@ intentions:
             Arc::new(PendingLlm),
         );
 
-        let _chat = state
+        let chat_id = state
             .db
             .resolve_or_create_chat_id("discord", "discord:123", "dm", "default")
             .expect("chat");
@@ -1629,6 +1624,19 @@ intentions:
             latest_run_status(&state.db, "default"),
             PulseRunStatus::Failed,
             "pulse_run should be marked failed on activation timeout"
+        );
+
+        let messages = state.db.get_all_messages(chat_id).expect("messages");
+        assert_eq!(messages.len(), 2);
+        assert!(messages[0].content.starts_with("[Pulse:"));
+        assert_eq!(
+            messages[1].sender_kind,
+            crate::storage::SenderKind::Assistant
+        );
+        assert!(
+            messages[1].content.contains("pulse activation timeout"),
+            "timeout should be recorded in the session: {}",
+            messages[1].content
         );
     }
 

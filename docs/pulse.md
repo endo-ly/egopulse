@@ -470,7 +470,7 @@ Pulse の生成途中の delta は破棄し、外部公開済み出力として�
 
 Home Surface が Multi-Agent Room の場合、共有 Channel Log を解決または作成し、その ID を Tool 実行と `agent_send` の宛先 Turn へ引き継ぐ。`agent_send` の公開メッセージは共有 Log、宛先の直接入力と内部イベントは宛先 Agent Session に保存する。Single-Agent Channel では Home の Agent Session を保存先とする。
 
-Pulse Activation は通常 turn と同じく built-in tools + MCP tools を使用可能。tool loop を最大 50 イテレーション回し、48回目に終了警告を付け、49〜50回目は最終回答を優先する指示を追加する。activation 全体は 30 分のタイムアウトで保護され、タイムアウト・パニック時は run を `failed` として記録する。
+Pulse Activation は通常 turn と同じく built-in tools + MCP tools を使用可能。tool loop を最大 50 イテレーション回し、48回目に終了警告を付け、49〜50回目は最終回答を優先する指示を追加する。activation 全体は 45 分のタイムアウトで保護され、タイムアウト・パニック時は run を `failed` として記録する。
 
 activation 中も `active_turn` を保持するため、その間の通常 turn / 他 Pulse は defer される。
 
@@ -524,6 +524,17 @@ User:
 この返信は通常 Turn として処理される。
 直前の Pulse 通知が通常 session に残っているため、自然に文脈がつながる。
 
+### 9.2.1 失敗した Activation の記憶
+
+Activation が失敗した場合も、通常 session に次の 2 つを保存する。
+
+1. 成功時と同じ synthetic input（intention の構造化文脈）
+2. 失敗理由を assistant message として保存（`[Pulse: ...] failed.` とエラー）
+
+チャネルへの通知は行わない。エージェントは次の Turn で「この Pulse を試して失敗した」と読める。`TurnFailure` と違い、LLM context から除外しない。`pulse_runs` の `chat_id` / `message_id` / `output_text` にも失敗記録を残す。
+
+失敗前に実行した tool phase は保存対象外とし、まずは入力と失敗理由のみを保存する。
+
 ### 9.3 通常 session に残すもの / 残さないもの
 
 | 内容 | 通常 session に保存 | 理由 |
@@ -535,6 +546,7 @@ User:
 | synthetic input（通知本文の文脈） | する | 返信時に文脈を引き継ぐため |
 | tool phase（通知までの実行文脈） | する | 返信時に文脈を引き継ぐため |
 | 通知本文 | する | ユーザーに見えた発言だから |
+| 失敗した Activation の入力・失敗理由 | する | エージェントが次の Turn で失敗を記憶するため |
 | run metadata | `pulse_runs` に保存 | 監査・重複防止用 |
 | due_key | `pulse_runs` に保存 | 再実行防止用 |
 
@@ -545,8 +557,8 @@ User:
 | 領域 | 方針 |
 |---|---|
 | 実行 | Pulse Capsule で実行する |
-| 出力 | 普段の会話場所、つまり Home Surface に出す |
-| 保存 | 通知経路の activation 会話だけ、通常 session に保存する |
+| 出力 | 通知がある場合だけ普段の会話場所（Home Surface）に出す。失敗は通知しない |
+| 保存 | 通知経路の activation 会話と、失敗した activation の入力・失敗理由を通常 session に保存する |
 
 ---
 

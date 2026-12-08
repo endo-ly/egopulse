@@ -76,6 +76,71 @@ pub(crate) async fn handle_output(
     }
 }
 
+/// Persists a failed activation as conversation memory and marks the run failed.
+///
+/// The failure is part of the agent's experience: the next Turn must see that
+/// the activation was attempted and why it failed. Session persistence is
+/// best-effort; the run is marked failed even when the record cannot be stored.
+///
+/// # Errors
+/// Returns [`EgoPulseError`] when the pulse run cannot be marked failed.
+pub(crate) async fn handle_failure(
+    state: &AppState,
+    agent_id: &str,
+    intention: &TemporalIntention,
+    home_surface: &HomeSurface,
+    pulse_run_id: &str,
+    error: &EgoPulseError,
+) -> Result<(), EgoPulseError> {
+    let chat_id = home_surface.chat_id;
+    let failure_text = format_failure_content(intention, error);
+    let failure_id = message_id::output(pulse_run_id);
+
+    let record = match persist_failure_with_session(
+        state,
+        agent_id,
+        intention,
+        chat_id,
+        &failure_text,
+        pulse_run_id,
+    )
+    .await
+    {
+        Ok(()) => Some((chat_id, failure_id, failure_text)),
+        Err(persist_error) => {
+            warn!(
+                error = %persist_error,
+                agent_id,
+                intention_id = %intention.id,
+                pulse_run_id,
+                "pulse failure persistence failed"
+            );
+            None
+        }
+    };
+
+    let db = Arc::clone(&state.db);
+    let run_id = pulse_run_id.to_string();
+    let error_message = error.to_string();
+    let (record_chat_id, record_message_id, record_output) = match record {
+        Some((chat_id, message_id, output_text)) => {
+            (Some(chat_id), Some(message_id), Some(output_text))
+        }
+        None => (None, None, None),
+    };
+    crate::storage::call_blocking(db, move |db| {
+        db.update_pulse_run_failed_with_record(
+            &run_id,
+            record_chat_id,
+            record_message_id.as_deref(),
+            record_output.as_deref(),
+            &error_message,
+        )
+    })
+    .await
+    .map_err(EgoPulseError::from)
+}
+
 /// Silent path: update pulse run, return without persisting anything.
 async fn handle_silent(
     db: &Arc<crate::storage::Database>,
@@ -216,6 +281,95 @@ async fn mark_pulse_run_failed_or_log(
     }
 }
 
+async fn persist_failure_with_session(
+    state: &AppState,
+    agent_id: &str,
+    intention: &TemporalIntention,
+    chat_id: i64,
+    failure_text: &str,
+    pulse_run_id: &str,
+) -> Result<(), EgoPulseError> {
+    let loaded = crate::agent_loop::session::load_messages_for_turn(
+        &state.turn_dependencies(),
+        ConversationScope::Normal,
+        chat_id,
+    )
+    .await?;
+    let (revision, mut session_context) =
+        persist_pulse_input(state, intention, chat_id, pulse_run_id, loaded).await?;
+
+    let failure_stored = StoredMessage {
+        id: message_id::output(pulse_run_id),
+        ..StoredMessage::assistant(chat_id, agent_id.to_string(), failure_text.to_string())
+    };
+    let failure_message = Message::text("assistant", failure_text);
+    let mut messages = (*session_context.messages).clone();
+    messages.push(failure_message.clone());
+    session_context.messages = Arc::new(messages);
+
+    persist_phase(
+        &state.turn_dependencies(),
+        ConversationScope::Normal,
+        failure_stored,
+        failure_message,
+        session_context,
+        Some(revision),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn persist_pulse_input(
+    state: &AppState,
+    intention: &TemporalIntention,
+    chat_id: i64,
+    pulse_run_id: &str,
+    loaded: LoadedSession,
+) -> Result<(i64, SessionContext), EgoPulseError> {
+    let synthetic_input = StoredMessage {
+        id: message_id::input(pulse_run_id),
+        sender_id: "pulse".to_string(),
+        message_kind: MessageKind::SystemEvent,
+        ..StoredMessage::user(
+            chat_id,
+            "pulse".to_string(),
+            format_synthetic_content(intention),
+        )
+    };
+    let synthetic_message = Message::text("user", &synthetic_input.content);
+    let mut session_context = SessionContext {
+        checkpoint: loaded.context.checkpoint.clone(),
+        messages: Arc::new((*loaded.context.messages).clone()),
+        last_usage: loaded.context.last_usage.clone(),
+    };
+    let mut input_messages = (*session_context.messages).clone();
+    input_messages.push(synthetic_message.clone());
+    session_context.messages = Arc::new(input_messages);
+
+    let PersistedTurn { revision, context } = persist_phase(
+        &state.turn_dependencies(),
+        ConversationScope::Normal,
+        synthetic_input,
+        synthetic_message,
+        session_context,
+        loaded.session_revision,
+    )
+    .await?;
+    Ok((revision, context))
+}
+
+/// Builds the assistant-facing record of a failed Pulse activation.
+fn format_failure_content(intention: &TemporalIntention, error: &EgoPulseError) -> String {
+    const MAX_ERROR_CHARS: usize = 2000;
+    let error = truncate_by_chars(&error.to_string(), MAX_ERROR_CHARS);
+    format!(
+        "[Pulse: {}] failed.\nSchedule: {}\nError: {}",
+        intention.id,
+        format_schedule(&intention.schedule),
+        error
+    )
+}
+
 /// Build the synthetic user-visible content for a Pulse intention injection.
 ///
 /// Format:
@@ -273,39 +427,8 @@ async fn persist_notification_with_loaded(
 ) -> Result<String, EgoPulseError> {
     let output_text = &activation_result.output_text;
 
-    let synthetic_input = StoredMessage {
-        id: message_id::input(pulse_run_id),
-        sender_id: "pulse".to_string(),
-        message_kind: MessageKind::SystemEvent,
-        ..StoredMessage::user(
-            chat_id,
-            "pulse".to_string(),
-            format_synthetic_content(intention),
-        )
-    };
-
-    let synthetic_message = Message::text("user", &synthetic_input.content);
-    let mut session_context = SessionContext {
-        checkpoint: loaded.context.checkpoint.clone(),
-        messages: Arc::new((*loaded.context.messages).clone()),
-        last_usage: loaded.context.last_usage.clone(),
-    };
-    let mut input_messages = (*session_context.messages).clone();
-    input_messages.push(synthetic_message.clone());
-    session_context.messages = Arc::new(input_messages);
-
-    let PersistedTurn {
-        mut revision,
-        context: mut session_context,
-    } = persist_phase(
-        &state.turn_dependencies(),
-        ConversationScope::Normal,
-        synthetic_input.clone(),
-        synthetic_message,
-        session_context,
-        loaded.session_revision,
-    )
-    .await?;
+    let (mut revision, mut session_context) =
+        persist_pulse_input(state, intention, chat_id, pulse_run_id, loaded).await?;
 
     for phase in &activation_result.tool_phases {
         let mut messages = (*session_context.messages).clone();
@@ -664,6 +787,85 @@ mod tests {
         assert!(
             session_json.contains(notification_text),
             "session snapshot should contain assistant response"
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_persists_input_and_reason_in_the_session() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = build_test_state(&dir);
+        let agent_id = "lyre";
+        let intention = test_intention("research_content");
+        let pulse_run_id = "run-failure-001";
+        let chat_id = insert_chat(&state.db, agent_id);
+        create_pulse_run(&state.db, pulse_run_id, agent_id, &intention.id);
+        let home_surface = test_home_surface(chat_id);
+        let error = EgoPulseError::Llm(crate::error::LlmError::ApiError {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            body_preview: "The inference service is overloaded.".to_string(),
+            retry_after_secs: None,
+        });
+
+        // Act
+        handle_failure(
+            &state,
+            agent_id,
+            &intention,
+            &home_surface,
+            pulse_run_id,
+            &error,
+        )
+        .await
+        .expect("record failure");
+
+        // Assert: the run points at the persisted failure record.
+        let run = state
+            .db
+            .get_pulse_run(pulse_run_id)
+            .expect("get run")
+            .expect("exists");
+        let failure_id = crate::pulse::message_id::output(pulse_run_id);
+        assert_eq!(run.status, crate::storage::PulseRunStatus::Failed);
+        assert_eq!(run.chat_id, Some(chat_id));
+        assert_eq!(run.message_id.as_deref(), Some(failure_id.as_str()));
+        assert!(
+            run.output_text
+                .as_deref()
+                .is_some_and(|text| text.contains("429 Too Many Requests"))
+        );
+
+        // Assert: the synthetic input and failure output are conversation rows.
+        let messages = state.db.get_all_messages(chat_id).expect("messages");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].message_kind, MessageKind::SystemEvent);
+        assert!(messages[0].content.starts_with("[Pulse: research_content]"));
+        assert_eq!(messages[1].id, failure_id);
+        assert_eq!(messages[1].sender_kind, SenderKind::Assistant);
+        assert_eq!(messages[1].message_kind, MessageKind::Message);
+        assert!(messages[1].content.contains("failed."));
+        assert!(messages[1].content.contains("429 Too Many Requests"));
+
+        // Assert: the failure survives in the LLM-facing session snapshot.
+        let context = state
+            .db
+            .get_recent_context_messages(chat_id, 10)
+            .expect("context messages");
+        assert!(
+            context.iter().any(|message| {
+                message.id == failure_id && message.content.contains("429 Too Many Requests")
+            }),
+            "failure record must be visible to the next turn"
+        );
+        let snapshot = state
+            .db
+            .load_session_snapshot(chat_id, 10)
+            .expect("load snapshot");
+        assert!(
+            snapshot
+                .messages_json
+                .as_deref()
+                .is_some_and(|json| json.contains("[Pulse: research_content] failed."))
         );
     }
 
