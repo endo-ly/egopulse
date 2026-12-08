@@ -7,7 +7,7 @@ use super::{ChatInfo, Database, PulseOutputKind, PulseRunStatus, status_filter_s
 /// Column list matching the positions [`row_to_pulse_run`] reads.
 const PULSE_RUN_COLUMNS: &str = "id, agent_id, intention_id, due_key, chat_id, message_id,
      status, started_at, finished_at, output_kind, output_text, error_message,
-     attention_snapshot";
+     attention_snapshot, attempt, next_retry_at, retry_of";
 
 /// Parses a `pulse_runs` row into [`super::PulseRun`].
 fn row_to_pulse_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<super::PulseRun> {
@@ -41,6 +41,9 @@ fn row_to_pulse_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<super::PulseRun
         output_text: row.get(10)?,
         error_message: row.get(11)?,
         attention_snapshot: row.get(12)?,
+        attempt: row.get(13)?,
+        next_retry_at: row.get(14)?,
+        retry_of: row.get(15)?,
     })
 }
 
@@ -96,6 +99,179 @@ impl Database {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Creates a recovery attempt for a failed pulse run.
+    ///
+    /// The parent's retry marker is cleared in the same transaction, so a
+    /// failed run is picked for at most one recovery attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Conflict`] when the retry due key already exists
+    /// or the parent is no longer failed. Returns other [`StorageError`]
+    /// variants on database connection or execution failures.
+    pub(crate) fn try_create_pulse_retry_run(
+        &self,
+        id: &str,
+        parent: &super::PulseRun,
+        due_key: &str,
+        attention: &str,
+    ) -> Result<(), StorageError> {
+        let mut conn = self.get_conn()?;
+        let tx = conn.transaction()?;
+        let status = PulseRunStatus::Running.to_string();
+        let started_at = chrono::Utc::now().to_rfc3339();
+        let attempt = parent.attempt.saturating_add(1);
+        let retry_of = parent.retry_of.clone().unwrap_or_else(|| parent.id.clone());
+        let failed = PulseRunStatus::Failed.to_string();
+
+        tx.execute(
+            "INSERT INTO pulse_runs
+                 (id, agent_id, intention_id, due_key, chat_id, message_id,
+                  status, started_at, finished_at, output_kind, output_text, error_message,
+                  attention_snapshot, attempt, next_retry_at, retry_of)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6, NULL, NULL, NULL, NULL, ?7, ?8, NULL, ?9)",
+            params![
+                id,
+                parent.agent_id,
+                parent.intention_id,
+                due_key,
+                status,
+                started_at,
+                attention,
+                attempt,
+                retry_of
+            ],
+        )
+        .map_err(|error| match error {
+            rusqlite::Error::SqliteFailure(err, Some(msg))
+                if err.code == rusqlite::ErrorCode::ConstraintViolation =>
+            {
+                StorageError::Conflict(format!(
+                    "pulse_retry due_key conflict: agent={} intention={} due={due_key}: {msg}",
+                    parent.agent_id, parent.intention_id
+                ))
+            }
+            other => other.into(),
+        })?;
+
+        let cleared = tx.execute(
+            "UPDATE pulse_runs SET next_retry_at = NULL
+             WHERE id = ?1 AND status = ?2",
+            params![parent.id, failed],
+        )?;
+        if cleared == 0 {
+            return Err(StorageError::Conflict(format!(
+                "pulse_run:{} is not a failed retry parent",
+                parent.id
+            )));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Schedules a failed run for recovery at `next_retry_at`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Conflict`] when the run is not in the `Failed`
+    /// state. Returns other [`StorageError`] variants on database connection or
+    /// execution failures.
+    pub(crate) fn schedule_pulse_retry(
+        &self,
+        id: &str,
+        next_retry_at: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.get_conn()?;
+        let changed = conn.execute(
+            "UPDATE pulse_runs SET next_retry_at = ?1
+             WHERE id = ?2 AND status = ?3",
+            params![next_retry_at, id, PulseRunStatus::Failed.to_string()],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::Conflict(format!(
+                "pulse_run:{id} is not failed"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Clears a pending retry marker without starting a recovery.
+    ///
+    /// Used when the home surface or intention no longer exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on database connection or execution failures.
+    pub(crate) fn clear_pulse_retry(&self, id: &str) -> Result<(), StorageError> {
+        let conn = self.get_conn()?;
+        conn.execute(
+            "UPDATE pulse_runs SET next_retry_at = NULL
+             WHERE id = ?1 AND status = ?2",
+            params![id, PulseRunStatus::Failed.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the most recent failed run for an intention that is due for
+    /// recovery at `now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on database connection or query execution
+    /// failures.
+    pub(crate) fn get_pending_pulse_recovery(
+        &self,
+        agent_id: &str,
+        intention_id: &str,
+        now: &str,
+    ) -> Result<Option<super::PulseRun>, StorageError> {
+        use rusqlite::OptionalExtension;
+
+        let conn = self.get_conn()?;
+        let sql = format!(
+            "SELECT {PULSE_RUN_COLUMNS} FROM pulse_runs
+             WHERE agent_id = ?1 AND intention_id = ?2 AND status = ?3
+               AND next_retry_at IS NOT NULL AND next_retry_at <= ?4
+             ORDER BY next_retry_at ASC, started_at DESC
+             LIMIT 1"
+        );
+        conn.query_row(
+            &sql,
+            params![
+                agent_id,
+                intention_id,
+                PulseRunStatus::Failed.to_string(),
+                now
+            ],
+            row_to_pulse_run,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Returns `true` while a failed run for the intention is waiting for
+    /// recovery. The normal due scan must not start a second activation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on database connection or query execution
+    /// failures.
+    pub(crate) fn has_pending_pulse_recovery(
+        &self,
+        agent_id: &str,
+        intention_id: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.get_conn()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pulse_runs
+             WHERE agent_id = ?1 AND intention_id = ?2
+               AND next_retry_at IS NOT NULL",
+            params![agent_id, intention_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     /// Marks a pulse run as successful and records the output details.
@@ -594,6 +770,39 @@ mod tests {
         assert_eq!(run.output_text.as_deref(), Some("[Pulse: int-1] failed."));
         assert_eq!(run.error_message.as_deref(), Some("LLM timeout"));
         assert!(run.finished_at.is_some());
+    }
+
+    #[test]
+    fn pulse_retry_roundtrip_clears_parent_and_creates_next_attempt() {
+        // Arrange
+        let (db, _dir) = test_db();
+        create_test_pulse_run(&db, "run-1", "agent-a", "int-1", "2025-01-01");
+        db.update_pulse_run_failed_with_record("run-1", None, None, None, "timeout")
+            .expect("fail run");
+        db.schedule_pulse_retry("run-1", "2025-01-01T00:05:00+00:00")
+            .expect("schedule retry");
+
+        // Act
+        let parent = db
+            .get_pending_pulse_recovery("agent-a", "int-1", "2025-01-01T00:05:00+00:00")
+            .expect("pending")
+            .expect("due");
+        db.try_create_pulse_retry_run("run-2", &parent, "2025-01-01:recovery:2", "retry attention")
+            .expect("create retry");
+
+        // Assert
+        let parent = db.get_pulse_run("run-1").expect("parent").expect("exists");
+        assert_eq!(parent.next_retry_at, None);
+        assert!(
+            !db.has_pending_pulse_recovery("agent-a", "int-1")
+                .expect("pending")
+        );
+        let retry = db.get_pulse_run("run-2").expect("retry").expect("exists");
+        assert_eq!(retry.status, PulseRunStatus::Running);
+        assert_eq!(retry.attempt, 2);
+        assert_eq!(retry.retry_of.as_deref(), Some("run-1"));
+        assert_eq!(retry.due_key, "2025-01-01:recovery:2");
+        assert_eq!(retry.attention_snapshot.as_deref(), Some("retry attention"));
     }
 
     #[test]

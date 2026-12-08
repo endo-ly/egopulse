@@ -418,6 +418,10 @@ Pulse（注意活性化）の実行履歴。due 判定・重複防止・通知�
 | output_text | TEXT | nullable | LLM 出力テキスト、または失敗記録の本文 |
 | error_message | TEXT | nullable | `failed` のエラー、`skipped` のスキップ理由 |
 | attention_snapshot | TEXT | nullable | run 開始時点の intention の attention。PULSE.yaml の変更後も当時の注意対象を監査できる |
+| attempt | INTEGER | NOT NULL DEFAULT 1 | 同一 intention/due に対する試行番号。初回は1、回復ごとに増える |
+| next_retry_at | TEXT | nullable | 次に回復を試みる時刻。NULL は回復待ちなし |
+| retry_of | TEXT | nullable | 回復元の失敗 run ID。初回の失敗 run は NULL |
+
 
 *UNIQUE 制約は `(agent_id, intention_id, due_key)` の複合。同一 intention の同一 due の二重実行を防ぐ。
 
@@ -637,7 +641,7 @@ WebUI で表示する agent アイコン画像。ユーザーがデバイスか�
 2. `schema_version(conn)` で `db_meta` テーブルから現在のバージョンを取得（未設定時は `0`）
 3. `if version < N` ブロックで未適用のマイグレーションを逐次実行
 4. 各マイグレーション適用後に `set_schema_version(conn, N, "note")` でバージョンを更新し `schema_migrations` に履歴を記録
-5. `SCHEMA_VERSION` 定数（現行 `25`）に到達したら完了。`debug_assert_eq!` で検証
+5. `SCHEMA_VERSION` 定数（現行 `26`）に到達したら完了。`debug_assert_eq!` で検証
 
 起動時には、DDL/DMLの前に既存の `schema_version` を読み取る。検出した版が対応する `SCHEMA_VERSION` より新しい場合は、DB種別・検出版・対応版を含む `storage_unsupported_schema_version` で起動を拒否し、既存データや版番号を書き換えない。
 
@@ -648,7 +652,7 @@ WebUI で表示する agent アイコン画像。ユーザーがデバイスか�
 4. 破壊的 DDL や複数ステートメントを伴う場合は transaction 内で実行する
 5. `set_schema_version(conn, 6, "description")` または transaction 用 helper を呼び出し
 
-> **Note**: 現行のコードラインでは v1 から v25 までを順に適用する。以下は主要なマイグレーションの履歴。
+> **Note**: 現行のコードラインでは v1 から v26 までを順に適用する。以下は主要なマイグレーションの履歴。
 
 #### v3: add episode_events table + 4 indexes
 
@@ -702,6 +706,10 @@ Turn 永続化の導入。新規 `turn_runs` テーブル（CHECK 制約付き s
 #### v25: chats.upstream_session_id
 
 `chats` に `upstream_session_id`（nullable）を追加する。生成ヘッダに使う上流セッションIDの上書きを保持する。NULL は会話IDからの導出値を使う。Secret DB にも同じ列を追加する（secret schema 11）。
+
+#### v26: pulse_runs retry state
+
+`pulse_runs` に `attempt` / `next_retry_at` / `retry_of` を追加する。失敗した activation を次の scheduler tick で回復するための状態で、回復 run は元の run と別 ID・別 due key で記録する。Normal DB のみに適用する。
 
 ### 外部キー制約が最小限
 

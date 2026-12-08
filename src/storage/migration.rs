@@ -8,7 +8,7 @@ use crate::error::StorageError;
 ///
 /// スキーマを変更する際はこの値をインクリメントし、
 /// `run_migrations` に対応する `if version < N` ブロックを追加する。
-pub(super) const SCHEMA_VERSION: i64 = 25;
+pub(super) const SCHEMA_VERSION: i64 = 26;
 
 /// `db_meta` に格納されたスキーマバージョンを読み取る。
 ///
@@ -1228,6 +1228,21 @@ pub(super) fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         )?;
         tx.commit()?;
         version = 25;
+    }
+
+    if version < 26 {
+        let tx = conn.unchecked_transaction()?;
+        add_column_if_missing(&tx, "pulse_runs", "attempt", "INTEGER NOT NULL DEFAULT 1")?;
+        add_column_if_missing(&tx, "pulse_runs", "next_retry_at", "TEXT")?;
+        add_column_if_missing(&tx, "pulse_runs", "retry_of", "TEXT")?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_pulse_runs_retry
+             ON pulse_runs(next_retry_at)
+             WHERE next_retry_at IS NOT NULL;",
+        )?;
+        set_schema_version_in_tx(&tx, 26, "add pulse_runs retry state")?;
+        tx.commit()?;
+        version = 26;
     }
 
     debug_assert_eq!(version, SCHEMA_VERSION, "all migrations applied");

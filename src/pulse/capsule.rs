@@ -198,6 +198,69 @@ pub(crate) struct PulseCapsule {
     pub prompt: String,
 }
 
+/// Context of a failed pulse run being recovered by a new activation.
+#[derive(Clone, Debug)]
+pub(crate) struct RecoveryContext {
+    pub previous_run_id: String,
+    pub attempt: u32,
+    pub due_key: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub error: String,
+    pub message_id: Option<String>,
+}
+
+/// Builds a recovery activation capsule from a normal capsule.
+///
+/// The original intention and recent context stay unchanged; the recovery
+/// section tells the agent to inspect the failure record and partial tool
+/// history before continuing.
+pub(crate) fn build_recovery_capsule(
+    agent_id: &str,
+    intention: &TemporalIntention,
+    recent_messages: &[String],
+    home_surface: &HomeSurface,
+    now_rfc3339: &str,
+    recovery: &RecoveryContext,
+) -> PulseCapsule {
+    let mut capsule = build_capsule(
+        agent_id,
+        intention,
+        recent_messages,
+        home_surface,
+        now_rfc3339,
+    );
+    let error = crate::channels::utils::text::truncate_by_chars(&recovery.error, 2000);
+    capsule.prompt.push_str("\n\n## Recovery\n\n");
+    capsule.prompt.push_str(
+        "This activation recovers a previous failed Pulse attempt.\n         Inspect the failure record and the partial tool history before continuing.\n         Do not repeat side effects that already completed.\n         If the previous activation was meant to produce a report, finish it and return the report; do not return PULSE_OK just to end recovery.\n         If recovery is unsafe, report why and stop.\n\n",
+    );
+    capsule
+        .prompt
+        .push_str(&format!("previous_run_id: {}\n", recovery.previous_run_id));
+    capsule
+        .prompt
+        .push_str(&format!("previous_attempt: {}\n", recovery.attempt));
+    capsule
+        .prompt
+        .push_str(&format!("previous_due_key: {}\n", recovery.due_key));
+    capsule
+        .prompt
+        .push_str(&format!("started_at: {}\n", recovery.started_at));
+    if let Some(finished_at) = &recovery.finished_at {
+        capsule
+            .prompt
+            .push_str(&format!("finished_at: {finished_at}\n"));
+    }
+    capsule.prompt.push_str(&format!("error: {error}\n"));
+    if let Some(message_id) = &recovery.message_id {
+        capsule
+            .prompt
+            .push_str(&format!("failure_record: {message_id}\n"));
+    }
+    capsule
+}
+
 /// Build a Pulse Capsule from the resolved components.
 ///
 /// # Arguments

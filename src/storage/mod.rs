@@ -742,6 +742,12 @@ pub(crate) struct PulseRun {
     /// Attention text the run was activated with; `None` for runs recorded
     /// before snapshots existed.
     pub attention_snapshot: Option<String>,
+    /// Attempt number for this intention/due, starting at 1.
+    pub attempt: u32,
+    /// When a failed run should be retried. `None` means no retry is pending.
+    pub next_retry_at: Option<String>,
+    /// Original failed run this attempt recovers, if any.
+    pub retry_of: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

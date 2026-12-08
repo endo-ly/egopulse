@@ -1,6 +1,6 @@
 //! Pulse Activation runner — executes the Pulse Capsule through the LLM with tool support.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::agent_loop::loop_runner::{
     MAX_TOOL_ITERATIONS, append_guard_denial_wrap, apply_guard_denial_state, messages_for_iteration,
@@ -97,6 +97,7 @@ pub(crate) async fn run_activation_with_snapshot(
     home_surface: &HomeSurface,
     pulse_run_id: &str,
     config_snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    tool_phase_sink: Option<&Arc<Mutex<Vec<ToolPhase>>>>,
 ) -> Result<ActivationResult, EgoPulseError> {
     state.active_turns.begin_turn(agent_id);
     let _guard = PulseTurnGuard {
@@ -284,13 +285,19 @@ pub(crate) async fn run_activation_with_snapshot(
             messages_mut.extend(tool_result_phase.tool_messages.clone());
         }
 
-        tool_phases.push(ToolPhase {
+        let phase = ToolPhase {
             assistant_message_id,
             assistant_message: assistant_phase.assistant_message,
             assistant_preview: assistant_phase.assistant_preview,
             tool_messages: tool_result_phase.tool_messages,
             tool_result_preview: tool_result_phase.tool_result_preview,
-        });
+        };
+        if let Some(sink) = tool_phase_sink {
+            sink.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(phase.clone());
+        }
+        tool_phases.push(phase);
     }
 
     if guard_tracker.limit_reached() {
@@ -596,6 +603,7 @@ mod tests {
             &surface,
             "run-test",
             state.config_manager.current_blocking(),
+            None,
         )
         .await
         .expect("pulse wraps up after the denial limit");
@@ -710,6 +718,7 @@ mod tests {
             &surface,
             "run-test",
             state.config_manager.current_blocking(),
+            None,
         )
         .await
         .expect("late Pulse tool loop should finalize");
@@ -790,6 +799,7 @@ mod tests {
             &surface,
             "run-test",
             state.config_manager.current_blocking(),
+            None,
         )
         .await
         .expect("activation");
@@ -869,6 +879,7 @@ mod tests {
             &surface,
             "run-test",
             state.config_manager.current_blocking(),
+            None,
         )
         .await
         .expect("activation should recover");
@@ -1016,6 +1027,7 @@ mod tests {
                 &surface,
                 "run-test",
                 state.config_manager.current_blocking(),
+                None,
             )
             .await
             .unwrap();
@@ -1122,6 +1134,7 @@ mod tests {
             &surface,
             "run-test",
             state.config_manager.current_blocking(),
+            None,
         )
         .await;
         (result, observer)
@@ -1261,6 +1274,7 @@ mod tests {
             &surface,
             "run-malformed",
             state.config_manager.current_blocking(),
+            None,
         )
         .await;
 

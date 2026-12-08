@@ -22,7 +22,7 @@ use crate::llm::Message;
 use crate::pulse::capsule::HomeSurface;
 use crate::pulse::definition::{TemporalIntention, format_schedule};
 use crate::pulse::message_id;
-use crate::pulse::runner::ActivationResult;
+use crate::pulse::runner::{ActivationResult, ToolPhase};
 use crate::runtime::AppState;
 use crate::storage::{MessageKind, PulseOutputKind, StoredMessage};
 
@@ -90,6 +90,7 @@ pub(crate) async fn handle_failure(
     intention: &TemporalIntention,
     home_surface: &HomeSurface,
     pulse_run_id: &str,
+    tool_phases: &[ToolPhase],
     error: &EgoPulseError,
 ) -> Result<(), EgoPulseError> {
     let chat_id = home_surface.chat_id;
@@ -103,6 +104,7 @@ pub(crate) async fn handle_failure(
         chat_id,
         &failure_text,
         pulse_run_id,
+        tool_phases,
     )
     .await
     {
@@ -288,6 +290,7 @@ async fn persist_failure_with_session(
     chat_id: i64,
     failure_text: &str,
     pulse_run_id: &str,
+    tool_phases: &[ToolPhase],
 ) -> Result<(), EgoPulseError> {
     let loaded = crate::agent_loop::session::load_messages_for_turn(
         &state.turn_dependencies(),
@@ -295,8 +298,18 @@ async fn persist_failure_with_session(
         chat_id,
     )
     .await?;
-    let (revision, mut session_context) =
+    let (revision, session_context) =
         persist_pulse_input(state, intention, chat_id, pulse_run_id, loaded).await?;
+    let (revision, mut session_context) = persist_tool_phases(
+        state,
+        agent_id,
+        chat_id,
+        pulse_run_id,
+        tool_phases,
+        revision,
+        session_context,
+    )
+    .await?;
 
     let failure_stored = StoredMessage {
         id: message_id::output(pulse_run_id),
@@ -356,6 +369,72 @@ async fn persist_pulse_input(
     )
     .await?;
     Ok((revision, context))
+}
+
+async fn persist_tool_phases(
+    state: &AppState,
+    agent_id: &str,
+    chat_id: i64,
+    pulse_run_id: &str,
+    tool_phases: &[ToolPhase],
+    mut revision: i64,
+    mut session_context: SessionContext,
+) -> Result<(i64, SessionContext), EgoPulseError> {
+    for phase in tool_phases {
+        let mut messages = (*session_context.messages).clone();
+        messages.push(phase.assistant_message.clone());
+        session_context.messages = Arc::new(messages);
+        let PersistedTurn {
+            revision: next_revision,
+            context: persisted_context,
+        } = persist_phase(
+            &state.turn_dependencies(),
+            ConversationScope::Normal,
+            StoredMessage {
+                id: phase.assistant_message_id.clone(),
+                ..StoredMessage::assistant(
+                    chat_id,
+                    agent_id.to_string(),
+                    phase.assistant_preview.clone(),
+                )
+            },
+            phase.assistant_message.clone(),
+            session_context,
+            Some(revision),
+        )
+        .await?;
+        revision = next_revision;
+        session_context = persisted_context;
+
+        if !phase.tool_messages.is_empty() {
+            let mut messages = (*session_context.messages).clone();
+            messages.extend(phase.tool_messages.iter().cloned());
+            session_context.messages = Arc::new(messages);
+            let PersistedTurn {
+                revision: next_revision,
+                context: persisted_context,
+            } = persist_phase_messages(
+                &state.turn_dependencies(),
+                ConversationScope::Normal,
+                StoredMessage {
+                    id: message_id::tool_result(pulse_run_id),
+                    ..StoredMessage::tool_result_preview(
+                        chat_id,
+                        agent_id.to_string(),
+                        truncate_by_chars(&phase.tool_result_preview, MAX_TOOL_RESULT_TEXT_CHARS),
+                        phase.assistant_message_id.clone(),
+                    )
+                },
+                phase.tool_messages.clone(),
+                session_context,
+                Some(revision),
+            )
+            .await?;
+            revision = next_revision;
+            session_context = persisted_context;
+        }
+    }
+    Ok((revision, session_context))
 }
 
 /// Builds the assistant-facing record of a failed Pulse activation.
@@ -427,63 +506,19 @@ async fn persist_notification_with_loaded(
 ) -> Result<String, EgoPulseError> {
     let output_text = &activation_result.output_text;
 
-    let (mut revision, mut session_context) =
+    let (revision, session_context) =
         persist_pulse_input(state, intention, chat_id, pulse_run_id, loaded).await?;
 
-    for phase in &activation_result.tool_phases {
-        let mut messages = (*session_context.messages).clone();
-        messages.push(phase.assistant_message.clone());
-        session_context.messages = Arc::new(messages);
-        let PersistedTurn {
-            revision: next_revision,
-            context: persisted_context,
-        } = persist_phase(
-            &state.turn_dependencies(),
-            ConversationScope::Normal,
-            StoredMessage {
-                id: phase.assistant_message_id.clone(),
-                ..StoredMessage::assistant(
-                    chat_id,
-                    agent_id.to_string(),
-                    phase.assistant_preview.clone(),
-                )
-            },
-            phase.assistant_message.clone(),
-            session_context,
-            Some(revision),
-        )
-        .await?;
-        revision = next_revision;
-        session_context = persisted_context;
-
-        if !phase.tool_messages.is_empty() {
-            let mut messages = (*session_context.messages).clone();
-            messages.extend(phase.tool_messages.iter().cloned());
-            session_context.messages = Arc::new(messages);
-            let PersistedTurn {
-                revision: next_revision,
-                context: persisted_context,
-            } = persist_phase_messages(
-                &state.turn_dependencies(),
-                ConversationScope::Normal,
-                StoredMessage {
-                    id: message_id::tool_result(pulse_run_id),
-                    ..StoredMessage::tool_result_preview(
-                        chat_id,
-                        agent_id.to_string(),
-                        truncate_by_chars(&phase.tool_result_preview, MAX_TOOL_RESULT_TEXT_CHARS),
-                        phase.assistant_message_id.clone(),
-                    )
-                },
-                phase.tool_messages.clone(),
-                session_context,
-                Some(revision),
-            )
-            .await?;
-            revision = next_revision;
-            session_context = persisted_context;
-        }
-    }
+    let (revision, mut session_context) = persist_tool_phases(
+        state,
+        agent_id,
+        chat_id,
+        pulse_run_id,
+        &activation_result.tool_phases,
+        revision,
+        session_context,
+    )
+    .await?;
 
     let assistant_id = message_id::output(pulse_run_id);
     let assistant_msg = StoredMessage {
@@ -814,6 +849,7 @@ mod tests {
             &intention,
             &home_surface,
             pulse_run_id,
+            &[],
             &error,
         )
         .await
@@ -866,6 +902,60 @@ mod tests {
                 .messages_json
                 .as_deref()
                 .is_some_and(|json| json.contains("[Pulse: research_content] failed."))
+        );
+    }
+
+    #[tokio::test]
+    async fn failure_persists_partial_tool_phases_in_the_session() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = build_test_state(&dir);
+        let agent_id = "lyre";
+        let intention = test_intention("fix_queue");
+        let pulse_run_id = "run-failure-phases";
+        let chat_id = insert_chat(&state.db, agent_id);
+        create_pulse_run(&state.db, pulse_run_id, agent_id, &intention.id);
+        let home_surface = test_home_surface(chat_id);
+        let phase = ToolPhase {
+            assistant_message_id: format!("pulse:{pulse_run_id}:step:test"),
+            assistant_message: Message::text("assistant", "launching the fix agent"),
+            assistant_preview: "launching the fix agent".to_string(),
+            tool_messages: vec![Message::text("tool", "the fix agent created PR #127")],
+            tool_result_preview: "the fix agent created PR #127".to_string(),
+        };
+        let error = EgoPulseError::Internal("pulse activation timeout after 2700s".to_string());
+
+        // Act
+        handle_failure(
+            &state,
+            agent_id,
+            &intention,
+            &home_surface,
+            pulse_run_id,
+            std::slice::from_ref(&phase),
+            &error,
+        )
+        .await
+        .expect("record failure");
+
+        // Assert: the completed tool phase is part of the conversation.
+        let messages = state.db.get_all_messages(chat_id).expect("messages");
+        assert_eq!(messages.len(), 4);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.contains("PR #127")),
+            "tool history should be persisted: {messages:?}"
+        );
+        let context = state
+            .db
+            .get_recent_context_messages(chat_id, 10)
+            .expect("context");
+        assert!(
+            context
+                .iter()
+                .any(|message| message.content.contains("PR #127")),
+            "tool history should be visible to the next turn"
         );
     }
 

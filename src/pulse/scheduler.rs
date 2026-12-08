@@ -1,19 +1,23 @@
 //! Pulse scheduler — tick loop and single scan execution.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
 use crate::config::AgentId;
-use crate::error::EgoPulseError;
-use crate::pulse::runner::ActivationResult;
+use crate::error::{EgoPulseError, LlmError};
+use crate::pulse::runner::{ActivationResult, ToolPhase};
 use crate::runtime::AppState;
-use crate::storage::Database;
+use crate::storage::{Database, PulseRun};
 
 const PULSE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+const PULSE_RECOVERY_MAX_ATTEMPTS: u32 = 3;
+const PULSE_RECOVERY_TIMEOUT_MAX_ATTEMPTS: u32 = 2;
+const PULSE_RECOVERY_FIRST_BACKOFF: Duration = Duration::from_secs(5 * 60);
+const PULSE_RECOVERY_NEXT_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
 async fn guard_activation<Fut>(
     fut: Fut,
@@ -127,7 +131,7 @@ async fn scan_agent(
 
 /// Processes one intention with an explicit activation timeout. Production
 /// passes [`PULSE_ACTIVATION_TIMEOUT`]; tests pass a short duration so they do
-/// not need to wait the full 30 minutes.
+/// not need to wait the full 45 minutes.
 #[allow(clippy::too_many_arguments)]
 async fn process_intention_with_activation_timeout(
     state: &AppState,
@@ -146,7 +150,63 @@ async fn process_intention_with_activation_timeout(
         return;
     }
 
-    // 2. Check due
+    // 2. Recover a failed attempt before the normal due check. While a retry
+    //    is pending, the normal schedule for this intention must not also run.
+    let has_pending = match crate::storage::call_blocking(Arc::clone(&state.db), {
+        let agent_id = agent_id_str.to_string();
+        let intention_id = intention.id.clone();
+        move |db| db.has_pending_pulse_recovery(&agent_id, &intention_id)
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(e) => {
+            warn!(
+                agent_id = agent_id_str,
+                intention_id = %intention.id,
+                error = %e,
+                "pulse scan: failed to load pending recovery, skipping intention"
+            );
+            return;
+        }
+    };
+    if has_pending {
+        if state.active_turns.is_active(agent_id_str) {
+            return;
+        }
+        let now_rfc3339 = now.to_rfc3339();
+        let pending = crate::storage::call_blocking(Arc::clone(&state.db), {
+            let agent_id = agent_id_str.to_string();
+            let intention_id = intention.id.clone();
+            move |db| db.get_pending_pulse_recovery(&agent_id, &intention_id, &now_rfc3339)
+        })
+        .await;
+        match pending {
+            Ok(Some(failed)) => {
+                process_recovery(
+                    state,
+                    agent_id,
+                    intention,
+                    failed,
+                    activation_timeout,
+                    snapshot,
+                )
+                .await;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    agent_id = agent_id_str,
+                    intention_id = %intention.id,
+                    error = %e,
+                    "pulse scan: failed to load pending recovery"
+                );
+            }
+        }
+        return;
+    }
+
+    // 3. Check due
     //    `interval` schedules anchor on the most recent successful activation,
     //    so we fetch it only for that schedule kind. `daily`/`weekly` never
     //    consult this value and must not be affected by a fetch failure.
@@ -175,7 +235,7 @@ async fn process_intention_with_activation_timeout(
         return;
     }
 
-    // 3. Evaluate gate
+    // 4. Evaluate gate
     let is_active = state.active_turns.is_active(agent_id_str);
     let decision = match super::capsule::evaluate_gate(
         &state.db,
@@ -205,7 +265,7 @@ async fn process_intention_with_activation_timeout(
         super::capsule::GateDecision::Allow => {}
     }
 
-    // 4. Create pulse_run
+    // 5. Create pulse_run
     let pulse_run_id = uuid::Uuid::new_v4().to_string();
     if let Err(e) = create_pulse_run(
         &state.db,
@@ -226,7 +286,7 @@ async fn process_intention_with_activation_timeout(
         return;
     }
 
-    // 5. Resolve home surface
+    // 6. Resolve home surface
     let available_channels = state.channels.names();
     let explicit_delivery = intention.delivery.as_ref().or(default_delivery);
     let home_surface = match super::capsule::resolve_home_surface(
@@ -272,7 +332,7 @@ async fn process_intention_with_activation_timeout(
         }
     };
 
-    // 6. Build capsule
+    // 7. Build capsule
     // Long-term memory is already injected via build_system_prompt() in the
     // system prompt; the capsule does not repeat it.
     let recent_messages = load_recent_messages(&state.db, home_surface.chat_id).await;
@@ -286,65 +346,20 @@ async fn process_intention_with_activation_timeout(
         &now_rfc3339,
     );
 
-    // 7. Run activation (guarded by timeout)
-    let activation_result = match guard_activation(
-        super::runner::run_activation_with_snapshot(
-            state,
-            agent_id_str,
-            &capsule,
-            &home_surface,
-            &pulse_run_id,
-            Arc::clone(&snapshot),
-        ),
-        activation_timeout,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            warn!(
-                agent_id = agent_id_str,
-                intention_id = %intention.id,
-                error = %e,
-                "pulse scan: activation failed"
-            );
-            if let Err(record_error) = super::output::handle_failure(
-                state,
-                agent_id_str,
-                intention,
-                &home_surface,
-                &pulse_run_id,
-                &e,
-            )
-            .await
-            {
-                warn!(
-                    pulse_run_id = %pulse_run_id,
-                    error = %record_error,
-                    "pulse scan: failed to record pulse failure"
-                );
-            }
-            return;
-        }
-    };
-
-    // 8. Handle output
-    if let Err(e) = super::output::handle_output(
+    // 8. Run activation and record its output/failure.
+    let succeeded = run_pulse_activation(
         state,
         agent_id_str,
         intention,
         &home_surface,
-        &activation_result,
         &pulse_run_id,
+        &capsule,
+        activation_timeout,
+        Arc::clone(&snapshot),
+        1,
     )
-    .await
-    {
-        warn!(
-            agent_id = agent_id_str,
-            intention_id = %intention.id,
-            error = %e,
-            "pulse scan: output handling failed"
-        );
+    .await;
+    if !succeeded {
         return;
     }
 
@@ -387,6 +402,314 @@ async fn process_intention_with_activation_timeout(
                 );
             }
         }
+    }
+}
+
+/// Runs one activation and routes its success or failure records.
+///
+/// Returns `true` when the activation produced an output that was handled
+/// successfully. A failed activation is persisted and may schedule a recovery
+/// attempt for a later scheduler tick.
+#[allow(clippy::too_many_arguments)]
+async fn run_pulse_activation(
+    state: &AppState,
+    agent_id: &str,
+    intention: &super::definition::TemporalIntention,
+    home_surface: &super::capsule::HomeSurface,
+    pulse_run_id: &str,
+    capsule: &super::capsule::PulseCapsule,
+    activation_timeout: Duration,
+    snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    attempt: u32,
+) -> bool {
+    let tool_phase_sink: Arc<Mutex<Vec<ToolPhase>>> = Arc::new(Mutex::new(Vec::new()));
+    let activation_result = match guard_activation(
+        super::runner::run_activation_with_snapshot(
+            state,
+            agent_id,
+            capsule,
+            home_surface,
+            pulse_run_id,
+            snapshot,
+            Some(&tool_phase_sink),
+        ),
+        activation_timeout,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => {
+            warn!(
+                agent_id,
+                intention_id = %intention.id,
+                attempt,
+                error = %e,
+                "pulse scan: activation failed"
+            );
+            let tool_phases = tool_phase_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if let Err(record_error) = super::output::handle_failure(
+                state,
+                agent_id,
+                intention,
+                home_surface,
+                pulse_run_id,
+                &tool_phases,
+                &e,
+            )
+            .await
+            {
+                warn!(
+                    pulse_run_id = %pulse_run_id,
+                    error = %record_error,
+                    "pulse scan: failed to record pulse failure"
+                );
+            }
+            schedule_pulse_recovery_if_needed(state, intention, pulse_run_id, attempt, &e).await;
+            return false;
+        }
+    };
+
+    if let Err(e) = super::output::handle_output(
+        state,
+        agent_id,
+        intention,
+        home_surface,
+        &activation_result,
+        pulse_run_id,
+    )
+    .await
+    {
+        warn!(
+            agent_id,
+            intention_id = %intention.id,
+            error = %e,
+            "pulse scan: output handling failed"
+        );
+        return false;
+    }
+    true
+}
+
+/// Schedules the next recovery attempt for a retryable activation failure.
+async fn schedule_pulse_recovery_if_needed(
+    state: &AppState,
+    intention: &super::definition::TemporalIntention,
+    pulse_run_id: &str,
+    attempt: u32,
+    error: &EgoPulseError,
+) {
+    if matches!(
+        intention.schedule,
+        super::definition::TemporalSchedule::Once { .. }
+    ) {
+        return;
+    }
+    let Some(max_attempts) = pulse_recovery_max_attempts(error) else {
+        return;
+    };
+    if attempt >= max_attempts {
+        return;
+    }
+
+    let backoff = pulse_recovery_backoff(attempt);
+    let next_retry_at =
+        (Utc::now() + chrono::Duration::seconds(backoff.as_secs() as i64)).to_rfc3339();
+    let db = Arc::clone(&state.db);
+    let run_id = pulse_run_id.to_string();
+    let next_retry_at_for_db = next_retry_at.clone();
+    let result = crate::storage::call_blocking(db, move |db| {
+        db.schedule_pulse_retry(&run_id, &next_retry_at_for_db)
+    })
+    .await;
+    if let Err(schedule_error) = result {
+        warn!(
+            pulse_run_id = %pulse_run_id,
+            error = %schedule_error,
+            "pulse scan: failed to schedule pulse recovery"
+        );
+    } else {
+        warn!(
+            pulse_run_id = %pulse_run_id,
+            attempt,
+            next_retry_at = %next_retry_at,
+            "pulse scan: scheduled pulse recovery"
+        );
+    }
+}
+
+fn pulse_recovery_max_attempts(error: &EgoPulseError) -> Option<u32> {
+    match error {
+        EgoPulseError::Llm(error) => {
+            if matches!(error, LlmError::InvalidResponse(_)) {
+                Some(2)
+            } else if error.is_retryable() || matches!(error, LlmError::DeadlineExceeded) {
+                Some(PULSE_RECOVERY_MAX_ATTEMPTS)
+            } else {
+                None
+            }
+        }
+        EgoPulseError::Internal(message)
+            if message.contains("pulse activation timeout") || message.contains("panicked") =>
+        {
+            Some(PULSE_RECOVERY_TIMEOUT_MAX_ATTEMPTS)
+        }
+        _ => None,
+    }
+}
+
+fn pulse_recovery_backoff(attempt: u32) -> Duration {
+    if attempt <= 1 {
+        PULSE_RECOVERY_FIRST_BACKOFF
+    } else {
+        PULSE_RECOVERY_NEXT_BACKOFF
+    }
+}
+
+/// Starts a recovery activation for a failed run.
+async fn process_recovery(
+    state: &AppState,
+    agent_id: &AgentId,
+    intention: &super::definition::TemporalIntention,
+    failed: PulseRun,
+    activation_timeout: Duration,
+    snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+) {
+    let agent_id_str = agent_id.as_str();
+    let Some(chat_id) = failed.chat_id else {
+        warn!(
+            agent_id = agent_id_str,
+            intention_id = %intention.id,
+            pulse_run_id = %failed.id,
+            "pulse recovery: failed run has no home chat"
+        );
+        clear_pulse_retry(state, &failed.id).await;
+        return;
+    };
+    let chat = match crate::storage::call_blocking(Arc::clone(&state.db), move |db| {
+        db.get_chat_by_id(chat_id)
+    })
+    .await
+    {
+        Ok(Some(chat)) if chat.agent_id == agent_id_str => chat,
+        Ok(Some(chat)) => {
+            warn!(
+                agent_id = agent_id_str,
+                chat_agent = %chat.agent_id,
+                chat_id,
+                "pulse recovery: home chat belongs to another agent"
+            );
+            clear_pulse_retry(state, &failed.id).await;
+            return;
+        }
+        Ok(None) => {
+            warn!(
+                agent_id = agent_id_str,
+                chat_id, "pulse recovery: home chat no longer exists"
+            );
+            clear_pulse_retry(state, &failed.id).await;
+            return;
+        }
+        Err(e) => {
+            warn!(
+                agent_id = agent_id_str,
+                chat_id,
+                error = %e,
+                "pulse recovery: failed to load home chat"
+            );
+            clear_pulse_retry(state, &failed.id).await;
+            return;
+        }
+    };
+
+    let home_surface = super::capsule::HomeSurface {
+        chat_id,
+        channel: chat.channel,
+        external_chat_id: chat.external_chat_id,
+        chat_type: chat.chat_type,
+    };
+    let mut recovery_intention = intention.clone();
+    if let Some(attention) = failed.attention_snapshot.clone() {
+        recovery_intention.attention = attention;
+    }
+    let attempt = failed.attempt.saturating_add(1);
+    let retry_due_key = format!("{}:recovery:{attempt}", failed.due_key);
+    let pulse_run_id = uuid::Uuid::new_v4().to_string();
+    let parent = failed.clone();
+    let new_id = pulse_run_id.clone();
+    let due_key = retry_due_key.clone();
+    let attention = recovery_intention.attention.clone();
+    let created = crate::storage::call_blocking(Arc::clone(&state.db), move |db| {
+        db.try_create_pulse_retry_run(&new_id, &parent, &due_key, &attention)
+    })
+    .await;
+    if let Err(e) = created {
+        warn!(
+            agent_id = agent_id_str,
+            intention_id = %intention.id,
+            previous_run_id = %failed.id,
+            error = %e,
+            "pulse recovery: failed to create recovery run"
+        );
+        if matches!(e, crate::error::StorageError::Conflict(_)) {
+            clear_pulse_retry(state, &failed.id).await;
+        }
+        return;
+    }
+
+    let recovery = super::capsule::RecoveryContext {
+        previous_run_id: failed.id.clone(),
+        attempt: failed.attempt,
+        due_key: failed.due_key.clone(),
+        started_at: failed.started_at.clone(),
+        finished_at: failed.finished_at.clone(),
+        error: failed.error_message.clone().unwrap_or_default(),
+        message_id: failed.message_id.clone(),
+    };
+    let recent_messages = load_recent_messages(&state.db, chat_id).await;
+    let now_rfc3339 = Utc::now().to_rfc3339();
+    let capsule = super::capsule::build_recovery_capsule(
+        agent_id_str,
+        &recovery_intention,
+        &recent_messages,
+        &home_surface,
+        &now_rfc3339,
+        &recovery,
+    );
+    warn!(
+        agent_id = agent_id_str,
+        intention_id = %intention.id,
+        previous_run_id = %failed.id,
+        recovery_run_id = %pulse_run_id,
+        attempt,
+        "pulse recovery: starting recovery activation"
+    );
+    run_pulse_activation(
+        state,
+        agent_id_str,
+        &recovery_intention,
+        &home_surface,
+        &pulse_run_id,
+        &capsule,
+        activation_timeout,
+        snapshot,
+        attempt,
+    )
+    .await;
+}
+
+async fn clear_pulse_retry(state: &AppState, pulse_run_id: &str) {
+    let db = Arc::clone(&state.db);
+    let run_id = pulse_run_id.to_string();
+    if let Err(e) = crate::storage::call_blocking(db, move |db| db.clear_pulse_retry(&run_id)).await
+    {
+        warn!(
+            pulse_run_id = %pulse_run_id,
+            error = %e,
+            "pulse recovery: failed to clear retry marker"
+        );
     }
 }
 
@@ -1536,6 +1859,61 @@ intentions:
         }
     }
 
+    struct ToolThenPendingLlm {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ToolThenPendingLlm {
+        fn response() -> crate::llm::MessagesResponse {
+            crate::llm::MessagesResponse {
+                content: "running a command".to_string(),
+                reasoning_content: None,
+                tool_calls: vec![crate::llm::ToolCall {
+                    id: "call-tool-phase".to_string(),
+                    name: "bash".to_string(),
+                    arguments: serde_json::json!({"command": "true"}),
+                    invalid_arguments: None,
+                }],
+                usage: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::llm::LlmProvider for ToolThenPendingLlm {
+        fn provider_name(&self) -> &str {
+            "tool-then-pending"
+        }
+
+        fn model_name(&self) -> &str {
+            "tool-then-pending-model"
+        }
+
+        async fn send_message(
+            &self,
+            _system: &str,
+            _messages: std::sync::Arc<Vec<crate::llm::Message>>,
+            _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+        ) -> Result<crate::llm::MessagesResponse, crate::error::LlmError> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Ok(Self::response())
+            } else {
+                std::future::pending().await
+            }
+        }
+
+        async fn send_message_streaming(
+            &self,
+            system: &str,
+            messages: std::sync::Arc<Vec<crate::llm::Message>>,
+            tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            on_delta: &(dyn Fn(String) + Send + Sync),
+        ) -> Result<crate::llm::MessagesResponse, crate::error::LlmError> {
+            let _ = on_delta;
+            self.send_message(system, messages, tools).await
+        }
+    }
+
     struct PanickingLlm;
 
     #[async_trait::async_trait]
@@ -1637,6 +2015,226 @@ intentions:
             messages[1].content.contains("pulse activation timeout"),
             "timeout should be recorded in the session: {}",
             messages[1].content
+        );
+    }
+
+    #[tokio::test]
+    async fn process_intention_recovers_a_transient_failure_on_the_next_tick() {
+        use crate::agent_loop::test_support::RecordingProvider;
+
+        // Arrange: the first activation exhausts its retries with 429; the
+        // recovery activation on the next tick succeeds.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = RecordingProvider::new(
+            vec![
+                Err(crate::error::LlmError::ApiError {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    body_preview: "The inference service is overloaded.".to_string(),
+                    retry_after_secs: Some(0),
+                }),
+                Err(crate::error::LlmError::ApiError {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    body_preview: "The inference service is overloaded.".to_string(),
+                    retry_after_secs: Some(0),
+                }),
+                Err(crate::error::LlmError::ApiError {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    body_preview: "The inference service is overloaded.".to_string(),
+                    retry_after_secs: Some(0),
+                }),
+                Ok(crate::llm::MessagesResponse {
+                    content: "Recovered report.".to_string(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    usage: None,
+                }),
+            ],
+            vec![0, 0, 0, 0],
+        );
+        let observer = provider.clone();
+        let state = build_pulse_state_with_llm(
+            &dir,
+            default_pulse_config(),
+            vec![("default", &valid_daily_pulse_yaml())],
+            Arc::new(provider),
+        );
+        let chat_id = state
+            .db
+            .resolve_or_create_chat_id("discord", "discord:123", "dm", "default")
+            .expect("chat");
+        let definition = super::super::definition::load_pulse_definition(
+            std::path::Path::new(&state.config.state_root),
+            "default",
+        )
+        .expect("load pulse definition");
+        let intention = &definition.intentions[0];
+        let agent_id = AgentId::new("default");
+        let snapshot = state.config_manager.current_blocking();
+        let first_now = Utc::now();
+        let activation_timeout = Duration::from_secs(5);
+
+        // Act: first activation fails and schedules a recovery.
+        process_intention_with_activation_timeout(
+            &state,
+            &agent_id,
+            intention,
+            None,
+            "UTC",
+            first_now,
+            activation_timeout,
+            Arc::clone(&snapshot),
+        )
+        .await;
+
+        // Assert: the failure is persisted and a retry is pending.
+        let first_run = {
+            let conn = state.db.get_conn().expect("pool");
+            conn.query_row(
+                "SELECT id, next_retry_at FROM pulse_runs ORDER BY started_at DESC LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .expect("first run")
+        };
+        assert!(
+            first_run.1.is_some(),
+            "transient failure must schedule a retry"
+        );
+        let first_messages = state.db.get_all_messages(chat_id).expect("messages");
+        assert!(
+            first_messages
+                .iter()
+                .any(|message| message.content.contains("429 Too Many Requests")),
+            "failure reason should be in the session"
+        );
+
+        // Act: the next tick picks up the pending recovery.
+        let next_tick = Utc::now() + chrono::Duration::minutes(10);
+        process_intention_with_activation_timeout(
+            &state,
+            &agent_id,
+            intention,
+            None,
+            "UTC",
+            next_tick,
+            activation_timeout,
+            Arc::clone(&snapshot),
+        )
+        .await;
+
+        // Assert: the retry run is linked to the original and delivered.
+        let runs = {
+            let conn = state.db.get_conn().expect("pool");
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, status, attempt, retry_of FROM pulse_runs
+                     ORDER BY started_at ASC, id ASC",
+                )
+                .expect("prepare");
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, u32>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect")
+        };
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].1, PulseRunStatus::Failed.to_string());
+        assert_eq!(runs[1].1, PulseRunStatus::Success.to_string());
+        assert_eq!(runs[1].2, 2);
+        assert_eq!(runs[1].3.as_deref(), Some(runs[0].0.as_str()));
+        let messages = state.db.get_all_messages(chat_id).expect("messages");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.contains("Recovered report."))
+        );
+        let last_request = observer
+            .seen_messages()
+            .last()
+            .expect("recovery request")
+            .iter()
+            .map(|message| message.content.as_text_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            last_request.contains("## Recovery"),
+            "recovery capsule should carry the previous failure context"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_intention_persists_a_tool_phase_before_timeout() {
+        use std::time::Duration;
+
+        // Arrange: the first model step executes a tool, then the next model
+        // call hangs and the activation timeout drops the future.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = build_pulse_state_with_llm(
+            &dir,
+            default_pulse_config(),
+            vec![("default", &valid_daily_pulse_yaml())],
+            Arc::new(ToolThenPendingLlm {
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+        );
+        let chat_id = state
+            .db
+            .resolve_or_create_chat_id("discord", "discord:123", "dm", "default")
+            .expect("chat");
+        let definition = super::super::definition::load_pulse_definition(
+            std::path::Path::new(&state.config.state_root),
+            "default",
+        )
+        .expect("load pulse definition");
+        let intention = &definition.intentions[0];
+        let agent_id = AgentId::new("default");
+
+        // Act
+        process_intention_with_activation_timeout(
+            &state,
+            &agent_id,
+            intention,
+            None,
+            "UTC",
+            Utc::now(),
+            Duration::from_secs(1),
+            state.config_manager.current_blocking(),
+        )
+        .await;
+
+        // Assert: the completed tool phase survived the timeout.
+        let messages = state.db.get_all_messages(chat_id).expect("messages");
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.contains("running a command")),
+            "the assistant tool-phase narration should be persisted: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.contains("pulse activation timeout")),
+            "the timeout failure should be persisted: {messages:?}"
+        );
+        let latest = {
+            let conn = state.db.get_conn().expect("pool");
+            conn.query_row(
+                "SELECT status, next_retry_at FROM pulse_runs ORDER BY started_at DESC LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .expect("run")
+        };
+        assert_eq!(latest.0, PulseRunStatus::Failed.to_string());
+        assert!(
+            latest.1.is_some(),
+            "a timeout should schedule a recovery attempt"
         );
     }
 

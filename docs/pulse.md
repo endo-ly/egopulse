@@ -531,9 +531,22 @@ Activation が失敗した場合も、通常 session に次の 2 つを保存す
 1. 成功時と同じ synthetic input（intention の構造化文脈）
 2. 失敗理由を assistant message として保存（`[Pulse: ...] failed.` とエラー）
 
-チャネルへの通知は行わない。エージェントは次の Turn で「この Pulse を試して失敗した」と読める。`TurnFailure` と違い、LLM context から除外しない。`pulse_runs` の `chat_id` / `message_id` / `output_text` にも失敗記録を残す。
+さらに、失敗時点までに完了した tool phase（assistant の narration と tool result）も保存する。タイムアウトやパニックでも完了済みの phase は残る。失敗の瞬間に実行中だった tool は含まれない。
 
-失敗前に実行した tool phase は保存対象外とし、まずは入力と失敗理由のみを保存する。
+チャネルへの通知は行わない。エージェントは次の Turn で「この Pulse を何をどこまで試して失敗したか」を読める。`TurnFailure` と違い、LLM context から除外しない。`pulse_runs` の `chat_id` / `message_id` / `output_text` にも失敗記録を残す。
+
+### 9.2.2 次の tick での回復
+
+失敗した Activation は、次の scheduler tick で回復用の Activation を起動できる。
+
+- 一時的な失敗（429 / 5xx / network / deadline / malformed）と timeout / panic は `next_retry_at` を設定する
+- 次の tick で `next_retry_at` を過ぎた失敗 run を拾い、元の intention / attention / ホームサーフェスを引き継いで回復 run を作る
+- 回復 run は元の run と別 ID・別 due key で記録し、`retry_of` で元の失敗 run に紐づける
+- 回復カプセルには `## Recovery`、前回の失敗、failure record を入れ、未完了作業の確認と副作用の重複防止を指示する
+- 回復待ちの間は、同じ intention の通常 due scan をスキップして二重実行を防ぐ
+- 最大試行回数は一時的な失敗で3回、timeout / panic で2回。backoff は5分→15分
+- `once` は失敗後に自動回復しない（従来どおり手動 repair）
+- 回復が成功すれば通常の通知として保存・送信し、通常スケジュールに戻る。失敗すれば `next_retry_at` を更新して次の tick に再度回収する
 
 ### 9.3 通常 session に残すもの / 残さないもの
 
@@ -546,7 +559,7 @@ Activation が失敗した場合も、通常 session に次の 2 つを保存す
 | synthetic input（通知本文の文脈） | する | 返信時に文脈を引き継ぐため |
 | tool phase（通知までの実行文脈） | する | 返信時に文脈を引き継ぐため |
 | 通知本文 | する | ユーザーに見えた発言だから |
-| 失敗した Activation の入力・失敗理由 | する | エージェントが次の Turn で失敗を記憶するため |
+| 失敗した Activation の入力・途中の tool phase・失敗理由 | する | エージェントが次の Turn で失敗と作業を記憶するため |
 | run metadata | `pulse_runs` に保存 | 監査・重複防止用 |
 | due_key | `pulse_runs` に保存 | 再実行防止用 |
 
