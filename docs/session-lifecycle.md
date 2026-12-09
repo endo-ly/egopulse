@@ -655,6 +655,7 @@ stateDiagram-v2
 |---|---|
 | 1. terminal staged promotion | terminal Turn に紐づく `seq IS NULL` の human message を、target Turn の `scheduled_request_json` から復元した routing context に重ねて新しい root Turn へ昇格。sender・本文・message ID・受信 timestamp は新しい `ScheduledTurn` に引き継ぎ、新しい Turn の durable acceptance 後にだけ元の staged row を削除する（accept 後の再起動でも同じ request key の Turn を再利用できる） |
 | 2. durable Turn 再投入 | `accepted` / `input_committed` / `tools_completed` の Turn を再投入。同じ `turn_id` は当プロセス内で1回だけ再投入し、executor 側の CAS（`accepted → input_committed`、`input_committed` / `tools_completed → model_pending`）が重複実行を排除する。resume 検証（input message・session snapshot・保存済み Config fingerprint の整合性）に失敗した Turn は `failed` へ移行 |
+| 3. 失敗した Turn の回復 | `due_at` を過ぎた回復を新しい durable Turn として受け付ける（[§11.3](#113-回復の起動)）。staged follow-up の昇格より後に行うため、失敗後にユーザーが送った follow-up は回復を `superseded` にする |
 
 terminal staged promotion は通常 scan と startup recovery で同じ operation を使い、各 DB scope を独立して処理する。
 
@@ -712,7 +713,7 @@ Turn と Pulse Activation が失敗した場合、失敗した実行そのもの
 
 ### 11.3 回復の起動
 
-回復は Pulse scheduler の tick で起動する。tick の冒頭で会話 Turn の回復を処理し、続く Pulse scan の中で各 intention の回復を処理する。
+Turn の回復は `TurnDispatcher` の走査（既定 5s）の最後に起動する。Pulse の回復は Pulse scheduler の tick で、各 intention の処理の中で起動する。Turn の回復を Pulse の tick から独立させるのは、Pulse scan が Activation を逐次実行し、長い Activation の間は tick が進まないためである。
 
 **Turn の回復**
 

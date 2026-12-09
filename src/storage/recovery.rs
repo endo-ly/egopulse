@@ -12,20 +12,17 @@ use crate::recovery::{FailureClass, RecoveryPlan};
 use super::{Database, Recovery, RecoverySource, RecoveryState};
 
 /// Column list matching the positions [`row_to_recovery`] reads.
-const RECOVERY_COLUMNS: &str =
-    "recovery_id, source_kind, failed_run_id, attempt, failure_class, state, due_at";
+const RECOVERY_COLUMNS: &str = "recovery_id, failed_run_id, attempt, failure_class, due_at";
 
 fn row_to_recovery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Recovery> {
     use std::str::FromStr;
 
     Ok(Recovery {
         recovery_id: row.get(0)?,
-        source: parse_row_enum!(row, 1, RecoverySource)?,
-        failed_run_id: row.get(2)?,
-        attempt: row.get(3)?,
-        failure_class: parse_row_enum!(row, 4, FailureClass)?,
-        state: parse_row_enum!(row, 5, RecoveryState)?,
-        due_at: row.get(6)?,
+        failed_run_id: row.get(1)?,
+        attempt: row.get(2)?,
+        failure_class: parse_row_enum!(row, 3, FailureClass)?,
+        due_at: row.get(4)?,
     })
 }
 

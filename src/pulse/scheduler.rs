@@ -55,8 +55,9 @@ fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///
 /// For each agent:
 /// 1. Load PULSE.yaml → parse intentions
-/// 2. For each intention → check due → evaluate gate → resolve home surface →
-///    build capsule → run activation → handle output
+/// 2. For each intention → start its due recovery, or check due and evaluate
+///    gate → resolve home surface → build capsule → run activation → handle
+///    output or record the failure
 /// 3. If parse error for one agent → warn and continue to next agent
 /// 4. If execution error for one intention → warn and continue to next intention
 pub(crate) async fn run_pulse_scan(state: &AppState) {
@@ -675,10 +676,8 @@ async fn load_last_success_started_at(
 /// wakes at its exact due instant (still bounded by `tick_interval` when the
 /// reminder is further away), and a definition save through the pulse tool
 /// wakes the loop immediately so newly added reminders are honored within the
-/// same tick window. Each tick first starts the due recoveries of failed
-/// conversation Turns, so a failure is picked up on the next tick like any
-/// other signal. Runs until `shutdown` is cancelled, at which point it returns
-/// promptly.
+/// same tick window. Runs until `shutdown` is cancelled, at which point it
+/// returns promptly.
 pub(crate) async fn run_pulse_scheduler(
     state: Arc<AppState>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -709,7 +708,6 @@ pub(crate) async fn run_pulse_scheduler(
             _ = super::definition::pulse_changed().notified() => {}
             _ = tokio::time::sleep(delay) => {}
         }
-        crate::runtime::recovery::recover_failed_turns(&state).await;
         run_pulse_scan(&state).await;
     }
 }

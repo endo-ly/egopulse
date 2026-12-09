@@ -5,6 +5,9 @@
 //! conversation, with a system-event input that tells the agent to continue the
 //! unfinished request. The new Turn goes through the normal acceptance path, so
 //! it is executed, resumed after a crash and failed exactly like any other.
+//!
+//! The turn dispatcher runs the scan on its own loop, so a recovery does not
+//! wait for a long Pulse activation or depend on Pulse being enabled.
 
 use std::sync::Arc;
 

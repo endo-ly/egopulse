@@ -33,7 +33,10 @@ struct PreparedScheduledTurn {
 
 /// Spawns the turn dispatcher: a long-lived supervisor task that periodically
 /// scans both databases for durably accepted turns (request persisted but never
-/// started) and re-submits them so a crash before execution is fully recovered
+/// started) and re-submits them so a crash before execution is fully recovered.
+/// Each scan then starts the due recoveries of failed Turns. Recoveries run
+/// after staged follow-ups are promoted, so a follow-up the user sent after a
+/// failure supersedes its recovery.
 pub(in crate::runtime) fn spawn_turn_dispatcher(state: Arc<AppState>, shutdown: CancellationToken) {
     let supervisor = Arc::clone(&state.supervisor);
     supervisor.spawn_long_lived(
@@ -50,6 +53,7 @@ pub(in crate::runtime) fn spawn_turn_dispatcher(state: Arc<AppState>, shutdown: 
                 if let Err(error) = dispatch_durable_turns(&state).await {
                     tracing::warn!(error = %error, "turn dispatcher scan failed");
                 }
+                crate::runtime::recovery::recover_failed_turns(&state).await;
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}

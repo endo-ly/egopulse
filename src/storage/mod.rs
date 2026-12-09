@@ -554,13 +554,12 @@ define_enum! {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Recovery {
     pub(crate) recovery_id: String,
-    pub(crate) source: RecoverySource,
     /// Run whose failure this recovery continues.
     pub(crate) failed_run_id: String,
     /// Attempt number of the recovery run (the original run is attempt 1).
     pub(crate) attempt: u32,
     pub(crate) failure_class: FailureClass,
-    pub(crate) state: RecoveryState,
+    /// Earliest time the recovery run may start (RFC3339).
     pub(crate) due_at: String,
 }
 

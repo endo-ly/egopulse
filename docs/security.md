@@ -234,7 +234,7 @@ prefix を持たない値や Config に登録されていない値も、周囲�
 
 ### 5.2 構造的保証
 
-Sleep Batch・PULSE は `ConversationScope::Normal` の DB（`egopulse.db`）のみ参照し、`ConversationScope::Secret` の DB（`secret.db`）には接続するコード経路が存在しないため、誤って秘匿内容を処理することはない。Pulse scheduler の tick では失敗した Turn の回復（[session-lifecycle.md §11](./session-lifecycle.md#11-失敗した実行の回復)）も起動するが、これは Pulse Activation ではなく通常の Turn 経路である。Secret 会話の回復は `secret.db` の台帳から読み、Secret スコープの Turn として `secret.db` の中で完結する。
+Sleep Batch・PULSE は `ConversationScope::Normal` の DB（`egopulse.db`）のみ参照し、`ConversationScope::Secret` の DB（`secret.db`）には接続するコード経路が存在しないため、誤って秘匿内容を処理することはない。
 
 - Secret スコープのチャットメッセージは `episodic.md` 等に昇格しない
 - PULSE は Secret スコープのチャットで発火・投稿しない
