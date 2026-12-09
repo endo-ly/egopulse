@@ -431,8 +431,7 @@ async fn update_run_failed(
 
 /// Load up to 10 recent messages for the given chat (for capsule context).
 ///
-/// Uses the LLM-visible view: a Turn that ended without a response is recorded
-/// for the user, not for the model.
+/// Uses the LLM-visible view, which includes runs that ended without a result.
 async fn load_recent_messages(db: &Arc<Database>, chat_id: i64) -> Vec<String> {
     crate::storage::call_blocking(Arc::clone(db), move |db| {
         let messages = db.get_recent_context_messages(chat_id, 10)?;
@@ -640,9 +639,9 @@ mod tests {
     // --- activation context ---
 
     #[tokio::test]
-    async fn activation_context_excludes_turn_failures() {
-        // Arrange: a Turn that ended without a response is recorded for the
-        // user; the next activation must not read it as conversation.
+    async fn activation_context_includes_turn_failures() {
+        // Arrange: a Turn that ended without a response is part of what the
+        // next activation must know.
         let dir = tempfile::tempdir().expect("tempdir");
         let state = build_pulse_state(&dir, default_pulse_config(), vec![("lyre", "")]);
         let chat_id = state
@@ -674,7 +673,13 @@ mod tests {
         let messages = load_recent_messages(&state.db, chat_id).await;
 
         // Assert
-        assert_eq!(messages, vec!["hello".to_string()]);
+        assert_eq!(
+            messages,
+            vec![
+                "hello".to_string(),
+                "LLM API server error. Please try again later.".to_string()
+            ]
+        );
     }
 
     // --- next scan delay tests (once reservation) ---

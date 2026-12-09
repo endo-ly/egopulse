@@ -276,9 +276,8 @@ impl Database {
 
     /// Loads recent messages that may be given to an LLM as context.
     ///
-    /// `turn_failure` entries are persisted so a user can see why a Turn ended
-    /// without a response. They are not conversation: feeding them back would
-    /// present the model's own error as something the user said.
+    /// Committed runtime entries, including `turn_failure`, are part of the
+    /// context: the agent must know that an earlier run ended without a result.
     pub(crate) fn get_recent_context_messages(
         &self,
         chat_id: i64,
@@ -290,20 +289,13 @@ impl Database {
                     message_kind, recipient_agent_id, seq, turn_id, parent_message_id,
                     finish_reason
              FROM messages
-             WHERE chat_id = ?1 AND seq IS NOT NULL AND message_kind <> ?2
+             WHERE chat_id = ?1 AND seq IS NOT NULL
              ORDER BY seq DESC
-             LIMIT ?3",
+             LIMIT ?2",
         )?;
 
         let mut messages = stmt
-            .query_map(
-                params![
-                    chat_id,
-                    super::MessageKind::TurnFailure.to_string(),
-                    limit as i64
-                ],
-                row_to_stored_message,
-            )?
+            .query_map(params![chat_id, limit as i64], row_to_stored_message)?
             .collect::<Result<Vec<_>, _>>()?;
         messages.reverse();
         Ok(messages)
@@ -918,6 +910,79 @@ pub(super) fn commit_message_locked(
     })
 }
 
+/// Appends a runtime entry to the conversation and its model-facing `note` to
+/// the LLM session snapshot in the same transaction.
+///
+/// The snapshot is the model's view of the conversation, so an entry the model
+/// must read (a failure) has to be part of it, not only of the `messages`
+/// history. A chat without a snapshot yet rebuilds its context from recent
+/// messages, which include the entry. A snapshot that cannot be parsed is left
+/// untouched; the entry is still recorded so the failure is never lost.
+///
+/// Repeating the call for an existing message id inserts nothing.
+pub(super) fn commit_message_with_session_note_locked(
+    tx: &rusqlite::Transaction<'_>,
+    message: &StoredMessage,
+    note: &str,
+) -> Result<(), StorageError> {
+    let exists = tx
+        .query_row(
+            "SELECT 1 FROM messages WHERE id = ?1 AND chat_id = ?2",
+            params![&message.id, message.chat_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    let session_json = if exists {
+        None
+    } else {
+        tx.query_row(
+            "SELECT messages_json FROM sessions WHERE chat_id = ?1",
+            params![message.chat_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|json| snapshot_with_note(&json, note, message.chat_id))
+    };
+    match session_json {
+        Some(json) => {
+            let revision: i64 = tx.query_row(
+                "SELECT revision FROM chats WHERE chat_id = ?1",
+                params![message.chat_id],
+                |row| row.get(0),
+            )?;
+            commit_message_locked(tx, message, Some(&json), Some(revision))?;
+        }
+        None => {
+            commit_message_locked(tx, message, None, None)?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns `snapshot_json` with `note` appended as a user-role message.
+fn snapshot_with_note(snapshot_json: &str, note: &str, chat_id: i64) -> Option<String> {
+    let mut snapshot: serde_json::Value = match serde_json::from_str(snapshot_json) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::warn!(chat_id, error = %error, "session snapshot is unreadable; note not added");
+            return None;
+        }
+    };
+    let Some(messages) = snapshot
+        .get_mut("messages")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        tracing::warn!(
+            chat_id,
+            "session snapshot has no message list; note not added"
+        );
+        return None;
+    };
+    messages.push(serde_json::json!({ "role": "user", "content": note }));
+    Some(snapshot.to_string())
+}
+
 impl Database {
     /// Commits one message and, when `session_json` is provided, advances the
     /// LLM session snapshot in the same transaction. See
@@ -1193,19 +1258,12 @@ impl Database {
                         message_kind, recipient_agent_id, seq, turn_id, parent_message_id,
                         finish_reason
                  FROM messages
-                 WHERE chat_id = ?1 AND seq IS NOT NULL AND message_kind <> ?2
+                 WHERE chat_id = ?1 AND seq IS NOT NULL
                  ORDER BY seq DESC
-                 LIMIT ?3",
+                 LIMIT ?2",
             )?;
             let mut messages = stmt
-                .query_map(
-                    params![
-                        chat_id,
-                        super::MessageKind::TurnFailure.to_string(),
-                        limit as i64
-                    ],
-                    row_to_stored_message,
-                )?
+                .query_map(params![chat_id, limit as i64], row_to_stored_message)?
                 .collect::<Result<Vec<_>, _>>()?;
             messages.reverse();
             messages
@@ -1559,8 +1617,8 @@ mod tests {
     }
 
     #[test]
-    fn get_recent_context_messages_excludes_turn_failure_entries() {
-        // Arrange: the entry exists for the user, not for the model.
+    fn get_recent_context_messages_includes_turn_failure_entries() {
+        // Arrange: a failed Turn is part of what the model must know.
         let (db, _dir) = test_db();
         let chat_id = 500;
         store_msg(&db, "msg-1", chat_id, "hello", "2024-01-01T00:00:00Z");
@@ -1587,18 +1645,18 @@ mod tests {
             .expect("context messages");
         let visible = db.get_recent_messages(chat_id, 10).expect("messages");
 
-        // Assert: history keeps both rows, the model sees only the conversation.
+        // Assert: the model sees the failure in conversation order.
         assert_eq!(
             context.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            vec!["msg-1"]
+            vec!["msg-1", "turn-failure:turn-1"]
         );
         assert_eq!(visible.len(), 2);
     }
 
     #[test]
-    fn load_session_snapshot_excludes_turn_failure_entries() {
-        // Arrange: a conversation entry that reports a failed Turn is visible
-        // in history but must never reach the model as context.
+    fn load_session_snapshot_includes_turn_failure_entries() {
+        // Arrange: a chat without a snapshot rebuilds the model context from
+        // recent messages, which must include a failed Turn.
         let (db, _dir) = test_db();
         let chat_id = 400;
         store_msg(&db, "msg-1", chat_id, "hello", "2024-01-01T00:00:00Z");
@@ -1629,7 +1687,7 @@ mod tests {
             .iter()
             .map(|message| message.id.as_str())
             .collect();
-        assert_eq!(ids, vec!["msg-1", "msg-2"]);
+        assert_eq!(ids, vec!["msg-1", "msg-2", "turn-failure:turn-1"]);
     }
 
     #[test]

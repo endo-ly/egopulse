@@ -23,10 +23,11 @@ use rusqlite::TransactionBehavior;
 use rusqlite::params;
 
 use crate::error::StorageError;
+use crate::recovery::{FailureClass, SystemEventKind};
 use crate::storage::{
     DURABLE_PAYLOAD_INVALID_ERROR_KIND, DURABLE_PAYLOAD_INVALID_ERROR_MESSAGE, Database,
     DurablePendingTurn, MAX_DURABLE_PENDING_PER_SCOPE, MAX_DURABLE_PENDING_PER_SESSION,
-    StoredMessage, TurnRunState,
+    RecoverySource, StoredMessage, TurnRunState,
 };
 
 /// One row of `turn_runs`, read back for lifecycle decisions.
@@ -162,32 +163,56 @@ fn transition_locked(
     Ok(())
 }
 
-/// Records a terminal Turn failure as a conversation message inside `tx`.
+/// Records a terminal Turn failure inside `tx`: the conversation entry, the
+/// matching note in the LLM session snapshot, and the recovery its class asks
+/// for.
 ///
 /// The Web UI reads failures from `GET /api/history`, which only serves the
 /// `messages` table. Writing the entry in the same transaction as the
 /// `turn_runs` transition is what makes the failure durable: a separate commit
 /// could leave a terminal Turn with no visible failure, and nothing backfills
-/// it afterwards because recovery skips terminal Turns.
+/// it afterwards because recovery skips terminal Turns. The recovery row shares
+/// the transaction for the same reason.
 ///
-/// The message id is derived from the Turn, so a repeated call inserts nothing
-/// (`commit_message_locked` uses `INSERT OR IGNORE`).
-fn record_turn_failure_message_locked(
+/// Only a Turn started by external input (`chain_depth = 0`) with a persisted
+/// request is recovered: its routing can be rebuilt, and agent-to-agent chains
+/// stay bounded by their runaway limits.
+///
+/// The message id is derived from the Turn, so a repeated call inserts nothing.
+fn record_turn_failure_locked(
     tx: &rusqlite::Transaction<'_>,
     turn_id: &str,
     public_message: &str,
+    class: FailureClass,
 ) -> Result<(), StorageError> {
-    let chat_id: i64 = tx.query_row(
-        "SELECT chat_id FROM turn_runs WHERE turn_id = ?1",
+    let (chat_id, recoverable): (i64, bool) = tx.query_row(
+        "SELECT chat_id,
+                CASE WHEN json_valid(scheduled_request_json)
+                     THEN json_extract(scheduled_request_json, '$.context.chain_depth') = 0
+                     ELSE 0 END
+         FROM turn_runs WHERE turn_id = ?1",
         params![turn_id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get::<_, Option<bool>>(1)?.unwrap_or(false))),
     )?;
-    let mut message = super::StoredMessage::system(chat_id, public_message.to_string());
+    let now = chrono::Utc::now();
+    let plan = if recoverable {
+        super::recovery::plan_recovery_locked(tx, RecoverySource::Turn, turn_id, class, now)?
+    } else {
+        None
+    };
+    let public_message = match &plan {
+        Some(plan) => format!(
+            "{public_message} {}",
+            crate::recovery::scheduled_notice(plan, now)
+        ),
+        None => public_message.to_string(),
+    };
+    let note = crate::recovery::system_event(SystemEventKind::TurnFailure, &public_message);
+    let mut message = super::StoredMessage::system(chat_id, public_message);
     message.id = turn_failure_message_id(turn_id);
     message.message_kind = super::MessageKind::TurnFailure;
     message.turn_id = Some(turn_id.to_string());
-    super::chat::commit_message_locked(tx, &message, None, None)?;
-    Ok(())
+    super::chat::commit_message_with_session_note_locked(tx, &message, &note)
 }
 
 /// Returns the deterministic id of the conversation entry for a failed Turn.
@@ -839,7 +864,7 @@ impl Database {
                 &now
             ],
         )?;
-        record_turn_failure_message_locked(&tx, turn_id, &failure.public)?;
+        record_turn_failure_locked(&tx, turn_id, &failure.public, failure.class)?;
         tx.commit()?;
         Ok(())
     }
@@ -907,7 +932,7 @@ impl Database {
                     &now
                 ],
             )?;
-            record_turn_failure_message_locked(&tx, turn_id, &failure.public)?;
+            record_turn_failure_locked(&tx, turn_id, &failure.public, failure.class)?;
         }
 
         // Origin terminal reason (idempotent upsert).
@@ -985,7 +1010,12 @@ impl Database {
                 &now
             ],
         )?;
-        record_turn_failure_message_locked(&tx, turn_id, DURABLE_PAYLOAD_INVALID_PUBLIC_MESSAGE)?;
+        record_turn_failure_locked(
+            &tx,
+            turn_id,
+            DURABLE_PAYLOAD_INVALID_PUBLIC_MESSAGE,
+            FailureClass::Permanent,
+        )?;
 
         if let Some(origin_id) = origin_id.filter(|origin_id| !origin_id.is_empty()) {
             tx.execute(
@@ -1201,13 +1231,14 @@ impl Database {
                         &now,
                     ],
                 )?;
-                record_turn_failure_message_locked(
+                record_turn_failure_locked(
                     &tx,
                     &row.turn_id,
                     match to {
                         TurnRunState::Uncertain => crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE,
                         _ => crate::error::TURN_INTERRUPTED_PUBLIC_MESSAGE,
                     },
+                    FailureClass::Interrupted,
                 )?;
                 recovered.push(RecoveredTurnRun {
                     turn_id: row.turn_id,
@@ -1732,6 +1763,172 @@ mod tests {
         assert!(message.seq.is_some(), "failure entry must be ordered");
     }
 
+    /// Accepts a Turn whose persisted request carries `chain_depth`, with a
+    /// committed input so the chat has an LLM session snapshot.
+    fn accept_routed(db: &Database, request_key: &str, chain_depth: usize) -> String {
+        let payload = serde_json::json!({
+            "version": 1,
+            "context": { "chain_depth": chain_depth },
+            "input": "hello",
+        })
+        .to_string();
+        let run = match db
+            .accept_or_get_turn(AcceptTurnParams {
+                chat_id: 1,
+                request_key,
+                config_revision: 1,
+                config_fingerprint: Some("abc123"),
+                request_payload_hash: "payload-hash",
+                origin_id: None,
+                scheduled_request_json: Some(&payload),
+            })
+            .expect("accept")
+        {
+            AcceptOutcome::Created(run) | AcceptOutcome::Existing(run) => run,
+        };
+        let mut input = StoredMessage::user(1, "sender".to_string(), "hello".to_string());
+        input.turn_id = Some(run.turn_id.clone());
+        db.commit_turn_input_with_conversation(
+            &input,
+            &crate::test_util::session_envelope(r#"[{"role":"user","content":"hello"}]"#),
+            None,
+            &run.turn_id,
+            1,
+            Some("abc123"),
+        )
+        .expect("commit input");
+        run.turn_id
+    }
+
+    fn recovery_rows(db: &Database) -> Vec<(String, String, u32, String)> {
+        let conn = db.get_conn().expect("conn");
+        let mut stmt = conn
+            .prepare(
+                "SELECT source_kind, failed_run_id, attempt, failure_class
+                 FROM recoveries ORDER BY created_at",
+            )
+            .expect("prepare");
+        stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("query")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("rows")
+    }
+
+    fn session_json(db: &Database) -> String {
+        db.load_session_snapshot(1, 10)
+            .expect("snapshot")
+            .messages_json
+            .expect("session json")
+    }
+
+    #[test]
+    fn fail_turn_plans_recovery_for_a_root_turn_and_notes_it_for_the_model() {
+        // Arrange
+        let (db, _dir) = test_db();
+        let turn_id = accept_routed(&db, "root-failure", 0);
+
+        // Act
+        db.fail_turn(
+            &turn_id,
+            TurnRunState::Failed,
+            TurnFailure::shared("llm", "LLM API rate limited.").classified(FailureClass::Transient),
+        )
+        .expect("fail");
+
+        // Assert: the recovery is planned in the failure transaction.
+        assert_eq!(
+            recovery_rows(&db),
+            vec![(
+                "turn".to_string(),
+                turn_id.clone(),
+                2,
+                "transient".to_string()
+            )]
+        );
+        // Assert: the user is told about the recovery.
+        let entry = db
+            .get_message_content(&turn_failure_message_id(&turn_id))
+            .expect("entry")
+            .expect("exists");
+        assert_eq!(
+            entry,
+            "LLM API rate limited. EgoPulse will try to continue automatically in about 5 minutes."
+        );
+        // Assert: the model reads the same failure as a system event.
+        let snapshot: serde_json::Value =
+            serde_json::from_str(&session_json(&db)).expect("snapshot json");
+        let messages = snapshot["messages"].as_array().expect("messages");
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(
+            messages[1]["content"],
+            format!("<system-event kind=\"turn_failure\">\n{entry}\n</system-event>")
+        );
+    }
+
+    #[test]
+    fn fail_turn_does_not_recover_agent_chain_turns() {
+        // Arrange
+        let (db, _dir) = test_db();
+        let turn_id = accept_routed(&db, "child-failure", 1);
+
+        // Act
+        db.fail_turn(
+            &turn_id,
+            TurnRunState::Failed,
+            TurnFailure::shared("llm", "LLM API rate limited.").classified(FailureClass::Transient),
+        )
+        .expect("fail");
+
+        // Assert: the chain stays bounded, but the failure is still noted.
+        assert!(recovery_rows(&db).is_empty());
+        assert!(session_json(&db).contains("turn_failure"));
+    }
+
+    #[test]
+    fn fail_turn_does_not_recover_permanent_failures() {
+        // Arrange
+        let (db, _dir) = test_db();
+        let turn_id = accept_routed(&db, "permanent-failure", 0);
+
+        // Act
+        db.fail_turn(
+            &turn_id,
+            TurnRunState::Failed,
+            TurnFailure::shared("config", "LLM API request error."),
+        )
+        .expect("fail");
+
+        // Assert
+        assert!(recovery_rows(&db).is_empty());
+        let entry = db
+            .get_message_content(&turn_failure_message_id(&turn_id))
+            .expect("entry")
+            .expect("exists");
+        assert_eq!(entry, "LLM API request error.");
+    }
+
+    #[test]
+    fn recover_interrupted_turns_plans_recovery_for_interrupted_root_turns() {
+        // Arrange: a root Turn stopped by a restart in the middle of its model step.
+        let (db, _dir) = test_db();
+        let turn_id = accept_routed(&db, "interrupted", 0);
+        db.begin_turn_model_iteration(&turn_id, 1, "hash")
+            .expect("begin model");
+
+        // Act
+        db.recover_interrupted_turns().expect("recover");
+
+        // Assert
+        assert_eq!(state(&db, &turn_id), TurnRunState::Uncertain);
+        assert_eq!(
+            recovery_rows(&db),
+            vec![("turn".to_string(), turn_id, 2, "interrupted".to_string())]
+        );
+    }
+
     #[test]
     fn fail_turn_keeps_internal_diagnostics_out_of_the_conversation() {
         // Arrange
@@ -1742,11 +1939,11 @@ mod tests {
         db.fail_turn(
             &turn_id,
             TurnRunState::Failed,
-            TurnFailure {
-                kind: "validation".to_string(),
-                diagnostic: "config fingerprint mismatch on resume".to_string(),
-                public: "Turn could not be resumed after a restart.".to_string(),
-            },
+            TurnFailure::with_public(
+                "validation",
+                "config fingerprint mismatch on resume",
+                "Turn could not be resumed after a restart.",
+            ),
         )
         .expect("fail");
 

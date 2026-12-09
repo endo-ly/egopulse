@@ -245,7 +245,8 @@ impl<'a> TurnLifecycle<'a> {
             )
         } else {
             TurnFailure::shared(error_kind, &error_message)
-        };
+        }
+        .classified(crate::recovery::FailureClass::of(error));
         let turn_id_for_fail = turn_id;
         let result = if self.origin_id.is_empty() {
             call_blocking(self.runtime.db_for(self.scope), move |db| {

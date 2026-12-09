@@ -14,6 +14,7 @@ pub mod error;
 pub(crate) mod llm;
 pub(crate) mod memory;
 pub(crate) mod pulse;
+pub(crate) mod recovery;
 pub mod runtime;
 pub mod setup;
 pub(crate) mod skills;

@@ -450,11 +450,11 @@ async fn persist_turn_rejection(
                     _ => db.fail_turn(
                         &turn_id,
                         TurnRunState::Uncertain,
-                        TurnFailure {
-                            kind: reason,
-                            diagnostic: note,
-                            public: crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE.to_string(),
-                        },
+                        TurnFailure::with_public(
+                            &reason,
+                            &note,
+                            crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE,
+                        ),
                     ),
                 }
             })
@@ -2034,10 +2034,17 @@ mod tests {
         let (_dir, state) = run_failing_web_turn("web-failure-entry", false).await;
 
         // Assert: the Web UI reads failures from history only, so the failure
-        // must exist as a conversation entry the agent will never read back.
+        // must exist as a conversation entry. A transient failure also tells
+        // the user that a recovery is scheduled.
         let failure = read_failure(&state);
         assert_eq!(failure.turn_state, "failed");
-        assert_eq!(failure.content, failure.diagnostic);
+        assert_eq!(
+            failure.content,
+            format!(
+                "{} EgoPulse will try to continue automatically in about 5 minutes.",
+                failure.diagnostic
+            )
+        );
         assert!(!failure.turn_id.is_empty(), "entry must name its Turn");
     }
 
@@ -2057,7 +2064,13 @@ mod tests {
             failure.diagnostic,
             "LLM API server error. Please try again later."
         );
-        assert_eq!(failure.content, crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE);
+        assert_eq!(
+            failure.content,
+            format!(
+                "{} EgoPulse will try to continue automatically in about 5 minutes.",
+                crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE
+            )
+        );
     }
 
     #[tokio::test]
@@ -2885,7 +2898,10 @@ mod tests {
                 (false, DeliveredEvent::Error(message, terminal, turn_id)) => {
                     // The client sees the user-facing summary, never the raw
                     // provider text; the Turn id is what identifies the child.
-                    assert_eq!(message, "LLM returned an invalid response.");
+                    assert_eq!(
+                        message,
+                        "LLM returned an invalid response. EgoPulse will try to continue automatically in about 5 minutes."
+                    );
                     assert!(
                         !terminal,
                         "the first child error must not end the interaction"
@@ -2904,7 +2920,10 @@ mod tests {
                     assert_eq!(message_id, &format!("turn:{}:assistant:1", child_ids[1]));
                 }
                 (false, DeliveredEvent::Error(message, terminal, turn_id)) => {
-                    assert_eq!(message, "LLM returned an invalid response.");
+                    assert_eq!(
+                        message,
+                        "LLM returned an invalid response. EgoPulse will try to continue automatically in about 5 minutes."
+                    );
                     assert!(terminal, "the last child error must end the interaction");
                     assert_eq!(turn_id, &child_ids[1]);
                 }

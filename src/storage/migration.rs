@@ -8,7 +8,7 @@ use crate::error::StorageError;
 ///
 /// スキーマを変更する際はこの値をインクリメントし、
 /// `run_migrations` に対応する `if version < N` ブロックを追加する。
-pub(super) const SCHEMA_VERSION: i64 = 25;
+pub(super) const SCHEMA_VERSION: i64 = 26;
 
 /// `db_meta` に格納されたスキーマバージョンを読み取る。
 ///
@@ -120,6 +120,38 @@ fn add_column_if_missing(
     }
     Ok(())
 }
+
+/// Recovery ledger shared by the primary and secret databases.
+///
+/// One row per failed run that was planned for recovery. The failed result
+/// itself stays in its own ledger (`turn_runs` / `pulse_runs`); this table
+/// records only the recovery decision and what became of it.
+const RECOVERIES_DDL: &str = "
+    CREATE TABLE IF NOT EXISTS recoveries (
+        recovery_id TEXT PRIMARY KEY,
+        source_kind TEXT NOT NULL CHECK (source_kind IN ('turn', 'pulse')),
+        failed_run_id TEXT NOT NULL,
+        chain_id TEXT NOT NULL,
+        attempt INTEGER NOT NULL CHECK (attempt >= 2),
+        failure_class TEXT NOT NULL
+            CHECK (failure_class IN ('transient', 'malformed', 'interrupted')),
+        state TEXT NOT NULL
+            CHECK (state IN ('pending', 'dispatched', 'superseded', 'abandoned')),
+        due_at TEXT NOT NULL,
+        recovery_run_id TEXT,
+        closed_reason TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (source_kind, failed_run_id),
+        UNIQUE (source_kind, recovery_run_id),
+        CHECK ((state = 'dispatched') = (recovery_run_id IS NOT NULL)),
+        CHECK ((state IN ('superseded', 'abandoned')) = (closed_reason IS NOT NULL))
+    );
+    CREATE INDEX IF NOT EXISTS idx_recoveries_pending
+        ON recoveries(due_at) WHERE state = 'pending';
+    CREATE INDEX IF NOT EXISTS idx_recoveries_chain
+        ON recoveries(chain_id);
+";
 
 /// 未適用のマイグレーションを逐次実行する。
 pub(super) fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
@@ -1230,6 +1262,14 @@ pub(super) fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         version = 25;
     }
 
+    if version < 26 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(RECOVERIES_DDL)?;
+        set_schema_version_in_tx(&tx, 26, "add recoveries ledger")?;
+        tx.commit()?;
+        version = 26;
+    }
+
     debug_assert_eq!(version, SCHEMA_VERSION, "all migrations applied");
     Ok(())
 }
@@ -1285,7 +1325,7 @@ fn migrate_session_snapshots_to_envelope(
 /// Secret DB のスキーマバージョン。
 ///
 /// `egopulse.db` とは独立して管理する。
-pub(super) const SECRET_SCHEMA_VERSION: i64 = 11;
+pub(super) const SECRET_SCHEMA_VERSION: i64 = 12;
 
 /// Secret DB のマイグレーションを実行する。
 ///
@@ -1660,6 +1700,14 @@ pub(super) fn run_secret_migrations(conn: &Connection) -> Result<(), StorageErro
         set_schema_version_in_tx(&tx, 11, "add chats.upstream_session_id (secret db)")?;
         tx.commit()?;
         version = 11;
+    }
+
+    if version < 12 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(RECOVERIES_DDL)?;
+        set_schema_version_in_tx(&tx, 12, "add recoveries ledger (secret db)")?;
+        tx.commit()?;
+        version = 12;
     }
 
     debug_assert_eq!(version, SECRET_SCHEMA_VERSION);
