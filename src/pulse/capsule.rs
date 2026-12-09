@@ -198,6 +198,68 @@ pub(crate) struct PulseCapsule {
     pub prompt: String,
 }
 
+/// The failed run a recovery activation continues.
+#[derive(Clone, Debug)]
+pub(crate) struct RecoveryContext {
+    /// Run that failed.
+    pub previous_run_id: String,
+    /// Attempt number of the recovery activation.
+    pub attempt: u32,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    /// Error the failed run recorded.
+    pub error: String,
+    /// Failure entry of the failed run in the home conversation.
+    pub failure_record: Option<String>,
+}
+
+/// Builds the capsule of an activation that recovers a failed run.
+///
+/// The intention and recent context are the same as for a normal activation;
+/// the recovery section tells the agent to inspect the failure and the saved
+/// tool history before continuing.
+pub(crate) fn build_recovery_capsule(
+    agent_id: &str,
+    intention: &TemporalIntention,
+    recent_messages: &[String],
+    home_surface: &HomeSurface,
+    now_rfc3339: &str,
+    recovery: &RecoveryContext,
+) -> PulseCapsule {
+    const MAX_ERROR_CHARS: usize = 2000;
+
+    let mut capsule = build_capsule(
+        agent_id,
+        intention,
+        recent_messages,
+        home_surface,
+        now_rfc3339,
+    );
+    let prompt = &mut capsule.prompt;
+    prompt.push_str("\n\n## Recovery\n\n");
+    prompt.push_str(
+        "This activation recovers a previous Pulse attempt that failed.\n\
+         Inspect the failure record and the saved tool history before continuing.\n\
+         Do not repeat side effects that already completed.\n\
+         If the previous activation was meant to produce a report, finish it and return the report; do not return PULSE_OK just to end the recovery.\n\
+         If recovery is unsafe, report why and stop.\n\n",
+    );
+    prompt.push_str(&format!("previous_run_id: {}\n", recovery.previous_run_id));
+    prompt.push_str(&format!("attempt: {}\n", recovery.attempt));
+    prompt.push_str(&format!("previous_started_at: {}\n", recovery.started_at));
+    if let Some(finished_at) = &recovery.finished_at {
+        prompt.push_str(&format!("previous_finished_at: {finished_at}\n"));
+    }
+    prompt.push_str(&format!(
+        "error: {}\n",
+        crate::channels::utils::text::truncate_by_chars(&recovery.error, MAX_ERROR_CHARS)
+    ));
+    if let Some(record) = &recovery.failure_record {
+        prompt.push_str(&format!("failure_record: {record}\n"));
+    }
+    capsule
+}
+
 /// Build a Pulse Capsule from the resolved components.
 ///
 /// # Arguments
@@ -818,6 +880,51 @@ mod tests {
         assert!(prompt.contains("## Recent Visible Context"));
         assert!(prompt.contains("User said hello"));
         assert!(prompt.contains("Bot replied hi"));
+    }
+
+    #[test]
+    fn recovery_capsule_adds_the_failed_run_after_the_normal_capsule() {
+        // Arrange
+        let intention = test_intention();
+        let surface = test_home_surface();
+        let recovery = RecoveryContext {
+            previous_run_id: "run-1".to_string(),
+            attempt: 2,
+            started_at: "2026-05-10T09:00:00+09:00".to_string(),
+            finished_at: Some("2026-05-10T09:45:00+09:00".to_string()),
+            error: "activation_timeout: no result within 2700s".to_string(),
+            failure_record: Some("pulse:run-1:output".to_string()),
+        };
+
+        // Act
+        let capsule = build_recovery_capsule(
+            "lyre",
+            &intention,
+            &[],
+            &surface,
+            "2026-05-10T09:50:00+09:00",
+            &recovery,
+        );
+
+        // Assert
+        let prompt = &capsule.prompt;
+        let (normal, recovery_section) = prompt
+            .split_once("\n\n## Recovery\n\n")
+            .expect("recovery section");
+        assert!(normal.contains("## Temporal Intention"));
+        assert!(recovery_section.starts_with(
+            "This activation recovers a previous Pulse attempt that failed.\n\
+             Inspect the failure record"
+        ));
+        assert!(
+            !recovery_section.contains("\n "),
+            "lines must not carry source indentation"
+        );
+        assert!(recovery_section.contains("previous_run_id: run-1\n"));
+        assert!(recovery_section.contains("attempt: 2\n"));
+        assert!(recovery_section.contains("previous_finished_at: 2026-05-10T09:45:00+09:00\n"));
+        assert!(recovery_section.contains("error: activation_timeout: no result within 2700s\n"));
+        assert!(recovery_section.contains("failure_record: pulse:run-1:output\n"));
     }
 
     #[test]

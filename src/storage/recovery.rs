@@ -78,6 +78,24 @@ pub(super) fn plan_recovery_locked(
     Ok((inserted == 1).then_some(plan))
 }
 
+/// Returns the recovery planned for `failed_run_id`, if any.
+pub(super) fn recovery_for_failed_run(
+    conn: &rusqlite::Connection,
+    source: RecoverySource,
+    failed_run_id: &str,
+) -> Result<Option<Recovery>, StorageError> {
+    conn.query_row(
+        &format!(
+            "SELECT {RECOVERY_COLUMNS} FROM recoveries
+             WHERE source_kind = ?1 AND failed_run_id = ?2"
+        ),
+        params![source.to_string(), failed_run_id],
+        row_to_recovery,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 impl Database {
     /// Returns pending recoveries of `source` whose `due_at` has passed,
     /// oldest first.

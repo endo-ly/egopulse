@@ -61,6 +61,12 @@ pub enum EgoPulseError {
     RuntimeLocalApi(String),
     #[error("internal_error: {0}")]
     Internal(String),
+    /// A Pulse activation did not finish within its time limit.
+    #[error("activation_timeout: no result within {secs}s")]
+    ActivationTimeout { secs: u64 },
+    /// A Pulse activation panicked. The payload is the panic message.
+    #[error("activation_panicked: {0}")]
+    ActivationPanicked(String),
     /// A turn was already being executed by another executor when this one
     /// tried to begin. This is a benign, expected race (e.g. a recovered turn
     /// re-dispatched by the turn dispatcher, or a duplicate delivery) and must
@@ -89,6 +95,8 @@ impl EgoPulseError {
             Self::RuntimeLocalApi(_) => "runtime_local_api",
             Self::TurnConcurrencyConflict => "concurrency",
             Self::Internal(_) => "internal",
+            Self::ActivationTimeout { .. } => "activation_timeout",
+            Self::ActivationPanicked(_) => "activation_panicked",
         }
     }
 
@@ -149,6 +157,13 @@ impl EgoPulseError {
                 "LLM API request timed out. Please try again later.".to_string()
             }
             Self::Storage(_) => "Internal storage error.".to_string(),
+            Self::ActivationTimeout { secs } => {
+                format!(
+                    "The activation did not finish within {} minutes.",
+                    secs / 60
+                )
+            }
+            Self::ActivationPanicked(_) => "The activation stopped unexpectedly.".to_string(),
             _ => "An unexpected error occurred.".to_string(),
         }
     }

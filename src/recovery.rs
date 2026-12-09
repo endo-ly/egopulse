@@ -45,7 +45,9 @@ impl FailureClass {
             {
                 Self::Transient
             }
-            EgoPulseError::ShutdownRequested => Self::Interrupted,
+            EgoPulseError::ShutdownRequested
+            | EgoPulseError::ActivationTimeout { .. }
+            | EgoPulseError::ActivationPanicked(_) => Self::Interrupted,
             _ => Self::Permanent,
         }
     }
@@ -136,6 +138,8 @@ pub(crate) fn scheduled_notice(plan: &RecoveryPlan, now: DateTime<Utc>) -> Strin
 pub(crate) enum SystemEventKind {
     /// A Turn ended without a final response.
     TurnFailure,
+    /// A Pulse activation ended without a result.
+    PulseFailure,
     /// A new Turn that continues a failed one.
     TurnRecovery,
 }
@@ -144,6 +148,7 @@ impl SystemEventKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::TurnFailure => "turn_failure",
+            Self::PulseFailure => "pulse_failure",
             Self::TurnRecovery => "turn_recovery",
         }
     }
@@ -284,6 +289,14 @@ mod tests {
         );
         assert_eq!(
             FailureClass::of(&EgoPulseError::ShutdownRequested),
+            FailureClass::Interrupted
+        );
+        assert_eq!(
+            FailureClass::of(&EgoPulseError::ActivationTimeout { secs: 2700 }),
+            FailureClass::Interrupted
+        );
+        assert_eq!(
+            FailureClass::of(&EgoPulseError::ActivationPanicked("boom".to_string())),
             FailureClass::Interrupted
         );
         assert_eq!(FailureClass::of(&unauthorized), FailureClass::Permanent);

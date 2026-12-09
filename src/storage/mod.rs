@@ -104,6 +104,7 @@ pub(crate) use metrics::{
     AgentActivity, FailureRecord, FailureSource, PulseIntentionUsage, SleepRunCount,
     SleepUsageMinute, ToolCallCount, TurnFact, UsageMinute,
 };
+pub(crate) use pulse::PulseFailureEntry;
 pub(crate) use tool::{
     ClaimOutcome, ClaimParams, ReadOnlyToolOutcome, canonical_tool_input, input_hash,
 };
@@ -390,9 +391,9 @@ define_enum! {
         AgentSend => "agent_send",
         SystemEvent => "system_event",
         ToolCall => "tool_call",
-        // The Turn ended without a response. Persisted into the conversation so
-        // the failure survives a reload, and excluded from the LLM session
-        // snapshot so the agent never reads its own error back as context.
+        // A Turn or Pulse activation ended without a result. Persisted into the
+        // conversation so the failure survives a reload, and appended to the
+        // LLM session snapshot as a system event so the agent knows about it.
         TurnFailure => "turn_failure",
     }
 }

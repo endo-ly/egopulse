@@ -1,7 +1,7 @@
 //! Pulse scheduler — tick loop and single scan execution.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -9,11 +9,13 @@ use tracing::{info, warn};
 
 use crate::config::AgentId;
 use crate::error::EgoPulseError;
-use crate::pulse::runner::ActivationResult;
+use crate::pulse::capsule::RecoveryContext;
+use crate::pulse::definition::TemporalIntention;
+use crate::pulse::runner::{ActivationResult, ToolPhase};
 use crate::runtime::AppState;
-use crate::storage::Database;
+use crate::storage::{Database, PulseRun, Recovery};
 
-const PULSE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const PULSE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
 async fn guard_activation<Fut>(
     fut: Fut,
@@ -30,13 +32,11 @@ where
         .await
     {
         Ok(Ok(result)) => result,
-        Ok(Err(_elapsed)) => Err(EgoPulseError::Internal(format!(
-            "pulse activation timeout after {}s",
-            timeout.as_secs()
-        ))),
-        Err(panic_payload) => Err(EgoPulseError::Internal(format!(
-            "pulse activation panicked: {}",
-            extract_panic_message(&panic_payload)
+        Ok(Err(_elapsed)) => Err(EgoPulseError::ActivationTimeout {
+            secs: timeout.as_secs(),
+        }),
+        Err(panic_payload) => Err(EgoPulseError::ActivationPanicked(extract_panic_message(
+            &panic_payload,
         ))),
     }
 }
@@ -101,6 +101,8 @@ async fn scan_agent(
         }
     };
 
+    abandon_inactive_recoveries(state, agent_id.as_str(), &definition).await;
+
     if !definition.enabled {
         tracing::debug!(agent_id = %agent_id, "pulse scan: agent pulse is disabled, skipping");
         return;
@@ -125,14 +127,66 @@ async fn scan_agent(
     }
 }
 
+/// A pulse run that was started for an intention.
+struct StartedRun {
+    pulse_run_id: String,
+    /// The intention as the run activates it. A recovery keeps the attention
+    /// the failed run was activated with.
+    intention: TemporalIntention,
+    /// Present when the run recovers a failed one.
+    recovery: Option<RecoveryContext>,
+}
+
+/// Abandons pending recoveries of intentions that will no longer run: every
+/// intention of a disabled definition, and removed or disabled intentions.
+async fn abandon_inactive_recoveries(
+    state: &AppState,
+    agent_id: &str,
+    definition: &super::definition::PulseDefinition,
+) {
+    let (active, reason): (Vec<String>, &'static str) = if definition.enabled {
+        (
+            definition
+                .intentions
+                .iter()
+                .filter(|intention| intention.enabled)
+                .map(|intention| intention.id.clone())
+                .collect(),
+            "intention_inactive",
+        )
+    } else {
+        (Vec::new(), "pulse_disabled")
+    };
+    let result = crate::storage::call_blocking(Arc::clone(&state.db), {
+        let agent_id = agent_id.to_string();
+        move |db| {
+            let active: Vec<&str> = active.iter().map(String::as_str).collect();
+            db.abandon_pulse_recoveries(&agent_id, &active, reason)
+        }
+    })
+    .await;
+    match result {
+        Ok(0) => {}
+        Ok(count) => info!(
+            agent_id,
+            count, reason, "pulse scan: abandoned pending recoveries"
+        ),
+        Err(e) => warn!(
+            agent_id,
+            error = %e,
+            "pulse scan: failed to abandon inactive recoveries"
+        ),
+    }
+}
+
 /// Processes one intention with an explicit activation timeout. Production
 /// passes [`PULSE_ACTIVATION_TIMEOUT`]; tests pass a short duration so they do
-/// not need to wait the full 30 minutes.
+/// not need to wait the full 45 minutes.
 #[allow(clippy::too_many_arguments)]
 async fn process_intention_with_activation_timeout(
     state: &AppState,
     agent_id: &AgentId,
-    intention: &super::definition::TemporalIntention,
+    intention: &TemporalIntention,
     default_delivery: Option<&super::definition::DeliverySpec>,
     timezone: &str,
     now: chrono::DateTime<Utc>,
@@ -146,89 +200,39 @@ async fn process_intention_with_activation_timeout(
         return;
     }
 
-    // 2. Check due
-    //    `interval` schedules anchor on the most recent successful activation,
-    //    so we fetch it only for that schedule kind. `daily`/`weekly` never
-    //    consult this value and must not be affected by a fetch failure.
-    let last_success_at = if matches!(
-        intention.schedule,
-        super::definition::TemporalSchedule::Interval { .. }
-    ) {
-        match load_last_success_started_at(&state.db, agent_id_str, &intention.id).await {
-            Ok(dt) => dt,
-            Err(e) => {
-                warn!(
-                    agent_id = agent_id_str,
-                    intention_id = %intention.id,
-                    error = %e,
-                    "pulse scan: failed to load last_success_at, skipping intention"
-                );
-                return;
-            }
-        }
-    } else {
-        None
-    };
-    let due_check =
-        super::definition::check_due(agent_id_str, intention, now, timezone, last_success_at);
-    if !due_check.due {
-        return;
-    }
-
-    // 3. Evaluate gate
-    let is_active = state.active_turns.is_active(agent_id_str);
-    let decision = match super::capsule::evaluate_gate(
-        &state.db,
-        agent_id_str,
-        &intention.id,
-        &due_check.due_key,
-        is_active,
-    )
+    // 2. A pending recovery owns the intention until it runs, so the normal
+    //    schedule never starts a second activation of the same intention.
+    let pending = match crate::storage::call_blocking(Arc::clone(&state.db), {
+        let agent_id = agent_id_str.to_string();
+        let intention_id = intention.id.clone();
+        move |db| db.pending_pulse_recovery(&agent_id, &intention_id)
+    })
     .await
     {
-        Ok(d) => d,
+        Ok(pending) => pending,
         Err(e) => {
             warn!(
                 agent_id = agent_id_str,
                 intention_id = %intention.id,
                 error = %e,
-                "pulse scan: gate evaluation failed"
+                "pulse scan: failed to load pending recovery, skipping intention"
             );
             return;
         }
     };
-
-    match decision {
-        super::capsule::GateDecision::Duplicate | super::capsule::GateDecision::DeferActive => {
-            return;
+    let started = match pending {
+        Some((recovery, failed)) => {
+            start_recovery_run(state, agent_id_str, intention, now, recovery, failed).await
         }
-        super::capsule::GateDecision::Allow => {}
-    }
-
-    // 4. Create pulse_run
-    let pulse_run_id = uuid::Uuid::new_v4().to_string();
-    if let Err(e) = create_pulse_run(
-        &state.db,
-        &pulse_run_id,
-        agent_id_str,
-        &intention.id,
-        &due_check.due_key,
-        &intention.attention,
-    )
-    .await
-    {
-        warn!(
-            agent_id = agent_id_str,
-            intention_id = %intention.id,
-            error = %e,
-            "pulse scan: failed to create pulse_run, skipping"
-        );
+        None => start_due_run(state, agent_id_str, intention, timezone, now).await,
+    };
+    let Some(run) = started else {
         return;
-    }
+    };
 
-    // 5. Resolve home surface
+    // 3. Resolve home surface
     let available_channels = state.channels.names();
-    let explicit_delivery = intention.delivery.as_ref().or(default_delivery);
+    let explicit_delivery = run.intention.delivery.as_ref().or(default_delivery);
     let home_surface = match super::capsule::resolve_home_surface(
         &state.db,
         agent_id_str,
@@ -244,13 +248,7 @@ async fn process_intention_with_activation_timeout(
             } else {
                 "no sendable home surface"
             };
-            if let Err(e) = update_run_skipped(&state.db, &pulse_run_id, reason).await {
-                warn!(
-                    pulse_run_id = %pulse_run_id,
-                    error = %e,
-                    "pulse scan: failed to mark pulse_run as skipped"
-                );
-            }
+            mark_skipped(state, &run.pulse_run_id, reason).await;
             return;
         }
         Err(e) => {
@@ -259,88 +257,51 @@ async fn process_intention_with_activation_timeout(
                 error = %e,
                 "pulse scan: failed to resolve home surface"
             );
-            if let Err(e) =
-                update_run_skipped(&state.db, &pulse_run_id, "home surface resolution failed").await
-            {
-                warn!(
-                    pulse_run_id = %pulse_run_id,
-                    error = %e,
-                    "pulse scan: failed to mark pulse_run as skipped"
-                );
-            }
+            mark_skipped(state, &run.pulse_run_id, "home surface resolution failed").await;
             return;
         }
     };
 
-    // 6. Build capsule
+    // 4. Build capsule
     // Long-term memory is already injected via build_system_prompt() in the
     // system prompt; the capsule does not repeat it.
     let recent_messages = load_recent_messages(&state.db, home_surface.chat_id).await;
     let now_rfc3339 = now.to_rfc3339();
-
-    let capsule = super::capsule::build_capsule(
-        agent_id_str,
-        intention,
-        &recent_messages,
-        &home_surface,
-        &now_rfc3339,
-    );
-
-    // 7. Run activation (guarded by timeout)
-    let activation_result = match guard_activation(
-        super::runner::run_activation_with_snapshot(
-            state,
+    let capsule = match &run.recovery {
+        Some(recovery) => super::capsule::build_recovery_capsule(
             agent_id_str,
-            &capsule,
+            &run.intention,
+            &recent_messages,
             &home_surface,
-            &pulse_run_id,
-            Arc::clone(&snapshot),
+            &now_rfc3339,
+            recovery,
         ),
-        activation_timeout,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(e) => {
-            warn!(
-                agent_id = agent_id_str,
-                intention_id = %intention.id,
-                error = %e,
-                "pulse scan: activation failed"
-            );
-            if let Err(e) = update_run_failed(&state.db, &pulse_run_id, &e.to_string()).await {
-                warn!(
-                    pulse_run_id = %pulse_run_id,
-                    error = %e,
-                    "pulse scan: failed to mark pulse_run as failed"
-                );
-            }
-            return;
-        }
+        None => super::capsule::build_capsule(
+            agent_id_str,
+            &run.intention,
+            &recent_messages,
+            &home_surface,
+            &now_rfc3339,
+        ),
     };
 
-    // 8. Handle output
-    if let Err(e) = super::output::handle_output(
+    // 5. Run activation and record its output or failure
+    let succeeded = run_activation(
         state,
         agent_id_str,
-        intention,
+        &run,
         &home_surface,
-        &activation_result,
-        &pulse_run_id,
+        &capsule,
+        activation_timeout,
+        Arc::clone(&snapshot),
     )
-    .await
-    {
-        warn!(
-            agent_id = agent_id_str,
-            intention_id = %intention.id,
-            error = %e,
-            "pulse scan: output handling failed"
-        );
+    .await;
+    if !succeeded {
         return;
     }
 
-    // 9. Archive fired `once` intentions on success. A failed or skipped run
-    //    leaves the intention in place so the agent can inspect and repair it.
+    // 6. Archive fired `once` intentions on success. A failed or skipped run
+    //    leaves the intention in place so it can be recovered or repaired.
     //    The archive only removes the intention when the file still holds the
     //    exact definition that ran, so an edit made during the activation (e.g.
     //    a reschedule to tomorrow) survives.
@@ -381,6 +342,269 @@ async fn process_intention_with_activation_timeout(
     }
 }
 
+/// Starts the run of a due intention, or returns `None` when it is not due,
+/// already ran for this due key, or must wait for an active Turn.
+async fn start_due_run(
+    state: &AppState,
+    agent_id: &str,
+    intention: &TemporalIntention,
+    timezone: &str,
+    now: DateTime<Utc>,
+) -> Option<StartedRun> {
+    //    `interval` schedules anchor on the most recent successful activation,
+    //    so we fetch it only for that schedule kind. `daily`/`weekly` never
+    //    consult this value and must not be affected by a fetch failure.
+    let last_success_at = if matches!(
+        intention.schedule,
+        super::definition::TemporalSchedule::Interval { .. }
+    ) {
+        match load_last_success_started_at(&state.db, agent_id, &intention.id).await {
+            Ok(dt) => dt,
+            Err(e) => {
+                warn!(
+                    agent_id,
+                    intention_id = %intention.id,
+                    error = %e,
+                    "pulse scan: failed to load last_success_at, skipping intention"
+                );
+                return None;
+            }
+        }
+    } else {
+        None
+    };
+    let due_check =
+        super::definition::check_due(agent_id, intention, now, timezone, last_success_at);
+    if !due_check.due {
+        return None;
+    }
+
+    let is_active = state.active_turns.is_active(agent_id);
+    let decision = match super::capsule::evaluate_gate(
+        &state.db,
+        agent_id,
+        &intention.id,
+        &due_check.due_key,
+        is_active,
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(e) => {
+            warn!(
+                agent_id,
+                intention_id = %intention.id,
+                error = %e,
+                "pulse scan: gate evaluation failed"
+            );
+            return None;
+        }
+    };
+    match decision {
+        super::capsule::GateDecision::Duplicate | super::capsule::GateDecision::DeferActive => {
+            return None;
+        }
+        super::capsule::GateDecision::Allow => {}
+    }
+
+    let pulse_run_id = uuid::Uuid::new_v4().to_string();
+    if let Err(e) = create_pulse_run(
+        &state.db,
+        &pulse_run_id,
+        agent_id,
+        &intention.id,
+        &due_check.due_key,
+        &intention.attention,
+    )
+    .await
+    {
+        warn!(
+            agent_id,
+            intention_id = %intention.id,
+            error = %e,
+            "pulse scan: failed to create pulse_run, skipping"
+        );
+        return None;
+    }
+    Some(StartedRun {
+        pulse_run_id,
+        intention: intention.clone(),
+        recovery: None,
+    })
+}
+
+/// Starts the run of a pending recovery once it is due and the agent is idle.
+/// The recovery keeps the attention its failed run was activated with.
+async fn start_recovery_run(
+    state: &AppState,
+    agent_id: &str,
+    intention: &TemporalIntention,
+    now: DateTime<Utc>,
+    recovery: Recovery,
+    failed: PulseRun,
+) -> Option<StartedRun> {
+    let due = DateTime::parse_from_rfc3339(&recovery.due_at)
+        .map(|due_at| due_at.with_timezone(&Utc) <= now)
+        .unwrap_or(true);
+    if !due || state.active_turns.is_active(agent_id) {
+        return None;
+    }
+
+    let mut recovery_intention = intention.clone();
+    if let Some(attention) = &failed.attention_snapshot {
+        recovery_intention.attention = attention.clone();
+    }
+    let pulse_run_id = uuid::Uuid::new_v4().to_string();
+    let due_key = format!("{}:recovery:{}", failed.due_key, recovery.attempt);
+    let started = crate::storage::call_blocking(Arc::clone(&state.db), {
+        let recovery_id = recovery.recovery_id.clone();
+        let pulse_run_id = pulse_run_id.clone();
+        let failed = failed.clone();
+        let attention = recovery_intention.attention.clone();
+        move |db| {
+            db.start_pulse_recovery_run(&recovery_id, &pulse_run_id, &failed, &due_key, &attention)
+        }
+    })
+    .await;
+    if let Err(e) = started {
+        warn!(
+            agent_id,
+            intention_id = %intention.id,
+            failed_run_id = %failed.id,
+            error = %e,
+            "pulse recovery: failed to start recovery run"
+        );
+        return None;
+    }
+    info!(
+        agent_id,
+        intention_id = %intention.id,
+        failed_run_id = %failed.id,
+        pulse_run_id = %pulse_run_id,
+        attempt = recovery.attempt,
+        "pulse recovery: started recovery run"
+    );
+    Some(StartedRun {
+        pulse_run_id,
+        intention: recovery_intention,
+        recovery: Some(RecoveryContext {
+            previous_run_id: failed.id,
+            attempt: recovery.attempt,
+            started_at: failed.started_at,
+            finished_at: failed.finished_at,
+            error: failed.error_message.unwrap_or_default(),
+            failure_record: failed.message_id,
+        }),
+    })
+}
+
+/// Runs one activation and records its output or failure.
+///
+/// Returns `true` when the activation produced an output that was handled
+/// successfully. A failed activation is recorded with the tool phases it
+/// completed, and its recovery is planned by the failure record.
+async fn run_activation(
+    state: &AppState,
+    agent_id: &str,
+    run: &StartedRun,
+    home_surface: &super::capsule::HomeSurface,
+    capsule: &super::capsule::PulseCapsule,
+    activation_timeout: Duration,
+    snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+) -> bool {
+    let intention = &run.intention;
+    let pulse_run_id = run.pulse_run_id.as_str();
+    // Completed tool phases are collected outside the activation future so a
+    // timeout or panic, which drops the future, still leaves them readable.
+    let tool_phase_sink: Arc<Mutex<Vec<ToolPhase>>> = Arc::new(Mutex::new(Vec::new()));
+    let activation_result = match guard_activation(
+        super::runner::run_activation_with_snapshot(
+            state,
+            agent_id,
+            capsule,
+            home_surface,
+            pulse_run_id,
+            snapshot,
+            Some(&tool_phase_sink),
+        ),
+        activation_timeout,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(e) => {
+            warn!(
+                agent_id,
+                intention_id = %intention.id,
+                pulse_run_id,
+                error = %e,
+                "pulse scan: activation failed"
+            );
+            let tool_phases = tool_phase_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            match super::output::handle_failure(
+                state,
+                agent_id,
+                intention,
+                home_surface,
+                pulse_run_id,
+                &tool_phases,
+                &e,
+            )
+            .await
+            {
+                Ok(Some(plan)) => info!(
+                    agent_id,
+                    intention_id = %intention.id,
+                    pulse_run_id,
+                    attempt = plan.attempt,
+                    due_at = %plan.due_at.to_rfc3339(),
+                    "pulse scan: planned recovery of the failed activation"
+                ),
+                Ok(None) => {}
+                Err(record_error) => warn!(
+                    pulse_run_id,
+                    error = %record_error,
+                    "pulse scan: failed to record pulse failure"
+                ),
+            }
+            return false;
+        }
+    };
+
+    if let Err(e) = super::output::handle_output(
+        state,
+        agent_id,
+        intention,
+        home_surface,
+        &activation_result,
+        pulse_run_id,
+    )
+    .await
+    {
+        warn!(
+            agent_id,
+            intention_id = %intention.id,
+            error = %e,
+            "pulse scan: output handling failed"
+        );
+        return false;
+    }
+    true
+}
+
+async fn mark_skipped(state: &AppState, pulse_run_id: &str, reason: &str) {
+    if let Err(e) = update_run_skipped(&state.db, pulse_run_id, reason).await {
+        warn!(
+            pulse_run_id = %pulse_run_id,
+            error = %e,
+            "pulse scan: failed to mark pulse_run as skipped"
+        );
+    }
+}
+
 /// Create a pulse_run record via the blocking pool.
 async fn create_pulse_run(
     db: &Arc<Database>,
@@ -411,20 +635,6 @@ async fn update_run_skipped(
     let reason = reason.to_string();
     crate::storage::call_blocking(Arc::clone(db), move |db| {
         db.update_pulse_run_skipped(&pulse_run_id, &reason)
-    })
-    .await
-}
-
-/// Mark a pulse_run as failed.
-async fn update_run_failed(
-    db: &Arc<Database>,
-    pulse_run_id: &str,
-    error_message: &str,
-) -> Result<(), crate::error::StorageError> {
-    let pulse_run_id = pulse_run_id.to_string();
-    let error_message = error_message.to_string();
-    crate::storage::call_blocking(Arc::clone(db), move |db| {
-        db.update_pulse_run_failed(&pulse_run_id, &error_message)
     })
     .await
 }
@@ -1710,5 +1920,158 @@ intentions:
             error_msg.contains("panic"),
             "error_message should mention panic, got: {error_msg}"
         );
+    }
+
+    // --- recovery ---
+
+    fn failing_then_report() -> crate::agent_loop::test_support::RecordingProvider {
+        let mut responses: Vec<_> = (0..crate::llm::MAX_ATTEMPTS)
+            .map(|_| {
+                Err(crate::error::LlmError::ApiError {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    body_preview: "rate limited".to_string(),
+                    retry_after_secs: None,
+                })
+            })
+            .collect();
+        responses.push(Ok(crate::llm::MessagesResponse {
+            content: "Recovered report.".to_string(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            usage: None,
+        }));
+        let delays = vec![0; responses.len()];
+        crate::agent_loop::test_support::RecordingProvider::new(responses, delays)
+    }
+
+    fn recovery_state(db: &Arc<Database>) -> (String, Option<String>) {
+        db.get_conn()
+            .expect("conn")
+            .query_row("SELECT state, recovery_run_id FROM recoveries", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("recovery")
+    }
+
+    async fn process_morning_review(state: &AppState, now: DateTime<Utc>) {
+        let definition = super::super::definition::load_pulse_definition(
+            std::path::Path::new(&state.config.state_root),
+            "default",
+        )
+        .expect("load pulse definition");
+        process_intention_with_activation_timeout(
+            state,
+            &AgentId::new("default"),
+            &definition.intentions[0],
+            definition.default_delivery.as_ref(),
+            "UTC",
+            now,
+            Duration::from_secs(5),
+            state.config_manager.current_blocking(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failed_activation_is_recovered_once_its_recovery_is_due() {
+        // Arrange: the first activation fails on a transient provider error.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = failing_then_report();
+        let state = build_pulse_state_with_llm(
+            &dir,
+            default_pulse_config(),
+            vec![("default", &valid_daily_pulse_yaml())],
+            Arc::new(provider.clone()),
+        );
+        state
+            .db
+            .resolve_or_create_chat_id("discord", "discord:123", "dm", "default")
+            .expect("chat");
+        let now = Utc::now();
+        process_morning_review(&state, now).await;
+        assert_eq!(
+            latest_run_status(&state.db, "default"),
+            PulseRunStatus::Failed
+        );
+
+        // Act: a scan before the recovery is due starts nothing.
+        process_morning_review(&state, now).await;
+
+        // Assert
+        assert_eq!(count_agent_runs(&state.db, "default"), 1);
+        assert_eq!(recovery_state(&state.db), ("pending".to_string(), None));
+
+        // Act: the scan after the recovery is due starts the recovery run.
+        process_morning_review(&state, now + chrono::Duration::minutes(6)).await;
+
+        // Assert: the recovery run succeeded under its own due key.
+        let (state_name, recovery_run_id) = recovery_state(&state.db);
+        assert_eq!(state_name, "dispatched");
+        let recovery_run = state
+            .db
+            .get_pulse_run(&recovery_run_id.expect("recovery run id"))
+            .expect("get run")
+            .expect("exists");
+        assert_eq!(recovery_run.status, PulseRunStatus::Success);
+        assert!(recovery_run.due_key.ends_with(":recovery:2"));
+        assert_eq!(
+            recovery_run.attention_snapshot.as_deref(),
+            Some("Check today.")
+        );
+
+        // Assert: the recovery activation was told it recovers a failure.
+        let last_request = provider.seen_messages().last().cloned().expect("request");
+        assert!(
+            last_request
+                .iter()
+                .any(|message| message.content.as_text_lossy().contains("## Recovery")),
+            "the recovery capsule must carry the recovery section"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_recovery_is_abandoned_when_its_intention_is_removed() {
+        // Arrange: a failed run of an intention that is then removed.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = build_pulse_state(
+            &dir,
+            default_pulse_config(),
+            vec![("default", "intentions: []\n")],
+        );
+        state
+            .db
+            .try_create_pulse_run(
+                "run-1",
+                "default",
+                "morning_review",
+                "2026-12-01",
+                "Check today.",
+            )
+            .expect("create run");
+        state
+            .db
+            .fail_pulse_run(
+                "run-1",
+                "llm_api_error: status=429",
+                crate::recovery::FailureClass::Transient,
+                None,
+            )
+            .expect("fail run")
+            .expect("recovery planned");
+
+        // Act
+        run_pulse_scan(&state).await;
+
+        // Assert
+        let (state_name, reason): (String, Option<String>) = state
+            .db
+            .get_conn()
+            .expect("conn")
+            .query_row("SELECT state, closed_reason FROM recoveries", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("recovery");
+        assert_eq!(state_name, "abandoned");
+        assert_eq!(reason.as_deref(), Some("intention_inactive"));
     }
 }
