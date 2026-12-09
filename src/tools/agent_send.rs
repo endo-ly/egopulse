@@ -14,7 +14,7 @@ use crate::conversation::{ConversationScope, SurfaceContext};
 use crate::llm::ToolDefinition;
 use crate::runtime::TurnIntake;
 use crate::runtime::turn::SubmitOutcome;
-use crate::runtime::turn::{ResponseDelivery, ScheduledTurn};
+use crate::runtime::turn::{ResponseDelivery, ScheduledTurn, TurnInputKind};
 use crate::runtime::turn::{StopReason, evaluate_stop_conditions};
 use crate::storage::{MessageKind, StoredMessage, call_blocking};
 use crate::tools::{Tool, ToolExecutionContext, ToolResult, parse_params, schema_object};
@@ -240,6 +240,7 @@ impl Tool for AgentSendTool {
             origin_id: context.origin_id.clone(),
             context: target_context,
             input: target_input,
+            input_kind: TurnInputKind::Direct,
             config_snapshot: context.config_snapshot.clone(),
             received_at: Some(chrono::Utc::now().to_rfc3339()),
             response_delivery: ResponseDelivery::Channel,
@@ -981,6 +982,7 @@ mod integration_tests {
                 context
             },
             input: "blocker".to_string(),
+            input_kind: TurnInputKind::Direct,
             config_snapshot: Some(state.config_manager.current_blocking()),
             received_at: None,
             response_delivery: ResponseDelivery::Channel,

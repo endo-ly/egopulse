@@ -230,7 +230,7 @@ TurnExecutor
       ├─ ToolRegistry 構築 (built-in + MCP tools)
       ├─ ChannelAdapter 登録
       ├─ SOUL.md プロビジョニング
-      ├─ Durable state recovery (running tool_calls → uncertain, interrupt された turn_runs を安全停止)
+      ├─ Durable state recovery (running tool_calls → uncertain, interrupt された turn_runs を安全停止し回復を予約)
       ├─ Origin tracker rehydrate (turn_runs から per-chain limit を復元)
       ├─ **Memory publication recovery** (running Sleep Run の bundle を再公開・整合)
       └─ Turn dispatcher / Agent turn worker / MCP reconnect loop 起動 (supervisor 経由)
@@ -304,6 +304,7 @@ deadline 付きで停止する。
 | **Turn Tracker** | `runtime/turn/scheduler.rs` | origin_id 単位の turn 数と terminal reason を 24h TTL・4096 上限で追跡する |
 | **Conversation Scope Routing** | `runtime/` / `agent_loop/turn/dependencies.rs` | `ConversationScope`（`Normal` \| `Secret`）で DB・archive のストレージ境界を決定する（§6.1） |
 | **Tool Progress Coordinator** | `runtime/turn/progress.rs` | `AgentEvent` ストリームを購読し、チャネル進捗表示の状態機械を一元管理する |
+| **Failure Recovery** | `error.rs`（分類）/ `storage/recovery.rs`（台帳・方針・失敗エントリ）/ `runtime/turn/dispatch.rs`（Turn の起動）/ `pulse/scheduler.rs`（Pulse の起動） | 失敗の記録と同じ transaction で回復を予約し、その種類の実行の受け付けを持つ部品が、同じ会話に新しい回復実行を起動する（[session-lifecycle.md §11](./session-lifecycle.md#11-失敗した実行の回復)） |
 
 Observer の配送ポリシー: live observer はメモリに保持し、durable Turn には Client-owned という配送ポリシーだけを保存する。terminal な Turn から複数の staged follow-up を昇格する場合も、各 Turn の入力・成功・失敗イベントを同じ client interaction へ順序付きで流し、全 Turn の完了後に completion を返す。
 

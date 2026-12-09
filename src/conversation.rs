@@ -1,4 +1,5 @@
-//! Shared conversation identity and surface context.
+//! Shared conversation identity, surface context and the system events the
+//! runtime writes into a conversation.
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -157,6 +158,36 @@ impl SurfaceContext {
     }
 }
 
+/// Kind of a runtime event written into a conversation for the model.
+///
+/// System events are said by neither the user nor the agent. They are rendered
+/// with a tag that keeps them distinguishable from direct input while they
+/// reach the model in conversation order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SystemEventKind {
+    /// A Turn ended without a final response.
+    TurnFailure,
+    /// A Pulse activation ended without a result.
+    PulseFailure,
+    /// A Turn that continues a failed one.
+    TurnRecovery,
+}
+
+impl SystemEventKind {
+    /// Renders `text` as model input for this event.
+    pub(crate) fn render(self, text: &str) -> String {
+        let kind = match self {
+            Self::TurnFailure => "turn_failure",
+            Self::PulseFailure => "pulse_failure",
+            Self::TurnRecovery => "turn_recovery",
+        };
+        format!(
+            "<system-event kind=\"{kind}\">\n{}\n</system-event>",
+            text.trim()
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +260,17 @@ mod tests {
 
         // Assert
         assert_eq!(thread, "mysession");
+    }
+
+    #[test]
+    fn system_event_wraps_text_with_its_kind() {
+        // Act
+        let rendered = SystemEventKind::TurnFailure.render("  LLM API rate limited.\n");
+
+        // Assert
+        assert_eq!(
+            rendered,
+            "<system-event kind=\"turn_failure\">\nLLM API rate limited.\n</system-event>"
+        );
     }
 }

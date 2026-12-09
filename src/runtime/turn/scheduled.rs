@@ -19,6 +19,9 @@ pub(crate) struct ScheduledTurn {
     pub context: SurfaceContext,
     /// The input text for this turn.
     pub input: String,
+    /// Who the input comes from, which decides how it is stored and shown to
+    /// the model.
+    pub input_kind: TurnInputKind,
     /// Origin ID: UUID tracking all turns caused by a single human input.
     pub origin_id: String,
     /// Timestamp captured at durable input acceptance. Recovery preserves it
@@ -41,6 +44,18 @@ impl ScheduledTurn {
     pub(crate) fn session_key(&self) -> String {
         self.context.session_key()
     }
+}
+
+/// Source of a Turn's input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TurnInputKind {
+    /// Input received from a surface: a human, a webhook or another agent.
+    #[default]
+    Direct,
+    /// Runtime input that continues a failed Turn. It is stored as a system
+    /// event, not as something the user said.
+    Recovery,
 }
 
 /// Selects where a scheduled turn's output is delivered.
@@ -138,6 +153,9 @@ struct PersistedScheduledTurnV1 {
     pub context: SurfaceContext,
     /// The input text for this turn.
     pub input: String,
+    /// Source of the input. Payloads without the field carry direct input.
+    #[serde(default)]
+    input_kind: TurnInputKind,
     /// Original durable acceptance timestamp, absent in older payloads.
     #[serde(default)]
     pub received_at: Option<String>,
@@ -159,6 +177,7 @@ pub(crate) fn serialize_scheduled_turn(turn: &ScheduledTurn) -> Result<String, E
         version: SCHEDULED_TURN_VERSION,
         context: turn.context.clone(),
         input: turn.input.clone(),
+        input_kind: turn.input_kind,
         received_at: turn.received_at.clone(),
         response_delivery: (&turn.response_delivery).into(),
     };
@@ -192,6 +211,7 @@ pub(crate) fn deserialize_scheduled_turn(json: &str) -> Result<ScheduledTurn, Eg
         turn_id: String::new(),
         context: payload.context.clone(),
         input: payload.input,
+        input_kind: payload.input_kind,
         origin_id: payload.context.origin_id.clone(),
         received_at: payload.received_at,
         config_snapshot: None,
@@ -293,6 +313,7 @@ mod tests {
             turn_id: "turn-1".to_string(),
             context,
             input: "hello world".to_string(),
+            input_kind: TurnInputKind::Recovery,
             origin_id: "origin-1".to_string(),
             config_snapshot: None,
             received_at: Some("2026-01-02T03:04:05Z".to_string()),
@@ -305,6 +326,7 @@ mod tests {
 
         // Assert: round-trip preserves input, origin, and surface context.
         assert_eq!(back.input, "hello world");
+        assert_eq!(back.input_kind, TurnInputKind::Recovery);
         assert_eq!(back.origin_id, "origin-1");
         assert_eq!(back.context.channel, "discord");
         assert_eq!(back.context.agent_id, "dev");

@@ -6,6 +6,7 @@ use std::time::Duration;
 use r2d2::ManageConnection;
 use rusqlite::Connection;
 
+use crate::error::FailureClass;
 use crate::error::StorageError;
 
 /// Version of the persisted `ContextSnapshot` envelope.
@@ -93,6 +94,7 @@ mod meta;
 mod metrics;
 mod migration;
 mod pulse;
+mod recovery;
 mod sleep;
 mod tool;
 mod turn;
@@ -102,6 +104,7 @@ pub(crate) use metrics::{
     AgentActivity, FailureRecord, FailureSource, PulseIntentionUsage, SleepRunCount,
     SleepUsageMinute, ToolCallCount, TurnFact, UsageMinute,
 };
+pub(crate) use recovery::{FailureEntry, Recovery, RecoveryPlan};
 pub(crate) use tool::{
     ClaimOutcome, ClaimParams, ReadOnlyToolOutcome, canonical_tool_input, input_hash,
 };
@@ -388,9 +391,9 @@ define_enum! {
         AgentSend => "agent_send",
         SystemEvent => "system_event",
         ToolCall => "tool_call",
-        // The Turn ended without a response. Persisted into the conversation so
-        // the failure survives a reload, and excluded from the LLM session
-        // snapshot so the agent never reads its own error back as context.
+        // A Turn or Pulse activation ended without a result. Persisted into the
+        // conversation so the failure survives a reload, and appended to the
+        // LLM session snapshot as a system event so the agent knows about it.
         TurnFailure => "turn_failure",
     }
 }
@@ -496,16 +499,14 @@ pub(crate) struct TurnFailure {
     pub(crate) diagnostic: String,
     /// Conversation text. Must be safe to show a user.
     pub(crate) public: String,
+    /// Recovery classification. Decides whether the failed Turn is recovered.
+    pub(crate) class: FailureClass,
 }
 
 impl TurnFailure {
     /// A failure whose diagnostic text is already safe to show.
     pub(crate) fn shared(kind: &str, text: &str) -> Self {
-        Self {
-            kind: kind.to_string(),
-            diagnostic: text.to_string(),
-            public: text.to_string(),
-        }
+        Self::with_public(kind, text, text)
     }
 
     /// A failure whose conversation text differs from its diagnostic.
@@ -514,7 +515,38 @@ impl TurnFailure {
             kind: kind.to_string(),
             diagnostic: diagnostic.to_string(),
             public: public.to_string(),
+            class: FailureClass::Permanent,
         }
+    }
+
+    /// Sets the recovery classification of this failure.
+    pub(crate) fn classified(mut self, class: FailureClass) -> Self {
+        self.class = class;
+        self
+    }
+}
+
+define_enum! {
+    /// Ledger a recovered run belongs to (`recoveries.source_kind`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum RecoverySource {
+        Turn => "turn",
+        Pulse => "pulse",
+    }
+}
+
+define_enum! {
+    /// Lifecycle of a planned recovery (`recoveries.state`).
+    ///
+    /// `pending` waits for `due_at`; `dispatched` started its recovery run;
+    /// `superseded` became unnecessary because the conversation moved on;
+    /// `abandoned` can no longer run (its target is gone or disabled).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum RecoveryState {
+        Pending => "pending",
+        Dispatched => "dispatched",
+        Superseded => "superseded",
+        Abandoned => "abandoned",
     }
 }
 

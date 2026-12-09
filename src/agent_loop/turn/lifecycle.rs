@@ -245,7 +245,8 @@ impl<'a> TurnLifecycle<'a> {
             )
         } else {
             TurnFailure::shared(error_kind, &error_message)
-        };
+        }
+        .classified(error.failure_class());
         let turn_id_for_fail = turn_id;
         let result = if self.origin_id.is_empty() {
             call_blocking(self.runtime.db_for(self.scope), move |db| {
@@ -529,6 +530,7 @@ mod tests {
             turn_id: String::new(),
             context: context.clone(),
             input: input.to_string(),
+            input_kind: crate::runtime::turn::TurnInputKind::Direct,
             origin_id: context.origin_id.clone(),
             config_snapshot: None,
             received_at: None,

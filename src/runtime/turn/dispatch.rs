@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::scheduler;
 use super::{
-    ResponseDelivery, ScheduledTurn, ToolProgressCoordinator, TurnOutcome,
+    ResponseDelivery, ScheduledTurn, ToolProgressCoordinator, TurnInputKind, TurnOutcome,
     deserialize_scheduled_turn,
 };
 use crate::agent_loop::{resume_input_committed_turn, resume_tools_completed_turn};
@@ -17,8 +17,8 @@ use crate::error::EgoPulseError;
 use crate::runtime::status::RuntimeStatus;
 use crate::runtime::{AppState, Criticality, TaskKind, TaskSpec, channel_input, metrics};
 use crate::storage::{
-    DISPATCHER_BATCH_LIMIT, DURABLE_PAYLOAD_INVALID_ERROR_KIND, Database, TurnFailure,
-    TurnRunState, call_blocking,
+    DISPATCHER_BATCH_LIMIT, DURABLE_PAYLOAD_INVALID_ERROR_KIND, Database, Recovery, RecoverySource,
+    RecoveryState, TurnFailure, TurnRunState, call_blocking,
 };
 
 // ---------------------------------------------------------------------------
@@ -33,7 +33,10 @@ struct PreparedScheduledTurn {
 
 /// Spawns the turn dispatcher: a long-lived supervisor task that periodically
 /// scans both databases for durably accepted turns (request persisted but never
-/// started) and re-submits them so a crash before execution is fully recovered
+/// started) and re-submits them so a crash before execution is fully recovered.
+/// Each scan then starts the due recoveries of failed Turns. Recoveries run
+/// after staged follow-ups are promoted, so a follow-up the user sent after a
+/// failure supersedes its recovery.
 pub(in crate::runtime) fn spawn_turn_dispatcher(state: Arc<AppState>, shutdown: CancellationToken) {
     let supervisor = Arc::clone(&state.supervisor);
     supervisor.spawn_long_lived(
@@ -50,6 +53,7 @@ pub(in crate::runtime) fn spawn_turn_dispatcher(state: Arc<AppState>, shutdown: 
                 if let Err(error) = dispatch_durable_turns(&state).await {
                     tracing::warn!(error = %error, "turn dispatcher scan failed");
                 }
+                recover_failed_turns(&state).await;
                 tokio::select! {
                     _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(Duration::from_secs(5)) => {}
@@ -175,17 +179,15 @@ async fn promote_terminal_staged_messages(
 
         let mut accepted_turns = Vec::new();
         for message in messages {
-            let mut turn = template.clone();
-            turn.turn_id = uuid::Uuid::new_v4().to_string();
-            turn.input = message.content.clone();
-            turn.origin_id.clear();
+            let mut turn = root_turn_in_conversation_of(
+                &template,
+                scope,
+                message.id.clone(),
+                message.content.clone(),
+                TurnInputKind::Direct,
+            );
             turn.received_at = Some(message.timestamp.clone());
             turn.context.surface_user = message.sender_id.clone();
-            turn.context.request_key = message.id.clone();
-            turn.context.chain_depth = 0;
-            turn.context.origin_id.clear();
-            turn.context.trace_id.clear();
-            turn.context.scope = scope;
 
             match channel_input::accept_scheduled_turn(state, turn).await {
                 Ok(channel_input::AcceptedScheduledTurn::Created(turn)) => {
@@ -241,6 +243,187 @@ async fn promote_terminal_staged_messages(
             channel_input::schedule_accepted_turn(state, turn);
         }
     }
+    Ok(())
+}
+
+/// Builds a new root Turn in the conversation of `template`, the persisted
+/// request of an earlier Turn. The new Turn starts its own origin chain.
+fn root_turn_in_conversation_of(
+    template: &ScheduledTurn,
+    scope: ConversationScope,
+    request_key: String,
+    input: String,
+    input_kind: TurnInputKind,
+) -> ScheduledTurn {
+    let mut turn = template.clone();
+    turn.turn_id = uuid::Uuid::new_v4().to_string();
+    turn.input = input;
+    turn.input_kind = input_kind;
+    turn.origin_id.clear();
+    turn.received_at = None;
+    turn.context.request_key = request_key;
+    turn.context.chain_depth = 0;
+    turn.context.origin_id.clear();
+    turn.context.trace_id.clear();
+    turn.context.scope = scope;
+    turn
+}
+
+/// Upper bound of recoveries started per database in one scan.
+const RECOVERIES_PER_SCAN: usize = 32;
+
+/// Starts every due recovery of a failed Turn in both databases.
+///
+/// A recovery becomes a new durable Turn in the failed Turn's conversation,
+/// whose system-event input asks the agent to continue the unfinished request.
+/// It goes through the normal acceptance path, so it is executed, resumed
+/// after a crash and failed like any other Turn. A recovery that cannot start
+/// now stays pending for the next scan.
+async fn recover_failed_turns(state: &Arc<AppState>) {
+    for (scope, db) in state.scoped_databases() {
+        let due = match call_blocking(Arc::clone(&db), |db| {
+            db.list_due_recoveries(
+                RecoverySource::Turn,
+                chrono::Utc::now(),
+                RECOVERIES_PER_SCAN,
+            )
+        })
+        .await
+        {
+            Ok(due) => due,
+            Err(error) => {
+                tracing::warn!(scope = %scope, error = %error, "turn recovery: failed to list due recoveries");
+                continue;
+            }
+        };
+        for recovery in due {
+            if let Err(error) = recover_turn(state, scope, &db, &recovery).await {
+                tracing::warn!(
+                    scope = %scope,
+                    recovery_id = %recovery.recovery_id,
+                    failed_turn_id = %recovery.failed_run_id,
+                    error = %error,
+                    "turn recovery: failed to start recovery; retrying on the next scan"
+                );
+            }
+        }
+    }
+}
+
+async fn recover_turn(
+    state: &Arc<AppState>,
+    scope: ConversationScope,
+    db: &Arc<Database>,
+    recovery: &Recovery,
+) -> Result<(), EgoPulseError> {
+    // The key makes the acceptance idempotent when a crash separates it from
+    // the dispatch record, and keeps the recovery Turn from superseding itself.
+    let request_key = format!("recovery:{}", recovery.recovery_id);
+    let failed = call_blocking(Arc::clone(db), {
+        let turn_id = recovery.failed_run_id.clone();
+        let request_key = request_key.clone();
+        move |db| db.failed_turn_for_recovery(&turn_id, &request_key)
+    })
+    .await?;
+    let Some(failed) = failed else {
+        return close_recovery(
+            db,
+            recovery,
+            RecoveryState::Abandoned,
+            "failed_turn_missing",
+        )
+        .await;
+    };
+    if failed.superseded {
+        return close_recovery(
+            db,
+            recovery,
+            RecoveryState::Superseded,
+            "conversation_moved_on",
+        )
+        .await;
+    }
+    let Some(template) = failed
+        .scheduled_request_json
+        .as_deref()
+        .and_then(|json| deserialize_scheduled_turn(json).ok())
+    else {
+        return close_recovery(
+            db,
+            recovery,
+            RecoveryState::Abandoned,
+            "routing_unavailable",
+        )
+        .await;
+    };
+
+    let mut turn = root_turn_in_conversation_of(
+        &template,
+        scope,
+        request_key,
+        crate::agent_loop::message_format::format_turn_recovery_input(
+            recovery.failure_class,
+            recovery.attempt,
+            &failed.unknown_tools,
+        ),
+        TurnInputKind::Recovery,
+    );
+    turn.response_delivery = ResponseDelivery::Channel;
+
+    let (recovery_turn_id, accepted) = match channel_input::accept_scheduled_turn(state, turn).await
+    {
+        Ok(channel_input::AcceptedScheduledTurn::Created(turn)) => {
+            (turn.turn_id.clone(), Some(*turn))
+        }
+        Ok(channel_input::AcceptedScheduledTurn::Existing(run)) => (run.turn_id, None),
+        Err(reason) => {
+            tracing::info!(
+                scope = %scope,
+                recovery_id = %recovery.recovery_id,
+                reason = %reason,
+                "turn recovery: recovery turn deferred after rejection"
+            );
+            return Ok(());
+        }
+    };
+    call_blocking(Arc::clone(db), {
+        let recovery_id = recovery.recovery_id.clone();
+        let recovery_turn_id = recovery_turn_id.clone();
+        move |db| db.mark_recovery_dispatched(&recovery_id, &recovery_turn_id)
+    })
+    .await?;
+    tracing::info!(
+        scope = %scope,
+        recovery_id = %recovery.recovery_id,
+        failed_turn_id = %recovery.failed_run_id,
+        recovery_turn_id = %recovery_turn_id,
+        attempt = recovery.attempt,
+        "turn recovery: started recovery turn"
+    );
+    if let Some(turn) = accepted {
+        channel_input::schedule_accepted_turn(state, turn);
+    }
+    Ok(())
+}
+
+async fn close_recovery(
+    db: &Arc<Database>,
+    recovery: &Recovery,
+    state: RecoveryState,
+    reason: &'static str,
+) -> Result<(), EgoPulseError> {
+    call_blocking(Arc::clone(db), {
+        let recovery_id = recovery.recovery_id.clone();
+        move |db| db.close_recovery(&recovery_id, state, reason)
+    })
+    .await?;
+    tracing::info!(
+        recovery_id = %recovery.recovery_id,
+        failed_turn_id = %recovery.failed_run_id,
+        state = %state,
+        reason,
+        "turn recovery: closed without a recovery turn"
+    );
     Ok(())
 }
 
@@ -450,11 +633,11 @@ async fn persist_turn_rejection(
                     _ => db.fail_turn(
                         &turn_id,
                         TurnRunState::Uncertain,
-                        TurnFailure {
-                            kind: reason,
-                            diagnostic: note,
-                            public: crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE.to_string(),
-                        },
+                        TurnFailure::with_public(
+                            &reason,
+                            &note,
+                            crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE,
+                        ),
                     ),
                 }
             })
@@ -958,6 +1141,7 @@ async fn execute_and_publish_scheduled_turn(
                 state,
                 &turn.context,
                 &turn.input,
+                turn.input_kind,
                 config_snapshot,
                 turn.received_at.clone(),
                 observer_key,
@@ -1202,6 +1386,7 @@ async fn execute_turn_with_progress_and_snapshot(
     state: &AppState,
     context: &SurfaceContext,
     input: &str,
+    input_kind: super::TurnInputKind,
     config_snapshot: Arc<ConfigSnapshot>,
     received_at: Option<String>,
     observer_key: Option<&str>,
@@ -1230,6 +1415,7 @@ async fn execute_turn_with_progress_and_snapshot(
         &runtime,
         context,
         input,
+        input_kind,
         move |event| {
             let _ = event_sender.send(event.clone());
             if let Some(observer_key) = observer_key.as_deref() {
@@ -1420,6 +1606,7 @@ mod tests {
             turn_id: String::new(),
             context: context.clone(),
             input: "original input".to_string(),
+            input_kind: TurnInputKind::Direct,
             origin_id: "original-origin".to_string(),
             config_snapshot: None,
             received_at: Some("2026-08-28T12:00:00Z".to_string()),
@@ -1675,6 +1862,7 @@ mod tests {
             turn_id: "turn-1".to_string(),
             context,
             input: "scheduled turn".to_string(),
+            input_kind: TurnInputKind::Direct,
             origin_id: uuid::Uuid::new_v4().to_string(),
             config_snapshot: None,
             received_at: None,
@@ -1775,6 +1963,7 @@ mod tests {
                 &success_state,
                 &success_context,
                 "hello",
+                TurnInputKind::Direct,
                 success_state.config_manager.current_blocking(),
                 None,
                 None,
@@ -1802,6 +1991,7 @@ mod tests {
                 &failure_state,
                 &failure_context,
                 "hello",
+                TurnInputKind::Direct,
                 failure_state.config_manager.current_blocking(),
                 None,
                 None,
@@ -1841,6 +2031,7 @@ mod tests {
             &state,
             &context,
             "hello",
+            TurnInputKind::Direct,
             state.config_manager.current_blocking(),
             None,
             None,
@@ -1936,6 +2127,7 @@ mod tests {
             &state,
             &context,
             "hello",
+            TurnInputKind::Direct,
             state.config_manager.current_blocking(),
             None,
             None,
@@ -1986,6 +2178,7 @@ mod tests {
             turn_id,
             context: context.clone(),
             input: "hello".to_string(),
+            input_kind: TurnInputKind::Direct,
             origin_id: uuid::Uuid::new_v4().to_string(),
             config_snapshot: None,
             received_at: None,
@@ -2034,10 +2227,17 @@ mod tests {
         let (_dir, state) = run_failing_web_turn("web-failure-entry", false).await;
 
         // Assert: the Web UI reads failures from history only, so the failure
-        // must exist as a conversation entry the agent will never read back.
+        // must exist as a conversation entry. A transient failure also tells
+        // the user that a recovery is scheduled.
         let failure = read_failure(&state);
         assert_eq!(failure.turn_state, "failed");
-        assert_eq!(failure.content, failure.diagnostic);
+        assert_eq!(
+            failure.content,
+            format!(
+                "{}\nEgoPulse will try to continue automatically in about 5 minutes.",
+                failure.diagnostic
+            )
+        );
         assert!(!failure.turn_id.is_empty(), "entry must name its Turn");
     }
 
@@ -2057,7 +2257,13 @@ mod tests {
             failure.diagnostic,
             "LLM API server error. Please try again later."
         );
-        assert_eq!(failure.content, crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE);
+        assert_eq!(
+            failure.content,
+            format!(
+                "{}\nEgoPulse will try to continue automatically in about 5 minutes.",
+                crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE
+            )
+        );
     }
 
     #[tokio::test]
@@ -2096,6 +2302,7 @@ mod tests {
             turn_id: "turn-1".to_string(),
             context,
             input: "scheduled secret input".to_string(),
+            input_kind: TurnInputKind::Direct,
             origin_id: uuid::Uuid::new_v4().to_string(),
             config_snapshot: None,
             received_at: None,
@@ -2303,6 +2510,7 @@ mod tests {
             turn_id: "A".to_string(),
             context: ctx.clone(),
             input: "a".to_string(),
+            input_kind: TurnInputKind::Direct,
             origin_id: ctx.origin_id.clone(),
             config_snapshot: None,
             received_at: None,
@@ -2312,6 +2520,7 @@ mod tests {
             turn_id: "B".to_string(),
             context: ctx.clone(),
             input: "b".to_string(),
+            input_kind: TurnInputKind::Direct,
             origin_id: ctx.origin_id.clone(),
             config_snapshot: None,
             received_at: None,
@@ -2379,6 +2588,7 @@ mod tests {
                 turn_id: format!("fill-{i}"),
                 context: ctx,
                 input: format!("fill-{i}"),
+                input_kind: TurnInputKind::Direct,
                 origin_id: format!("fill-{i}"),
                 config_snapshot: None,
                 received_at: None,
@@ -2400,6 +2610,7 @@ mod tests {
             turn_id: String::new(),
             context: ctx_a,
             input: "blk1-input".to_string(),
+            input_kind: TurnInputKind::Direct,
             origin_id: "origin-blk1".to_string(),
             config_snapshot: None,
             received_at: None,
@@ -2507,6 +2718,7 @@ mod tests {
             turn_id: "A".to_string(),
             context: ctx.clone(),
             input: "a".to_string(),
+            input_kind: TurnInputKind::Direct,
             origin_id: ctx.origin_id.clone(),
             config_snapshot: None,
             received_at: None,
@@ -2516,6 +2728,7 @@ mod tests {
             turn_id: "B".to_string(),
             context: ctx.clone(),
             input: "b".to_string(),
+            input_kind: TurnInputKind::Direct,
             origin_id: ctx.origin_id.clone(),
             config_snapshot: None,
             received_at: None,
@@ -2664,6 +2877,7 @@ mod tests {
             turn_id: String::new(),
             context: context.clone(),
             input: "original input".to_string(),
+            input_kind: TurnInputKind::Direct,
             origin_id: "original-origin".to_string(),
             config_snapshot: None,
             received_at: Some("2026-08-28T12:00:00Z".to_string()),
@@ -2885,7 +3099,10 @@ mod tests {
                 (false, DeliveredEvent::Error(message, terminal, turn_id)) => {
                     // The client sees the user-facing summary, never the raw
                     // provider text; the Turn id is what identifies the child.
-                    assert_eq!(message, "LLM returned an invalid response.");
+                    assert_eq!(
+                        message,
+                        "LLM returned an invalid response.\nEgoPulse will try to continue automatically in about 5 minutes."
+                    );
                     assert!(
                         !terminal,
                         "the first child error must not end the interaction"
@@ -2904,7 +3121,10 @@ mod tests {
                     assert_eq!(message_id, &format!("turn:{}:assistant:1", child_ids[1]));
                 }
                 (false, DeliveredEvent::Error(message, terminal, turn_id)) => {
-                    assert_eq!(message, "LLM returned an invalid response.");
+                    assert_eq!(
+                        message,
+                        "LLM returned an invalid response.\nEgoPulse will try to continue automatically in about 5 minutes."
+                    );
                     assert!(terminal, "the last child error must end the interaction");
                     assert_eq!(turn_id, &child_ids[1]);
                 }
@@ -2934,6 +3154,7 @@ mod tests {
             turn_id: "staged-read-failure-turn".to_string(),
             context,
             input: "input".to_string(),
+            input_kind: TurnInputKind::Direct,
             origin_id: "origin".to_string(),
             received_at: None,
             config_snapshot: None,
@@ -3049,6 +3270,7 @@ mod tests {
             turn_id: String::new(),
             context: context.clone(),
             input: input.clone(),
+            input_kind: TurnInputKind::Direct,
             origin_id: uuid::Uuid::new_v4().to_string(),
             config_snapshot: None,
             received_at: None,
@@ -3129,5 +3351,204 @@ mod tests {
             .expect("get final state"),
             TurnRunState::Completed
         );
+    }
+
+    mod failed_turn_recovery {
+
+        use std::time::Duration;
+
+        use super::super::*;
+        use crate::agent_loop::test_support::RecordingProvider;
+        use crate::error::LlmError;
+        use crate::llm::MessagesResponse;
+
+        fn server_error() -> Result<MessagesResponse, LlmError> {
+            Err(LlmError::ApiError {
+                status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                body_preview: "test failure".to_string(),
+                retry_after_secs: None,
+            })
+        }
+
+        fn reply(text: &str) -> Result<MessagesResponse, LlmError> {
+            Ok(MessagesResponse {
+                content: text.to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: None,
+            })
+        }
+
+        /// Provider whose first Turn fails on every attempt and whose following
+        /// calls answer with `replies`.
+        fn failing_then(replies: &[&str]) -> RecordingProvider {
+            let mut responses: Vec<_> = (0..crate::llm::MAX_ATTEMPTS)
+                .map(|_| server_error())
+                .collect();
+            responses.extend(replies.iter().map(|text| reply(text)));
+            let delays = vec![0; responses.len()];
+            RecordingProvider::new(responses, delays)
+        }
+
+        fn make_recoveries_due(db: &Database) {
+            db.get_conn()
+                .expect("conn")
+                .execute(
+                    "UPDATE recoveries SET due_at = '2000-01-01T00:00:00+00:00'",
+                    [],
+                )
+                .expect("make due");
+        }
+
+        fn recovery_row(db: &Database) -> (String, Option<String>, Option<String>) {
+            db.get_conn()
+                .expect("conn")
+                .query_row(
+                    "SELECT state, recovery_run_id, closed_reason FROM recoveries",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("recovery row")
+        }
+
+        async fn wait_for_completed(db: &Database, turn_id: &str) {
+            for _ in 0..200 {
+                if db.get_turn_run(turn_id).expect("turn").state
+                    == crate::storage::TurnRunState::Completed
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("recovery turn {turn_id} did not complete");
+        }
+
+        #[tokio::test]
+        async fn due_recovery_continues_the_failed_turn_in_the_same_conversation() {
+            // Arrange: a root Turn fails on a transient provider error.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let provider = failing_then(&["recovered answer"]);
+            let state = Arc::new(crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(provider.clone()),
+            ));
+            let context = crate::test_util::cli_context("recovery-continues");
+            crate::agent_loop::process_turn(&state.turn_dependencies(), &context, "summarize it")
+                .await
+                .expect_err("the first turn fails");
+            make_recoveries_due(&state.db);
+
+            // Act
+            recover_failed_turns(&state).await;
+
+            // Assert: the recovery started a Turn and that Turn answered.
+            let (recovery_state, recovery_turn_id, _) = recovery_row(&state.db);
+            assert_eq!(recovery_state, "dispatched");
+            let recovery_turn_id = recovery_turn_id.expect("recovery turn id");
+            wait_for_completed(&state.db, &recovery_turn_id).await;
+
+            // Assert: the recovery input is a system event in the same conversation.
+            let chat_id = state
+                .db
+                .get_turn_run(&recovery_turn_id)
+                .expect("run")
+                .chat_id;
+            let messages = state.db.get_all_messages(chat_id).expect("messages");
+            let kinds: Vec<_> = messages
+                .iter()
+                .map(|message| message.message_kind.to_string())
+                .collect();
+            assert_eq!(
+                kinds,
+                vec!["message", "turn_failure", "system_event", "message"]
+            );
+            assert!(
+                messages[2]
+                    .content
+                    .starts_with("The previous turn ended without a final response")
+            );
+            assert_eq!(messages[3].content, "recovered answer");
+
+            // Assert: the model read the failure and the recovery as system events.
+            let last_request = provider.seen_messages().last().cloned().expect("request");
+            let texts: Vec<String> = last_request
+                .iter()
+                .map(|message| message.content.as_text_lossy())
+                .collect();
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.starts_with("<system-event kind=\"turn_failure\">"))
+            );
+            assert!(
+                texts
+                    .last()
+                    .is_some_and(|text| text.starts_with("<system-event kind=\"turn_recovery\">"))
+            );
+        }
+
+        #[tokio::test]
+        async fn recovery_is_superseded_when_the_conversation_moved_on() {
+            // Arrange: the user sends another message after the failure.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let provider = failing_then(&["answer to the next message"]);
+            let state = Arc::new(crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(provider),
+            ));
+            let context = crate::test_util::cli_context("recovery-superseded");
+            let runtime = state.turn_dependencies();
+            crate::agent_loop::process_turn(&runtime, &context, "first")
+                .await
+                .expect_err("the first turn fails");
+            crate::agent_loop::process_turn(&runtime, &context, "second")
+                .await
+                .expect("the next turn answers");
+            make_recoveries_due(&state.db);
+
+            // Act
+            recover_failed_turns(&state).await;
+
+            // Assert
+            assert_eq!(
+                recovery_row(&state.db),
+                (
+                    "superseded".to_string(),
+                    None,
+                    Some("conversation_moved_on".to_string())
+                )
+            );
+            let recovery_turns: i64 = state
+                .db
+                .get_conn()
+                .expect("conn")
+                .query_row(
+                    "SELECT COUNT(*) FROM turn_runs WHERE request_key LIKE 'recovery:%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("count");
+            assert_eq!(recovery_turns, 0);
+        }
+
+        #[tokio::test]
+        async fn recovery_waits_until_it_is_due() {
+            // Arrange
+            let dir = tempfile::tempdir().expect("tempdir");
+            let state = Arc::new(crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(failing_then(&[])),
+            ));
+            let context = crate::test_util::cli_context("recovery-not-due");
+            crate::agent_loop::process_turn(&state.turn_dependencies(), &context, "first")
+                .await
+                .expect_err("the first turn fails");
+
+            // Act
+            recover_failed_turns(&state).await;
+
+            // Assert
+            assert_eq!(recovery_row(&state.db), ("pending".to_string(), None, None));
+        }
     }
 }

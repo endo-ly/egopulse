@@ -1643,6 +1643,7 @@ mod tests {
                     origin_id: "active-origin".to_string(),
                     context: active_context,
                     input: "active".to_string(),
+                    input_kind: crate::runtime::turn::TurnInputKind::Direct,
                     config_snapshot: None,
                     received_at: None,
                     response_delivery: crate::runtime::turn::ResponseDelivery::Channel,

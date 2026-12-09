@@ -19,10 +19,10 @@ use crate::agent_loop::TurnDependencies;
 use crate::agent_loop::loop_runner::AgentLoop;
 use crate::agent_loop::session::{load_messages_for_turn_with_limit, resolve_chat_id};
 use crate::agent_loop::session_snapshot::SessionContext;
-use crate::conversation::{ConversationScope, SurfaceContext};
+use crate::conversation::{ConversationScope, SurfaceContext, SystemEventKind};
 use crate::error::EgoPulseError;
 use crate::llm::{LlmProvider, Message, ToolDefinition};
-use crate::runtime::turn::{ScheduledTurn, serialize_scheduled_turn};
+use crate::runtime::turn::{ScheduledTurn, TurnInputKind, serialize_scheduled_turn};
 use crate::storage::{TurnRun, call_blocking};
 use crate::tools::ToolExecutionContext;
 use chrono::Utc;
@@ -90,6 +90,7 @@ pub(super) struct PreparedTurn {
 struct TurnExecutor<'a> {
     state: &'a TurnDependencies,
     context: &'a SurfaceContext,
+    input_kind: TurnInputKind,
     on_event: EventEmitter,
     config_snapshot: Option<Arc<crate::config::manager::ConfigSnapshot>>,
     received_at: Option<String>,
@@ -142,7 +143,16 @@ pub(crate) async fn process_turn(
     context: &SurfaceContext,
     user_input: &str,
 ) -> Result<String, EgoPulseError> {
-    process_turn_inner(state, context, user_input, EventEmitter::none(), None, None).await
+    process_turn_inner(
+        state,
+        context,
+        user_input,
+        TurnInputKind::Direct,
+        EventEmitter::none(),
+        None,
+        None,
+    )
+    .await
 }
 
 /// Processes one user turn and emits lifecycle events for streaming consumers.
@@ -159,6 +169,7 @@ where
         state,
         context,
         user_input,
+        TurnInputKind::Direct,
         EventEmitter::new(on_event),
         None,
         None,
@@ -170,6 +181,7 @@ pub(crate) async fn process_turn_with_events_and_snapshot_and_received_at<F>(
     state: &TurnDependencies,
     context: &SurfaceContext,
     user_input: &str,
+    input_kind: TurnInputKind,
     on_event: F,
     config_snapshot: Arc<crate::config::manager::ConfigSnapshot>,
     received_at: Option<String>,
@@ -181,6 +193,7 @@ where
         state,
         context,
         user_input,
+        input_kind,
         EventEmitter::new(on_event),
         Some(config_snapshot),
         received_at,
@@ -225,6 +238,7 @@ pub(crate) async fn resume_input_committed_turn(
     let executor = TurnExecutor {
         state,
         context: &context,
+        input_kind: persisted.input_kind,
         on_event: EventEmitter::none(),
         config_snapshot: Some(Arc::clone(&snapshot)),
         received_at: None,
@@ -277,6 +291,7 @@ pub(crate) async fn resume_tools_completed_turn(
     let executor = TurnExecutor {
         state,
         context: &context,
+        input_kind: persisted.input_kind,
         on_event: EventEmitter::none(),
         config_snapshot: Some(Arc::clone(&snapshot)),
         received_at: None,
@@ -296,6 +311,7 @@ async fn process_turn_inner(
     state: &TurnDependencies,
     context: &SurfaceContext,
     user_input: &str,
+    input_kind: TurnInputKind,
     on_event: EventEmitter,
     config_snapshot: Option<Arc<crate::config::manager::ConfigSnapshot>>,
     received_at: Option<String>,
@@ -303,6 +319,7 @@ async fn process_turn_inner(
     let executor = TurnExecutor {
         state,
         context,
+        input_kind,
         on_event,
         config_snapshot,
         received_at,
@@ -348,6 +365,7 @@ impl TurnExecutor<'_> {
                 turn_id: String::new(),
                 context: persisted_context,
                 input: user_input.to_string(),
+                input_kind: self.input_kind,
                 origin_id: self.context.origin_id.clone(),
                 received_at: Some(received_at.clone()),
                 config_snapshot: Some(Arc::clone(&snapshot)),
@@ -642,7 +660,12 @@ impl TurnExecutor<'_> {
             .unwrap_or_else(|| Utc::now().to_rfc3339());
         let user_message = Message::text(
             "user",
-            format_direct_input(user_input, &received_at, &config_snapshot.config.timezone),
+            match self.input_kind {
+                TurnInputKind::Direct => {
+                    format_direct_input(user_input, &received_at, &config_snapshot.config.timezone)
+                }
+                TurnInputKind::Recovery => SystemEventKind::TurnRecovery.render(user_input),
+            },
         );
 
         let mcp_scope =
@@ -676,6 +699,7 @@ impl TurnExecutor<'_> {
         self.persistence(prepared)
             .persist_user_input(
                 persistence::UserInput {
+                    kind: self.input_kind,
                     message_id: &prepared.input_message_id,
                     message: &prepared.user_message,
                     input: user_input,
@@ -875,6 +899,7 @@ mod tests {
             turn_id: String::new(),
             context: context.clone(),
             input: "original input".to_string(),
+            input_kind: crate::runtime::turn::TurnInputKind::Direct,
             origin_id: context.origin_id.clone(),
             received_at: Some("2026-08-29T12:00:00Z".to_string()),
             config_snapshot: None,

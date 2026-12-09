@@ -14,7 +14,8 @@ use crate::runtime::AppState;
 use crate::runtime::metrics;
 use crate::runtime::turn::{RejectReason, ScheduleResult, SubmitOutcome};
 use crate::runtime::turn::{
-    ResponseDelivery, ScheduledTurn, TurnObserver, canonical_request_hash, serialize_scheduled_turn,
+    ResponseDelivery, ScheduledTurn, TurnInputKind, TurnObserver, canonical_request_hash,
+    serialize_scheduled_turn,
 };
 use crate::storage::{AcceptOutcome, AcceptTurnParams};
 use crate::storage::{
@@ -192,6 +193,7 @@ pub(crate) async fn submit_agent_turn(
             origin_id: context.origin_id.clone(),
             context,
             input,
+            input_kind: TurnInputKind::Direct,
             config_snapshot: None,
             received_at: Some(chrono::Utc::now().to_rfc3339()),
             response_delivery: ResponseDelivery::Channel,
@@ -246,6 +248,7 @@ pub(crate) async fn submit_observed_agent_turn_with_identity(
         origin_id: context.origin_id.clone(),
         context,
         input,
+        input_kind: TurnInputKind::Direct,
         config_snapshot: None,
         received_at: Some(chrono::Utc::now().to_rfc3339()),
         response_delivery: ResponseDelivery::ClientOwned,
