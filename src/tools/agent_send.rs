@@ -240,6 +240,7 @@ impl Tool for AgentSendTool {
             origin_id: context.origin_id.clone(),
             context: target_context,
             input: target_input,
+            input_kind: crate::runtime::turn::TurnInputKind::Direct,
             config_snapshot: context.config_snapshot.clone(),
             received_at: Some(chrono::Utc::now().to_rfc3339()),
             response_delivery: ResponseDelivery::Channel,
@@ -981,6 +982,7 @@ mod integration_tests {
                 context
             },
             input: "blocker".to_string(),
+            input_kind: crate::runtime::turn::TurnInputKind::Direct,
             config_snapshot: Some(state.config_manager.current_blocking()),
             received_at: None,
             response_delivery: ResponseDelivery::Channel,

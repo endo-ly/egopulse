@@ -465,8 +465,10 @@ async fn load_last_success_started_at(
 /// wakes at its exact due instant (still bounded by `tick_interval` when the
 /// reminder is further away), and a definition save through the pulse tool
 /// wakes the loop immediately so newly added reminders are honored within the
-/// same tick window. Runs until `shutdown` is cancelled, at which point it
-/// returns promptly.
+/// same tick window. Each tick first starts the due recoveries of failed
+/// conversation Turns, so a failure is picked up on the next tick like any
+/// other signal. Runs until `shutdown` is cancelled, at which point it returns
+/// promptly.
 pub(crate) async fn run_pulse_scheduler(
     state: Arc<AppState>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -497,6 +499,7 @@ pub(crate) async fn run_pulse_scheduler(
             _ = super::definition::pulse_changed().notified() => {}
             _ = tokio::time::sleep(delay) => {}
         }
+        crate::runtime::recovery::recover_failed_turns(&state).await;
         run_pulse_scan(&state).await;
     }
 }

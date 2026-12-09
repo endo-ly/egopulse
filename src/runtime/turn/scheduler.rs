@@ -816,6 +816,7 @@ mod tests {
             turn_id: format!("turn-{agent_id}-{origin_id}"),
             context: test_context(agent_id),
             input: "hello".to_string(),
+            input_kind: crate::runtime::turn::TurnInputKind::Direct,
             origin_id: origin_id.to_string(),
             config_snapshot: None,
             received_at: None,

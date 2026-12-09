@@ -136,12 +136,15 @@ pub(crate) fn scheduled_notice(plan: &RecoveryPlan, now: DateTime<Utc>) -> Strin
 pub(crate) enum SystemEventKind {
     /// A Turn ended without a final response.
     TurnFailure,
+    /// A new Turn that continues a failed one.
+    TurnRecovery,
 }
 
 impl SystemEventKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::TurnFailure => "turn_failure",
+            Self::TurnRecovery => "turn_recovery",
         }
     }
 }
@@ -157,6 +160,39 @@ pub(crate) fn system_event(kind: SystemEventKind, text: &str) -> String {
         kind.as_str(),
         text.trim()
     )
+}
+
+/// Input of a Turn that recovers a failed one.
+///
+/// The failed Turn's completed phases are already in the conversation, so the
+/// input asks the agent to continue from them instead of replaying the request.
+/// Tools whose result is unknown are named so the agent checks their effect
+/// before acting again.
+pub(crate) fn recovery_input(
+    class: FailureClass,
+    attempt: u32,
+    unknown_tools: &[String],
+) -> String {
+    let reason = match class {
+        FailureClass::Transient => "the model provider failed temporarily",
+        FailureClass::Malformed => "the model returned a response that could not be used",
+        FailureClass::Interrupted => "the runtime stopped before the turn finished",
+        FailureClass::Permanent => "the turn failed",
+    };
+    let mut input = format!(
+        "The previous turn ended without a final response because {reason}.\n\
+         This is automatic recovery attempt {attempt}.\n\
+         Review the conversation above, including the saved tool results, and continue the unfinished request.\n\
+         Do not repeat side effects that already completed."
+    );
+    if !unknown_tools.is_empty() {
+        input.push_str(&format!(
+            "\nThe result of these tool calls is unknown: {}. Check their effect before acting again.",
+            unknown_tools.join(", ")
+        ));
+    }
+    input.push_str("\nIf continuing is no longer needed or is unsafe, say so briefly.");
+    input
 }
 
 #[cfg(test)]
@@ -286,6 +322,36 @@ mod tests {
             notice,
             "EgoPulse will try to continue automatically in about 5 minutes."
         );
+    }
+
+    #[test]
+    fn recovery_input_names_tools_with_unknown_results() {
+        // Act
+        let input = recovery_input(
+            FailureClass::Interrupted,
+            2,
+            &["shell".to_string(), "write".to_string()],
+        );
+
+        // Assert
+        assert!(input.starts_with(
+            "The previous turn ended without a final response because the runtime stopped before the turn finished."
+        ));
+        assert!(input.contains("This is automatic recovery attempt 2."));
+        assert!(input.contains("Do not repeat side effects that already completed."));
+        assert!(input.contains(
+            "The result of these tool calls is unknown: shell, write. Check their effect before acting again."
+        ));
+    }
+
+    #[test]
+    fn recovery_input_omits_the_unknown_tool_line_when_every_result_is_known() {
+        // Act
+        let input = recovery_input(FailureClass::Transient, 3, &[]);
+
+        // Assert
+        assert!(!input.contains("unknown"));
+        assert!(input.ends_with("If continuing is no longer needed or is unsafe, say so briefly."));
     }
 
     #[test]

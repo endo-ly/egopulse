@@ -9,6 +9,7 @@ pub mod gateway;
 pub(crate) mod local_api;
 pub mod logging;
 pub(crate) mod metrics;
+pub(crate) mod recovery;
 pub(crate) mod status;
 pub(crate) mod supervisor;
 pub(crate) mod turn;

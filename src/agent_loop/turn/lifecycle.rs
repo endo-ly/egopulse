@@ -530,6 +530,7 @@ mod tests {
             turn_id: String::new(),
             context: context.clone(),
             input: input.to_string(),
+            input_kind: crate::runtime::turn::TurnInputKind::Direct,
             origin_id: context.origin_id.clone(),
             config_snapshot: None,
             received_at: None,

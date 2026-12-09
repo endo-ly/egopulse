@@ -994,6 +994,7 @@ mod tests {
                     origin_id: "blocker".to_string(),
                     context: target_context,
                     input: "blocker".to_string(),
+                    input_kind: crate::runtime::turn::TurnInputKind::Direct,
                     config_snapshot: Some(state.config_manager.current_blocking()),
                     received_at: None,
                     response_delivery: ResponseDelivery::Channel,

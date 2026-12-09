@@ -413,6 +413,60 @@ impl Database {
         Ok(outcome)
     }
 
+    /// Loads what a failed Turn left for its recovery.
+    ///
+    /// The conversation has moved on when any other Turn was accepted in the
+    /// same chat after the failed one. `recovery_request_key` identifies the
+    /// recovery Turn itself, which must not count as moving on when it was
+    /// accepted before its recovery was marked dispatched.
+    ///
+    /// Returns `None` when the Turn no longer exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on database connection or query failures.
+    pub(crate) fn failed_turn_for_recovery(
+        &self,
+        turn_id: &str,
+        recovery_request_key: &str,
+    ) -> Result<Option<super::FailedTurnForRecovery>, StorageError> {
+        let conn = self.get_conn()?;
+        let Some((scheduled_request_json, superseded)) = conn
+            .query_row(
+                "SELECT t.scheduled_request_json,
+                        EXISTS (
+                            SELECT 1 FROM turn_runs later
+                            WHERE later.chat_id = t.chat_id
+                              AND later.turn_id <> t.turn_id
+                              AND later.request_key <> ?2
+                              AND later.accepted_at > t.accepted_at
+                        )
+                 FROM turn_runs t WHERE t.turn_id = ?1",
+                params![turn_id, recovery_request_key],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT tool_name FROM tool_calls
+             WHERE turn_id = ?1 AND state = ?2
+             ORDER BY timestamp ASC",
+        )?;
+        let unknown_tools = stmt
+            .query_map(
+                params![turn_id, super::ToolState::Uncertain.to_string()],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(super::FailedTurnForRecovery {
+            scheduled_request_json,
+            superseded,
+            unknown_tools,
+        }))
+    }
+
     /// Loads a Turn by its `turn_id`.
     ///
     /// # Errors

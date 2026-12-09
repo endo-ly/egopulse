@@ -15,7 +15,8 @@ use crate::agent_loop::tool_execution::ToolResultPhase;
 use crate::conversation::SurfaceContext;
 use crate::error::{EgoPulseError, StorageError};
 use crate::llm::Message;
-use crate::storage::StoredMessage;
+use crate::runtime::turn::TurnInputKind;
+use crate::storage::{MessageKind, StoredMessage};
 
 /// Owns Message and Session persistence for one Turn.
 pub(crate) struct TurnPersistence<'a> {
@@ -34,6 +35,7 @@ pub(crate) struct FinalAnswer {
 }
 
 pub(super) struct UserInput<'a> {
+    pub(super) kind: TurnInputKind,
     pub(super) message_id: &'a str,
     pub(super) message: &'a Message,
     pub(super) input: &'a str,
@@ -75,11 +77,18 @@ impl<'a> TurnPersistence<'a> {
             config.max_history_messages,
         )
         .await?;
-        let mut stored_message = StoredMessage::user(
-            self.chat_id,
-            self.context.surface_user.clone(),
-            input.input.to_string(),
-        );
+        let mut stored_message = match input.kind {
+            TurnInputKind::Direct => StoredMessage::user(
+                self.chat_id,
+                self.context.surface_user.clone(),
+                input.input.to_string(),
+            ),
+            TurnInputKind::Recovery => {
+                let mut message = StoredMessage::system(self.chat_id, input.input.to_string());
+                message.message_kind = MessageKind::SystemEvent;
+                message
+            }
+        };
         stored_message.id = input.message_id.to_string();
         stored_message.turn_id = Some(self.turn_id.clone());
         stored_message.timestamp = input.received_at.to_string();

@@ -549,6 +549,32 @@ define_enum! {
     }
 }
 
+/// One row of the recovery ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Recovery {
+    pub(crate) recovery_id: String,
+    pub(crate) source: RecoverySource,
+    /// Run whose failure this recovery continues.
+    pub(crate) failed_run_id: String,
+    /// Attempt number of the recovery run (the original run is attempt 1).
+    pub(crate) attempt: u32,
+    pub(crate) failure_class: FailureClass,
+    pub(crate) state: RecoveryState,
+    pub(crate) due_at: String,
+}
+
+/// What a failed Turn left for its recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailedTurnForRecovery {
+    /// Persisted request of the failed Turn, used to rebuild its routing.
+    pub(crate) scheduled_request_json: Option<String>,
+    /// Another Turn was accepted in the conversation after the failure, so the
+    /// user has moved on.
+    pub(crate) superseded: bool,
+    /// Tools of the failed Turn whose result is unknown.
+    pub(crate) unknown_tools: Vec<String>,
+}
+
 // Tool再実行可能性の分類 (`tool_calls.idempotency_class`)。
 //
 // `read_only` は外部状態を変更しない。`idempotent` は同じ idempotency key

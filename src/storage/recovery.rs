@@ -9,7 +9,25 @@ use rusqlite::{OptionalExtension, params};
 use crate::error::StorageError;
 use crate::recovery::{FailureClass, RecoveryPlan};
 
-use super::{RecoverySource, RecoveryState};
+use super::{Database, Recovery, RecoverySource, RecoveryState};
+
+/// Column list matching the positions [`row_to_recovery`] reads.
+const RECOVERY_COLUMNS: &str =
+    "recovery_id, source_kind, failed_run_id, attempt, failure_class, state, due_at";
+
+fn row_to_recovery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Recovery> {
+    use std::str::FromStr;
+
+    Ok(Recovery {
+        recovery_id: row.get(0)?,
+        source: parse_row_enum!(row, 1, RecoverySource)?,
+        failed_run_id: row.get(2)?,
+        attempt: row.get(3)?,
+        failure_class: parse_row_enum!(row, 4, FailureClass)?,
+        state: parse_row_enum!(row, 5, RecoveryState)?,
+        due_at: row.get(6)?,
+    })
+}
 
 /// Plans a recovery for a failed run inside the failure transaction.
 ///
@@ -58,6 +76,124 @@ pub(super) fn plan_recovery_locked(
         ],
     )?;
     Ok((inserted == 1).then_some(plan))
+}
+
+impl Database {
+    /// Returns pending recoveries of `source` whose `due_at` has passed,
+    /// oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on database connection or query failures.
+    pub(crate) fn list_due_recoveries(
+        &self,
+        source: RecoverySource,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<Recovery>, StorageError> {
+        let conn = self.get_conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {RECOVERY_COLUMNS} FROM recoveries
+             WHERE state = ?1 AND source_kind = ?2 AND due_at <= ?3
+             ORDER BY due_at ASC
+             LIMIT ?4"
+        ))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    RecoveryState::Pending.to_string(),
+                    source.to_string(),
+                    now.to_rfc3339(),
+                    limit as i64
+                ],
+                row_to_recovery,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Records the run started for a pending recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Conflict`] when the recovery is no longer
+    /// pending, or other [`StorageError`] variants on database failures.
+    pub(crate) fn mark_recovery_dispatched(
+        &self,
+        recovery_id: &str,
+        recovery_run_id: &str,
+    ) -> Result<(), StorageError> {
+        let conn = self.get_conn()?;
+        mark_recovery_dispatched_locked(&conn, recovery_id, recovery_run_id)
+    }
+
+    /// Closes a pending recovery that will not run.
+    ///
+    /// `state` must be [`RecoveryState::Superseded`] or
+    /// [`RecoveryState::Abandoned`]; `reason` says why.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::Conflict`] when the recovery is no longer
+    /// pending or `state` is not a closing state, or other [`StorageError`]
+    /// variants on database failures.
+    pub(crate) fn close_recovery(
+        &self,
+        recovery_id: &str,
+        state: RecoveryState,
+        reason: &str,
+    ) -> Result<(), StorageError> {
+        if !matches!(state, RecoveryState::Superseded | RecoveryState::Abandoned) {
+            return Err(StorageError::Conflict(format!(
+                "recovery cannot be closed as {state}"
+            )));
+        }
+        let conn = self.get_conn()?;
+        let changed = conn.execute(
+            "UPDATE recoveries
+             SET state = ?2, closed_reason = ?3, updated_at = ?4
+             WHERE recovery_id = ?1 AND state = ?5",
+            params![
+                recovery_id,
+                state.to_string(),
+                reason,
+                Utc::now().to_rfc3339(),
+                RecoveryState::Pending.to_string()
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StorageError::Conflict(format!(
+                "recovery:{recovery_id} is not pending"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Moves a pending recovery to `dispatched` with the run it started.
+pub(super) fn mark_recovery_dispatched_locked(
+    conn: &rusqlite::Connection,
+    recovery_id: &str,
+    recovery_run_id: &str,
+) -> Result<(), StorageError> {
+    let changed = conn.execute(
+        "UPDATE recoveries
+         SET state = ?2, recovery_run_id = ?3, updated_at = ?4
+         WHERE recovery_id = ?1 AND state = ?5",
+        params![
+            recovery_id,
+            RecoveryState::Dispatched.to_string(),
+            recovery_run_id,
+            Utc::now().to_rfc3339(),
+            RecoveryState::Pending.to_string()
+        ],
+    )?;
+    if changed == 0 {
+        return Err(StorageError::Conflict(format!(
+            "recovery:{recovery_id} is not pending"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
