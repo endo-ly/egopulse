@@ -1,22 +1,15 @@
 use rusqlite::params;
 
-use crate::error::StorageError;
-use crate::recovery::{FailureClass, RecoveryPlan, SystemEventKind};
+use crate::error::{FailureClass, StorageError};
 
-use super::recovery::{mark_recovery_dispatched_locked, plan_recovery_locked};
-use super::{
-    ChatInfo, Database, PulseOutputKind, PulseRun, PulseRunStatus, Recovery, RecoverySource,
-    RecoveryState, status_filter_sql,
+use super::recovery::{
+    close_recovery_locked, mark_recovery_dispatched_locked, pending_recovery_locked,
+    record_failure_locked,
 };
-
-/// Failure entry of a Pulse activation in its home conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PulseFailureEntry {
-    pub(crate) chat_id: i64,
-    pub(crate) message_id: String,
-    /// Conversation text. A planned recovery is announced after it.
-    pub(crate) text: String,
-}
+use super::{
+    ChatInfo, Database, FailureEntry, PulseOutputKind, PulseRun, PulseRunStatus, Recovery,
+    RecoveryPlan, RecoverySource, RecoveryState, status_filter_sql,
+};
 
 /// Column list matching the positions [`row_to_pulse_run`] reads.
 const PULSE_RUN_COLUMNS: &str = "id, agent_id, intention_id, due_key, chat_id, message_id,
@@ -98,34 +91,16 @@ fn insert_pulse_run(
     }
 }
 
-/// Moves a running pulse run to `failed` and plans its recovery.
+/// Moves a running pulse run to `failed`, records its failure entry and plans
+/// its recovery.
 fn fail_pulse_run_locked(
     tx: &rusqlite::Transaction<'_>,
     id: &str,
     error_message: &str,
     class: FailureClass,
-    entry: Option<&PulseFailureEntry>,
+    entry: Option<&FailureEntry>,
 ) -> Result<Option<RecoveryPlan>, StorageError> {
-    let now = chrono::Utc::now();
-    let plan = plan_recovery_locked(tx, RecoverySource::Pulse, id, class, now)?;
-    let recorded = entry.map(|entry| {
-        let text = match &plan {
-            Some(plan) => format!(
-                "{}\n{}",
-                entry.text,
-                crate::recovery::scheduled_notice(plan, now)
-            ),
-            None => entry.text.clone(),
-        };
-        (entry, text)
-    });
-    if let Some((entry, text)) = &recorded {
-        let mut message = super::StoredMessage::system(entry.chat_id, text.clone());
-        message.id = entry.message_id.clone();
-        message.message_kind = super::MessageKind::TurnFailure;
-        let note = crate::recovery::system_event(SystemEventKind::PulseFailure, text);
-        super::chat::commit_message_with_session_note_locked(tx, &message, &note)?;
-    }
+    let recorded = record_failure_locked(tx, RecoverySource::Pulse, id, Some(class), entry)?;
     let changed = tx.execute(
         "UPDATE pulse_runs
          SET status = ?1, finished_at = ?2, chat_id = ?3, message_id = ?4,
@@ -133,12 +108,10 @@ fn fail_pulse_run_locked(
          WHERE id = ?7 AND status = ?8",
         params![
             PulseRunStatus::Failed.to_string(),
-            now.to_rfc3339(),
-            recorded.as_ref().map(|(entry, _)| entry.chat_id),
-            recorded
-                .as_ref()
-                .map(|(entry, _)| entry.message_id.as_str()),
-            recorded.as_ref().map(|(_, text)| text.as_str()),
+            chrono::Utc::now().to_rfc3339(),
+            entry.map(|entry| entry.chat_id),
+            entry.map(|entry| entry.message_id.as_str()),
+            recorded.entry_text,
             error_message,
             id,
             PulseRunStatus::Running.to_string()
@@ -149,7 +122,7 @@ fn fail_pulse_run_locked(
             "pulse_run:{id} is not running"
         )));
     }
-    Ok(plan)
+    Ok(recorded.plan)
 }
 
 // ---------------------------------------------------------------------------
@@ -266,7 +239,7 @@ impl Database {
         id: &str,
         error_message: &str,
         class: FailureClass,
-        entry: Option<&PulseFailureEntry>,
+        entry: Option<&FailureEntry>,
     ) -> Result<Option<RecoveryPlan>, StorageError> {
         let mut conn = self.get_conn()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -276,7 +249,8 @@ impl Database {
     }
 
     /// Returns the pending recovery of an intention together with the failed
-    /// run it continues.
+    /// run it continues. A pending recovery owns its intention whether or not
+    /// it is due yet.
     ///
     /// # Errors
     ///
@@ -289,30 +263,32 @@ impl Database {
         use rusqlite::OptionalExtension;
 
         let conn = self.get_conn()?;
-        let failed_run_id: Option<String> = conn
+        let failed: Option<PulseRun> = conn
             .query_row(
-                "SELECT r.failed_run_id FROM recoveries r
-                 JOIN pulse_runs p ON p.id = r.failed_run_id
-                 WHERE r.source_kind = ?1 AND r.state = ?2
-                   AND p.agent_id = ?3 AND p.intention_id = ?4
-                 ORDER BY r.due_at ASC
-                 LIMIT 1",
+                &format!(
+                    "SELECT {PULSE_RUN_COLUMNS} FROM pulse_runs
+                     WHERE agent_id = ?1 AND intention_id = ?2
+                       AND id IN (
+                           SELECT failed_run_id FROM recoveries
+                           WHERE source_kind = ?3 AND state = ?4
+                       )
+                     ORDER BY started_at DESC
+                     LIMIT 1"
+                ),
                 params![
-                    RecoverySource::Pulse.to_string(),
-                    RecoveryState::Pending.to_string(),
                     agent_id,
-                    intention_id
+                    intention_id,
+                    RecoverySource::Pulse.to_string(),
+                    RecoveryState::Pending.to_string()
                 ],
-                |row| row.get(0),
+                row_to_pulse_run,
             )
             .optional()?;
-        let Some(failed_run_id) = failed_run_id else {
+        let Some(failed) = failed else {
             return Ok(None);
         };
-        let recovery =
-            super::recovery::recovery_for_failed_run(&conn, RecoverySource::Pulse, &failed_run_id)?;
-        let failed = self.get_pulse_run(&failed_run_id)?;
-        Ok(recovery.zip(failed))
+        let recovery = pending_recovery_locked(&conn, RecoverySource::Pulse, &failed.id)?;
+        Ok(recovery.map(|recovery| (recovery, failed)))
     }
 
     /// Starts the run of a pending Pulse recovery: inserts the new `running`
@@ -346,8 +322,8 @@ impl Database {
         Ok(())
     }
 
-    /// Abandons pending recoveries of an agent's intentions that are no longer
-    /// active. Returns the number of recoveries closed.
+    /// Abandons pending recoveries of an agent's intentions that are not in
+    /// `active_intention_ids`. Returns the number of recoveries closed.
     ///
     /// # Errors
     ///
@@ -355,39 +331,36 @@ impl Database {
     pub(crate) fn abandon_pulse_recoveries(
         &self,
         agent_id: &str,
-        active_intention_ids: &[&str],
+        active_intention_ids: &[String],
         reason: &str,
     ) -> Result<usize, StorageError> {
-        let conn = self.get_conn()?;
-        let placeholders = (0..active_intention_ids.len())
-            .map(|index| format!("?{}", index + 6))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let active_filter = if active_intention_ids.is_empty() {
-            String::new()
-        } else {
-            format!("AND intention_id NOT IN ({placeholders})")
+        let mut conn = self.get_conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let pending: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT r.recovery_id, p.intention_id
+                 FROM recoveries r JOIN pulse_runs p ON p.id = r.failed_run_id
+                 WHERE r.source_kind = ?1 AND r.state = ?2 AND p.agent_id = ?3",
+            )?;
+            stmt.query_map(
+                params![
+                    RecoverySource::Pulse.to_string(),
+                    RecoveryState::Pending.to_string(),
+                    agent_id
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?
         };
-        let sql = format!(
-            "UPDATE recoveries
-             SET state = ?1, closed_reason = ?2, updated_at = ?3
-             WHERE source_kind = ?4 AND state = ?5
-               AND failed_run_id IN (
-                   SELECT id FROM pulse_runs
-                   WHERE agent_id = ?6 {active_filter}
-               )"
-        );
-        let mut values: Vec<String> = vec![
-            RecoveryState::Abandoned.to_string(),
-            reason.to_string(),
-            chrono::Utc::now().to_rfc3339(),
-            RecoverySource::Pulse.to_string(),
-            RecoveryState::Pending.to_string(),
-            agent_id.to_string(),
-        ];
-        values.extend(active_intention_ids.iter().map(ToString::to_string));
-        let changed = conn.execute(&sql, rusqlite::params_from_iter(values))?;
-        Ok(changed)
+        let mut closed = 0;
+        for (recovery_id, intention_id) in pending {
+            if !active_intention_ids.contains(&intention_id) {
+                close_recovery_locked(&tx, &recovery_id, RecoveryState::Abandoned, reason)?;
+                closed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(closed)
     }
 
     /// Marks a pulse run as skipped with a reason.
@@ -886,7 +859,7 @@ mod tests {
         assert_eq!(recovery.attempt, 2);
         assert_eq!(
             recovery.failure_class,
-            crate::recovery::FailureClass::Interrupted
+            crate::error::FailureClass::Interrupted
         );
     }
 
@@ -898,7 +871,7 @@ mod tests {
         db.fail_pulse_run(
             "run-1",
             "timeout",
-            crate::recovery::FailureClass::Interrupted,
+            crate::error::FailureClass::Interrupted,
             None,
         )
         .expect("fail")
@@ -928,7 +901,7 @@ mod tests {
             .fail_pulse_run(
                 "run-2",
                 "timeout",
-                crate::recovery::FailureClass::Interrupted,
+                crate::error::FailureClass::Interrupted,
                 None,
             )
             .expect("fail recovery run");

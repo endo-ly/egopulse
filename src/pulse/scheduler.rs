@@ -160,10 +160,7 @@ async fn abandon_inactive_recoveries(
     };
     let result = crate::storage::call_blocking(Arc::clone(&state.db), {
         let agent_id = agent_id.to_string();
-        move |db| {
-            let active: Vec<&str> = active.iter().map(String::as_str).collect();
-            db.abandon_pulse_recoveries(&agent_id, &active, reason)
-        }
+        move |db| db.abandon_pulse_recoveries(&agent_id, &active, reason)
     })
     .await;
     match result {
@@ -444,10 +441,7 @@ async fn start_recovery_run(
     recovery: Recovery,
     failed: PulseRun,
 ) -> Option<StartedRun> {
-    let due = DateTime::parse_from_rfc3339(&recovery.due_at)
-        .map(|due_at| due_at.with_timezone(&Utc) <= now)
-        .unwrap_or(true);
-    if !due || state.active_turns.is_active(agent_id) {
+    if !recovery.is_due(now) || state.active_turns.is_active(agent_id) {
         return None;
     }
 
@@ -2134,7 +2128,7 @@ intentions:
             .fail_pulse_run(
                 "run-1",
                 "llm_api_error: status=429",
-                crate::recovery::FailureClass::Transient,
+                crate::error::FailureClass::Transient,
                 None,
             )
             .expect("fail run")

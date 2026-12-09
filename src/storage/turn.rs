@@ -22,13 +22,22 @@ use rusqlite::OptionalExtension;
 use rusqlite::TransactionBehavior;
 use rusqlite::params;
 
-use crate::error::StorageError;
-use crate::recovery::{FailureClass, SystemEventKind};
+use crate::conversation::SystemEventKind;
+use crate::error::{FailureClass, StorageError};
 use crate::storage::{
     DURABLE_PAYLOAD_INVALID_ERROR_KIND, DURABLE_PAYLOAD_INVALID_ERROR_MESSAGE, Database,
-    DurablePendingTurn, MAX_DURABLE_PENDING_PER_SCOPE, MAX_DURABLE_PENDING_PER_SESSION,
-    RecoverySource, StoredMessage, TurnRunState,
+    DurablePendingTurn, FailureEntry, MAX_DURABLE_PENDING_PER_SCOPE,
+    MAX_DURABLE_PENDING_PER_SESSION, RecoverySource, StoredMessage, TurnRunState,
 };
+
+use super::recovery::record_failure_locked;
+
+/// Path of the Turn's chain depth inside `turn_runs.scheduled_request_json`.
+///
+/// The persisted request is the only durable record of whether a Turn was
+/// started by external input (`chain_depth = 0`), which decides whether its
+/// failure is recovered. A test pins this path to the payload format.
+const SCHEDULED_CHAIN_DEPTH_PATH: &str = "$.context.chain_depth";
 
 /// One row of `turn_runs`, read back for lifecycle decisions.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +93,18 @@ pub(crate) struct AcceptTurnParams<'a> {
     pub(crate) request_payload_hash: &'a str,
     pub(crate) origin_id: Option<&'a str>,
     pub(crate) scheduled_request_json: Option<&'a str>,
+}
+
+/// What a failed Turn left for its recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FailedTurnForRecovery {
+    /// Persisted request of the failed Turn, used to rebuild its routing.
+    pub(crate) scheduled_request_json: Option<String>,
+    /// Another Turn was accepted in the conversation after the failure, so the
+    /// user has moved on.
+    pub(crate) superseded: bool,
+    /// Tools of the failed Turn whose result is unknown.
+    pub(crate) unknown_tools: Vec<String>,
 }
 
 /// One Turn recovered by [`Database::recover_interrupted_turns`].
@@ -185,34 +206,32 @@ fn record_turn_failure_locked(
     public_message: &str,
     class: FailureClass,
 ) -> Result<(), StorageError> {
-    let (chat_id, recoverable): (i64, bool) = tx.query_row(
-        "SELECT chat_id,
-                CASE WHEN json_valid(scheduled_request_json)
-                     THEN json_extract(scheduled_request_json, '$.context.chain_depth') = 0
-                     ELSE 0 END
-         FROM turn_runs WHERE turn_id = ?1",
+    let (chat_id, root_with_request): (i64, bool) = tx.query_row(
+        &format!(
+            "SELECT chat_id,
+                    CASE WHEN json_valid(scheduled_request_json)
+                         THEN json_extract(scheduled_request_json, '{SCHEDULED_CHAIN_DEPTH_PATH}') = 0
+                         ELSE 0 END
+             FROM turn_runs WHERE turn_id = ?1"
+        ),
         params![turn_id],
         |row| Ok((row.get(0)?, row.get::<_, Option<bool>>(1)?.unwrap_or(false))),
     )?;
-    let now = chrono::Utc::now();
-    let plan = if recoverable {
-        super::recovery::plan_recovery_locked(tx, RecoverySource::Turn, turn_id, class, now)?
-    } else {
-        None
+    let entry = FailureEntry {
+        chat_id,
+        message_id: turn_failure_message_id(turn_id),
+        turn_id: Some(turn_id.to_string()),
+        text: public_message.to_string(),
+        event: SystemEventKind::TurnFailure,
     };
-    let public_message = match &plan {
-        Some(plan) => format!(
-            "{public_message} {}",
-            crate::recovery::scheduled_notice(plan, now)
-        ),
-        None => public_message.to_string(),
-    };
-    let note = crate::recovery::system_event(SystemEventKind::TurnFailure, &public_message);
-    let mut message = super::StoredMessage::system(chat_id, public_message);
-    message.id = turn_failure_message_id(turn_id);
-    message.message_kind = super::MessageKind::TurnFailure;
-    message.turn_id = Some(turn_id.to_string());
-    super::chat::commit_message_with_session_note_locked(tx, &message, &note)
+    record_failure_locked(
+        tx,
+        RecoverySource::Turn,
+        turn_id,
+        root_with_request.then_some(class),
+        Some(&entry),
+    )?;
+    Ok(())
 }
 
 /// Returns the deterministic id of the conversation entry for a failed Turn.
@@ -429,7 +448,7 @@ impl Database {
         &self,
         turn_id: &str,
         recovery_request_key: &str,
-    ) -> Result<Option<super::FailedTurnForRecovery>, StorageError> {
+    ) -> Result<Option<FailedTurnForRecovery>, StorageError> {
         let conn = self.get_conn()?;
         let Some((scheduled_request_json, superseded)) = conn
             .query_row(
@@ -460,7 +479,7 @@ impl Database {
                 |row| row.get::<_, String>(0),
             )?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(super::FailedTurnForRecovery {
+        Ok(Some(FailedTurnForRecovery {
             scheduled_request_json,
             superseded,
             unknown_tools,
@@ -1817,15 +1836,25 @@ mod tests {
         assert!(message.seq.is_some(), "failure entry must be ordered");
     }
 
-    /// Accepts a Turn whose persisted request carries `chain_depth`, with a
-    /// committed input so the chat has an LLM session snapshot.
+    /// Accepts a Turn at `chain_depth` with a committed input, so the chat has
+    /// an LLM session snapshot. The request is persisted by the production
+    /// serializer, which pins [`SCHEDULED_CHAIN_DEPTH_PATH`] to the real
+    /// payload format.
     fn accept_routed(db: &Database, request_key: &str, chain_depth: usize) -> String {
-        let payload = serde_json::json!({
-            "version": 1,
-            "context": { "chain_depth": chain_depth },
-            "input": "hello",
-        })
-        .to_string();
+        let mut context = crate::test_util::cli_context(request_key);
+        context.chain_depth = chain_depth;
+        let payload =
+            crate::runtime::turn::serialize_scheduled_turn(&crate::runtime::turn::ScheduledTurn {
+                turn_id: String::new(),
+                context,
+                input: "hello".to_string(),
+                input_kind: crate::runtime::turn::TurnInputKind::Direct,
+                origin_id: String::new(),
+                received_at: None,
+                config_snapshot: None,
+                response_delivery: crate::runtime::turn::ResponseDelivery::Channel,
+            })
+            .expect("serialize request");
         let run = match db
             .accept_or_get_turn(AcceptTurnParams {
                 chat_id: 1,
@@ -1908,7 +1937,7 @@ mod tests {
             .expect("exists");
         assert_eq!(
             entry,
-            "LLM API rate limited. EgoPulse will try to continue automatically in about 5 minutes."
+            "LLM API rate limited.\nEgoPulse will try to continue automatically in about 5 minutes."
         );
         // Assert: the model reads the same failure as a system event.
         let snapshot: serde_json::Value =

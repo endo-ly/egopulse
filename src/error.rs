@@ -171,6 +171,23 @@ impl EgoPulseError {
         }
     }
 
+    /// Classifies the error that ended a Turn or Pulse activation for
+    /// recovery.
+    pub(crate) fn failure_class(&self) -> FailureClass {
+        match self {
+            Self::Llm(LlmError::InvalidResponse(_)) => FailureClass::Malformed,
+            Self::Llm(error)
+                if error.is_retryable() || matches!(error, LlmError::DeadlineExceeded) =>
+            {
+                FailureClass::Transient
+            }
+            Self::ShutdownRequested
+            | Self::ActivationTimeout { .. }
+            | Self::ActivationPanicked(_) => FailureClass::Interrupted,
+            _ => FailureClass::Permanent,
+        }
+    }
+
     /// Returns `true` when the provider rejected the request because the
     /// prompt exceeded the model's context window.
     pub(crate) fn is_context_overflow(&self) -> bool {
@@ -189,6 +206,46 @@ impl EgoPulseError {
             Self::Llm(LlmError::ApiError { status, .. })
                 if status.as_u16() == 401
         )
+    }
+}
+
+/// Why a Turn or Pulse activation failed, as far as recovery is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureClass {
+    /// The provider or network failed temporarily (429, 5xx, connection loss,
+    /// deadline). The same request is expected to succeed later.
+    Transient,
+    /// The provider answered with a response that could not be used.
+    Malformed,
+    /// The run was stopped from outside: timeout, panic, shutdown or restart.
+    Interrupted,
+    /// Retrying cannot change the outcome (configuration, authentication,
+    /// context size, validation).
+    Permanent,
+}
+
+impl std::fmt::Display for FailureClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Transient => "transient",
+            Self::Malformed => "malformed",
+            Self::Interrupted => "interrupted",
+            Self::Permanent => "permanent",
+        })
+    }
+}
+
+impl std::str::FromStr for FailureClass {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "transient" => Ok(Self::Transient),
+            "malformed" => Ok(Self::Malformed),
+            "interrupted" => Ok(Self::Interrupted),
+            "permanent" => Ok(Self::Permanent),
+            other => Err(format!("invalid FailureClass: {other}")),
+        }
     }
 }
 
@@ -630,4 +687,75 @@ pub enum McpError {
     },
     #[error("mcp_tool_list_failed: server={server} {detail}")]
     ToolListFailed { server: String, detail: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api_error(status: reqwest::StatusCode) -> EgoPulseError {
+        EgoPulseError::Llm(LlmError::ApiError {
+            status,
+            body_preview: String::new(),
+            retry_after_secs: None,
+        })
+    }
+
+    #[test]
+    fn failure_class_separates_recoverable_errors() {
+        assert_eq!(
+            api_error(reqwest::StatusCode::TOO_MANY_REQUESTS).failure_class(),
+            FailureClass::Transient
+        );
+        assert_eq!(
+            EgoPulseError::Llm(LlmError::DeadlineExceeded).failure_class(),
+            FailureClass::Transient
+        );
+        assert_eq!(
+            EgoPulseError::Llm(LlmError::InvalidResponse(
+                "assistant content was empty".to_string()
+            ))
+            .failure_class(),
+            FailureClass::Malformed
+        );
+        for interrupted in [
+            EgoPulseError::ShutdownRequested,
+            EgoPulseError::ActivationTimeout { secs: 2700 },
+            EgoPulseError::ActivationPanicked("boom".to_string()),
+        ] {
+            assert_eq!(interrupted.failure_class(), FailureClass::Interrupted);
+        }
+        assert_eq!(
+            api_error(reqwest::StatusCode::UNAUTHORIZED).failure_class(),
+            FailureClass::Permanent
+        );
+        assert_eq!(
+            EgoPulseError::Internal("boom".to_string()).failure_class(),
+            FailureClass::Permanent
+        );
+    }
+
+    #[test]
+    fn failure_class_round_trips_through_its_stored_name() {
+        for class in [
+            FailureClass::Transient,
+            FailureClass::Malformed,
+            FailureClass::Interrupted,
+            FailureClass::Permanent,
+        ] {
+            assert_eq!(class.to_string().parse::<FailureClass>(), Ok(class));
+        }
+    }
+
+    #[test]
+    fn activation_timeout_summary_uses_the_largest_whole_unit() {
+        assert_eq!(
+            EgoPulseError::ActivationTimeout { secs: 2700 }.user_facing_summary(),
+            "The activation did not finish within 45 minutes."
+        );
+        assert_eq!(
+            EgoPulseError::ActivationTimeout { secs: 2 }.user_facing_summary(),
+            "The activation did not finish within 2 seconds."
+        );
+    }
 }

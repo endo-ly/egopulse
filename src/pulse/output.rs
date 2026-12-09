@@ -16,16 +16,15 @@ use crate::agent_loop::session::{
 use crate::agent_loop::session_snapshot::SessionContext;
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
 use crate::channels::utils::text::truncate_by_chars;
-use crate::conversation::ConversationScope;
+use crate::conversation::{ConversationChanged, ConversationScope, SystemEventKind};
 use crate::error::EgoPulseError;
 use crate::llm::Message;
 use crate::pulse::capsule::HomeSurface;
 use crate::pulse::definition::{TemporalIntention, format_schedule};
 use crate::pulse::message_id;
 use crate::pulse::runner::{ActivationResult, ToolPhase};
-use crate::recovery::{FailureClass, RecoveryPlan};
 use crate::runtime::AppState;
-use crate::storage::{MessageKind, PulseFailureEntry, PulseOutputKind, StoredMessage};
+use crate::storage::{FailureEntry, MessageKind, PulseOutputKind, RecoveryPlan, StoredMessage};
 
 /// Result of output handling.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,10 +107,12 @@ pub(crate) async fn handle_failure(
     )
     .await
     {
-        Ok(()) => Some(PulseFailureEntry {
+        Ok(()) => Some(FailureEntry {
             chat_id,
             message_id: message_id::output(pulse_run_id),
+            turn_id: None,
             text: format_failure_content(intention, error),
+            event: SystemEventKind::PulseFailure,
         }),
         Err(persist_error) => {
             warn!(
@@ -127,12 +128,19 @@ pub(crate) async fn handle_failure(
 
     let run_id = pulse_run_id.to_string();
     let error_message = error.to_string();
-    let class = FailureClass::of(error);
-    crate::storage::call_blocking(Arc::clone(&state.db), move |db| {
+    let class = error.failure_class();
+    let recorded_entry = entry.is_some();
+    let plan = crate::storage::call_blocking(Arc::clone(&state.db), move |db| {
         db.fail_pulse_run(&run_id, &error_message, class, entry.as_ref())
     })
-    .await
-    .map_err(EgoPulseError::from)
+    .await?;
+    if recorded_entry {
+        state.conversation_events.publish(ConversationChanged {
+            scope: ConversationScope::Normal,
+            chat_id,
+        });
+    }
+    Ok(plan)
 }
 
 /// Silent path: update pulse run, return without persisting anything.

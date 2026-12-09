@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use crate::agent_loop::message_format::RECOVERY_INSTRUCTIONS;
 use crate::storage::Database;
 
 // ---------------------------------------------------------------------------
@@ -236,14 +237,12 @@ pub(crate) fn build_recovery_capsule(
         now_rfc3339,
     );
     let prompt = &mut capsule.prompt;
-    prompt.push_str("\n\n## Recovery\n\n");
-    prompt.push_str(
-        "This activation recovers a previous Pulse attempt that failed.\n\
-         Inspect the failure record and the saved tool history before continuing.\n\
-         Do not repeat side effects that already completed.\n\
-         If the previous activation was meant to produce a report, finish it and return the report; do not return PULSE_OK just to end the recovery.\n\
-         If recovery is unsafe, report why and stop.\n\n",
-    );
+    prompt.push_str(&format!(
+        "\n\n## Recovery\n\n\
+         This activation recovers a previous Pulse attempt that failed.\n\
+         {RECOVERY_INSTRUCTIONS}\n\
+         If the previous activation was meant to produce a report, finish it and return the report; do not return PULSE_OK just to end the recovery.\n\n"
+    ));
     prompt.push_str(&format!("previous_run_id: {}\n", recovery.previous_run_id));
     prompt.push_str(&format!("attempt: {}\n", recovery.attempt));
     prompt.push_str(&format!("previous_started_at: {}\n", recovery.started_at));
@@ -912,10 +911,9 @@ mod tests {
             .split_once("\n\n## Recovery\n\n")
             .expect("recovery section");
         assert!(normal.contains("## Temporal Intention"));
-        assert!(recovery_section.starts_with(
-            "This activation recovers a previous Pulse attempt that failed.\n\
-             Inspect the failure record"
-        ));
+        assert!(recovery_section.starts_with(&format!(
+            "This activation recovers a previous Pulse attempt that failed.\n{RECOVERY_INSTRUCTIONS}\n"
+        )));
         assert!(
             !recovery_section.contains("\n "),
             "lines must not carry source indentation"

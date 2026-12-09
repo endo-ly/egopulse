@@ -19,10 +19,9 @@ use crate::agent_loop::TurnDependencies;
 use crate::agent_loop::loop_runner::AgentLoop;
 use crate::agent_loop::session::{load_messages_for_turn_with_limit, resolve_chat_id};
 use crate::agent_loop::session_snapshot::SessionContext;
-use crate::conversation::{ConversationScope, SurfaceContext};
+use crate::conversation::{ConversationScope, SurfaceContext, SystemEventKind};
 use crate::error::EgoPulseError;
 use crate::llm::{LlmProvider, Message, ToolDefinition};
-use crate::recovery::{SystemEventKind, system_event};
 use crate::runtime::turn::{ScheduledTurn, TurnInputKind, serialize_scheduled_turn};
 use crate::storage::{TurnRun, call_blocking};
 use crate::tools::ToolExecutionContext;
@@ -665,7 +664,7 @@ impl TurnExecutor<'_> {
                 TurnInputKind::Direct => {
                     format_direct_input(user_input, &received_at, &config_snapshot.config.timezone)
                 }
-                TurnInputKind::Recovery => system_event(SystemEventKind::TurnRecovery, user_input),
+                TurnInputKind::Recovery => SystemEventKind::TurnRecovery.render(user_input),
             },
         );
 

@@ -6,8 +6,8 @@ use std::time::Duration;
 use r2d2::ManageConnection;
 use rusqlite::Connection;
 
+use crate::error::FailureClass;
 use crate::error::StorageError;
-use crate::recovery::FailureClass;
 
 /// Version of the persisted `ContextSnapshot` envelope.
 ///
@@ -104,7 +104,7 @@ pub(crate) use metrics::{
     AgentActivity, FailureRecord, FailureSource, PulseIntentionUsage, SleepRunCount,
     SleepUsageMinute, ToolCallCount, TurnFact, UsageMinute,
 };
-pub(crate) use pulse::PulseFailureEntry;
+pub(crate) use recovery::{FailureEntry, Recovery, RecoveryPlan};
 pub(crate) use tool::{
     ClaimOutcome, ClaimParams, ReadOnlyToolOutcome, canonical_tool_input, input_hash,
 };
@@ -548,31 +548,6 @@ define_enum! {
         Superseded => "superseded",
         Abandoned => "abandoned",
     }
-}
-
-/// One row of the recovery ledger.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Recovery {
-    pub(crate) recovery_id: String,
-    /// Run whose failure this recovery continues.
-    pub(crate) failed_run_id: String,
-    /// Attempt number of the recovery run (the original run is attempt 1).
-    pub(crate) attempt: u32,
-    pub(crate) failure_class: FailureClass,
-    /// Earliest time the recovery run may start (RFC3339).
-    pub(crate) due_at: String,
-}
-
-/// What a failed Turn left for its recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FailedTurnForRecovery {
-    /// Persisted request of the failed Turn, used to rebuild its routing.
-    pub(crate) scheduled_request_json: Option<String>,
-    /// Another Turn was accepted in the conversation after the failure, so the
-    /// user has moved on.
-    pub(crate) superseded: bool,
-    /// Tools of the failed Turn whose result is unknown.
-    pub(crate) unknown_tools: Vec<String>,
 }
 
 // Tool再実行可能性の分類 (`tool_calls.idempotency_class`)。

@@ -16,12 +16,11 @@ Self-hosted AI agent runtime (Rust/Tokio). TUI / Web UI / Discord / Telegram in 
 - `channels/tui/` - Inline viewport TUI。composer / transcript / markdown / sessions / draw を分離し、確定済み会話は端末スクロールバックへ、アクティブ turn は viewport へ描画する
 - `llm/` - LLM プロバイダー抽象化（OpenAI 互換 API）と Codex 認証の解決
 - `config/` - YAML 設定（`~/.egopulse/egopulse.config.yaml`）の読み込み・永続化・モデル/チャネル解決。SecretRef による秘密参照もここ
-- `storage/` - SQLite（WAL モード）永続化。会話・メッセージ・セッション・ツール呼び出し・LLM 利用量を保存。マイグレーション管理も含む
+- `storage/` - SQLite（WAL モード）永続化。会話・メッセージ・セッション・ツール呼び出し・LLM 利用量を保存。マイグレーション管理も含む。失敗した Turn / Pulse の回復台帳と回復方針（`recovery.rs`）もここ。回復は失敗と同じ transaction で予約し、Turn は TurnDispatcher、Pulse は Pulse scan が同じ会話に新しい実行として起動する
 - `tools/` - ツールシステム。ファイル操作・シェル実行・検索・メッセージ送信などの built-in ツールに加え、MCP クライアントで外部ツールサーバーを接続。コマンド検閲・機密パスブロックも担う
 - `setup/` - 初回セットアップウィザード
 - `sleep/` - Sleep バッチ。会話履歴を episode_events に符号化し、episodic（エピソード）/ semantic（意味）の記憶ファイルへ蒸留して長期記憶へ昇格。手動実行とスケジューラ双方に対応
 - `pulse/` - Pulse。時間・記憶・外界からの signal を受け取り、いま意識へ上げるべきものを選んで短く活性化
-- `recovery.rs` - 失敗した実行（Turn / Pulse）の分類と回復方針。回復は失敗と同じ transaction で `recoveries` に予約し、同じ会話に新しい実行として起動する（Turn は TurnDispatcher、Pulse は Pulse tick）
 - `memory.rs` - 長期記憶ファイル（episodic / semantic）の読み込みと原子的な公開・リカバリ
 - `skills.rs` - スキル管理。発見・読み込み・カタログ生成。SOUL.md / AGENTS.md によるエージェント人格と規約の定義もここで読み込む
 - `slash_commands.rs` - スラッシュコマンドのディスパッチと LLM プロファイル管理

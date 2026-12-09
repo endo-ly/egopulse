@@ -1,6 +1,7 @@
 //! メッセージのフォーマット、サニタイズ、表示用テキスト変換。
 
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
+use crate::error::FailureClass;
 use crate::llm::{Message, MessageContent, MessageContentPart, ToolCall};
 use crate::storage::StoredMessage;
 
@@ -9,6 +10,44 @@ use crate::storage::StoredMessage;
 pub(crate) fn format_direct_input(input: &str, received_at: &str, timezone: &str) -> String {
     let timestamp = format_current_time_at(received_at, timezone);
     format!("<direct-input>\n[Current time: {timestamp}]\n{input}\n</direct-input>")
+}
+
+/// Instructions shared by every run that recovers a failed one.
+///
+/// The failed run is not replayed: its completed work is in the conversation,
+/// and the recovery continues from it.
+pub(crate) const RECOVERY_INSTRUCTIONS: &str = "\
+Review the saved history, including the completed tool results, and continue the unfinished work.
+Do not repeat side effects that already completed.
+If continuing is no longer needed or is unsafe, say so briefly and stop.";
+
+/// Formats the input of a Turn that recovers a failed one.
+///
+/// Tools whose result is unknown are named so the agent checks their effect
+/// before acting again.
+pub(crate) fn format_turn_recovery_input(
+    class: FailureClass,
+    attempt: u32,
+    unknown_tools: &[String],
+) -> String {
+    let reason = match class {
+        FailureClass::Transient => "the model provider failed temporarily",
+        FailureClass::Malformed => "the model returned a response that could not be used",
+        FailureClass::Interrupted => "the runtime stopped before the turn finished",
+        FailureClass::Permanent => "the turn failed",
+    };
+    let mut input = format!(
+        "The previous turn ended without a final response because {reason}.\n\
+         This is automatic recovery attempt {attempt}.\n\
+         {RECOVERY_INSTRUCTIONS}"
+    );
+    if !unknown_tools.is_empty() {
+        input.push_str(&format!(
+            "\nThe result of these tool calls is unknown: {}. Check their effect before acting again.",
+            unknown_tools.join(", ")
+        ));
+    }
+    input
 }
 
 fn format_current_time_at(received_at: &str, timezone: &str) -> String {
@@ -653,5 +692,36 @@ mod tests {
             "regular assistant text"
         );
         assert_eq!(tool_preview_narration(""), "");
+    }
+
+    #[test]
+    fn turn_recovery_input_names_tools_with_unknown_results() {
+        // Act
+        let input = format_turn_recovery_input(
+            FailureClass::Interrupted,
+            2,
+            &["shell".to_string(), "write".to_string()],
+        );
+
+        // Assert
+        assert_eq!(
+            input,
+            format!(
+                "The previous turn ended without a final response because the runtime stopped before the turn finished.\n\
+                 This is automatic recovery attempt 2.\n\
+                 {RECOVERY_INSTRUCTIONS}\n\
+                 The result of these tool calls is unknown: shell, write. Check their effect before acting again."
+            )
+        );
+    }
+
+    #[test]
+    fn turn_recovery_input_omits_unknown_tools_when_every_result_is_known() {
+        // Act
+        let input = format_turn_recovery_input(FailureClass::Transient, 3, &[]);
+
+        // Assert
+        assert!(input.ends_with(RECOVERY_INSTRUCTIONS));
+        assert!(!input.contains("unknown"));
     }
 }

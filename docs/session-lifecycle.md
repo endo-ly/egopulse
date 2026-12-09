@@ -713,7 +713,12 @@ Turn と Pulse Activation が失敗した場合、失敗した実行そのもの
 
 ### 11.3 回復の起動
 
-Turn の回復は `TurnDispatcher` の走査（既定 5s）の最後に起動する。Pulse の回復は Pulse scheduler の tick で、各 intention の処理の中で起動する。Turn の回復を Pulse の tick から独立させるのは、Pulse scan が Activation を逐次実行し、長い Activation の間は tick が進まないためである。
+回復の起動とは、予約された回復をその種類の新しい実行として受け付けることである。受け付けの規則は実行の種類ごとに異なるため、**その種類の実行の受け付けを持つ部品が、回復も受け付ける**。期限の判定、状態遷移（`dispatched` / `superseded` / `abandoned`）、失敗エントリと案内文、回復の指示文は種類に依らず共通の実装を使う。
+
+| 実行 | 起動する場所 | 理由 |
+|---|---|---|
+| Turn | `TurnDispatcher` の走査（既定 5s）の最後 | Turn の受け付けは durable Turn の登録であり、実行・順序・同時実行の制御は既存の Turn 経路が持つ |
+| Pulse | Pulse scan の各 intention の処理 | intention をいつ実行するか（通常の due との二重実行防止、実行中 Turn の待機、Activation の逐次実行）を判断するのは Pulse scan だけである |
 
 **Turn の回復**
 
