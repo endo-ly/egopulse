@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+use chrono::{DateTime, FixedOffset};
 use rusqlite::{OptionalExtension, params};
 
 use crate::error::StorageError;
@@ -10,6 +11,10 @@ use super::{
 };
 
 use super::chat::row_to_stored_message;
+
+fn parse_experienced_at(value: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(value).ok()
+}
 
 fn row_to_episode_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeEvent> {
     let kind = parse_row_enum!(row, 4, EpisodeEventKind)?;
@@ -43,6 +48,7 @@ fn row_to_episode_rollup(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeRol
         summary_md: row.get(6)?,
         max_ripple: row.get(7)?,
         event_count: row.get(8)?,
+        source_fingerprint: row.get(12)?,
         generated_run_id: row.get(9)?,
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
@@ -69,7 +75,7 @@ impl Database {
                     created_at, updated_at
              FROM episode_events
              WHERE sleep_run_id = ?1
-             ORDER BY experienced_at DESC",
+             ORDER BY julianday(experienced_at) DESC, id DESC",
         )?;
         stmt.query_map(params![sleep_run_id], row_to_episode_event)?
             .collect::<Result<Vec<_>, _>>()
@@ -90,8 +96,10 @@ impl Database {
                     ripple_strength, certainty, sleep_run_id, source_refs_json,
                     created_at, updated_at
              FROM episode_events
-             WHERE agent_id = ?1 AND experienced_at >= ?2 AND experienced_at < ?3
-             ORDER BY experienced_at ASC",
+             WHERE agent_id = ?1
+               AND julianday(experienced_at) >= julianday(?2)
+               AND julianday(experienced_at) < julianday(?3)
+             ORDER BY julianday(experienced_at) ASC, id ASC",
         )?;
         stmt.query_map(
             params![agent_id, start, end_exclusive],
@@ -268,8 +276,8 @@ impl Database {
         tx.execute(
             "DELETE FROM episode_events
              WHERE agent_id = ?1
-               AND (?2 IS NULL OR experienced_at >= ?2)
-               AND (?3 IS NULL OR experienced_at < ?3)
+               AND (?2 IS NULL OR julianday(experienced_at) >= julianday(?2))
+               AND (?3 IS NULL OR julianday(experienced_at) < julianday(?3))
                AND sleep_run_id IN (
                    SELECT id FROM sleep_runs
                    WHERE agent_id = ?1
@@ -294,7 +302,16 @@ impl Database {
                 )));
             }
             if let Some(f) = from {
-                if event.experienced_at.as_str() < f {
+                let event_ts = parse_experienced_at(&event.experienced_at).ok_or_else(|| {
+                    StorageError::Conflict(format!(
+                        "event experienced_at '{}' is not RFC3339",
+                        event.experienced_at,
+                    ))
+                })?;
+                let from_ts = parse_experienced_at(f).ok_or_else(|| {
+                    StorageError::Conflict(format!("range start '{f}' is not RFC3339"))
+                })?;
+                if event_ts < from_ts {
                     tx.rollback()?;
                     return Err(StorageError::Conflict(format!(
                         "event experienced_at '{}' is before range start '{f}'",
@@ -303,7 +320,16 @@ impl Database {
                 }
             }
             if let Some(t) = to {
-                if event.experienced_at.as_str() >= t {
+                let event_ts = parse_experienced_at(&event.experienced_at).ok_or_else(|| {
+                    StorageError::Conflict(format!(
+                        "event experienced_at '{}' is not RFC3339",
+                        event.experienced_at,
+                    ))
+                })?;
+                let to_ts = parse_experienced_at(t).ok_or_else(|| {
+                    StorageError::Conflict(format!("range end '{t}' is not RFC3339"))
+                })?;
+                if event_ts >= to_ts {
                     tx.rollback()?;
                     return Err(StorageError::Conflict(format!(
                         "event experienced_at '{}' is at or beyond range end '{t}'",
@@ -346,12 +372,14 @@ impl Database {
         conn.execute(
             "INSERT INTO episode_rollups
                  (id, agent_id, granularity, period_key, period_start, period_end_exclusive,
-                  summary_md, max_ripple, event_count, generated_run_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                  summary_md, max_ripple, event_count, source_fingerprint, generated_run_id,
+                  created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(agent_id, granularity, period_key) DO UPDATE SET
                  summary_md = excluded.summary_md,
                  max_ripple = excluded.max_ripple,
                  event_count = excluded.event_count,
+                 source_fingerprint = excluded.source_fingerprint,
                  generated_run_id = excluded.generated_run_id,
                  updated_at = excluded.updated_at",
             params![
@@ -364,6 +392,7 @@ impl Database {
                 rollup.summary_md,
                 rollup.max_ripple,
                 rollup.event_count,
+                rollup.source_fingerprint,
                 rollup.generated_run_id,
                 rollup.created_at,
                 rollup.updated_at,
@@ -381,7 +410,8 @@ impl Database {
         let conn = self.get_conn()?;
         let mut stmt = conn.prepare_cached(
             "SELECT id, agent_id, granularity, period_key, period_start, period_end_exclusive,
-                    summary_md, max_ripple, event_count, generated_run_id, created_at, updated_at
+                    summary_md, max_ripple, event_count, generated_run_id, created_at, updated_at,
+                    source_fingerprint
              FROM episode_rollups
              WHERE agent_id = ?1 AND granularity = ?2
              ORDER BY period_start DESC
@@ -404,7 +434,8 @@ impl Database {
         let conn = self.get_conn()?;
         let mut stmt = conn.prepare_cached(
             "SELECT id, agent_id, granularity, period_key, period_start, period_end_exclusive,
-                    summary_md, max_ripple, event_count, generated_run_id, created_at, updated_at
+                    summary_md, max_ripple, event_count, generated_run_id, created_at, updated_at,
+                    source_fingerprint
              FROM episode_rollups
              WHERE agent_id = ?1 AND granularity = 'month' AND max_ripple >= ?2 AND period_start < ?3
              ORDER BY period_start DESC",
@@ -448,6 +479,7 @@ mod tests {
             summary_md: format!("summary for {period_key}"),
             max_ripple,
             event_count: 5,
+            source_fingerprint: None,
             generated_run_id: "run-test".to_string(),
             created_at: "2025-01-15T00:00:00Z".to_string(),
             updated_at: "2025-01-15T00:00:00Z".to_string(),
@@ -478,6 +510,7 @@ mod tests {
             "summary_md",
             "max_ripple",
             "event_count",
+            "source_fingerprint",
             "generated_run_id",
             "created_at",
             "updated_at",
@@ -623,5 +656,80 @@ mod tests {
         );
         assert_eq!(background[0].period_key, "2025-01");
         assert_eq!(background[1].period_key, "2024-11");
+    }
+
+    fn insert_event_for_range_test(db: &Database, id: &str, experienced_at: &str) {
+        let conn = db.get_conn().expect("pool");
+        conn.execute(
+            "INSERT INTO episode_events
+                 (id, agent_id, experienced_at, encoded_at, kind, title, body_md,
+                  ripple_strength, certainty, sleep_run_id, source_refs_json,
+                  created_at, updated_at)
+             VALUES (?1, 'agent-a', ?2, '2026-01-01T00:00:00Z', 'decision', 'title', 'body',
+                     3, 'stated', 'run-test', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            rusqlite::params![id, experienced_at],
+        )
+        .expect("insert event");
+    }
+
+    #[test]
+    fn test_list_episode_events_in_range_uses_instants_not_strings() {
+        let (db, _dir) = test_db();
+        // W45 in JST is [2026-11-02T00:00:00+09:00, 2026-11-09T00:00:00+09:00).
+        insert_event_for_range_test(&db, "evt_start_z", "2026-11-01T15:00:00Z");
+        insert_event_for_range_test(&db, "evt_mid_z", "2026-11-05T00:00:00Z");
+        insert_event_for_range_test(&db, "evt_mid_jst", "2026-11-05T12:00:00+09:00");
+        insert_event_for_range_test(&db, "evt_end_z", "2026-11-08T20:00:00Z");
+
+        let events = db
+            .list_episode_events_in_range(
+                "agent-a",
+                "2026-11-02T00:00:00+09:00",
+                "2026-11-09T00:00:00+09:00",
+            )
+            .expect("events");
+        let ids: Vec<&str> = events.iter().map(|event| event.id.as_str()).collect();
+        assert_eq!(ids, vec!["evt_start_z", "evt_mid_z", "evt_mid_jst"]);
+    }
+
+    #[test]
+    fn test_episode_rollup_source_fingerprint_roundtrip() {
+        let (db, _dir) = test_db();
+        let mut rollup = make_test_rollup(
+            "r-fp",
+            "agent-a",
+            RollupGranularity::Week,
+            "2025-W01",
+            "2024-12-30T00:00:00Z",
+            "2025-01-06T00:00:00Z",
+            3,
+        );
+        rollup.source_fingerprint = Some("fingerprint-1".to_string());
+        db.upsert_episode_rollup(&rollup).expect("insert");
+
+        let loaded = db
+            .list_episode_rollups("agent-a", RollupGranularity::Week, 10)
+            .expect("list");
+        assert_eq!(
+            loaded[0].source_fingerprint.as_deref(),
+            Some("fingerprint-1")
+        );
+
+        let mut legacy = rollup.clone();
+        legacy.id = "r-legacy".to_string();
+        legacy.period_key = "2025-W02".to_string();
+        legacy.period_start = "2025-01-06T00:00:00Z".to_string();
+        legacy.period_end_exclusive = "2025-01-13T00:00:00Z".to_string();
+        legacy.source_fingerprint = None;
+        db.upsert_episode_rollup(&legacy).expect("insert legacy");
+
+        let loaded = db
+            .list_episode_rollups("agent-a", RollupGranularity::Week, 10)
+            .expect("list");
+        let legacy = loaded
+            .iter()
+            .find(|rollup| rollup.period_key == "2025-W02")
+            .expect("legacy rollup");
+        assert!(legacy.source_fingerprint.is_none());
     }
 }

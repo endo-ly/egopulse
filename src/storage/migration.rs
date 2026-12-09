@@ -8,7 +8,7 @@ use crate::error::StorageError;
 ///
 /// スキーマを変更する際はこの値をインクリメントし、
 /// `run_migrations` に対応する `if version < N` ブロックを追加する。
-pub(super) const SCHEMA_VERSION: i64 = 26;
+pub(super) const SCHEMA_VERSION: i64 = 27;
 
 /// `db_meta` に格納されたスキーマバージョンを読み取る。
 ///
@@ -1268,6 +1268,22 @@ pub(super) fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         set_schema_version_in_tx(&tx, 26, "add recoveries ledger")?;
         tx.commit()?;
         version = 26;
+    }
+
+    if version < 27 {
+        let tx = conn.unchecked_transaction()?;
+        add_column_if_missing(&tx, "episode_rollups", "source_fingerprint", "TEXT")?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_episode_events_agent_exp_jd
+                 ON episode_events(agent_id, julianday(experienced_at));",
+        )?;
+        set_schema_version_in_tx(
+            &tx,
+            27,
+            "add rollup source fingerprints and instant event index",
+        )?;
+        tx.commit()?;
+        version = 27;
     }
 
     debug_assert_eq!(version, SCHEMA_VERSION, "all migrations applied");
