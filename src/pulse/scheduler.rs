@@ -1952,6 +1952,14 @@ intentions:
     }
 
     async fn process_morning_review(state: &AppState, now: DateTime<Utc>) {
+        process_morning_review_within(state, now, Duration::from_secs(5)).await;
+    }
+
+    async fn process_morning_review_within(
+        state: &AppState,
+        now: DateTime<Utc>,
+        activation_timeout: Duration,
+    ) {
         let definition = super::super::definition::load_pulse_definition(
             std::path::Path::new(&state.config.state_root),
             "default",
@@ -1964,7 +1972,7 @@ intentions:
             definition.default_delivery.as_ref(),
             "UTC",
             now,
-            Duration::from_secs(5),
+            activation_timeout,
             state.config_manager.current_blocking(),
         )
         .await;
@@ -2025,6 +2033,81 @@ intentions:
                 .any(|message| message.content.as_text_lossy().contains("## Recovery")),
             "the recovery capsule must carry the recovery section"
         );
+    }
+
+    #[tokio::test]
+    async fn timed_out_activation_keeps_its_completed_tool_phases() {
+        // Arrange: the activation lists a directory, then the model never
+        // answers again before the activation timeout.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = crate::agent_loop::test_support::RecordingProvider::new(
+            vec![
+                Ok(crate::llm::MessagesResponse {
+                    content: "Listing the workspace.".to_string(),
+                    reasoning_content: None,
+                    tool_calls: vec![crate::llm::ToolCall {
+                        id: "pulse-ls-1".to_string(),
+                        name: "ls".to_string(),
+                        arguments: serde_json::json!({}),
+                        invalid_arguments: None,
+                    }],
+                    usage: None,
+                }),
+                Ok(crate::llm::MessagesResponse {
+                    content: "Too late.".to_string(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    usage: None,
+                }),
+            ],
+            vec![0, 30_000],
+        );
+        let state = build_pulse_state_with_llm(
+            &dir,
+            default_pulse_config(),
+            vec![("default", &valid_daily_pulse_yaml())],
+            Arc::new(provider),
+        );
+        let chat_id = state
+            .db
+            .resolve_or_create_chat_id("discord", "discord:123", "dm", "default")
+            .expect("chat");
+
+        // Act
+        process_morning_review_within(&state, Utc::now(), Duration::from_secs(2)).await;
+
+        // Assert: the completed phase and the failure are in the conversation.
+        let messages = state.db.get_all_messages(chat_id).expect("messages");
+        let kinds: Vec<String> = messages
+            .iter()
+            .map(|message| message.message_kind.to_string())
+            .collect();
+        assert_eq!(kinds.first().map(String::as_str), Some("system_event"));
+        assert_eq!(kinds.last().map(String::as_str), Some("turn_failure"));
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.content.contains("Listing the workspace.")),
+            "the completed tool phase must be saved: {messages:?}"
+        );
+        let failure = messages.last().expect("failure entry");
+        assert!(
+            failure
+                .content
+                .contains("The activation did not finish within 2 seconds.")
+        );
+        assert!(failure.content.contains("continue automatically"));
+
+        // Assert: the interruption is planned for recovery.
+        let (class, attempt): (String, u32) = state
+            .db
+            .get_conn()
+            .expect("conn")
+            .query_row("SELECT failure_class, attempt FROM recoveries", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("recovery");
+        assert_eq!((class.as_str(), attempt), ("interrupted", 2));
     }
 
     #[tokio::test]

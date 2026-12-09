@@ -157,11 +157,14 @@ impl EgoPulseError {
                 "LLM API request timed out. Please try again later.".to_string()
             }
             Self::Storage(_) => "Internal storage error.".to_string(),
-            Self::ActivationTimeout { secs } => {
+            Self::ActivationTimeout { secs } if secs % 60 == 0 => {
                 format!(
                     "The activation did not finish within {} minutes.",
                     secs / 60
                 )
+            }
+            Self::ActivationTimeout { secs } => {
+                format!("The activation did not finish within {secs} seconds.")
             }
             Self::ActivationPanicked(_) => "The activation stopped unexpectedly.".to_string(),
             _ => "An unexpected error occurred.".to_string(),
