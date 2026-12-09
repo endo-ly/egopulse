@@ -316,6 +316,8 @@ fn previous_month_summary(
     let rollup = existing_month_rollups
         .iter()
         .find(|rollup| rollup.period_key == key)?;
+    // Legacy summaries may still contain the old boundary error. Do not feed
+    // them into a new month; the current month's week summaries are the source.
     rollup.source_fingerprint.as_ref()?;
     Some(reference_summary(&rollup.summary_md))
 }
@@ -587,9 +589,6 @@ fn make_month_request(
 /// Model-facing summary budget in characters.
 pub(crate) const SUMMARY_MD_TARGET_CHARS: usize = 8_000;
 
-/// Storage safety net for `summary_md` in UTF-8 bytes.
-pub(crate) const SUMMARY_MD_MAX_BYTES: usize = 32_000;
-
 // ---------------------------------------------------------------------------
 // Error type
 // ---------------------------------------------------------------------------
@@ -600,13 +599,12 @@ pub(crate) enum RollupOutputError {
     #[error("json parse failed: {0}")]
     JsonParse(String),
     #[error(
-        "summary_md too long: {actual_chars} chars / {actual_bytes} bytes (max {max_chars} chars / {max_bytes} bytes)"
+        "summary_md too long: {actual_chars} chars / {actual_bytes} bytes (max {max_chars} chars)"
     )]
     Length {
         actual_chars: usize,
         actual_bytes: usize,
         max_chars: usize,
-        max_bytes: usize,
     },
     #[error("validation failed: {0}")]
     Validation(String),
@@ -858,12 +856,11 @@ fn skip_empty_summary(rollup: &RollupOutputItem) -> bool {
 fn validate_summary_length(summary: &str) -> Result<(), RollupOutputError> {
     let chars = summary.chars().count();
     let bytes = summary.len();
-    if chars > SUMMARY_MD_TARGET_CHARS || bytes > SUMMARY_MD_MAX_BYTES {
+    if chars > SUMMARY_MD_TARGET_CHARS {
         return Err(RollupOutputError::Length {
             actual_chars: chars,
             actual_bytes: bytes,
             max_chars: SUMMARY_MD_TARGET_CHARS,
-            max_bytes: SUMMARY_MD_MAX_BYTES,
         });
     }
     Ok(())
@@ -1744,7 +1741,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*actual_chars, 8_001);
-                assert!(*actual_bytes < SUMMARY_MD_MAX_BYTES);
+                assert_eq!(*actual_bytes, 24_003);
             }
             other => panic!("expected Length, got: {other:?}"),
         }

@@ -16,6 +16,11 @@ fn parse_experienced_at(value: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(value).ok()
 }
 
+/// SQLite's `julianday()` is limited to millisecond precision. Query a small
+/// superset around the boundaries, then filter and sort with chrono so the
+/// event set matches the planner exactly.
+const RANGE_MARGIN_DAYS: f64 = 1.0 / 86_400.0;
+
 fn row_to_episode_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeEvent> {
     let kind = parse_row_enum!(row, 4, EpisodeEventKind)?;
     let certainty = parse_row_enum!(row, 8, EpisodeEventCertainty)?;
@@ -90,6 +95,13 @@ impl Database {
         start: &str,
         end_exclusive: &str,
     ) -> Result<Vec<EpisodeEvent>, StorageError> {
+        let start_ts = parse_experienced_at(start).ok_or_else(|| {
+            StorageError::Conflict(format!("range start '{start}' is not RFC3339"))
+        })?;
+        let end_ts = parse_experienced_at(end_exclusive).ok_or_else(|| {
+            StorageError::Conflict(format!("range end '{end_exclusive}' is not RFC3339"))
+        })?;
+
         let conn = self.get_conn()?;
         let mut stmt = conn.prepare_cached(
             "SELECT id, agent_id, experienced_at, encoded_at, kind, title, body_md,
@@ -97,16 +109,23 @@ impl Database {
                     created_at, updated_at
              FROM episode_events
              WHERE agent_id = ?1
-               AND julianday(experienced_at) >= julianday(?2)
-               AND julianday(experienced_at) < julianday(?3)
-             ORDER BY julianday(experienced_at) ASC, id ASC",
+               AND julianday(experienced_at) >= julianday(?2) - ?4
+               AND julianday(experienced_at) < julianday(?3) + ?4",
         )?;
-        stmt.query_map(
-            params![agent_id, start, end_exclusive],
-            row_to_episode_event,
-        )?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(Into::into)
+        let rows = stmt
+            .query_map(
+                params![agent_id, start, end_exclusive, RANGE_MARGIN_DAYS],
+                row_to_episode_event,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut events: Vec<(DateTime<FixedOffset>, EpisodeEvent)> = rows
+            .into_iter()
+            .filter_map(|event| parse_experienced_at(&event.experienced_at).map(|ts| (ts, event)))
+            .filter(|(ts, _)| ts >= &start_ts && ts < &end_ts)
+            .collect();
+        events.sort_by(|(a_ts, a), (b_ts, b)| a_ts.cmp(b_ts).then_with(|| a.id.cmp(&b.id)));
+        Ok(events.into_iter().map(|(_, event)| event).collect())
     }
 
     pub(crate) fn get_messages_between(
@@ -273,18 +292,51 @@ impl Database {
             )));
         }
 
-        tx.execute(
-            "DELETE FROM episode_events
-             WHERE agent_id = ?1
-               AND (?2 IS NULL OR julianday(experienced_at) >= julianday(?2))
-               AND (?3 IS NULL OR julianday(experienced_at) < julianday(?3))
-               AND sleep_run_id IN (
-                   SELECT id FROM sleep_runs
-                   WHERE agent_id = ?1
-                     AND trigger_type = 'backfill'
-               )",
-            params![agent_id, from, to],
-        )?;
+        let from_ts = from
+            .map(|value| {
+                parse_experienced_at(value).ok_or_else(|| {
+                    StorageError::Conflict(format!("range start '{value}' is not RFC3339"))
+                })
+            })
+            .transpose()?;
+        let to_ts = to
+            .map(|value| {
+                parse_experienced_at(value).ok_or_else(|| {
+                    StorageError::Conflict(format!("range end '{value}' is not RFC3339"))
+                })
+            })
+            .transpose()?;
+
+        let candidates: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, experienced_at FROM episode_events
+                 WHERE agent_id = ?1
+                   AND (?2 IS NULL OR julianday(experienced_at) >= julianday(?2) - ?4)
+                   AND (?3 IS NULL OR julianday(experienced_at) < julianday(?3) + ?4)
+                   AND sleep_run_id IN (
+                       SELECT id FROM sleep_runs
+                       WHERE agent_id = ?1
+                         AND trigger_type = 'backfill'
+                   )",
+            )?;
+            stmt.query_map(params![agent_id, from, to, RANGE_MARGIN_DAYS], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+
+        for (id, experienced_at) in candidates {
+            let Some(ts) = parse_experienced_at(&experienced_at) else {
+                continue;
+            };
+            if from_ts.as_ref().is_some_and(|start| ts < *start) {
+                continue;
+            }
+            if to_ts.as_ref().is_some_and(|end| ts >= *end) {
+                continue;
+            }
+            tx.execute("DELETE FROM episode_events WHERE id = ?1", params![id])?;
+        }
 
         for event in events {
             if event.sleep_run_id != sleep_run_id {
@@ -301,39 +353,29 @@ impl Database {
                     event.agent_id,
                 )));
             }
-            if let Some(f) = from {
-                let event_ts = parse_experienced_at(&event.experienced_at).ok_or_else(|| {
-                    StorageError::Conflict(format!(
-                        "event experienced_at '{}' is not RFC3339",
-                        event.experienced_at,
-                    ))
-                })?;
-                let from_ts = parse_experienced_at(f).ok_or_else(|| {
-                    StorageError::Conflict(format!("range start '{f}' is not RFC3339"))
-                })?;
-                if event_ts < from_ts {
+            let event_ts = parse_experienced_at(&event.experienced_at).ok_or_else(|| {
+                StorageError::Conflict(format!(
+                    "event experienced_at '{}' is not RFC3339",
+                    event.experienced_at,
+                ))
+            })?;
+            if let Some(start) = from_ts.as_ref() {
+                if event_ts < *start {
                     tx.rollback()?;
                     return Err(StorageError::Conflict(format!(
-                        "event experienced_at '{}' is before range start '{f}'",
+                        "event experienced_at '{}' is before range start '{}'",
                         event.experienced_at,
+                        from.unwrap_or_default(),
                     )));
                 }
             }
-            if let Some(t) = to {
-                let event_ts = parse_experienced_at(&event.experienced_at).ok_or_else(|| {
-                    StorageError::Conflict(format!(
-                        "event experienced_at '{}' is not RFC3339",
-                        event.experienced_at,
-                    ))
-                })?;
-                let to_ts = parse_experienced_at(t).ok_or_else(|| {
-                    StorageError::Conflict(format!("range end '{t}' is not RFC3339"))
-                })?;
-                if event_ts >= to_ts {
+            if let Some(end) = to_ts.as_ref() {
+                if event_ts >= *end {
                     tx.rollback()?;
                     return Err(StorageError::Conflict(format!(
-                        "event experienced_at '{}' is at or beyond range end '{t}'",
+                        "event experienced_at '{}' is at or beyond range end '{}'",
                         event.experienced_at,
+                        to.unwrap_or_default(),
                     )));
                 }
             }
@@ -452,6 +494,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::SleepRunTrigger;
 
     fn test_db() -> (Database, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -658,7 +701,7 @@ mod tests {
         assert_eq!(background[1].period_key, "2024-11");
     }
 
-    fn insert_event_for_range_test(db: &Database, id: &str, experienced_at: &str) {
+    fn insert_event_for_run(db: &Database, id: &str, experienced_at: &str, run_id: &str) {
         let conn = db.get_conn().expect("pool");
         conn.execute(
             "INSERT INTO episode_events
@@ -666,10 +709,32 @@ mod tests {
                   ripple_strength, certainty, sleep_run_id, source_refs_json,
                   created_at, updated_at)
              VALUES (?1, 'agent-a', ?2, '2026-01-01T00:00:00Z', 'decision', 'title', 'body',
-                     3, 'stated', 'run-test', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-            rusqlite::params![id, experienced_at],
+                     3, 'stated', ?3, NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            rusqlite::params![id, experienced_at, run_id],
         )
         .expect("insert event");
+    }
+
+    fn insert_event_for_range_test(db: &Database, id: &str, experienced_at: &str) {
+        insert_event_for_run(db, id, experienced_at, "run-test");
+    }
+
+    fn make_event(id: &str, experienced_at: &str, run_id: &str) -> EpisodeEvent {
+        EpisodeEvent {
+            id: id.to_string(),
+            agent_id: "agent-a".to_string(),
+            experienced_at: experienced_at.to_string(),
+            encoded_at: "2026-01-01T00:00:00Z".to_string(),
+            kind: EpisodeEventKind::Decision,
+            title: "new".to_string(),
+            body_md: "body".to_string(),
+            ripple_strength: 3,
+            certainty: EpisodeEventCertainty::Stated,
+            sleep_run_id: run_id.to_string(),
+            source_refs_json: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        }
     }
 
     #[test]
@@ -677,9 +742,16 @@ mod tests {
         let (db, _dir) = test_db();
         // W45 in JST is [2026-11-02T00:00:00+09:00, 2026-11-09T00:00:00+09:00).
         insert_event_for_range_test(&db, "evt_start_z", "2026-11-01T15:00:00Z");
+        insert_event_for_range_test(
+            &db,
+            "evt_before_start",
+            "2026-11-01T23:59:59.999999999+09:00",
+        );
         insert_event_for_range_test(&db, "evt_mid_z", "2026-11-05T00:00:00Z");
         insert_event_for_range_test(&db, "evt_mid_jst", "2026-11-05T12:00:00+09:00");
+        insert_event_for_range_test(&db, "evt_before_end", "2026-11-08T23:59:59.999999999+09:00");
         insert_event_for_range_test(&db, "evt_end_z", "2026-11-08T20:00:00Z");
+        insert_event_for_range_test(&db, "evt_after_end", "2026-11-09T00:00:00.000000001+09:00");
 
         let events = db
             .list_episode_events_in_range(
@@ -689,7 +761,47 @@ mod tests {
             )
             .expect("events");
         let ids: Vec<&str> = events.iter().map(|event| event.id.as_str()).collect();
-        assert_eq!(ids, vec!["evt_start_z", "evt_mid_z", "evt_mid_jst"]);
+        assert_eq!(
+            ids,
+            vec!["evt_start_z", "evt_mid_z", "evt_mid_jst", "evt_before_end"]
+        );
+    }
+
+    #[test]
+    fn test_replace_backfill_deletes_exact_instant_range() {
+        let (db, _dir) = test_db();
+        let run_id = db
+            .create_sleep_run("agent-a", SleepRunTrigger::Backfill)
+            .expect("backfill run");
+
+        for (id, experienced_at) in [
+            ("old_before_start", "2026-11-01T23:59:59.999999999+09:00"),
+            ("old_start", "2026-11-02T00:00:00+09:00"),
+            ("old_before_end", "2026-11-08T23:59:59.999999999+09:00"),
+            ("old_after_end", "2026-11-09T00:00:00.000000001+09:00"),
+        ] {
+            insert_event_for_run(&db, id, experienced_at, &run_id);
+        }
+
+        let replacement = make_event("new_event", "2026-11-05T00:00:00+09:00", &run_id);
+        db.replace_backfill_episode_events(
+            "agent-a",
+            Some("2026-11-02T00:00:00+09:00"),
+            Some("2026-11-09T00:00:00+09:00"),
+            &run_id,
+            &[replacement],
+        )
+        .expect("replace backfill");
+
+        let conn = db.get_conn().expect("pool");
+        let ids: Vec<String> = conn
+            .prepare("SELECT id FROM episode_events WHERE agent_id = 'agent-a' ORDER BY id")
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("rows");
+        assert_eq!(ids, vec!["new_event", "old_after_end", "old_before_start"]);
     }
 
     #[test]

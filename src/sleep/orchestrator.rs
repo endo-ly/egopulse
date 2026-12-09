@@ -1,7 +1,7 @@
 //! Sleep batch orchestrator — coordinates event_extraction, episodic_update,
 //! semantic_update, and publish/finalize.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -403,40 +403,43 @@ Do not include any other keys, markdown formatting, code blocks, or explanatory 
 Output the raw JSON object and nothing else.";
 
 fn rollup_retry_guard(failures: &[event_rollup::RollupOutputFailure]) -> (String, bool) {
-    let length_failures: Vec<&event_rollup::RollupOutputFailure> = failures
+    let has_length_failure = failures.iter().any(|failure| {
+        matches!(
+            &failure.error,
+            event_rollup::RollupOutputError::Length { .. }
+        )
+    });
+
+    let details = failures
         .iter()
-        .filter(|failure| {
-            matches!(
-                &failure.error,
-                event_rollup::RollupOutputError::Length { .. }
-            )
+        .map(|failure| {
+            let period = failure.period_key.as_deref().unwrap_or("unknown");
+            match &failure.error {
+                event_rollup::RollupOutputError::Length {
+                    actual_chars,
+                    max_chars,
+                    ..
+                } => format!(
+                    "- {period}: summary_md is {actual_chars} characters; max is {max_chars}"
+                ),
+                event_rollup::RollupOutputError::Validation(message)
+                | event_rollup::RollupOutputError::JsonParse(message) => {
+                    format!("- {period}: {message}")
+                }
+            }
         })
-        .collect();
-
-    if length_failures.is_empty() {
-        return (ROLLUP_SCHEMA_RETRY_GUARD.to_string(), true);
-    }
-
-    let periods = length_failures
-        .iter()
-        .filter_map(|failure| failure.period_key.as_deref())
         .collect::<Vec<_>>()
-        .join(", ");
-    let periods = if periods.is_empty() {
-        "unknown".to_string()
-    } else {
-        periods
-    };
+        .join("\n");
+
     (
         format!(
-            "Your previous response contained rollups that exceed the summary budget. \
+            "Your previous response contained rollups that failed validation:\n{details}\n\
              Rewrite the entire response as raw JSON only. For every rollup, summary_md must be \
-             at most {} characters. Keep only the most important 4-8 bullets. \
-             Do not copy the previous long text. Failed periods: {}",
+             at most {} characters. Use only requested period_key values. summary_md must not \
+             contain evt_ IDs. max_ripple must be 1-5. event_count must be >= 0.",
             event_rollup::SUMMARY_MD_TARGET_CHARS,
-            periods,
         ),
-        false,
+        !has_length_failure,
     )
 }
 
@@ -444,27 +447,27 @@ fn merge_rollup_outcomes(
     first: event_rollup::RollupParseOutcome,
     retry: event_rollup::RollupParseOutcome,
 ) -> event_rollup::RollupParseOutcome {
-    let failed_keys: HashSet<String> = first
-        .failures
-        .iter()
-        .filter_map(|failure| failure.period_key.clone())
-        .collect();
-
     let mut valid_by_key: HashMap<String, event_rollup::RollupOutputItem> = first
         .valid
         .into_iter()
         .map(|item| (item.period_key.clone(), item))
         .collect();
 
+    // Recover any period that the retry produced valid output for. A retry can
+    // correct a previously invalid period_key (e.g. "2026-W2" -> "2026-W02"),
+    // so do not gate this on the first attempt's failed key set.
     for item in retry.valid {
-        if failed_keys.contains(&item.period_key) {
-            valid_by_key.insert(item.period_key.clone(), item);
-        }
+        valid_by_key.entry(item.period_key.clone()).or_insert(item);
     }
 
-    let mut failures: Vec<event_rollup::RollupOutputFailure> = first
-        .failures
-        .into_iter()
+    // Keep one failure per period. The retry's failure is the latest state.
+    let mut failures_by_period: BTreeMap<Option<String>, event_rollup::RollupOutputFailure> =
+        BTreeMap::new();
+    for failure in first.failures.into_iter().chain(retry.failures) {
+        failures_by_period.insert(failure.period_key.clone(), failure);
+    }
+    let failures: Vec<_> = failures_by_period
+        .into_values()
         .filter(|failure| {
             failure
                 .period_key
@@ -472,16 +475,6 @@ fn merge_rollup_outcomes(
                 .is_none_or(|key| !valid_by_key.contains_key(key))
         })
         .collect();
-
-    for failure in retry.failures {
-        if failure
-            .period_key
-            .as_ref()
-            .is_none_or(|key| !valid_by_key.contains_key(key))
-        {
-            failures.push(failure);
-        }
-    }
 
     let mut valid: Vec<_> = valid_by_key.into_values().collect();
     valid.sort_by(|a, b| a.period_key.cmp(&b.period_key));
@@ -1420,6 +1413,9 @@ async fn run_rollup_logic(
         }
     }
 
+    // Per-rollup validation failures are isolated in `failures`. If we
+    // attempted any rollup call, finish the step successfully so its usage is
+    // recorded and the warnings remain visible even when no output was saved.
     Ok(!week_requests.is_empty() || !month_requests.is_empty())
 }
 
@@ -4779,7 +4775,6 @@ mod tests {
                 actual_chars: 8_001,
                 actual_bytes: 24_003,
                 max_chars: event_rollup::SUMMARY_MD_TARGET_CHARS,
-                max_bytes: event_rollup::SUMMARY_MD_MAX_BYTES,
             },
         }
     }
@@ -4822,6 +4817,69 @@ mod tests {
         assert!(!include_previous);
         assert!(guard.contains("8000"));
         assert!(guard.contains("2026-W22"));
+        assert!(!guard.contains("bytes"));
+    }
+
+    #[test]
+    fn merge_rollup_outcomes_recovers_corrected_period_key() {
+        let first = event_rollup::RollupParseOutcome {
+            valid: Vec::new(),
+            failures: vec![event_rollup::RollupOutputFailure {
+                granularity: Some("week".to_string()),
+                period_key: Some("2026-W2".to_string()),
+                error: event_rollup::RollupOutputError::Validation(
+                    "unknown period_key".to_string(),
+                ),
+            }],
+        };
+        let retry = event_rollup::RollupParseOutcome {
+            valid: vec![rollup_item("2026-W02", "recovered")],
+            failures: Vec::new(),
+        };
+
+        let merged = merge_rollup_outcomes(first, retry);
+        assert_eq!(merged.valid.len(), 1);
+        assert_eq!(merged.valid[0].period_key, "2026-W02");
+        assert_eq!(merged.valid[0].summary_md, "recovered");
+    }
+
+    #[test]
+    fn merge_rollup_outcomes_deduplicates_same_period_failure() {
+        let first = event_rollup::RollupParseOutcome {
+            valid: Vec::new(),
+            failures: vec![length_failure("2026-W22")],
+        };
+        let retry = event_rollup::RollupParseOutcome {
+            valid: Vec::new(),
+            failures: vec![event_rollup::RollupOutputFailure {
+                granularity: Some("week".to_string()),
+                period_key: Some("2026-W22".to_string()),
+                error: event_rollup::RollupOutputError::Validation("still invalid".to_string()),
+            }],
+        };
+
+        let merged = merge_rollup_outcomes(first, retry);
+        assert_eq!(merged.failures.len(), 1);
+        assert_eq!(merged.failures[0].period_key.as_deref(), Some("2026-W22"));
+        assert!(matches!(
+            &merged.failures[0].error,
+            event_rollup::RollupOutputError::Validation(message) if message == "still invalid"
+        ));
+    }
+
+    #[test]
+    fn validation_retry_guard_describes_validation_errors() {
+        let failure = event_rollup::RollupOutputFailure {
+            granularity: Some("week".to_string()),
+            period_key: Some("2026-W22".to_string()),
+            error: event_rollup::RollupOutputError::Validation(
+                "summary_md must not contain event ID references (evt_ prefix)".to_string(),
+            ),
+        };
+        let (guard, include_previous) = rollup_retry_guard(&[failure]);
+        assert!(include_previous);
+        assert!(guard.contains("2026-W22"));
+        assert!(guard.contains("evt_"));
         assert!(!guard.contains("bytes"));
     }
 }

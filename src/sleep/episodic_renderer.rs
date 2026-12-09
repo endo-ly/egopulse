@@ -141,10 +141,7 @@ pub(crate) async fn render_episodic_view(
         tz_name: tz_str.to_string(),
         week_key: cw.week_key.clone(),
         week_start: extract_date_in_tz(&cw.period_start.to_rfc3339(), tz_str),
-        week_end: {
-            let end = cw.period_end_exclusive.date_naive() - chrono::Duration::days(1);
-            end.format("%Y-%m-%d").to_string()
-        },
+        week_end: adjust_exclusive_end_to_inclusive(&cw.period_end_exclusive.to_rfc3339(), tz_str),
     };
 
     Some(render_episodic_md(

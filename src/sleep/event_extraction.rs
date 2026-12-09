@@ -3,6 +3,8 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use chrono::DateTime;
+
 use tracing::warn;
 
 use crate::agent_loop::message_format::strip_thinking;
@@ -73,6 +75,9 @@ pub(crate) fn parse_extract_events_response(
                 ))
             })?
             .to_string();
+        DateTime::parse_from_rfc3339(&experienced_at).map_err(|error| {
+            SleepBatchError::ParseFailed(format!("events[{i}]: invalid experienced_at: {error}"))
+        })?;
 
         let kind_str = obj.get("kind").and_then(|v| v.as_str()).ok_or_else(|| {
             SleepBatchError::ParseFailed(format!("events[{i}]: missing or invalid kind"))
@@ -434,6 +439,18 @@ mod tests {
         assert_eq!(result.events[0].kind, EpisodeEventKind::Decision);
         assert_eq!(result.events[0].ripple_strength, 3);
         assert_eq!(result.events[0].certainty, EpisodeEventCertainty::Stated);
+    }
+
+    #[test]
+    fn parse_extract_events_response_invalid_experienced_at() {
+        let response = r#"{"events":[{"experienced_at":"not a timestamp","kind":"decision","title":"t","body_md":"b","ripple_strength":3,"certainty":"stated"}]}"#;
+        let err = parse_extract_events_response(response).unwrap_err();
+        match err {
+            SleepBatchError::ParseFailed(message) => {
+                assert!(message.contains("experienced_at"), "{message}")
+            }
+            other => panic!("expected ParseFailed, got: {other}"),
+        }
     }
 
     #[test]
