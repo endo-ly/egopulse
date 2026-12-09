@@ -14,7 +14,8 @@
 8. [Conversation Scope による DB Routing](#8-conversation-scope-による-db-routing)
 9. [Conflict Retry](#9-conflict-retry)
 10. [Durable Turn State](#10-durable-turn-state)
-11. [設定リファレンス](#11-設定リファレンス)
+11. [失敗した実行の回復](#11-失敗した実行の回復)
+12. [設定リファレンス](#12-設定リファレンス)
 
 ---
 
@@ -203,7 +204,7 @@ compaction は保存の別系統ではなく、「保存前に context を整形
 
 ### Turn failure と安全な再試行
 
-Runtime は、保存や Tool 実行を含む **Turn 全体** を自動で再実行しない。ただし、同一 model iteration 内で **外部出力が一切発生していない** 場合に限り、安全な範囲で LLM 再試行を行う。
+Runtime は、保存や Tool 実行を含む **Turn 全体** を自動で再実行しない。ただし、同一 model iteration 内で **外部出力が一切発生していない** 場合に限り、安全な範囲で LLM 再試行を行う。Turn が失敗した後の続きは、失敗した Turn の再実行ではなく、同じ会話で起動する新しい回復 Turn が担う（[§11](#11-失敗した実行の回復)）。
 
 | 再試行できる（すべて満たす） | 再試行しない（いずれか該当で `failed` / `uncertain` へ遷移） |
 |---|---|
@@ -621,8 +622,9 @@ stateDiagram-v2
 - 状態遷移と会話エントリは同一 transaction で確定する。分けると「Turn は端末なのに履歴が無い」状態が残り、起動時 recovery も端末 Turn を対象にしないため二度と補完されない
 - `turn_runs` に残す内部診断と、会話に書く文言は分ける。会話に出る以上、利用者が読んで意味の通る文でなければならない
 - `uncertain` は出力や Tool 副作用が既に発生している可能性がある。再送すると操作が重複し得るため、再実行を促さず結果の確認を促す
+- 回復を予約した場合は、会話エントリに自動で続きを再開する旨と目安の時間を添える（[§11](#11-失敗した実行の回復)）
 - 会話エントリの文言は push チャネルにもそのまま使う。2箇所で組み立てると、片方だけが再実行を促す状態になり得る
-- LLM に渡す文脈からは除外する。エージェントが自分のエラーを会話として読まない
+- LLM に渡す文脈にも含める。同じ transaction で session snapshot の末尾に `<system-event kind="turn_failure">` として追記し、エージェントは「この Turn が結果を返さずに終わった」ことを system event として読む。ユーザーやエージェント自身の発言としては扱わない
 
 ### 10.3 crash recovery
 
@@ -638,6 +640,8 @@ stateDiagram-v2
 | `tools_completed`（`scheduled_request_json` あり） | **そのまま残す**。Tool Results は永続化済みで、未commitの staged follow-up があれば先に同じTurnへ反映し、Tool を再実行せず次の model iteration だけを `TurnDispatcher` が resume する |
 | `model_pending` / `model_completed` / `tools_pending` / `tools_completed`（`scheduled_request_json` なし） | `uncertain`（外部出力や Tool 副作用が及んでいる可能性があり、再開の安全性を証明できない） |
 | `completed` / `failed` / `uncertain` / `cancelled` | 端末状態。変更しない |
+
+起動時に `failed` / `uncertain` へ移した Turn は、外部入力で始まった root Turn であれば `interrupted` として回復を予約する（[§11](#11-失敗した実行の回復)）。
 
 起動時の recovery 分類は Turn の状態と durable payload の有無に基づいて行う。`input_committed` / `tools_completed` Turn を resume する際は、保存済み Config fingerprint と resume 時の Config snapshot が一致することも検証する。不一致の場合は安全な再開条件を満たさないため終了する。
 
@@ -672,11 +676,63 @@ terminal staged promotion は通常 scan と startup recovery で同じ operatio
 - Tool 実行結果が不明（`running` のまま停止）
 - 同一 `request_key` へ異なる本文が再受付された
 
-これらは人手による確認を促す安全弁である。`accepted` / `input_committed` は外部出力が未発生であることが前提のため、要求が永続化されていれば再実行（§10.3）、そうでなければ再受付による安全な再実行を許す。
+これらは同じ Turn を推測で再開しないための安全弁である。`accepted` / `input_committed` は外部出力が未発生であることが前提のため、要求が永続化されていれば再実行（§10.3）、そうでなければ再受付による安全な再実行を許す。停止した Turn の続きは、保存済みの履歴を読む新しい回復 Turn が担う（§11）。
 
 ---
 
-## 11. 設定リファレンス
+## 11. 失敗した実行の回復
+
+Turn と Pulse Activation が失敗した場合、失敗した実行そのものは再開しない。完了済みの作業（入力・Tool phase・失敗の記録）は会話に残っているため、同じ会話で **新しい実行** を起動し、エージェントが履歴を読んで続きを行う。副作用の重複は「再実行しない」ことと「完了済みの副作用を繰り返さない」指示で防ぐ。
+
+### 11.1 失敗の分類と回復方針
+
+失敗はエラーから一度だけ分類する。回復するか、何回まで試すか、いつ起動するかは分類だけで決まる。
+
+| 分類 | 対象 | 最大試行回数（元の実行を含む） |
+|---|---|---|
+| `transient` | 429 / 5xx / 接続失敗 / 途中終了したストリーム / iteration deadline | 3 |
+| `malformed` | 使えない応答（`InvalidResponse`） | 2 |
+| `interrupted` | Activation の timeout / panic / shutdown / 再起動による中断 | 2 |
+| `permanent` | 上記以外（認証・設定・context 超過・検証失敗など） | 回復しない |
+
+回復は失敗から 5 分後、その回復も失敗した場合は 15 分後に起動する。試行回数は回復の連鎖全体で数え、上限に達した失敗は回復しない。
+
+### 11.2 回復の予約
+
+回復は失敗を記録する transaction の中で `recoveries` に予約する（[db.md §recoveries](./db.md#recoveries)）。失敗だけが記録され回復が予約されない状態は残らない。
+
+| 実行 | 回復の対象 | 予約する箇所 |
+|---|---|---|
+| Turn | 外部入力で始まった root Turn（`chain_depth = 0`）で、実行要求（`scheduled_request_json`）が永続化されているもの | `failed` / `uncertain` への遷移、起動時の interrupt 回収 |
+| Pulse Activation | すべての intention（`once` を含む） | Activation の失敗記録、起動時の `running` run 回収 |
+
+- `uncertain` の Turn も回復する。回復 Turn は同じ処理を再実行せず履歴を読んで続けるため、完了済みの副作用を繰り返さない。結果が不明な Tool（`tool_calls.state = uncertain`）は回復入力で名前を挙げ、状態を確認してから行動するよう指示する
+- `agent_send` で連鎖した Turn（`chain_depth > 0`）は回復しない。連鎖は暴走防止の上限で止める
+- 無効な実行要求・stop condition・resume 検証の失敗は `permanent` として扱う
+
+### 11.3 回復の起動
+
+回復は Pulse scheduler の tick で起動する。tick の冒頭で会話 Turn の回復を処理し、続く Pulse scan の中で各 intention の回復を処理する。
+
+**Turn の回復**
+
+1. `due_at` を過ぎた `pending` の回復を Normal / Secret の両 DB から取得する
+2. 失敗した Turn の後に同じ会話で別の Turn が受け付けられていれば、ユーザーは先に進んでいるため `superseded` にする
+3. 失敗した Turn の実行要求から routing を復元し、`request_key = recovery:{recovery_id}` の新しい durable Turn として受け付ける。受付後に回復を `dispatched` にする。同じ `request_key` の再受付は既存 Turn を返すため、受付と記録の間で停止しても回復 Turn は 1 つに保たれる
+4. 回復 Turn の入力は system event として保存し（`message_kind = system_event`）、LLM には `<system-event kind="turn_recovery">` として渡す。入力は失敗の理由・試行回数・結果不明の Tool を示し、完了済みの副作用を繰り返さずに未完了の依頼を続けるよう指示する
+5. 回復 Turn は通常の Turn と同じ経路で実行・永続化・失敗記録され、失敗すれば同じ連鎖として次の回復を予約する
+
+routing を復元できない Turn の回復は `abandoned` にする。
+
+**Pulse の回復**
+
+`pending` の回復を持つ intention は、回復が起動するまで通常の due 判定を行わない。同じ intention の二重実行を防ぐためである。回復の `due_at` を過ぎ、エージェントに実行中の Turn がなければ、失敗した run の attention で新しい run（`due_key = {元の due_key}:recovery:{attempt}`）を作り、回復を `dispatched` にする。両者は同一 transaction で記録する。回復カプセルについては [pulse.md §9.2.2](./pulse.md#922-次の-tick-での回復) を参照。
+
+無効化・削除された intention、および Pulse が無効なエージェントの回復は `abandoned` にする。
+
+---
+
+## 12. 設定リファレンス
 
 完全な定義は [config.md §3.1](./config.md#31-グローバル設定)。
 

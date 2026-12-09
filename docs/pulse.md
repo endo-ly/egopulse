@@ -470,7 +470,7 @@ Pulse の生成途中の delta は破棄し、外部公開済み出力として�
 
 Home Surface が Multi-Agent Room の場合、共有 Channel Log を解決または作成し、その ID を Tool 実行と `agent_send` の宛先 Turn へ引き継ぐ。`agent_send` の公開メッセージは共有 Log、宛先の直接入力と内部イベントは宛先 Agent Session に保存する。Single-Agent Channel では Home の Agent Session を保存先とする。
 
-Pulse Activation は通常 turn と同じく built-in tools + MCP tools を使用可能。tool loop を最大 50 イテレーション回し、48回目に終了警告を付け、49〜50回目は最終回答を優先する指示を追加する。activation 全体は 30 分のタイムアウトで保護され、タイムアウト・パニック時は run を `failed` として記録する。
+Pulse Activation は通常 turn と同じく built-in tools + MCP tools を使用可能。tool loop を最大 50 イテレーション回し、48回目に終了警告を付け、49〜50回目は最終回答を優先する指示を追加する。activation 全体は 45 分のタイムアウトで保護され、タイムアウト・パニック時は run を `failed` として記録する（[§9.2.1](#921-失敗した-activation-の記録)）。
 
 activation 中も `active_turn` を保持するため、その間の通常 turn / 他 Pulse は defer される。
 
@@ -524,6 +524,38 @@ User:
 この返信は通常 Turn として処理される。
 直前の Pulse 通知が通常 session に残っているため、自然に文脈がつながる。
 
+### 9.2.1 失敗した Activation の記録
+
+Activation が失敗した場合も、その経験を通常 session に残す。チャネルへの送信は行わない。
+
+```text
+1. synthetic user message（通知時と同じ）
+2. tool phase（失敗までに完了したもの）
+3. 失敗エントリ
+   [Pulse: {intention_id}] failed.
+   Schedule: {schedule}
+   Error: {ユーザー向けのエラー要約}
+   {回復を予約した場合は、自動で続きを再開する旨}
+   - sender は `system`、message_kind は `turn_failure`
+   - LLM には `<system-event kind="pulse_failure">` として渡す
+```
+
+- timeout・panic で Activation が打ち切られても、完了済みの tool phase は保存する。打ち切りの瞬間に実行中だった Tool は含まれない
+- 失敗エントリの書き込み、run の `failed` への更新、回復の予約は同一 transaction で行う。`pulse_runs` の `chat_id` / `message_id` / `output_text` は失敗エントリを指し、`error_message` にはエラー全文を残す
+- synthetic input と tool phase の保存は best-effort で、失敗しても run は `failed` として記録する
+- 再起動で `running` のまま残った run は起動時に `failed` とし、`interrupted` として回復を予約する。Home Surface が未確定のため失敗エントリは書かない
+
+### 9.2.2 次の tick での回復
+
+失敗した Activation は、回復方針（[session-lifecycle.md §11](./session-lifecycle.md#11-失敗した実行の回復)）に従って次の tick 以降に回復する。
+
+- 回復を予約した intention は、回復が起動するまで通常の due 判定を行わない
+- 回復の `due_at` を過ぎ、エージェントに実行中の Turn がなければ、新しい run を `due_key = {元の due_key}:recovery:{attempt}` で作る。attention は失敗した run の `attention_snapshot` を使う
+- Home Surface は通常の Activation と同じく解決し直す
+- 回復カプセルは通常のカプセルに `## Recovery` セクションを加えたもの。失敗した run の ID・試行回数・開始/終了時刻・エラー・失敗エントリを示し、失敗記録と保存済みの tool 履歴を確認してから続けること、完了済みの副作用を繰り返さないこと、レポートが目的なら `PULSE_OK` で終わらせずに完成させることを指示する
+- 回復が成功すれば通常の Activation と同じく出力を処理し、`once` はここで archive する。失敗すれば同じ連鎖として次の回復を予約する
+- 無効化・削除された intention、および Pulse が無効なエージェントの回復は scan 時に `abandoned` とする
+
 ### 9.3 通常 session に残すもの / 残さないもの
 
 | 内容 | 通常 session に保存 | 理由 |
@@ -535,6 +567,7 @@ User:
 | synthetic input（通知本文の文脈） | する | 返信時に文脈を引き継ぐため |
 | tool phase（通知までの実行文脈） | する | 返信時に文脈を引き継ぐため |
 | 通知本文 | する | ユーザーに見えた発言だから |
+| 失敗した Activation の synthetic input・完了済み tool phase・失敗エントリ | する | エージェントが失敗と途中までの作業を次の Turn で知るため |
 | run metadata | `pulse_runs` に保存 | 監査・重複防止用 |
 | due_key | `pulse_runs` に保存 | 再実行防止用 |
 
@@ -545,8 +578,8 @@ User:
 | 領域 | 方針 |
 |---|---|
 | 実行 | Pulse Capsule で実行する |
-| 出力 | 普段の会話場所、つまり Home Surface に出す |
-| 保存 | 通知経路の activation 会話だけ、通常 session に保存する |
+| 出力 | 通知がある場合だけ、普段の会話場所（Home Surface）に出す。失敗は送信しない |
+| 保存 | 通知経路の activation 会話と、失敗した activation の記録を通常 session に保存する |
 
 ---
 
@@ -591,11 +624,11 @@ CREATE INDEX idx_pulse_runs_chat_id
 | `agent_id` | 対象 agent |
 | `intention_id` | due になった intention |
 | `due_key` | 重複実行防止 |
-| `chat_id` | 通知先の通常 chat。silent の場合 null |
-| `message_id` | 保存した assistant message ID。silent の場合 null |
+| `chat_id` | 通知先、または失敗エントリを保存した通常 chat。silent・未保存の場合 null |
+| `message_id` | 保存した通知本文または失敗エントリの message ID。silent・未保存の場合 null |
 | `status` | running / success / failed / skipped |
 | `output_kind` | silent / notify |
-| `output_text` | LLM 出力。通知した本文または PULSE_OK |
+| `output_text` | LLM 出力（通知した本文または PULSE_OK）、または失敗エントリの本文 |
 | `error_message` | 失敗時の詳細、または skip 理由 |
 | `attention_snapshot` | run 開始時点の attention。PULSE.yaml がその後変わっても、その run が何に注意を向けたかを示す |
 

@@ -32,6 +32,7 @@ egopulse.db (SQLite / WAL mode) — ConversationScope::Normal のストレージ
 ├── memory_snapshots         — スリープ実行中のメモリファイル更新履歴（run×file log）
 ├── turn_runs                — Turn実行状態機械（durable turn lifecycle）
 ├── turn_origins             — origin（人間入力の chain）ごとの実行 turn 数・終端理由
+├── recoveries               — 失敗した Turn / Pulse run の回復台帳
 └── agent_avatars            — WebUI 用 agent アイコン画像（BLOB）
 ```
 
@@ -243,9 +244,9 @@ staged row は Tool phase 完了後に FIFO で seq を割り当て、session sn
 |----|------|
 | `message` | 通常のチャットメッセージ（デフォルト） |
 | `agent_send` | エージェント間通信。`sender_kind` は `tool`、`recipient_agent_id` に宛先エージェント ID が設定される |
-| `system_event` | システムイベント。停止条件によるターン拒否や LLM 失敗を記録。`sender_id` は `"system"`、`sender_kind` は `system`。`content` は JSON 形式（`{"reason": "ChainDepthExceeded"}` 等） |
+| `system_event` | システムイベント。停止条件によるターン拒否や LLM 失敗を記録。`sender_id` は `"system"`、`sender_kind` は `system`。`content` は JSON 形式（`{"reason": "ChainDepthExceeded"}` 等）。回復 Turn の入力もこの種別で、`content` は回復の指示文、LLM には `<system-event kind="turn_recovery">` として渡す。Pulse の synthetic input も同種別（`sender_id` は `"pulse"`） |
 | `tool_call` | ツール実行結果。`sender_kind` は `assistant`、`content` は JSON 文字列（`{tool, status, result, input}`） |
-| `turn_failure` | Turn が応答を返さず終了した記録。`sender_id` は `"system"`、`sender_kind` は `system`、`content` はユーザー向けサマリ。LLM の文脈には含めない |
+| `turn_failure` | Turn または Pulse Activation が結果を返さず終了した記録。`sender_id` は `"system"`、`sender_kind` は `system`、`content` はユーザー向けサマリ（回復を予約した場合はその案内を含む）。同じ transaction で session snapshot に `<system-event kind="turn_failure">`（Pulse は `pulse_failure`）として追記し、LLM の文脈に含める |
 
 ---
 
@@ -409,17 +410,17 @@ Pulse（注意活性化）の実行履歴。due 判定・重複防止・通知�
 | agent_id | TEXT | NOT NULL | エージェント識別子 |
 | intention_id | TEXT | NOT NULL | due になった intention の ID |
 | due_key | TEXT | NOT NULL, UNIQUE* | 重複実行防止キー |
-| chat_id | INTEGER | nullable | 通知先の通常 chat_id。silent の場合 null |
-| message_id | TEXT | nullable | 保存した assistant message ID。silent の場合 null |
+| chat_id | INTEGER | nullable | 通知先、または失敗エントリを保存した通常 chat_id。silent・未保存の場合 null |
+| message_id | TEXT | nullable | 保存した通知本文または失敗エントリの message ID。silent・未保存の場合 null |
 | status | TEXT | NOT NULL | 実行状態（running/success/failed/skipped） |
 | started_at | TEXT | NOT NULL | 開始時刻（RFC3339） |
 | finished_at | TEXT | nullable | 終了時刻（RFC3339） |
 | output_kind | TEXT | nullable | 出力種別（silent/notify） |
-| output_text | TEXT | nullable | LLM 出力テキスト |
+| output_text | TEXT | nullable | LLM 出力テキスト、または失敗エントリの本文 |
 | error_message | TEXT | nullable | `failed` のエラー、`skipped` のスキップ理由 |
 | attention_snapshot | TEXT | nullable | run 開始時点の intention の attention。PULSE.yaml の変更後も当時の注意対象を監査できる |
 
-*UNIQUE 制約は `(agent_id, intention_id, due_key)` の複合。同一 intention の同一 due の二重実行を防ぐ。
+*UNIQUE 制約は `(agent_id, intention_id, due_key)` の複合。同一 intention の同一 due の二重実行を防ぐ。回復 run は `{元の due_key}:recovery:{attempt}` を使う。
 
 ---
 
@@ -546,9 +547,9 @@ Turn 実行の状態機械。受付・入力保存・model iteration・Tool 実�
 | `tools_pending` | Tool 実行中。`tool_calls` 状態を確認 |
 | `tools_completed` | Tool 実行完了。未commitの staged follow-upがあれば先に反映し、次 iteration または finalize へ。`scheduled_request_json` があれば crash 後も Tool を再実行せず次の model iteration を resume |
 | `completed` | 完了。保存済み結果を返し新規実行しない |
-| `failed` | 失敗。明示的再実行がない限り自動再開しない |
-| `cancelled` | キャンセル。自動再開しない |
-| `uncertain` | 再開可否不明（crash 後の running Tool 等）。自動再開しない |
+| `failed` | 失敗。この Turn 自体は再開しない。回復は新しい Turn が担う（`recoveries`） |
+| `cancelled` | キャンセル。再開せず、回復もしない |
+| `uncertain` | 再開可否不明（crash 後の running Tool 等）。この Turn 自体は再開しない。回復は新しい Turn が担う（`recoveries`） |
 
 **設計ポイント**:
 - 状態遷移は Rust enum と中央定義した transition rule で管理し、許可されていない遷移は DB 更新前に拒否する
@@ -571,6 +572,45 @@ origin（人間入力の chain）の実行状態の正本。chain が停止条�
 **設計ポイント**:
 - Turn の失敗と origin の終端理由は同一 transaction で記録される
 - `origin_id` が `turn_runs` から `turn_origins` を引け、終端済み chain の再実行を防ぐ
+- Normal / Secret 両 DB に適用される
+
+---
+
+### recoveries
+
+失敗した実行（Turn / Pulse run）の回復台帳。回復の判断と、その後どうなったかだけを持つ。失敗した結果そのものは元の台帳（`turn_runs` / `pulse_runs`）にある。回復方針と起動手順は [session-lifecycle.md §11](./session-lifecycle.md#11-失敗した実行の回復)。
+
+| カラム | 型 | 制約 | 説明 |
+|--------|----|------|------|
+| recovery_id | TEXT | PK | UUID v4 |
+| source_kind | TEXT | NOT NULL, CHECK | 回復する実行の台帳（`turn` / `pulse`） |
+| failed_run_id | TEXT | NOT NULL, UNIQUE* | 失敗した `turn_runs.turn_id` または `pulse_runs.id` |
+| chain_id | TEXT | NOT NULL | 回復連鎖の起点となった失敗 run の ID。試行回数の上限は連鎖全体に適用する |
+| attempt | INTEGER | NOT NULL, CHECK(>= 2) | 回復で起動する実行の試行番号。元の実行が 1 |
+| failure_class | TEXT | NOT NULL, CHECK | 回復を予約した失敗の分類（`transient` / `malformed` / `interrupted`） |
+| state | TEXT | NOT NULL, CHECK | `pending` / `dispatched` / `superseded` / `abandoned` |
+| due_at | TEXT | NOT NULL | 回復を起動してよい時刻（RFC3339） |
+| recovery_run_id | TEXT | nullable, UNIQUE* | 起動した回復実行の run ID。`dispatched` のときだけ値を持つ |
+| closed_reason | TEXT | nullable | `superseded` / `abandoned` になった理由。その 2 状態のときだけ値を持つ |
+| created_at | TEXT | NOT NULL | 作成時刻 |
+| updated_at | TEXT | NOT NULL | 更新時刻 |
+
+*UNIQUE 制約は `(source_kind, failed_run_id)` と `(source_kind, recovery_run_id)` の複合。1 つの失敗に回復は 1 件だけ予約され、回復実行から元の回復を逆引きできる。
+
+**状態**:
+
+| 状態 | 意味 |
+|---|---|
+| `pending` | `due_at` を待っている |
+| `dispatched` | 回復実行を起動した。結果は回復実行の台帳にある |
+| `superseded` | 会話が先に進んだため不要になった |
+| `abandoned` | 対象が消えた・無効化されたため実行できない |
+
+**設計ポイント**:
+- 回復は失敗の記録と同一 transaction で予約する。失敗した回復実行は `recovery_run_id` から連鎖を引き継ぎ、`chain_id` と `attempt` を継承する
+- 状態と `recovery_run_id` / `closed_reason` の対応は CHECK 制約で保証する
+- 部分索引 `idx_recoveries_pending`（`due_at`、`state = 'pending'`）で期限到来の走査を、`idx_recoveries_chain` で連鎖の監査を行う
+- `chat_id` や `agent_id` は持たず、元の run から引く
 - Normal / Secret 両 DB に適用される
 
 ---
@@ -637,7 +677,7 @@ WebUI で表示する agent アイコン画像。ユーザーがデバイスか�
 2. `schema_version(conn)` で `db_meta` テーブルから現在のバージョンを取得（未設定時は `0`）
 3. `if version < N` ブロックで未適用のマイグレーションを逐次実行
 4. 各マイグレーション適用後に `set_schema_version(conn, N, "note")` でバージョンを更新し `schema_migrations` に履歴を記録
-5. `SCHEMA_VERSION` 定数（現行 `25`）に到達したら完了。`debug_assert_eq!` で検証
+5. `SCHEMA_VERSION` 定数（現行 `26`）に到達したら完了。`debug_assert_eq!` で検証
 
 起動時には、DDL/DMLの前に既存の `schema_version` を読み取る。検出した版が対応する `SCHEMA_VERSION` より新しい場合は、DB種別・検出版・対応版を含む `storage_unsupported_schema_version` で起動を拒否し、既存データや版番号を書き換えない。
 
@@ -648,7 +688,7 @@ WebUI で表示する agent アイコン画像。ユーザーがデバイスか�
 4. 破壊的 DDL や複数ステートメントを伴う場合は transaction 内で実行する
 5. `set_schema_version(conn, 6, "description")` または transaction 用 helper を呼び出し
 
-> **Note**: 現行のコードラインでは v1 から v25 までを順に適用する。以下は主要なマイグレーションの履歴。
+> **Note**: 現行のコードラインでは v1 から v26 までを順に適用する。以下は主要なマイグレーションの履歴。
 
 #### v3: add episode_events table + 4 indexes
 
@@ -703,6 +743,10 @@ Turn 永続化の導入。新規 `turn_runs` テーブル（CHECK 制約付き s
 
 `chats` に `upstream_session_id`（nullable）を追加する。生成ヘッダに使う上流セッションIDの上書きを保持する。NULL は会話IDからの導出値を使う。Secret DB にも同じ列を追加する（secret schema 11）。
 
+#### v26: recoveries
+
+失敗した Turn / Pulse run の回復台帳 `recoveries` と、部分索引 `idx_recoveries_pending`・索引 `idx_recoveries_chain` を追加する。Secret DB にも同じテーブルを追加する（secret schema 12）。
+
 ### 外部キー制約が最小限
 
 明示的な FK は `tool_calls.chat_id`、`sleep_run_steps.sleep_run_id`、`memory_snapshots.run_id` の 3 つ。`messages.chat_id` や `sessions.chat_id` には FK がない。整合性はアプリケーション層で担保。
@@ -738,6 +782,7 @@ Turn 永続化の導入。新規 `turn_runs` テーブル（CHECK 制約付き s
 | `llm_usage_logs` | `egopulse.db.llm_usage_logs` と同 schema | この DB 内のレコードはすべて Secret スコープとして扱われる |
 | `turn_runs` | `egopulse.db.turn_runs` と同 schema | Secret スコープの Turn 状態機械 |
 | `turn_origins` | `egopulse.db.turn_origins` と同 schema | Secret スコープの origin 実行状態 |
+| `recoveries` | `egopulse.db.recoveries` と同 schema | Secret スコープの Turn の回復台帳。`source_kind = 'pulse'` の行は持たない |
 | `db_meta` | `egopulse.db.db_meta` と同 schema | `SECRET_SCHEMA_VERSION` を管理 |
 | `schema_migrations` | `egopulse.db.schema_migrations` と同 schema | |
 
