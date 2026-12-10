@@ -1060,11 +1060,13 @@ async fn run_episodic_update_step(
             .await
     else {
         let error = SleepBatchError::Internal("episodic renderer produced no output".to_string());
-        finish_step_failed(
+        finish_step_failed_with_usage(
             db,
             &ctx.run_id,
             SleepStepName::EpisodicUpdate,
             error.to_string(),
+            step_in,
+            step_out,
         )
         .await;
         return Ok(None);
@@ -1092,11 +1094,13 @@ async fn run_episodic_update_step(
     .await
     {
         warn!(error = %error, "failed to commit episodic update");
-        finish_step_failed(
+        finish_step_failed_with_usage(
             db,
             &ctx.run_id,
             SleepStepName::EpisodicUpdate,
             error.to_string(),
+            step_in,
+            step_out,
         )
         .await;
         return Ok(None);
@@ -1149,10 +1153,15 @@ async fn run_rollup_logic(
         .collect();
 
     let recent = event_rollup::recent_weeks(now, 4, tz_chrono);
+    let complete_months = event_rollup::complete_months_recent(now, 2, tz_chrono);
     let earliest_start = recent
         .last()
-        .map(|w| w.period_start.to_rfc3339())
-        .unwrap_or_else(|| cw.period_start.to_rfc3339());
+        .map(|week| week.period_start)
+        .into_iter()
+        .chain(complete_months.last().map(|month| month.period_start))
+        .min()
+        .unwrap_or(cw.period_start)
+        .to_rfc3339();
     let cw_end = cw.period_end_exclusive.to_rfc3339();
     let agent_for_all = agent_id.to_string();
     let all_events: Vec<EpisodeEvent> = call_blocking(Arc::clone(db), move |db| {
@@ -1179,7 +1188,7 @@ async fn run_rollup_logic(
         tz_chrono,
         &event_rollup::RollupPlannerInput {
             existing_week_rollups: existing_week_rollups.clone(),
-            events: planner_events,
+            events: planner_events.clone(),
         },
     );
 
@@ -1309,6 +1318,7 @@ async fn run_rollup_logic(
         tz_chrono,
         &existing_month_rollups,
         &existing_week_rollups,
+        &planner_events,
     );
 
     // Month rollup generation
@@ -2317,9 +2327,10 @@ mod tests {
     }
 
     fn event_response(title: &str) -> String {
+        let experienced_at = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
         serde_json::json!({
             "events": [{
-                "experienced_at": "2025-01-01T00:01:00Z",
+                "experienced_at": experienced_at,
                 "kind": "decision",
                 "title": title,
                 "body_md": "decided to test",
@@ -2340,7 +2351,6 @@ mod tests {
             // The rollup parser retries once, so the second event response is
             // the deliberately-invalid first attempt.
             event_response("ignored"),
-            r#"{"rollups":[]}"#.to_string(),
             r#"{"rollups":[]}"#.to_string(),
             serde_json::json!({"semantic": "# Semantic\n\n- fact"}).to_string(),
         ]
@@ -3407,7 +3417,7 @@ mod tests {
 
         let events_response = serde_json::json!({
             "events": [{
-                "experienced_at": "2025-01-01T00:01:00Z",
+                "experienced_at": (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339(),
                 "kind": "decision",
                 "title": "test event",
                 "body_md": "decided to test",
@@ -3420,7 +3430,6 @@ mod tests {
         let provider = SequentialMockWithUsage::new(vec![
             (events_response.clone(), 50, 50),
             (events_response, 50, 50),
-            (r#"{"rollups":[]}"#.to_string(), 50, 50),
             (r#"{"rollups":[]}"#.to_string(), 50, 50),
             (r#"{"semantic":""}"#.to_string(), 50, 50),
         ]);
@@ -3536,7 +3545,7 @@ mod tests {
             .db
             .list_sleep_runs("test-agent", &[], None, 10)
             .expect("list");
-        assert_eq!(runs[0].status, SleepRunStatus::PartialFailure);
+        assert_eq!(runs[0].status, SleepRunStatus::Failed);
 
         let events = state
             .db
@@ -3578,7 +3587,7 @@ mod tests {
             .find(|s| s.step_name == SleepStepName::SemanticUpdate)
             .expect("semantic step exists");
 
-        assert_eq!(episodic.status, SleepStepStatus::Success);
+        assert_eq!(episodic.status, SleepStepStatus::Skipped);
         assert_eq!(semantic.status, SleepStepStatus::Skipped);
     }
 

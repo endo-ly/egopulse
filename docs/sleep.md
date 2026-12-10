@@ -233,6 +233,8 @@ step 名は DB の `step_name` 値を正式名称とする。
 | `event_count_mismatch` | 期間内の実イベント数が既存 rollup の `event_count` と一致しない |
 | `source_changed` | 入力 fingerprint が既存 rollup の `source_fingerprint` と一致しない |
 
+イベントが0件の週は rollup を要求しない（空の週として扱う）。
+
 ### Rollup Planner（月次判定ロジック）
 
 | reason | 説明 |
@@ -240,6 +242,8 @@ step 名は DB の `step_name` 値を正式名称とする。
 | `month_end` | 月が終了し、その月の週要約が1件以上あり、月要約が未生成 |
 | `month_stale` | 週要約から再計算した `event_count` / `max_ripple` が既存の月要約と一致しない |
 | `source_changed` | 入力 fingerprint が既存 rollup の `source_fingerprint` と一致しない |
+
+対象月のイベントがある週の rollup が揃っている場合のみ生成する。イベント0件の週は空として扱う。
 
 ### LLM Rollup（週次）
 

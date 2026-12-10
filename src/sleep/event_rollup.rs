@@ -342,7 +342,9 @@ pub(crate) fn plan_week_rollup_updates(
 
     // 1. New closed week (W-1)
     if let Some(w1) = recent.first() {
-        if !existing_week_keys.contains(w1.week_key.as_str()) {
+        if !existing_week_keys.contains(w1.week_key.as_str())
+            && count_events_in_period(&input.events, &w1.period_start, &w1.period_end_exclusive) > 0
+        {
             let key = format!("week:{}", w1.week_key);
             if seen_keys.insert(key) {
                 requests.push(make_week_request(w1, "closed_week", None));
@@ -350,9 +352,12 @@ pub(crate) fn plan_week_rollup_updates(
         }
     }
 
-    // 2. Missing week rollup (any of recent 4)
+    // 2. Missing week rollup (any of recent 4). A week with no events is an
+    // empty week, not a missing summary; do not spend an LLM call on it.
     for wk in &recent {
-        if !existing_week_keys.contains(wk.week_key.as_str()) {
+        if !existing_week_keys.contains(wk.week_key.as_str())
+            && count_events_in_period(&input.events, &wk.period_start, &wk.period_end_exclusive) > 0
+        {
             let key = format!("week:{}", wk.week_key);
             if seen_keys.insert(key) {
                 requests.push(make_week_request(wk, "missing_week", None));
@@ -446,16 +451,35 @@ pub(crate) fn plan_week_rollup_updates(
     requests
 }
 
+fn weeks_in_month(month_key: &str, tz: chrono_tz::Tz) -> Vec<WeekPeriod> {
+    let Some(mp) = month_period_from_key(month_key, tz) else {
+        return Vec::new();
+    };
+    let mut date = mp.period_start.date_naive();
+    let end = mp.period_end_exclusive.date_naive();
+    let mut weeks = Vec::new();
+    while date < end {
+        if date.weekday() == chrono::Weekday::Mon {
+            weeks.push(week_for_date_inner(date, tz));
+        }
+        date += Duration::days(1);
+    }
+    weeks
+}
+
 /// Plans month updates from the month's week rollups.
 ///
 /// Legacy month rollups (no fingerprint) are intentionally skipped. They are
-/// repaired by an explicit backfill, not by the nightly planner.
+/// repaired by an explicit backfill, not by the nightly planner. A month is
+/// deferred while any week that actually has events is still missing a rollup;
+/// weeks with zero events are treated as complete.
 pub(crate) fn plan_month_rollup_updates(
-    _agent_id: &str,
+    agent_id: &str,
     now: DateTime<FixedOffset>,
     tz: chrono_tz::Tz,
     existing_month_rollups: &[ExistingRollupInfo],
     existing_week_rollups: &[ExistingRollupInfo],
+    events: &[PlannerEvent],
 ) -> Vec<RollupRequest> {
     let mut requests = Vec::new();
 
@@ -463,11 +487,38 @@ pub(crate) fn plan_month_rollup_updates(
         .iter()
         .map(|r| (r.period_key.as_str(), r))
         .collect();
+    let existing_week_keys: HashSet<&str> = existing_week_rollups
+        .iter()
+        .map(|rollup| rollup.period_key.as_str())
+        .collect();
 
     let complete_months = complete_months_recent(now, 2, tz);
 
     for mp in &complete_months {
         if now < mp.period_end_exclusive {
+            continue;
+        }
+
+        let expected_weeks = weeks_in_month(&mp.month_key, tz);
+        let mut missing_week = None;
+        for week in &expected_weeks {
+            let event_count =
+                count_events_in_period(events, &week.period_start, &week.period_end_exclusive);
+            if event_count == 0 {
+                continue;
+            }
+            if !existing_week_keys.contains(week.week_key.as_str()) {
+                missing_week = Some(week.week_key.clone());
+                break;
+            }
+        }
+        if let Some(missing_week) = missing_week {
+            warn!(
+                agent_id = %agent_id,
+                month_key = %mp.month_key,
+                missing_week = %missing_week,
+                "month rollup deferred: week rollup is missing"
+            );
             continue;
         }
 
@@ -1099,7 +1150,13 @@ mod tests {
         let input = RollupPlannerInput {
             existing_week_rollups: vec![],
 
-            events: vec![],
+            events: vec![PlannerEvent {
+                id: "evt-w1".to_string(),
+                experienced_at: (recent[0].period_start + Duration::days(1)).to_rfc3339(),
+                encoded_at: now.to_rfc3339(),
+                updated_at: "2025-01-01T00:00:00Z".to_string(),
+                ripple_strength: 1,
+            }],
         };
         let reqs = plan_week_rollup_updates("test-agent", now, jst(), &input);
 
@@ -1130,7 +1187,13 @@ mod tests {
                 source_fingerprint: Some("stale".to_string()),
             }],
 
-            events: vec![],
+            events: vec![PlannerEvent {
+                id: "evt-w2".to_string(),
+                experienced_at: (recent[1].period_start + Duration::days(1)).to_rfc3339(),
+                encoded_at: now.to_rfc3339(),
+                updated_at: "2025-01-01T00:00:00Z".to_string(),
+                ripple_strength: 1,
+            }],
         };
         let reqs = plan_week_rollup_updates("test-agent", now, jst(), &input);
 
@@ -1242,7 +1305,7 @@ mod tests {
             });
         }
 
-        let reqs = plan_month_rollup_updates("test-agent", now, tz, &[], &week_rollups);
+        let reqs = plan_month_rollup_updates("test-agent", now, tz, &[], &week_rollups, &[]);
 
         // April should be detected because W-18 (Apr 27) belongs to April
         let april = reqs.iter().find(|r| r.period_key == "2026-04");
@@ -1274,7 +1337,7 @@ mod tests {
             });
         }
 
-        let reqs = plan_month_rollup_updates("test-agent", now, tz, &[], &week_rollups);
+        let reqs = plan_month_rollup_updates("test-agent", now, tz, &[], &week_rollups, &[]);
 
         assert!(
             !reqs.is_empty(),
@@ -1288,6 +1351,88 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // -----------------------------------------------------------------------
+    #[test]
+    fn test_zero_event_week_is_not_requested() {
+        let now = jst_dt(2026, 5, 27, 10, 0);
+        let input = RollupPlannerInput {
+            existing_week_rollups: Vec::new(),
+            events: Vec::new(),
+        };
+
+        let reqs = plan_week_rollup_updates("test-agent", now, jst(), &input);
+        assert!(
+            reqs.is_empty(),
+            "weeks with no events must not trigger a rollup call: {reqs:?}"
+        );
+    }
+
+    #[test]
+    fn test_month_deferred_when_event_week_has_no_rollup() {
+        let now = jst_dt(2026, 7, 15, 10, 0);
+        let tz = jst();
+        let june_week = ExistingRollupInfo {
+            period_key: "2026-W25".to_string(),
+            event_count: 5,
+            max_ripple: 3,
+            summary_md: "W25 summary".to_string(),
+            source_fingerprint: Some("week-fingerprint".to_string()),
+        };
+        let events = vec![PlannerEvent {
+            id: "evt-w26".to_string(),
+            experienced_at: jst_dt(2026, 6, 23, 10, 0).to_rfc3339(),
+            encoded_at: now.to_rfc3339(),
+            updated_at: "2025-01-01T00:00:00Z".to_string(),
+            ripple_strength: 1,
+        }];
+
+        let reqs = plan_month_rollup_updates(
+            "test-agent",
+            now,
+            tz,
+            &[],
+            std::slice::from_ref(&june_week),
+            &events,
+        );
+        assert!(
+            !reqs.iter().any(|request| request.period_key == "2026-06"),
+            "June month must wait for W26 rollup: {reqs:?}"
+        );
+    }
+
+    #[test]
+    fn test_month_generates_when_only_empty_weeks_lack_rollups() {
+        let now = jst_dt(2026, 7, 15, 10, 0);
+        let tz = jst();
+        let june_week = ExistingRollupInfo {
+            period_key: "2026-W25".to_string(),
+            event_count: 5,
+            max_ripple: 3,
+            summary_md: "W25 summary".to_string(),
+            source_fingerprint: Some("week-fingerprint".to_string()),
+        };
+        let events = vec![PlannerEvent {
+            id: "evt-w25".to_string(),
+            experienced_at: jst_dt(2026, 6, 16, 10, 0).to_rfc3339(),
+            encoded_at: now.to_rfc3339(),
+            updated_at: "2025-01-01T00:00:00Z".to_string(),
+            ripple_strength: 1,
+        }];
+
+        let reqs = plan_month_rollup_updates(
+            "test-agent",
+            now,
+            tz,
+            &[],
+            std::slice::from_ref(&june_week),
+            &events,
+        );
+        let june = reqs
+            .iter()
+            .find(|request| request.period_key == "2026-06")
+            .expect("empty weeks should not block the month");
+        assert_eq!(june.reason, "month_end");
+    }
+
     #[test]
     fn test_planner_does_not_detect_background_candidates() {
         let now = jst_dt(2026, 5, 27, 10, 0);
@@ -1390,7 +1535,7 @@ mod tests {
             })
             .collect();
         let month_reqs =
-            plan_month_rollup_updates("test-agent", now, tz, &month_rollups, &week_rollups);
+            plan_month_rollup_updates("test-agent", now, tz, &month_rollups, &week_rollups, &[]);
         assert!(
             month_reqs.is_empty(),
             "month planner should have no requests when months exist: {month_reqs:?}"
@@ -1429,6 +1574,7 @@ mod tests {
             tz,
             &[june_month, may_month],
             std::slice::from_ref(&june_week),
+            &[],
         );
         let june = reqs
             .iter()
@@ -1887,7 +2033,7 @@ mod tests {
         };
 
         let reqs =
-            plan_month_rollup_updates("test-agent", now, tz, &[existing_month], &week_rollups);
+            plan_month_rollup_updates("test-agent", now, tz, &[existing_month], &week_rollups, &[]);
 
         let rolling = reqs.iter().find(|r| r.period_key == ro_month.month_key);
         assert!(
@@ -1966,6 +2112,7 @@ mod tests {
             tz,
             &[],
             std::slice::from_ref(&june_week_rollup),
+            &[],
         );
 
         let june_req = reqs.iter().find(|r| r.period_key == "2026-06");
@@ -1990,8 +2137,14 @@ mod tests {
                 tz,
             )),
         };
-        let reqs2 =
-            plan_month_rollup_updates("test-agent", now, tz, &[existing_june], &[june_week_rollup]);
+        let reqs2 = plan_month_rollup_updates(
+            "test-agent",
+            now,
+            tz,
+            &[existing_june],
+            &[june_week_rollup],
+            &[],
+        );
         let june_req2 = reqs2.iter().find(|r| r.period_key == "2026-06");
         assert!(june_req2.is_none(), "should skip existing month rollup");
     }
@@ -2154,7 +2307,13 @@ mod tests {
                 week_rollup_for_w4.clone(),
             ],
 
-            events: vec![],
+            events: vec![PlannerEvent {
+                id: "evt-w1".to_string(),
+                experienced_at: (w1.period_start + Duration::days(1)).to_rfc3339(),
+                encoded_at: now.to_rfc3339(),
+                updated_at: "2025-01-01T00:00:00Z".to_string(),
+                ripple_strength: 1,
+            }],
         };
 
         let week_reqs = plan_week_rollup_updates("test-agent", now, tz, &input);
@@ -2177,6 +2336,7 @@ mod tests {
             tz,
             &[],
             &[week_rollup_for_w2, week_rollup_for_w3, week_rollup_for_w4],
+            &[],
         );
         for req in &month_reqs {
             assert_eq!(
