@@ -231,6 +231,9 @@ step 名は DB の `step_name` 値を正式名称とする。
 | `missing_week` | 直近 4 週のいずれかに要約が未生成 |
 | `delayed_events` | 最近 2 日以内に encode されたが、体験日が閉じた週に属するイベントがある |
 | `event_count_mismatch` | 期間内の実イベント数が既存 rollup の `event_count` と一致しない |
+| `source_changed` | 入力 fingerprint が既存 rollup の `source_fingerprint` と一致しない |
+
+イベントが0件の週は rollup を要求しない（空の週として扱う）。
 
 ### Rollup Planner（月次判定ロジック）
 
@@ -238,6 +241,9 @@ step 名は DB の `step_name` 値を正式名称とする。
 |---|---|
 | `month_end` | 月が終了し、その月の週要約が1件以上あり、月要約が未生成 |
 | `month_stale` | 週要約から再計算した `event_count` / `max_ripple` が既存の月要約と一致しない |
+| `source_changed` | 入力 fingerprint が既存 rollup の `source_fingerprint` と一致しない |
+
+対象月のイベントがある週の rollup が揃っている場合のみ生成する。イベント0件の週は空として扱う。
 
 ### LLM Rollup（週次）
 
@@ -284,12 +290,13 @@ step 名は DB の `step_name` 値を正式名称とする。
   - 統合可能 bullet: `insight`, `feat`, `anomaly`, `world`, `rhythm` は同種イベントを集約して 1〜3 bullet
   - Kind 優先度: decision > relationship > self > insight > feat > anomaly > world > rhythm
 - **月要約**: 合計4 bullet 程度（前半・後半で各2 bullet 目安。週要約1つにつき約1 bullet の密度）。`[kind]` タグなし。前月の月要約と重複する内容は繰り返さない
+- `summary_md` は全体で 8,000 文字以内
 - 保持: 固有名詞、明示的な決定事項、決定理由、制約、未解決の論点、関係性や自己認識の変化
 - 削る: 低重要度の細部、冗長な経緯、一時的な雑談
 
 ### LLM Rollup（月次）
 
-月次は週次ロールアップの要約を入力とし、前月の月要約も `previous_summary_md` として渡す。これにより時系列的一貫性を担保する。
+月次は週次ロールアップの要約を入力とし、前月の月要約は `previous_month_summary_md` として短い参照だけを渡す。これにより時系列的一貫性と重複抑制を図る。
 
 ### Episodic Renderer
 
@@ -305,9 +312,9 @@ step 名は DB の `step_name` 値を正式名称とする。
 
 ### 動作特性
 
-- **Best-effort**: 失敗しても既存ロールアップを維持
-- **冪等**: 同一 `(agent_id, granularity, period_key)` で upsert
-- **リトライ**: JSON パース失敗時は1回だけ修正リトライする
+- **Best-effort**: 失敗した rollup はスキップし、既存を維持。他の rollup と render は続行する
+- **冪等**: 同一 `(agent_id, granularity, period_key)` で upsert。`source_fingerprint` が一致する期間は再生成しない。fingerprint がない legacy rollup は自動再生成しない
+- **リトライ**: JSON/schema エラーと length エラーを分ける。length は文字数予算を明示して1回だけ短縮リトライする
 - **セキュリティ**: 入出力に secret redaction を適用
 
 ---

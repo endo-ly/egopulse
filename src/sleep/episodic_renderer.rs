@@ -140,11 +140,8 @@ pub(crate) async fn render_episodic_view(
         now,
         tz_name: tz_str.to_string(),
         week_key: cw.week_key.clone(),
-        week_start: extract_date_only(&cw.period_start.to_rfc3339()),
-        week_end: {
-            let end = cw.period_end_exclusive.date_naive() - chrono::Duration::days(1);
-            end.format("%Y-%m-%d").to_string()
-        },
+        week_start: extract_date_in_tz(&cw.period_start.to_rfc3339(), tz_str),
+        week_end: adjust_exclusive_end_to_inclusive(&cw.period_end_exclusive.to_rfc3339(), tz_str),
     };
 
     Some(render_episodic_md(
@@ -187,11 +184,15 @@ pub(crate) fn render_episodic_md(
             &ctx.week_start,
             &ctx.week_end,
             current_week_events,
+            &ctx.tz_name,
         ));
     }
 
     if !recent_week_rollups.is_empty() {
-        sections.push(render_rollup_section_week(recent_week_rollups));
+        sections.push(render_rollup_section_week(
+            recent_week_rollups,
+            &ctx.tz_name,
+        ));
     }
 
     if !recent_month_rollups.is_empty() {
@@ -214,6 +215,7 @@ fn render_current_week(
     week_start: &str,
     week_end: &str,
     events: &[RendererEvent],
+    tz_name: &str,
 ) -> String {
     let mut out = format!(
         "## Current Week: {} ({}..{})",
@@ -222,7 +224,7 @@ fn render_current_week(
 
     let mut grouped: BTreeMap<String, Vec<&RendererEvent>> = BTreeMap::new();
     for event in events {
-        let date = extract_date(&event.experienced_at);
+        let date = extract_date_in_tz(&event.experienced_at, tz_name);
         grouped.entry(date).or_default().push(event);
     }
 
@@ -230,7 +232,7 @@ fn render_current_week(
         out.push_str(&format!("\n\n### {}", date));
 
         let mut sorted = date_events.clone();
-        sorted.sort_by(|a, b| a.experienced_at.cmp(&b.experienced_at));
+        sorted.sort_by_key(|event| DateTime::parse_from_rfc3339(&event.experienced_at).ok());
 
         for event in sorted {
             out.push_str(&format!(
@@ -246,12 +248,12 @@ fn render_current_week(
     out
 }
 
-fn render_rollup_section_week(rollups: &[RendererRollup]) -> String {
+fn render_rollup_section_week(rollups: &[RendererRollup], tz_name: &str) -> String {
     let mut out = String::from("## Recent Weeks");
 
     for rollup in rollups {
-        let start = extract_date_only(&rollup.period_start);
-        let end = adjust_exclusive_end_to_inclusive(&rollup.period_end_exclusive);
+        let start = extract_date_in_tz(&rollup.period_start, tz_name);
+        let end = adjust_exclusive_end_to_inclusive(&rollup.period_end_exclusive, tz_name);
         out.push_str(&format!(
             "\n\n### {} ({}..{}) r{}\n{}",
             rollup.period_key, start, end, rollup.max_ripple, rollup.summary_md
@@ -290,16 +292,15 @@ fn render_background_months(rollups: &[&RendererRollup]) -> String {
     out
 }
 
-fn extract_date(rfc3339: &str) -> String {
-    rfc3339.get(..10).unwrap_or(rfc3339).to_string()
+fn extract_date_in_tz(rfc3339: &str, tz_name: &str) -> String {
+    let tz: chrono_tz::Tz = tz_name.parse().unwrap_or(chrono_tz::UTC);
+    DateTime::parse_from_rfc3339(rfc3339)
+        .map(|dt| dt.with_timezone(&tz).format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| rfc3339.get(..10).unwrap_or(rfc3339).to_string())
 }
 
-fn extract_date_only(dt_str: &str) -> String {
-    dt_str.get(..10).unwrap_or(dt_str).to_string()
-}
-
-fn adjust_exclusive_end_to_inclusive(dt_str: &str) -> String {
-    let date_str = extract_date_only(dt_str);
+fn adjust_exclusive_end_to_inclusive(dt_str: &str, tz_name: &str) -> String {
+    let date_str = extract_date_in_tz(dt_str, tz_name);
     let parsed = chrono::NaiveDate::parse_from_str(&date_str, "%Y-%m-%d");
     match parsed {
         Ok(date) => {
@@ -418,6 +419,21 @@ mod tests {
             earlier_pos < later_pos,
             "earlier event should appear before later event"
         );
+    }
+
+    #[test]
+    fn test_render_current_week_groups_by_local_date() {
+        // UTC 2026-05-24T20:00:00Z is 2026-05-25 05:00 JST.
+        let events = vec![make_event(
+            "2026-05-24T20:00:00Z",
+            "insight",
+            "Local date event",
+            "",
+            3,
+        )];
+        let output = render_with(&events, &[], &[], &[]);
+        assert!(output.contains("### 2026-05-25"));
+        assert!(!output.contains("### 2026-05-24"));
     }
 
     #[test]

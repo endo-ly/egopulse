@@ -28,7 +28,7 @@
           "event_count": 8
         }
       ],
-      "previous_month_summary_md": "前月の要約テキスト"
+      "previous_month_summary_md": "前月の要約の短い参照"
     }
   ]
 }
@@ -42,9 +42,9 @@
 | `period_key` | `2026-04`（年月） |
 | `period_start` / `period_end_exclusive` | 対象期間の開始・終了（RFC 3339） |
 | `reason` | この rollup が要求された理由（`month_end`, `missing_month` など）。参照用。 |
-| `previous_summary_md` | 前回この月に対して生成された要約。存在しない場合は `null`。**新情報を反映して上書き更新する** |
+| `previous_summary_md` | 前回この月に対して生成された要約。存在しない場合は `null`。**連続性のための参照用。そのままコピーしない** |
 | `week_rollups` | この月に含まれる週要約の配列。各要素に `period_key`, `summary_md`, `max_ripple`, `event_count` を持つ |
-| `previous_month_summary_md` | 前月の月要約テキスト。存在しない場合は `null` |
+| `previous_month_summary_md` | 前月の月要約の短い参照。存在しない場合は `null`。**重複回避のための参照用** |
 
 各 week_rollup:
 
@@ -85,21 +85,22 @@ Markdown、コードブロック、説明文、余計なキーは一切出力し
 
 summary_md は Markdown bullet のみ。
 
+**summary_md は全体で 8,000 文字以内。**
+
 ### 月要約
 
 月を前半（1日〜15日頃）と後半（16日〜月末）に分け、おおむね時系列で並べる。合計4 bullet 程度（各半月で2 bullet 目安）。週要約1つにつき約1 bullet の密度。
 
 各 bullet にはその期間に起きた主要な出来事・決定・変化を簡潔に記述する。`[kind]` タグは付けなくてよい。月全体の流れ・トレンド・重要な転換点を俯瞰して要約する。
 
-**重複排除**: 先月の月要約（previous_month_summary_md）と重複する内容は繰り返さない。先月に既に記載されている事実は、今月に新たな変化がない限り省略する。
+**重複排除**: `previous_month_summary_md` は前月の短い参照。前月に既に書いた事実は、今月に変化がない限り繰り返さない。
 
-### 更新ルール
+### 参照要約
 
-previous_summary_md がある場合:
-- 前回 bullet のうち依然有効なものはそのまま残す（書き換えない）
-- 新情報から重要な事実を新しい bullet として末尾に追加
-- 重要度が明らかに下がった bullet は削除
-- 新情報と重複する内容は統合する（重複 bullet を作らない）
+`previous_summary_md` は前回の要約。連続性のために参照する。
+- そのままコピーしない。前回の bullet を維持することに拘束されない。
+- 重要な事実・決定・関係性・未解決の論点は残す。
+- 予算を超えないように、全体を書き直す。
 
 保持するもの:
 - 固有名詞、明示的な決定事項、決定理由

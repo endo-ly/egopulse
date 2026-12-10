@@ -44,7 +44,7 @@
 | `period_key` | `2026-W21`（ISO週） |
 | `period_start` / `period_end_exclusive` | 対象期間の開始・終了（RFC 3339） |
 | `reason` | この rollup が要求された理由（`closed_week`, `missing_week`, `delayed_events` など）。参照用。 |
-| `previous_summary_md` | 前回この期間に対して生成された要約。存在しない場合は `null`。**新イベントを反映して上書き更新する** |
+| `previous_summary_md` | 前回この期間に対して生成された要約。存在しない場合は `null`。**連続性のための参照用。そのままコピーしない** |
 | `events` | 期間内の episode_events 配列 |
 
 各 event:
@@ -89,6 +89,8 @@ Markdown、コードブロック、説明文、余計なキーは一切出力し
 
 summary_md は Markdown bullet のみ。各 bullet の先頭に `[kind]` タグを付ける。
 
+**summary_md は全体で 8,000 文字以内。**
+
 ### 週要約
 
 イベントを個別に書き出すのではなく、共通の主題・因果関係を抽出して集約し、凝縮された bullet として構成する。
@@ -121,13 +123,12 @@ decision > relationship > self > insight > feat > anomaly > world > rhythm
 
 高い優先度の kind から先に bullet を書く。
 
-### 更新ルール
+### 参照要約
 
-previous_summary_md がある場合:
-- 前回 bullet のうち依然有効なものはそのまま残す（書き換えない）
-- 新イベントから重要な事実を新しい bullet として末尾に追加
-- 重要度が明らかに下がった bullet は削除
-- 新イベントと重複する内容は統合する（重複 bullet を作らない）
+`previous_summary_md` は前回の要約。連続性のために参照する。
+- そのままコピーしない。前回の bullet を維持することに拘束されない。
+- 重要な事実・決定・関係性・未解決の論点は残す。
+- 予算を超えないように、全体を書き直す。
 
 保持するもの:
 - 固有名詞、明示的な決定事項、決定理由

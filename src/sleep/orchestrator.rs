@@ -1,11 +1,10 @@
 //! Sleep batch orchestrator — coordinates event_extraction, episodic_update,
 //! semantic_update, and publish/finalize.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::Datelike;
 use chrono_tz::OffsetComponents;
 
 use tracing::{info, warn};
@@ -384,13 +383,112 @@ pub async fn run_events_extract(
     Ok(())
 }
 
+#[derive(Default, Clone, Copy)]
+struct RollupTokenUsage {
+    input: i64,
+    output: i64,
+}
+
+struct RollupCallResult {
+    valid: Vec<event_rollup::RollupOutputItem>,
+    failures: Vec<event_rollup::RollupOutputFailure>,
+}
+
+const ROLLUP_SCHEMA_RETRY_GUARD: &str = "\
+Your previous response was not valid JSON according to the expected schema. \
+You must respond with ONLY a JSON object containing exactly one key: \
+\"rollups\" (an array of rollup objects). \
+Each rollup must have: granularity, period_key, summary_md, max_ripple, event_count. \
+Do not include any other keys, markdown formatting, code blocks, or explanatory text. \
+Output the raw JSON object and nothing else.";
+
+fn rollup_retry_guard(failures: &[event_rollup::RollupOutputFailure]) -> (String, bool) {
+    let has_length_failure = failures.iter().any(|failure| {
+        matches!(
+            &failure.error,
+            event_rollup::RollupOutputError::Length { .. }
+        )
+    });
+
+    let details = failures
+        .iter()
+        .map(|failure| {
+            let period = failure.period_key.as_deref().unwrap_or("unknown");
+            match &failure.error {
+                event_rollup::RollupOutputError::Length {
+                    actual_chars,
+                    max_chars,
+                    ..
+                } => format!(
+                    "- {period}: summary_md is {actual_chars} characters; max is {max_chars}"
+                ),
+                event_rollup::RollupOutputError::Validation(message)
+                | event_rollup::RollupOutputError::JsonParse(message) => {
+                    format!("- {period}: {message}")
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    (
+        format!(
+            "Your previous response contained rollups that failed validation:\n{details}\n\
+             Rewrite the entire response as raw JSON only. For every rollup, summary_md must be \
+             at most {} characters. Use only requested period_key values. summary_md must not \
+             contain evt_ IDs. max_ripple must be 1-5. event_count must be >= 0.",
+            event_rollup::SUMMARY_MD_TARGET_CHARS,
+        ),
+        !has_length_failure,
+    )
+}
+
+fn merge_rollup_outcomes(
+    first: event_rollup::RollupParseOutcome,
+    retry: event_rollup::RollupParseOutcome,
+) -> event_rollup::RollupParseOutcome {
+    let mut valid_by_key: HashMap<String, event_rollup::RollupOutputItem> = first
+        .valid
+        .into_iter()
+        .map(|item| (item.period_key.clone(), item))
+        .collect();
+
+    // Recover any period that the retry produced valid output for. A retry can
+    // correct a previously invalid period_key (e.g. "2026-W2" -> "2026-W02"),
+    // so do not gate this on the first attempt's failed key set.
+    for item in retry.valid {
+        valid_by_key.entry(item.period_key.clone()).or_insert(item);
+    }
+
+    // Keep one failure per period. The retry's failure is the latest state.
+    let mut failures_by_period: BTreeMap<Option<String>, event_rollup::RollupOutputFailure> =
+        BTreeMap::new();
+    for failure in first.failures.into_iter().chain(retry.failures) {
+        failures_by_period.insert(failure.period_key.clone(), failure);
+    }
+    let failures: Vec<_> = failures_by_period
+        .into_values()
+        .filter(|failure| {
+            failure
+                .period_key
+                .as_ref()
+                .is_none_or(|key| !valid_by_key.contains_key(key))
+        })
+        .collect();
+
+    let mut valid: Vec<_> = valid_by_key.into_values().collect();
+    valid.sort_by(|a, b| a.period_key.cmp(&b.period_key));
+    event_rollup::RollupParseOutcome { valid, failures }
+}
+
 async fn call_rollup_llm_with_retry(
     provider: &Arc<dyn LlmProvider>,
     system_prompt: &str,
     input_json: &str,
     valid_keys: &HashSet<String>,
     agent_id: &str,
-) -> Result<(Vec<event_rollup::RollupOutputItem>, i64, i64), SleepBatchError> {
+    usage: &mut RollupTokenUsage,
+) -> Result<RollupCallResult, SleepBatchError> {
     let user_prompt = event_rollup::build_rollup_user_prompt(input_json);
     let user_message = Message::text("user", user_prompt);
 
@@ -402,30 +500,94 @@ async fn call_rollup_llm_with_retry(
         "episodic_update",
     )
     .await?;
+    usage.input = usage
+        .input
+        .saturating_add(response.usage.as_ref().map_or(0, |u| u.input_tokens));
+    usage.output = usage
+        .output
+        .saturating_add(response.usage.as_ref().map_or(0, |u| u.output_tokens));
 
-    let first_input = response.usage.as_ref().map_or(0, |u| u.input_tokens);
-    let first_output = response.usage.as_ref().map_or(0, |u| u.output_tokens);
     let output_json = event_rollup::redact_secrets(&response.content);
 
     match event_rollup::parse_rollup_output(&output_json, valid_keys) {
-        Ok(outputs) => Ok((outputs, first_input, first_output)),
+        Ok(first) if first.failures.is_empty() => Ok(RollupCallResult {
+            valid: first.valid,
+            failures: first.failures,
+        }),
+        Ok(first) => {
+            warn!(
+                agent_id = %agent_id,
+                failures = first.failures.len(),
+                "rollup validation failed for some periods; retrying once"
+            );
+            let (guard, include_previous) = rollup_retry_guard(&first.failures);
+            let mut retry_messages = vec![user_message];
+            if include_previous {
+                retry_messages.push(Message::text("assistant", &response.content));
+            }
+            retry_messages.push(Message::text("user", guard));
+
+            let retry_response = match super::llm_call::send(
+                provider,
+                agent_id,
+                system_prompt,
+                Arc::new(retry_messages),
+                "episodic_update",
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    warn!(
+                        agent_id = %agent_id,
+                        error = %error,
+                        "rollup retry failed; keeping first attempt"
+                    );
+                    return Ok(RollupCallResult {
+                        valid: first.valid,
+                        failures: first.failures,
+                    });
+                }
+            };
+            usage.input = usage
+                .input
+                .saturating_add(retry_response.usage.as_ref().map_or(0, |u| u.input_tokens));
+            usage.output = usage
+                .output
+                .saturating_add(retry_response.usage.as_ref().map_or(0, |u| u.output_tokens));
+
+            let retry_json = event_rollup::redact_secrets(&retry_response.content);
+            match event_rollup::parse_rollup_output(&retry_json, valid_keys) {
+                Ok(retry) => {
+                    let merged = merge_rollup_outcomes(first, retry);
+                    Ok(RollupCallResult {
+                        valid: merged.valid,
+                        failures: merged.failures,
+                    })
+                }
+                Err(retry_error) => {
+                    warn!(
+                        agent_id = %agent_id,
+                        error = %retry_error,
+                        "rollup retry returned invalid JSON; keeping first attempt"
+                    );
+                    Ok(RollupCallResult {
+                        valid: first.valid,
+                        failures: first.failures,
+                    })
+                }
+            }
+        }
         Err(first_error) => {
             warn!(
                 agent_id = %agent_id,
                 error = %first_error,
-                "rollup parse failed; retrying once"
+                "rollup JSON parse failed; retrying once"
             );
-            const ROLLUP_RETRY_GUARD: &str = "\
-Your previous response was not valid JSON according to the expected schema. \
-You must respond with ONLY a JSON object containing exactly one key: \
-\"rollups\" (an array of rollup objects). \
-Each rollup must have: granularity, period_key, summary_md, max_ripple, event_count. \
-Do not include any other keys, markdown formatting, code blocks, or explanatory text. \
-Output the raw JSON object and nothing else.";
             let retry_messages = vec![
                 user_message,
                 Message::text("assistant", &response.content),
-                Message::text("user", ROLLUP_RETRY_GUARD),
+                Message::text("user", ROLLUP_SCHEMA_RETRY_GUARD),
             ];
             let retry_response = super::llm_call::send(
                 provider,
@@ -435,15 +597,19 @@ Output the raw JSON object and nothing else.";
                 "episodic_update",
             )
             .await?;
+            usage.input = usage
+                .input
+                .saturating_add(retry_response.usage.as_ref().map_or(0, |u| u.input_tokens));
+            usage.output = usage
+                .output
+                .saturating_add(retry_response.usage.as_ref().map_or(0, |u| u.output_tokens));
 
-            let retry_input = retry_response.usage.as_ref().map_or(0, |u| u.input_tokens);
-            let retry_output = retry_response.usage.as_ref().map_or(0, |u| u.output_tokens);
-            let combined_input = first_input.saturating_add(retry_input);
-            let combined_output = first_output.saturating_add(retry_output);
             let retry_json = event_rollup::redact_secrets(&retry_response.content);
-
             match event_rollup::parse_rollup_output(&retry_json, valid_keys) {
-                Ok(outputs) => Ok((outputs, combined_input, combined_output)),
+                Ok(retry) => Ok(RollupCallResult {
+                    valid: retry.valid,
+                    failures: retry.failures,
+                }),
                 Err(retry_error) => {
                     warn!(
                         agent_id = %agent_id,
@@ -775,6 +941,17 @@ async fn finish_step_failed(
     step_name: SleepStepName,
     error_message: String,
 ) {
+    finish_step_failed_with_usage(db, run_id, step_name, error_message, 0, 0).await;
+}
+
+async fn finish_step_failed_with_usage(
+    db: &Arc<Database>,
+    run_id: &str,
+    step_name: SleepStepName,
+    error_message: String,
+    input_tokens: i64,
+    output_tokens: i64,
+) {
     let run_id = run_id.to_string();
     call_blocking(Arc::clone(db), move |db| {
         db.finish_sleep_step(
@@ -782,8 +959,8 @@ async fn finish_step_failed(
             step_name,
             SleepStepResult {
                 status: SleepStepStatus::Failed,
-                input_tokens: 0,
-                output_tokens: 0,
+                input_tokens,
+                output_tokens,
                 error_message: Some(&error_message),
                 metadata_json: None,
             },
@@ -853,21 +1030,26 @@ async fn run_episodic_update_step(
         }
     };
 
-    let (step_in, step_out, changed) =
-        match run_rollup_logic(ctx, db, agent_id, now, tz_chrono, &cw).await {
-            Ok(result) => result,
+    let mut rollup_usage = RollupTokenUsage::default();
+    let changed =
+        match run_rollup_logic(ctx, db, agent_id, now, tz_chrono, &cw, &mut rollup_usage).await {
+            Ok(changed) => changed,
             Err(error) => {
                 warn!(error = %error, "episodic update failed");
-                finish_step_failed(
+                finish_step_failed_with_usage(
                     db,
                     &ctx.run_id,
                     SleepStepName::EpisodicUpdate,
                     error.to_string(),
+                    rollup_usage.input,
+                    rollup_usage.output,
                 )
                 .await;
                 return Ok(None);
             }
         };
+    let step_in = rollup_usage.input;
+    let step_out = rollup_usage.output;
     if !changed {
         finish_step_skipped(db, &ctx.run_id, SleepStepName::EpisodicUpdate).await;
         return Ok(None);
@@ -878,11 +1060,13 @@ async fn run_episodic_update_step(
             .await
     else {
         let error = SleepBatchError::Internal("episodic renderer produced no output".to_string());
-        finish_step_failed(
+        finish_step_failed_with_usage(
             db,
             &ctx.run_id,
             SleepStepName::EpisodicUpdate,
             error.to_string(),
+            step_in,
+            step_out,
         )
         .await;
         return Ok(None);
@@ -910,11 +1094,13 @@ async fn run_episodic_update_step(
     .await
     {
         warn!(error = %error, "failed to commit episodic update");
-        finish_step_failed(
+        finish_step_failed_with_usage(
             db,
             &ctx.run_id,
             SleepStepName::EpisodicUpdate,
             error.to_string(),
+            step_in,
+            step_out,
         )
         .await;
         return Ok(None);
@@ -932,9 +1118,8 @@ async fn run_rollup_logic(
     now: chrono::DateTime<chrono::FixedOffset>,
     tz_chrono: chrono_tz::Tz,
     cw: &event_rollup::WeekPeriod,
-) -> Result<(i64, i64, bool), SleepBatchError> {
-    let mut total_input: i64 = 0;
-    let mut total_output: i64 = 0;
+    usage: &mut RollupTokenUsage,
+) -> Result<bool, SleepBatchError> {
     let agent_for_plan = agent_id.to_string();
     let existing_week_rollups: Vec<event_rollup::ExistingRollupInfo> =
         call_blocking(Arc::clone(db), move |db| {
@@ -947,6 +1132,7 @@ async fn run_rollup_logic(
             event_count: r.event_count,
             max_ripple: r.max_ripple,
             summary_md: r.summary_md,
+            source_fingerprint: r.source_fingerprint,
         })
         .collect();
 
@@ -962,14 +1148,20 @@ async fn run_rollup_logic(
             event_count: r.event_count,
             max_ripple: r.max_ripple,
             summary_md: r.summary_md,
+            source_fingerprint: r.source_fingerprint,
         })
         .collect();
 
     let recent = event_rollup::recent_weeks(now, 4, tz_chrono);
+    let complete_months = event_rollup::complete_months_recent(now, 2, tz_chrono);
     let earliest_start = recent
         .last()
-        .map(|w| w.period_start.to_rfc3339())
-        .unwrap_or_else(|| cw.period_start.to_rfc3339());
+        .map(|week| week.period_start)
+        .into_iter()
+        .chain(complete_months.last().map(|month| month.period_start))
+        .min()
+        .unwrap_or(cw.period_start)
+        .to_rfc3339();
     let cw_end = cw.period_end_exclusive.to_rfc3339();
     let agent_for_all = agent_id.to_string();
     let all_events: Vec<EpisodeEvent> = call_blocking(Arc::clone(db), move |db| {
@@ -980,8 +1172,10 @@ async fn run_rollup_logic(
     let planner_events: Vec<event_rollup::PlannerEvent> = all_events
         .iter()
         .map(|e| event_rollup::PlannerEvent {
+            id: e.id.clone(),
             experienced_at: e.experienced_at.clone(),
             encoded_at: e.encoded_at.clone(),
+            updated_at: e.updated_at.clone(),
             ripple_strength: e.ripple_strength,
         })
         .collect();
@@ -994,7 +1188,7 @@ async fn run_rollup_logic(
         tz_chrono,
         &event_rollup::RollupPlannerInput {
             existing_week_rollups: existing_week_rollups.clone(),
-            events: planner_events,
+            events: planner_events.clone(),
         },
     );
 
@@ -1015,6 +1209,7 @@ async fn run_rollup_logic(
                 .iter()
                 .map(|e| event_rollup::RollupEvent {
                     id: e.id.clone(),
+                    updated_at: e.updated_at.clone(),
                     experienced_at: e.experienced_at.clone(),
                     kind: e.kind.to_string(),
                     title: e.title.clone(),
@@ -1037,17 +1232,25 @@ async fn run_rollup_logic(
         let valid_keys: HashSet<String> =
             week_requests.iter().map(|r| r.period_key.clone()).collect();
 
-        let (rollup_outputs, rollup_in, rollup_out) = call_rollup_llm_with_retry(
+        let week_result = call_rollup_llm_with_retry(
             &ctx.provider,
             &week_system_prompt,
             &week_input_json,
             &valid_keys,
             agent_id,
+            usage,
         )
         .await?;
-
-        total_input = total_input.saturating_add(rollup_in);
-        total_output = total_output.saturating_add(rollup_out);
+        for failure in &week_result.failures {
+            warn!(
+                agent_id = %agent_id,
+                granularity = ?failure.granularity,
+                period_key = ?failure.period_key,
+                error = %failure.error,
+                "week rollup skipped"
+            );
+        }
+        let rollup_outputs = week_result.valid;
 
         let requests_by_key: HashMap<&str, &event_rollup::RollupRequest> = week_requests
             .iter()
@@ -1060,6 +1263,9 @@ async fn run_rollup_logic(
             };
             let (computed_max_ripple, computed_event_count) =
                 event_rollup::compute_rollup_stats(week_events_map.get(&rollup_output.period_key));
+            let source_fingerprint = week_events_map
+                .get(&rollup_output.period_key)
+                .map(|events| event_rollup::week_source_fingerprint(events));
             let rollup = crate::storage::EpisodeRollup {
                 id: uuid::Uuid::new_v4().to_string(),
                 agent_id: agent_id.to_string(),
@@ -1070,6 +1276,7 @@ async fn run_rollup_logic(
                 summary_md: rollup_output.summary_md.clone(),
                 max_ripple: computed_max_ripple,
                 event_count: computed_event_count,
+                source_fingerprint: source_fingerprint.clone(),
                 generated_run_id: ctx.run_id.clone(),
                 created_at: now.to_rfc3339(),
                 updated_at: now.to_rfc3339(),
@@ -1084,11 +1291,15 @@ async fn run_rollup_logic(
         for rollup_output in &rollup_outputs {
             let (computed_max_ripple, computed_event_count) =
                 event_rollup::compute_rollup_stats(week_events_map.get(&rollup_output.period_key));
+            let source_fingerprint = week_events_map
+                .get(&rollup_output.period_key)
+                .map(|events| event_rollup::week_source_fingerprint(events));
             let updated = event_rollup::ExistingRollupInfo {
                 period_key: rollup_output.period_key.clone(),
                 event_count: computed_event_count,
                 max_ripple: computed_max_ripple,
                 summary_md: rollup_output.summary_md.clone(),
+                source_fingerprint,
             };
             if let Some(idx) = existing_week_rollups
                 .iter()
@@ -1107,6 +1318,7 @@ async fn run_rollup_logic(
         tz_chrono,
         &existing_month_rollups,
         &existing_week_rollups,
+        &planner_events,
     );
 
     // Month rollup generation
@@ -1129,35 +1341,8 @@ async fn run_rollup_logic(
             week_rollups_map.insert(req.period_key.clone(), summaries);
         }
 
-        let mut previous_month_map: HashMap<String, String> = HashMap::new();
-        for req in &month_requests {
-            if let Some(mp) = event_rollup::month_period_from_key(&req.period_key, tz_chrono) {
-                let prev_year = if mp.period_start.month() == 1 {
-                    mp.period_start.year() - 1
-                } else {
-                    mp.period_start.year()
-                };
-                let prev_month = if mp.period_start.month() == 1 {
-                    12
-                } else {
-                    mp.period_start.month() - 1
-                };
-                let prev_key = format!("{}-{:02}", prev_year, prev_month);
-                if let Some(prev_rollup) = existing_month_rollups
-                    .iter()
-                    .find(|r| r.period_key == prev_key)
-                {
-                    previous_month_map
-                        .insert(req.period_key.clone(), prev_rollup.summary_md.clone());
-                }
-            }
-        }
-
-        let month_input = event_rollup::build_month_rollup_requests(
-            &month_requests,
-            &week_rollups_map,
-            &previous_month_map,
-        );
+        let month_input =
+            event_rollup::build_month_rollup_requests(&month_requests, &week_rollups_map);
         let month_input_json = serde_json::to_string_pretty(&serde_json::json!({
             "rollup_requests": month_input
         }))
@@ -1170,17 +1355,25 @@ async fn run_rollup_logic(
             .map(|r| r.period_key.clone())
             .collect();
 
-        let (rollup_outputs, rollup_in, rollup_out) = call_rollup_llm_with_retry(
+        let month_result = call_rollup_llm_with_retry(
             &ctx.provider,
             &month_system_prompt,
             &month_input_json,
             &valid_keys,
             agent_id,
+            usage,
         )
         .await?;
-
-        total_input = total_input.saturating_add(rollup_in);
-        total_output = total_output.saturating_add(rollup_out);
+        for failure in &month_result.failures {
+            warn!(
+                agent_id = %agent_id,
+                granularity = ?failure.granularity,
+                period_key = ?failure.period_key,
+                error = %failure.error,
+                "month rollup skipped"
+            );
+        }
+        let rollup_outputs = month_result.valid;
 
         let requests_by_key: HashMap<&str, &event_rollup::RollupRequest> = month_requests
             .iter()
@@ -1204,7 +1397,9 @@ async fn run_rollup_logic(
                 .collect();
             let (computed_max_ripple, computed_event_count) =
                 event_rollup::compute_month_rollup_stats(&month_week_rollups);
-
+            let source_fingerprint = week_rollups_map
+                .get(&rollup_output.period_key)
+                .map(|weeks| event_rollup::month_source_fingerprint(weeks));
             let rollup = crate::storage::EpisodeRollup {
                 id: uuid::Uuid::new_v4().to_string(),
                 agent_id: agent_id.to_string(),
@@ -1215,6 +1410,7 @@ async fn run_rollup_logic(
                 summary_md: rollup_output.summary_md.clone(),
                 max_ripple: computed_max_ripple,
                 event_count: computed_event_count,
+                source_fingerprint,
                 generated_run_id: ctx.run_id.clone(),
                 created_at: now.to_rfc3339(),
                 updated_at: now.to_rfc3339(),
@@ -1227,11 +1423,10 @@ async fn run_rollup_logic(
         }
     }
 
-    Ok((
-        total_input,
-        total_output,
-        !week_requests.is_empty() || !month_requests.is_empty(),
-    ))
+    // Per-rollup validation failures are isolated in `failures`. If we
+    // attempted any rollup call, finish the step successfully so its usage is
+    // recorded and the warnings remain visible even when no output was saved.
+    Ok(!week_requests.is_empty() || !month_requests.is_empty())
 }
 
 /// semantic_update: folds episode events newer than the semantic checkpoint
@@ -2132,9 +2327,10 @@ mod tests {
     }
 
     fn event_response(title: &str) -> String {
+        let experienced_at = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
         serde_json::json!({
             "events": [{
-                "experienced_at": "2025-01-01T00:01:00Z",
+                "experienced_at": experienced_at,
                 "kind": "decision",
                 "title": title,
                 "body_md": "decided to test",
@@ -2155,7 +2351,6 @@ mod tests {
             // The rollup parser retries once, so the second event response is
             // the deliberately-invalid first attempt.
             event_response("ignored"),
-            r#"{"rollups":[]}"#.to_string(),
             r#"{"rollups":[]}"#.to_string(),
             serde_json::json!({"semantic": "# Semantic\n\n- fact"}).to_string(),
         ]
@@ -3222,7 +3417,7 @@ mod tests {
 
         let events_response = serde_json::json!({
             "events": [{
-                "experienced_at": "2025-01-01T00:01:00Z",
+                "experienced_at": (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339(),
                 "kind": "decision",
                 "title": "test event",
                 "body_md": "decided to test",
@@ -3235,7 +3430,6 @@ mod tests {
         let provider = SequentialMockWithUsage::new(vec![
             (events_response.clone(), 50, 50),
             (events_response, 50, 50),
-            (r#"{"rollups":[]}"#.to_string(), 50, 50),
             (r#"{"rollups":[]}"#.to_string(), 50, 50),
             (r#"{"semantic":""}"#.to_string(), 50, 50),
         ]);
@@ -3351,7 +3545,7 @@ mod tests {
             .db
             .list_sleep_runs("test-agent", &[], None, 10)
             .expect("list");
-        assert_eq!(runs[0].status, SleepRunStatus::PartialFailure);
+        assert_eq!(runs[0].status, SleepRunStatus::Failed);
 
         let events = state
             .db
@@ -3393,7 +3587,7 @@ mod tests {
             .find(|s| s.step_name == SleepStepName::SemanticUpdate)
             .expect("semantic step exists");
 
-        assert_eq!(episodic.status, SleepStepStatus::Success);
+        assert_eq!(episodic.status, SleepStepStatus::Skipped);
         assert_eq!(semantic.status, SleepStepStatus::Skipped);
     }
 
@@ -4570,5 +4764,131 @@ mod tests {
             !retry_bytes.contains("truncated-only"),
             "truncated content must not have replaced the original archive"
         );
+    }
+
+    fn rollup_item(period_key: &str, summary: &str) -> event_rollup::RollupOutputItem {
+        event_rollup::RollupOutputItem {
+            granularity: "week".to_string(),
+            period_key: period_key.to_string(),
+            summary_md: summary.to_string(),
+            max_ripple: 3,
+            event_count: 1,
+        }
+    }
+
+    fn length_failure(period_key: &str) -> event_rollup::RollupOutputFailure {
+        event_rollup::RollupOutputFailure {
+            granularity: Some("week".to_string()),
+            period_key: Some(period_key.to_string()),
+            error: event_rollup::RollupOutputError::Length {
+                actual_chars: 8_001,
+                actual_bytes: 24_003,
+                max_chars: event_rollup::SUMMARY_MD_TARGET_CHARS,
+            },
+        }
+    }
+
+    #[test]
+    fn merge_rollup_outcomes_keeps_first_valid_and_replaces_failed() {
+        let first = event_rollup::RollupParseOutcome {
+            valid: vec![rollup_item("2026-W21", "first")],
+            failures: vec![length_failure("2026-W22")],
+        };
+        let retry = event_rollup::RollupParseOutcome {
+            valid: vec![rollup_item("2026-W22", "retry")],
+            failures: Vec::new(),
+        };
+
+        let merged = merge_rollup_outcomes(first, retry);
+        assert_eq!(merged.failures.len(), 0);
+        assert_eq!(merged.valid.len(), 2);
+        assert_eq!(
+            merged
+                .valid
+                .iter()
+                .find(|item| item.period_key == "2026-W21")
+                .map(|item| item.summary_md.as_str()),
+            Some("first")
+        );
+        assert_eq!(
+            merged
+                .valid
+                .iter()
+                .find(|item| item.period_key == "2026-W22")
+                .map(|item| item.summary_md.as_str()),
+            Some("retry")
+        );
+    }
+
+    #[test]
+    fn length_retry_guard_uses_chars_only() {
+        let (guard, include_previous) = rollup_retry_guard(&[length_failure("2026-W22")]);
+        assert!(!include_previous);
+        assert!(guard.contains("8000"));
+        assert!(guard.contains("2026-W22"));
+        assert!(!guard.contains("bytes"));
+    }
+
+    #[test]
+    fn merge_rollup_outcomes_recovers_corrected_period_key() {
+        let first = event_rollup::RollupParseOutcome {
+            valid: Vec::new(),
+            failures: vec![event_rollup::RollupOutputFailure {
+                granularity: Some("week".to_string()),
+                period_key: Some("2026-W2".to_string()),
+                error: event_rollup::RollupOutputError::Validation(
+                    "unknown period_key".to_string(),
+                ),
+            }],
+        };
+        let retry = event_rollup::RollupParseOutcome {
+            valid: vec![rollup_item("2026-W02", "recovered")],
+            failures: Vec::new(),
+        };
+
+        let merged = merge_rollup_outcomes(first, retry);
+        assert_eq!(merged.valid.len(), 1);
+        assert_eq!(merged.valid[0].period_key, "2026-W02");
+        assert_eq!(merged.valid[0].summary_md, "recovered");
+    }
+
+    #[test]
+    fn merge_rollup_outcomes_deduplicates_same_period_failure() {
+        let first = event_rollup::RollupParseOutcome {
+            valid: Vec::new(),
+            failures: vec![length_failure("2026-W22")],
+        };
+        let retry = event_rollup::RollupParseOutcome {
+            valid: Vec::new(),
+            failures: vec![event_rollup::RollupOutputFailure {
+                granularity: Some("week".to_string()),
+                period_key: Some("2026-W22".to_string()),
+                error: event_rollup::RollupOutputError::Validation("still invalid".to_string()),
+            }],
+        };
+
+        let merged = merge_rollup_outcomes(first, retry);
+        assert_eq!(merged.failures.len(), 1);
+        assert_eq!(merged.failures[0].period_key.as_deref(), Some("2026-W22"));
+        assert!(matches!(
+            &merged.failures[0].error,
+            event_rollup::RollupOutputError::Validation(message) if message == "still invalid"
+        ));
+    }
+
+    #[test]
+    fn validation_retry_guard_describes_validation_errors() {
+        let failure = event_rollup::RollupOutputFailure {
+            granularity: Some("week".to_string()),
+            period_key: Some("2026-W22".to_string()),
+            error: event_rollup::RollupOutputError::Validation(
+                "summary_md must not contain event ID references (evt_ prefix)".to_string(),
+            ),
+        };
+        let (guard, include_previous) = rollup_retry_guard(&[failure]);
+        assert!(include_previous);
+        assert!(guard.contains("2026-W22"));
+        assert!(guard.contains("evt_"));
+        assert!(!guard.contains("bytes"));
     }
 }
