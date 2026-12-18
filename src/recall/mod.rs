@@ -237,20 +237,16 @@ impl RecallEngine {
             && request.kinds.is_empty()
             && request.certainties.is_empty();
         let wants_messages = request.sources.contains(&RecallSource::Messages);
-        if wants_messages {
-            self.conversation_db()?;
-        }
 
-        let has_tokens = !validated.tokens.fts.is_empty() || !validated.tokens.like.is_empty();
         let mut ranked = Vec::new();
         if wants_events {
-            ranked.extend(self.collect_event_candidates(&request, &validated, has_tokens, now)?);
+            ranked.extend(self.collect_event_candidates(&request, &validated, now)?);
         }
         if wants_rollups {
-            ranked.extend(self.collect_rollup_candidates(&request, &validated, has_tokens, now)?);
+            ranked.extend(self.collect_rollup_candidates(&request, &validated, now)?);
         }
         if wants_messages {
-            ranked.extend(self.collect_message_candidates(&request, &validated, has_tokens, now)?);
+            ranked.extend(self.collect_message_candidates(&request, &validated, now)?);
         }
 
         let total_matched = ranked.len();
@@ -323,38 +319,13 @@ impl RecallEngine {
     ) -> Result<EventContext, RecallError> {
         let event = self.get_event(agent_id, event_id)?;
 
-        if let Some(references) = parse_source_refs(&event) {
-            let mut found_reference = false;
-            let mut windows = Vec::new();
-            for reference in references.iter().take(MAX_SOURCE_REFS) {
-                let Some(seq) = self.memory_db.find_message_seq_in_chat(
-                    agent_id,
-                    reference.chat_id,
-                    &reference.message_id,
-                )?
-                else {
-                    continue;
-                };
-                let Some(window) = self.memory_db.get_message_context_window(
-                    agent_id,
-                    reference.chat_id,
-                    seq,
-                    before,
-                    after,
-                )?
-                else {
-                    continue;
-                };
-                found_reference = true;
-                windows.push(window);
-            }
-            if found_reference {
-                return Ok(EventContext {
-                    event,
-                    messages: merge_windows(windows),
-                    mode: EventContextMode::SourceRefs,
-                });
-            }
+        let windows = self.source_ref_windows(agent_id, &event, before, after)?;
+        if !windows.is_empty() {
+            return Ok(EventContext {
+                event,
+                messages: merge_windows(windows),
+                mode: EventContextMode::SourceRefs,
+            });
         }
 
         let anchor = parse_instant(&event.experienced_at).ok_or_else(|| {
@@ -397,6 +368,36 @@ impl RecallEngine {
         Ok(())
     }
 
+    /// Resolves one window per recorded source reference, skipping references
+    /// whose message no longer exists or belongs to another agent.
+    fn source_ref_windows(
+        &self,
+        agent_id: &str,
+        event: &EpisodeEvent,
+        before: usize,
+        after: usize,
+    ) -> Result<Vec<Vec<StoredMessage>>, RecallError> {
+        let mut windows = Vec::new();
+        for reference in parse_source_refs(event).iter().take(MAX_SOURCE_REFS) {
+            let Some(seq) = self.memory_db.find_message_seq_in_chat(
+                agent_id,
+                reference.chat_id,
+                &reference.message_id,
+            )?
+            else {
+                continue;
+            };
+            windows.extend(self.memory_db.get_message_context_window(
+                agent_id,
+                reference.chat_id,
+                seq,
+                before,
+                after,
+            )?);
+        }
+        Ok(windows)
+    }
+
     fn conversation_db(&self) -> Result<&Database, RecallError> {
         self.conversation_db
             .as_deref()
@@ -407,7 +408,6 @@ impl RecallEngine {
         &self,
         request: &RecallSearchRequest,
         validated: &ValidatedSearch,
-        has_tokens: bool,
         now: DateTime<Utc>,
     ) -> Result<Vec<RankedCandidate>, RecallError> {
         let candidates = self.memory_db.search_episode_events(&EpisodeSearchFilter {
@@ -423,7 +423,7 @@ impl RecallEngine {
             .into_iter()
             .filter_map(|candidate| {
                 let time = parse_instant(&candidate.experienced_at)?;
-                let lexical = ranking::lexical_score(candidate.bm25, has_tokens);
+                let lexical = ranking::lexical_score(candidate.bm25, &validated.tokens);
                 let score = ranking::event_score(lexical, candidate.ripple_strength, time, now);
                 Some(RankedCandidate {
                     key: CandidateKey::Event(candidate.id),
@@ -439,7 +439,6 @@ impl RecallEngine {
         &self,
         request: &RecallSearchRequest,
         validated: &ValidatedSearch,
-        has_tokens: bool,
         now: DateTime<Utc>,
     ) -> Result<Vec<RankedCandidate>, RecallError> {
         let candidates = self.memory_db.search_episode_rollups(&RollupSearchFilter {
@@ -453,7 +452,7 @@ impl RecallEngine {
             .into_iter()
             .filter_map(|candidate| {
                 let time = parse_instant(&candidate.period_start)?;
-                let lexical = ranking::lexical_score(candidate.bm25, has_tokens);
+                let lexical = ranking::lexical_score(candidate.bm25, &validated.tokens);
                 let score = ranking::rollup_score(lexical, candidate.max_ripple, time, now);
                 Some(RankedCandidate {
                     key: CandidateKey::Rollup(candidate.id),
@@ -469,7 +468,6 @@ impl RecallEngine {
         &self,
         request: &RecallSearchRequest,
         validated: &ValidatedSearch,
-        has_tokens: bool,
         now: DateTime<Utc>,
     ) -> Result<Vec<RankedCandidate>, RecallError> {
         let candidates = self
@@ -484,7 +482,7 @@ impl RecallEngine {
             .into_iter()
             .filter_map(|candidate| {
                 let time = parse_instant(&candidate.timestamp)?;
-                let lexical = ranking::lexical_score(candidate.bm25, has_tokens);
+                let lexical = ranking::lexical_score(candidate.bm25, &validated.tokens);
                 let score = ranking::message_score(lexical, time, now);
                 Some(RankedCandidate {
                     key: CandidateKey::Message {
@@ -644,23 +642,18 @@ fn compare_candidates(sort: RecallSort, a: &RankedCandidate, b: &RankedCandidate
         .then_with(|| a.key.source().order().cmp(&b.key.source().order()))
 }
 
-fn parse_source_refs(event: &EpisodeEvent) -> Option<Vec<EpisodeSourceRef>> {
-    let raw = event.source_refs_json.as_deref()?;
-    if raw.trim().is_empty() {
-        return None;
-    }
-    match serde_json::from_str::<Vec<EpisodeSourceRef>>(raw) {
-        Ok(references) if references.is_empty() => None,
-        Ok(references) => Some(references),
-        Err(error) => {
-            tracing::warn!(
-                event_id = %event.id,
-                error = %error,
-                "ignoring malformed episode source_refs_json"
-            );
-            None
-        }
-    }
+fn parse_source_refs(event: &EpisodeEvent) -> Vec<EpisodeSourceRef> {
+    let Some(raw) = event.source_refs_json.as_deref() else {
+        return Vec::new();
+    };
+    serde_json::from_str(raw).unwrap_or_else(|error| {
+        tracing::warn!(
+            event_id = %event.id,
+            error = %error,
+            "ignoring malformed episode source_refs_json"
+        );
+        Vec::new()
+    })
 }
 
 fn merge_windows(windows: Vec<Vec<StoredMessage>>) -> Vec<StoredMessage> {

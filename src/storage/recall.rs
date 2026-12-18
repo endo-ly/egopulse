@@ -38,6 +38,12 @@ pub(crate) struct SearchTokens {
     pub like: Vec<String>,
 }
 
+impl SearchTokens {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.fts.is_empty() && self.like.is_empty()
+    }
+}
+
 /// Raw event search row before scoring; `bm25` is `None` for LIKE-only queries.
 #[derive(Debug, Clone)]
 pub(crate) struct EpisodeEventCandidate {
@@ -177,32 +183,20 @@ fn append_fts_match(
     }
 }
 
-fn append_julianday_lower_bound(
+/// Appends `julianday(column) <comparison> bound + margin_days`.
+fn append_julianday_bound(
     sql: &mut String,
     params: &mut Vec<SqlValue>,
     column: &str,
-    operator: &str,
+    comparison: &str,
     bound: DateTime<Utc>,
+    margin_days: f64,
 ) {
     sql.push_str(&format!(
-        " AND julianday({column}) {operator} julianday(?) - ?"
+        " AND julianday({column}) {comparison} julianday(?) + ?"
     ));
     params.push(SqlValue::Text(bound.to_rfc3339()));
-    params.push(SqlValue::Real(RANGE_MARGIN_DAYS));
-}
-
-fn append_julianday_upper_bound(
-    sql: &mut String,
-    params: &mut Vec<SqlValue>,
-    column: &str,
-    operator: &str,
-    bound: DateTime<Utc>,
-) {
-    sql.push_str(&format!(
-        " AND julianday({column}) {operator} julianday(?) + ?"
-    ));
-    params.push(SqlValue::Text(bound.to_rfc3339()));
-    params.push(SqlValue::Real(RANGE_MARGIN_DAYS));
+    params.push(SqlValue::Real(margin_days));
 }
 
 fn widened_message_timestamp(instant: DateTime<Utc>, offset_days: i64) -> String {
@@ -288,10 +282,24 @@ impl Database {
             params.push(SqlValue::Integer(min_ripple));
         }
         if let Some(from) = filter.from {
-            append_julianday_lower_bound(&mut sql, &mut params, "e.experienced_at", ">=", from);
+            append_julianday_bound(
+                &mut sql,
+                &mut params,
+                "e.experienced_at",
+                ">=",
+                from,
+                -RANGE_MARGIN_DAYS,
+            );
         }
         if let Some(to) = filter.to {
-            append_julianday_upper_bound(&mut sql, &mut params, "e.experienced_at", "<", to);
+            append_julianday_bound(
+                &mut sql,
+                &mut params,
+                "e.experienced_at",
+                "<",
+                to,
+                RANGE_MARGIN_DAYS,
+            );
         }
         append_fts_match(
             &mut sql,
@@ -349,16 +357,24 @@ impl Database {
             params.push(SqlValue::Integer(min_ripple));
         }
         if let Some(from) = filter.from {
-            append_julianday_lower_bound(
+            append_julianday_bound(
                 &mut sql,
                 &mut params,
                 "r.period_end_exclusive",
                 ">",
                 from,
+                -RANGE_MARGIN_DAYS,
             );
         }
         if let Some(to) = filter.to {
-            append_julianday_upper_bound(&mut sql, &mut params, "r.period_start", "<", to);
+            append_julianday_bound(
+                &mut sql,
+                &mut params,
+                "r.period_start",
+                "<",
+                to,
+                RANGE_MARGIN_DAYS,
+            );
         }
         append_fts_match(
             &mut sql,
@@ -645,18 +661,15 @@ impl Database {
         message_id: &str,
     ) -> Result<Option<i64>, StorageError> {
         let conn = self.get_conn()?;
-        let seq = conn
-            .query_row(
-                "SELECT m.seq
-                 FROM messages m JOIN chats c ON c.chat_id = m.chat_id
-                 WHERE m.chat_id = ?1 AND m.id = ?2 AND c.agent_id = ?3 AND m.seq IS NOT NULL
-                 LIMIT 1",
-                params![chat_id, message_id, agent_id],
-                |row| row.get::<_, Option<i64>>(0),
-            )
-            .optional()?
-            .flatten();
-        Ok(seq)
+        conn.query_row(
+            "SELECT m.seq
+             FROM messages m JOIN chats c ON c.chat_id = m.chat_id
+             WHERE m.chat_id = ?1 AND m.id = ?2 AND c.agent_id = ?3 AND m.seq IS NOT NULL",
+            params![chat_id, message_id, agent_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     /// Returns up to `limit` messages within `±window` of `anchor`, closest
@@ -1484,13 +1497,19 @@ mod tests {
             .with_timezone(&Utc);
 
         // Act
-        let found = db
-            .find_nearest_messages_by_time("agent-a", anchor, chrono::Duration::minutes(30), 2)
-            .expect("nearest");
+        let window = chrono::Duration::minutes(10);
+        let closest = db
+            .find_nearest_messages_by_time("agent-a", anchor, window, 2)
+            .expect("closest");
+        let all_in_window = db
+            .find_nearest_messages_by_time("agent-a", anchor, window, 10)
+            .expect("all in window");
 
-        // Assert: the two closest rows are returned in chronological order.
-        let ids: Vec<&str> = found.iter().map(|m| m.id.as_str()).collect();
+        // Assert
+        let ids: Vec<&str> = closest.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["m-near-before", "m-near-after"]);
+        let ids: Vec<&str> = all_in_window.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m-far", "m-near-before", "m-near-after"]);
     }
 
     #[test]

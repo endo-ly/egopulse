@@ -50,11 +50,10 @@ pub(super) fn validate(
         )));
     }
     let (from, to) = resolve_range(from, to, timezone)?;
-    let has_tokens = !tokens.fts.is_empty() || !tokens.like.is_empty();
-    let sort = sort.unwrap_or(if has_tokens {
-        RecallSort::Relevance
-    } else {
+    let sort = sort.unwrap_or(if tokens.is_empty() {
         RecallSort::Recent
+    } else {
+        RecallSort::Relevance
     });
     Ok(ValidatedSearch {
         tokens,
