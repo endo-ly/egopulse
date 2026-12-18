@@ -228,10 +228,7 @@ impl Tool for GrepTool {
         for blocked_glob in path_guard::blocked_ripgrep_exclude_globs() {
             command.arg("--glob").arg(blocked_glob);
         }
-        for pattern in self
-            .policy
-            .search_exclude_patterns(cwd, &context.agent_id, context.scope)
-        {
+        for pattern in self.policy.search_exclude_patterns(cwd, context) {
             command.arg("--glob").arg(format!("!{pattern}"));
         }
         command
@@ -304,10 +301,10 @@ impl Tool for GrepTool {
                 if stdout_exceeded {
                     let _ = child.start_kill();
                 }
+                let stdout = String::from_utf8_lossy(&stdout_bytes);
                 let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-                let stdout_is_empty = String::from_utf8_lossy(&stdout_bytes).trim().is_empty();
 
-                if stdout_is_empty && status.code() == Some(1) {
+                if stdout.trim().is_empty() && status.code() == Some(1) {
                     return ToolResult::success("No matches found".to_string());
                 }
                 if !status.success() && status.code() != Some(1) {
@@ -322,7 +319,7 @@ impl Tool for GrepTool {
                 }
 
                 let mut lines_truncated = false;
-                let lines = parse_grep_records(&stdout_bytes, cwd, show_path)
+                let lines = parse_grep_records(&stdout, cwd, show_path)
                     .into_iter()
                     .filter(|record| {
                         record.path.as_deref().is_none_or(|path| {
@@ -505,10 +502,7 @@ impl Tool for FindTool {
         for excluded in path_guard::blocked_fd_exclude_patterns() {
             command.arg("--exclude").arg(excluded);
         }
-        for excluded in
-            self.policy
-                .search_exclude_patterns(&search_dir, &context.agent_id, context.scope)
-        {
+        for excluded in self.policy.search_exclude_patterns(&search_dir, context) {
             command.arg("--exclude").arg(excluded);
         }
         command
@@ -852,51 +846,36 @@ struct GrepRecord {
     display: String,
 }
 
-fn parse_grep_records(stdout: &[u8], cwd: &Path, show_path: bool) -> Vec<GrepRecord> {
+/// Splits `rg --null` output into records. Lines without a NUL (context
+/// separators and binary-file notices) carry no path.
+fn parse_grep_records(stdout: &str, cwd: &Path, show_path: bool) -> Vec<GrepRecord> {
     stdout
-        .split(|&byte| byte == b'\n')
-        .filter_map(|raw_line| {
-            let line = if raw_line.ends_with(b"\r") {
-                &raw_line[..raw_line.len() - 1]
-            } else {
-                raw_line
-            };
-            if line.is_empty() {
-                return None;
-            }
-            let Some(nul) = line.iter().position(|&byte| byte == 0) else {
-                return Some(GrepRecord {
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let Some((path, rest)) = line.split_once('\0') else {
+                return GrepRecord {
                     path: None,
-                    display: String::from_utf8_lossy(line).into_owned(),
-                });
+                    display: line.to_string(),
+                };
             };
-            let path = String::from_utf8_lossy(&line[..nul]).into_owned();
-            let rest = &line[nul + 1..];
-            let separator = grep_line_separator(rest);
             let display = if show_path {
-                format!("{path}{separator}{}", String::from_utf8_lossy(rest))
+                format!("{path}{}{rest}", grep_line_separator(rest))
             } else {
-                String::from_utf8_lossy(rest).into_owned()
+                rest.to_string()
             };
-            let resolved_path = if Path::new(&path).is_absolute() {
-                PathBuf::from(&path)
-            } else {
-                cwd.join(&path)
-            };
-            Some(GrepRecord {
-                path: Some(resolved_path),
+            GrepRecord {
+                path: Some(cwd.join(path)),
                 display,
-            })
+            }
         })
         .collect()
 }
 
-fn grep_line_separator(line_bytes: &[u8]) -> char {
-    let digit_count = line_bytes
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count();
-    if line_bytes.get(digit_count) == Some(&b'-') {
+/// Returns the separator rg uses for this line: `:` for a match, `-` for context.
+fn grep_line_separator(numbered_line: &str) -> char {
+    let after_number = numbered_line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if after_number.starts_with('-') {
         '-'
     } else {
         ':'
@@ -1315,7 +1294,7 @@ mod tests {
     fn parse_grep_records_keeps_binary_notice_and_following_hit() {
         // Arrange
         let cwd = Path::new("/workspace");
-        let stdout = b"binary.bin: binary file matches (found \"\\0\" byte around offset 6)\nnormal.txt\x001:needle\r\n";
+        let stdout = "binary.bin: binary file matches (found \"\\0\" byte around offset 6)\nnormal.txt\x001:needle\r\n";
 
         // Act
         let records = parse_grep_records(stdout, cwd, true);

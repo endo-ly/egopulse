@@ -176,37 +176,23 @@ impl RuntimePathPolicy {
         Ok(())
     }
 
-    /// 検索ルートからの相対アンカーパターン（`/runtime` 形式）を返す。
+    /// 検索ルート配下の保護対象を、検索ルート起点の除外パターン（`/runtime` 形式）で返す。
     pub(crate) fn search_exclude_patterns(
         &self,
         search_root: &Path,
-        agent_id: &str,
-        scope: ConversationScope,
+        context: &ToolExecutionContext,
     ) -> Vec<String> {
         let root = canonicalize_with_nonexistent_tail(search_root);
-        let mut patterns = Vec::new();
-        for dir in [&self.runtime_dir, &self.agents_dir] {
-            if let Ok(relative) = dir.strip_prefix(&root)
-                && !relative.as_os_str().is_empty()
-            {
-                patterns.push(format!(
-                    "/{}",
-                    escape_glob_literal(&relative.to_string_lossy())
-                ));
-            }
+        let mut protected = vec![self.runtime_dir.clone(), self.agents_dir.clone()];
+        if context.scope == ConversationScope::Normal {
+            protected.push(self.agents_dir.join(&context.agent_id).join("SECRET.md"));
         }
-        if scope == ConversationScope::Normal && !self.agents_dir.starts_with(&root) {
-            let secret = self.agents_dir.join(agent_id).join("SECRET.md");
-            if let Ok(relative) = secret.strip_prefix(&root)
-                && !relative.as_os_str().is_empty()
-            {
-                patterns.push(format!(
-                    "/{}",
-                    escape_glob_literal(&relative.to_string_lossy())
-                ));
-            }
-        }
-        patterns
+        protected
+            .iter()
+            .filter_map(|path| path.strip_prefix(&root).ok())
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map(|relative| format!("/{}", escape_glob_literal(&relative.to_string_lossy())))
+            .collect()
     }
 
     /// 正規化済みパスが検索時に枝刈りすべき保護ディレクトリか判定する。
@@ -551,7 +537,9 @@ fn normalize_path(path: &Path) -> PathBuf {
 
 fn validate_symlink_safety(path: &Path, workspace_dir: Option<&Path>) -> Result<(), String> {
     let mut cur = PathBuf::new();
-    let mut inspecting = workspace_dir.is_none();
+    // Set while `cur` is still on the way down to the workspace, where symlinks
+    // belong to the OS or the operator rather than to the agent.
+    let mut approaching = workspace_dir;
     for component in path.components() {
         match component {
             Component::RootDir => cur.push(Path::new("/")),
@@ -566,15 +554,13 @@ fn validate_symlink_safety(path: &Path, workspace_dir: Option<&Path>) -> Result<
             },
             Component::Normal(part) => {
                 cur.push(part);
-                if !inspecting {
-                    let workspace =
-                        workspace_dir.expect("workspace_dir is set when not inspecting");
-                    if std::fs::canonicalize(&cur).is_ok_and(|canonical| {
-                        canonical == workspace || workspace.starts_with(&canonical)
-                    }) {
+                if let Some(workspace) = approaching {
+                    if std::fs::canonicalize(&cur)
+                        .is_ok_and(|canonical| workspace.starts_with(canonical))
+                    {
                         continue;
                     }
-                    inspecting = true;
+                    approaching = None;
                 }
                 let meta = match std::fs::symlink_metadata(&cur) {
                     Ok(meta) => meta,
@@ -986,16 +972,13 @@ mod tests {
         std::fs::create_dir_all(state_root.join("workspace")).expect("workspace");
         let policy = new_policy(&state_root);
 
+        let context = crate::test_util::test_tool_context();
+
         // Act
-        let from_parent =
-            policy.search_exclude_patterns(dir.path(), "default", ConversationScope::Normal);
-        let from_state_root =
-            policy.search_exclude_patterns(&state_root, "default", ConversationScope::Normal);
-        let from_workspace = policy.search_exclude_patterns(
-            &state_root.join("workspace"),
-            "default",
-            ConversationScope::Normal,
-        );
+        let from_parent = policy.search_exclude_patterns(dir.path(), &context);
+        let from_state_root = policy.search_exclude_patterns(&state_root, &context);
+        let from_workspace =
+            policy.search_exclude_patterns(&state_root.join("workspace"), &context);
 
         // Assert
         assert!(
@@ -1029,14 +1012,14 @@ mod tests {
         let policy = new_policy(&state_root);
         let link_root = dir.path().join("link");
         symlink(&state_root, &link_root).expect("symlink");
+        let context = crate::test_util::test_tool_context();
+        let mut secret_context = context.clone();
+        secret_context.scope = ConversationScope::Secret;
 
         // Act
-        let normal =
-            policy.search_exclude_patterns(&agent_dir, "default", ConversationScope::Normal);
-        let secret =
-            policy.search_exclude_patterns(&agent_dir, "default", ConversationScope::Secret);
-        let via_link =
-            policy.search_exclude_patterns(&link_root, "default", ConversationScope::Normal);
+        let normal = policy.search_exclude_patterns(&agent_dir, &context);
+        let secret = policy.search_exclude_patterns(&agent_dir, &secret_context);
+        let via_link = policy.search_exclude_patterns(&link_root, &context);
 
         // Assert
         assert_eq!(normal, vec!["/SECRET.md".to_string()]);

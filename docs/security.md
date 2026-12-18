@@ -112,9 +112,7 @@ LLM エージェントによるシークレット窃取を防ぐ多層防御。
 | `agents/{self_id}/PULSE.yaml` | Write | 拒否（`pulse` ツール経由を強制） |
 | `agents/{self_id}/SECRET.md` | Normal スコープの Read / Write | 拒否（Secret スコープでは許可） |
 
-- パス比較は最長の既存祖先を canonicalize し、未存在の末尾を論理正規化してから行う。symlink を含む親ディレクトリ配下でも境界判定が一致する
-- symlink 検査は入力パスと正規化後パスの両方に適用し、未存在要素に続く `..` の先に残る symlink も拒否する。`workspace_dir` に入るまでは canonicalize した現在位置が workspace の祖先または一致する間だけ検査を省略し、workspace に入った後の要素は全て検査する
-- `grep` / `find` は検索ルートが `runtime_dir` または `agents_dir` の祖先である場合、正規化した検索ルートからの相対パスを glob 特殊文字ごとエスケープしたアンカーパターン `/runtime` 形式にして、`rg --glob !/{rel}` / `fd --exclude /{rel}` に渡す。さらに出力パスを `RuntimePathPolicy::check()` でフィルタし、`.gitignore` 探索は `runtime_dir` / `agents_dir` と一致するディレクトリへ立ち入らない。Normal スコープで自エージェント領域を検索する場合は `SECRET.md` も除外対象に加え、件数上限や early-exit が除外対象の行に消費されないようにする
+- `grep` / `find` は検索ルートが `runtime_dir` または `agents_dir` の祖先である場合、正規化した検索ルートからの相対パスを glob 特殊文字ごとエスケープした除外パターン（`/runtime` 形式）にして、`rg --glob !/{rel}` / `fd --exclude /{rel}` に渡す。さらに出力パスを `RuntimePathPolicy::check()` でフィルタし、`.gitignore` 探索は `runtime_dir` / `agents_dir` と一致するディレクトリへ立ち入らない。Normal スコープで自エージェント領域を検索する場合は `SECRET.md` も除外対象に加え、件数上限や early-exit が除外対象の行に消費されないようにする
 - `ls` は一覧エントリを同じ境界でフィルタする
 
 #### 検証機能
@@ -135,7 +133,7 @@ Bash は `--noprofile --norc -c` で起動し、ログイン設定や起動フ�
 |---|---|
 | `bash` | `check_command_paths()` — コマンド文字列内のパスを検査（機密ファイルに加えて機密ディレクトリ/サブパスも検出） |
 | `read` / `write` / `edit` | `RuntimePathPolicy::check()` — `resolve_workspace_path()` 後の解決済みパスを Read / Write モードで検査 |
-| `grep` | `RuntimePathPolicy::check()` + `rg --glob !{rel}` — 検索ルートを検査し、機密配下と保護ディレクトリを除外する `--glob` を渡す。出力パスも再検査する |
+| `grep` | `RuntimePathPolicy::check()` + `rg --glob !/{rel}` — 検索ルートを検査し、機密配下と保護ディレクトリを除外する `--glob` を渡す。出力パスも再検査する |
 | `find` | `RuntimePathPolicy::check()` + `fd --exclude /{rel}` — 検索ルートと出力パスを検査し、保護ディレクトリを除外する。`.gitignore` 探索は保護ディレクトリへ立ち入らない |
 | `ls` | `RuntimePathPolicy::check()` — 検索パスと一覧エントリを検査 |
 | `send_attachment` | `check_path()` — workspace 内に正規化したパスを静的ブラックリスト検査 |
