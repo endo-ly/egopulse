@@ -138,9 +138,12 @@ pub(crate) struct EventContext {
     pub mode: EventContextMode,
 }
 
+/// Searches episodic memory and conversation history for a single agent.
 pub(crate) struct RecallEngine {
-    events_db: Arc<Database>,
-    messages_db: Option<Arc<Database>>,
+    /// Normal database holding episode events, rollups and their source messages.
+    memory_db: Arc<Database>,
+    /// Database of the current conversation scope; `None` when it is not configured.
+    conversation_db: Option<Arc<Database>>,
 }
 
 enum RankedCandidate {
@@ -210,10 +213,10 @@ fn parse_instant(value: &str) -> Option<DateTime<Utc>> {
 }
 
 impl RecallEngine {
-    pub(crate) fn new(events_db: Arc<Database>, messages_db: Option<Arc<Database>>) -> Self {
+    pub(crate) fn new(memory_db: Arc<Database>, conversation_db: Option<Arc<Database>>) -> Self {
         Self {
-            events_db,
-            messages_db,
+            memory_db,
+            conversation_db,
         }
     }
 
@@ -237,7 +240,7 @@ impl RecallEngine {
             && request.kinds.is_empty()
             && request.certainties.is_empty();
         let wants_messages = request.sources.contains(&RecallSource::Messages);
-        if wants_messages && self.messages_db.is_none() {
+        if wants_messages && self.conversation_db.is_none() {
             return Err(RecallError::MessagesDatabaseUnavailable);
         }
 
@@ -246,7 +249,7 @@ impl RecallEngine {
         let mut ranked = Vec::new();
 
         if wants_events {
-            let candidates = self.events_db.search_episode_events(&EpisodeSearchFilter {
+            let candidates = self.memory_db.search_episode_events(&EpisodeSearchFilter {
                 agent_id: &request.agent_id,
                 tokens: &validated.tokens,
                 kinds: &request.kinds,
@@ -270,7 +273,7 @@ impl RecallEngine {
         }
 
         if wants_rollups {
-            let candidates = self.events_db.search_episode_rollups(&RollupSearchFilter {
+            let candidates = self.memory_db.search_episode_rollups(&RollupSearchFilter {
                 agent_id: &request.agent_id,
                 tokens: &validated.tokens,
                 min_ripple: request.min_ripple,
@@ -292,11 +295,11 @@ impl RecallEngine {
         }
 
         if wants_messages {
-            let messages_db = self
-                .messages_db
+            let conversation_db = self
+                .conversation_db
                 .as_ref()
                 .ok_or(RecallError::MessagesDatabaseUnavailable)?;
-            let candidates = messages_db.search_agent_messages(&MessageSearchFilter {
+            let candidates = conversation_db.search_agent_messages(&MessageSearchFilter {
                 agent_id: &request.agent_id,
                 tokens: &validated.tokens,
                 from: validated.from,
@@ -343,7 +346,7 @@ impl RecallEngine {
             })
             .collect();
         let events: HashMap<String, EpisodeEvent> = self
-            .events_db
+            .memory_db
             .get_episode_events_by_ids(&request.agent_id, &event_ids)?
             .into_iter()
             .map(|event| (event.id.clone(), event))
@@ -357,7 +360,7 @@ impl RecallEngine {
             })
             .collect();
         let rollups: HashMap<String, EpisodeRollup> = self
-            .events_db
+            .memory_db
             .get_episode_rollups_by_ids(&request.agent_id, &rollup_ids)?
             .into_iter()
             .map(|rollup| (rollup.id.clone(), rollup))
@@ -375,11 +378,11 @@ impl RecallEngine {
         let messages: HashMap<(i64, String), RecalledMessage> = if message_keys.is_empty() {
             HashMap::new()
         } else {
-            let messages_db = self
-                .messages_db
+            let conversation_db = self
+                .conversation_db
                 .as_ref()
                 .ok_or(RecallError::MessagesDatabaseUnavailable)?;
-            messages_db
+            conversation_db
                 .get_recalled_messages(&request.agent_id, &message_keys)?
                 .into_iter()
                 .map(|record| ((record.message.chat_id, record.message.id.clone()), record))
@@ -461,7 +464,7 @@ impl RecallEngine {
         agent_id: &str,
         event_id: &str,
     ) -> Result<EpisodeEvent, RecallError> {
-        self.events_db
+        self.memory_db
             .get_episode_event(agent_id, event_id)?
             .ok_or_else(|| RecallError::NotFound(format!("event '{event_id}'")))
     }
@@ -472,10 +475,10 @@ impl RecallEngine {
         period_key: &str,
     ) -> Result<RollupDetail, RecallError> {
         let rollup = self
-            .events_db
+            .memory_db
             .get_episode_rollup_by_period_key(agent_id, period_key)?
             .ok_or_else(|| RecallError::NotFound(format!("rollup '{period_key}'")))?;
-        let events = self.events_db.list_episode_events_in_range(
+        let events = self.memory_db.list_episode_events_in_range(
             agent_id,
             &rollup.period_start,
             &rollup.period_end_exclusive,
@@ -491,15 +494,17 @@ impl RecallEngine {
         before: usize,
         after: usize,
     ) -> Result<Vec<StoredMessage>, RecallError> {
-        let messages_db = self
-            .messages_db
+        let conversation_db = self
+            .conversation_db
             .as_ref()
             .ok_or(RecallError::MessagesDatabaseUnavailable)?;
-        messages_db
+        conversation_db
             .get_message_context_window(agent_id, chat_id, seq, before, after)?
             .ok_or_else(|| RecallError::NotFound(format!("chat {chat_id} seq {seq}")))
     }
 
+    /// Episode events are always encoded from normal conversations, so their
+    /// source messages are read from the memory database in every scope.
     pub(crate) fn event_context(
         &self,
         agent_id: &str,
@@ -508,16 +513,12 @@ impl RecallEngine {
         after: usize,
     ) -> Result<EventContext, RecallError> {
         let event = self.get_event(agent_id, event_id)?;
-        let messages_db = self
-            .messages_db
-            .as_ref()
-            .ok_or(RecallError::MessagesDatabaseUnavailable)?;
 
         if let Some(references) = parse_source_refs(&event) {
             let mut found_reference = false;
             let mut windows = Vec::new();
             for reference in references.iter().take(MAX_SOURCE_REFS) {
-                let Some(seq) = messages_db.find_message_seq_in_chat(
+                let Some(seq) = self.memory_db.find_message_seq_in_chat(
                     agent_id,
                     reference.chat_id,
                     &reference.message_id,
@@ -525,7 +526,7 @@ impl RecallEngine {
                 else {
                     continue;
                 };
-                let Some(window) = messages_db.get_message_context_window(
+                let Some(window) = self.memory_db.get_message_context_window(
                     agent_id,
                     reference.chat_id,
                     seq,
@@ -554,14 +555,14 @@ impl RecallEngine {
             )))
         })?;
         let limit = before.saturating_add(after).saturating_add(1);
-        let mut messages = messages_db.find_nearest_messages_by_time(
+        let mut messages = self.memory_db.find_nearest_messages_by_time(
             agent_id,
             anchor,
             chrono::Duration::minutes(APPROXIMATE_CONTEXT_MINUTES),
             limit,
         )?;
         if messages.is_empty() {
-            messages = messages_db.find_nearest_messages_by_time(
+            messages = self.memory_db.find_nearest_messages_by_time(
                 agent_id,
                 anchor,
                 chrono::Duration::minutes(APPROXIMATE_CONTEXT_EXTENDED_MINUTES),
@@ -581,7 +582,7 @@ impl RecallEngine {
         event_ids: &[String],
         recalled_at: &str,
     ) -> Result<(), RecallError> {
-        self.events_db
+        self.memory_db
             .record_episode_event_recalls(agent_id, event_ids, recalled_at)?;
         Ok(())
     }
@@ -1674,5 +1675,54 @@ mod tests {
         assert_eq!(context.mode, EventContextMode::Approximate);
         let ids: Vec<&str> = context.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["m-near"]);
+    }
+
+    #[test]
+    fn event_context_reads_the_memory_database_even_when_the_conversation_database_differs() {
+        // Arrange: both databases hold the same chat and message identifiers.
+        let (memory_db, _memory_dir) = test_db();
+        let (conversation_db, _conversation_dir) = test_db();
+        for (db, content) in [(&memory_db, "normal"), (&conversation_db, "secret")] {
+            insert_chat(db, 1, "agent-a", "private");
+            insert_message(db, "m1", 1, 1, "user", "2026-01-01T12:05:00Z", content);
+        }
+        for (id, source_refs) in [
+            ("evt-refs", Some(r#"[{"chat_id":1,"message_id":"m1"}]"#)),
+            ("evt-no-refs", None),
+        ] {
+            insert_event!(
+                &memory_db,
+                id,
+                "agent-a",
+                "2026-01-01T12:00:00Z",
+                "insight",
+                "title",
+                "body",
+                3,
+                "stated",
+                source_refs,
+            );
+        }
+        let secret_engine = RecallEngine::new(Arc::clone(&memory_db), Some(conversation_db));
+        let unconfigured_engine = RecallEngine::new(memory_db, None);
+
+        for engine in [secret_engine, unconfigured_engine] {
+            for (id, mode) in [
+                ("evt-refs", EventContextMode::SourceRefs),
+                ("evt-no-refs", EventContextMode::Approximate),
+            ] {
+                // Act
+                let context = engine.event_context("agent-a", id, 1, 1).expect("context");
+
+                // Assert
+                assert_eq!(context.mode, mode);
+                let contents: Vec<&str> = context
+                    .messages
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect();
+                assert_eq!(contents, vec!["normal"]);
+            }
+        }
     }
 }
