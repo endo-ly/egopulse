@@ -54,6 +54,7 @@ impl OutputBlock {
     }
 }
 
+/// Framed response text together with the blocks that fit into it.
 #[derive(Debug)]
 pub(super) struct RecallOutput {
     pub(super) content: String,
@@ -63,15 +64,13 @@ pub(super) struct RecallOutput {
 
 impl RecallOutput {
     pub(super) fn event_ids(&self) -> Vec<String> {
-        let mut ids = Vec::new();
-        for kind in &self.included {
-            if let BlockKind::Event(id) = kind {
-                if !ids.contains(id) {
-                    ids.push(id.clone());
-                }
-            }
-        }
-        ids
+        self.included
+            .iter()
+            .filter_map(|kind| match kind {
+                BlockKind::Event(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(super) fn included_count(&self) -> usize {
@@ -311,6 +310,8 @@ fn append_context_messages(
     );
 }
 
+/// Joins blocks up to the response limit. The block that crosses the limit is
+/// cut, and kept only when its whole heading line fits.
 fn fit_blocks(blocks: &[OutputBlock]) -> RecallOutput {
     let full_len = FRAME.len()
         + blocks
@@ -332,14 +333,11 @@ fn fit_blocks(blocks: &[OutputBlock]) -> RecallOutput {
             included.push(block.kind.clone());
             continue;
         }
-        if truncated {
-            let remaining = budget.saturating_sub(content.len() + 1);
-            if remaining >= block.heading().len() {
-                let partial = truncate_bytes(&block.text, remaining);
-                content.push('\n');
-                content.push_str(partial);
-                included.push(block.kind.clone());
-            }
+        let remaining = budget.saturating_sub(content.len() + 1);
+        if remaining >= block.heading().len() {
+            content.push('\n');
+            content.push_str(&block.text[..floor_char_boundary(&block.text, remaining)]);
+            included.push(block.kind.clone());
         }
         break;
     }
@@ -351,11 +349,6 @@ fn fit_blocks(blocks: &[OutputBlock]) -> RecallOutput {
         included,
         truncated,
     }
-}
-
-fn truncate_bytes(text: &str, max_bytes: usize) -> &str {
-    let end = floor_char_boundary(text, max_bytes);
-    &text[..end]
 }
 
 #[cfg(test)]
