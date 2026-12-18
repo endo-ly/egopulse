@@ -842,4 +842,159 @@ mod tests {
             Ok(_db) => panic!("startup must abort on backup failure, not succeed"),
         }
     }
+
+    #[test]
+    fn run_backup_preserves_fts_rowid_mapping_with_rowid_gaps() {
+        // Arrange: eligible rows with a deleted middle row leave rowid gaps in
+        // every FTS-indexed table.
+        let (db, _src_dir) = test_db();
+        {
+            let conn = db.get_conn().expect("conn");
+            for (id, content) in [
+                ("msg-a", "alphabackupmsg payload"),
+                ("msg-b", "bravobackupmsg payload"),
+                ("msg-c", "charliebackupmsg payload"),
+            ] {
+                conn.execute(
+                    "INSERT INTO messages
+                        (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind)
+                     VALUES (?1, 1, 'alice', ?2, 'user', '2026-01-01T00:00:00Z', 'message')",
+                    params![id, content],
+                )
+                .expect("insert message");
+            }
+            conn.execute("DELETE FROM messages WHERE id = 'msg-b'", [])
+                .expect("delete middle message");
+
+            for (id, title) in [
+                ("evt-a", "alphabackupevent title"),
+                ("evt-b", "bravobackupevent title"),
+                ("evt-c", "charliebackupevent title"),
+            ] {
+                conn.execute(
+                    "INSERT INTO episode_events
+                        (id, agent_id, experienced_at, encoded_at, kind, title, body_md,
+                         ripple_strength, certainty, sleep_run_id, source_refs_json,
+                         created_at, updated_at)
+                     VALUES (?1, 'agent-a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                             'insight', ?2, 'body payload',
+                             3, 'stated', 'run-1', NULL,
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![id, title],
+                )
+                .expect("insert event");
+            }
+            conn.execute("DELETE FROM episode_events WHERE id = 'evt-b'", [])
+                .expect("delete middle event");
+
+            for (id, period_key, summary) in [
+                ("rollup-a", "2026-W01", "alphabackuprollup summary"),
+                ("rollup-b", "2026-W02", "bravobackuprollup summary"),
+                ("rollup-c", "2026-W03", "charliebackuprollup summary"),
+            ] {
+                conn.execute(
+                    "INSERT INTO episode_rollups
+                        (id, agent_id, granularity, period_key, period_start,
+                         period_end_exclusive, summary_md, max_ripple, event_count,
+                         generated_run_id, created_at, updated_at)
+                     VALUES (?1, 'agent-a', 'week', ?2,
+                             '2026-01-01T00:00:00Z', '2026-01-08T00:00:00Z', ?3,
+                             3, 1, 'run-1',
+                             '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                    params![id, period_key, summary],
+                )
+                .expect("insert rollup");
+            }
+            conn.execute("DELETE FROM episode_rollups WHERE id = 'rollup-b'", [])
+                .expect("delete middle rollup");
+
+            for (sql, label) in [
+                ("SELECT rowid FROM messages ORDER BY rowid", "messages"),
+                (
+                    "SELECT rowid FROM episode_events ORDER BY rowid",
+                    "episode_events",
+                ),
+                (
+                    "SELECT rowid FROM episode_rollups ORDER BY rowid",
+                    "episode_rollups",
+                ),
+            ] {
+                let rowids: Vec<i64> = conn
+                    .prepare(sql)
+                    .expect("prepare rowid query")
+                    .query_map([], |row| row.get(0))
+                    .expect("query rowids")
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("collect rowids");
+                assert_eq!(rowids, vec![1, 3], "{label} must keep a rowid gap");
+            }
+        }
+        let dest = tempfile::tempdir().expect("dest");
+        let now: DateTime<Utc> = "2026-06-20T03:00:00Z".parse().unwrap();
+
+        // Act
+        let outcome = run_backup(&db, dest.path(), "UTC", now, 1, "egopulse").expect("backup");
+
+        // Assert: the backup preserves rowids and FTS searches join to the right rows.
+        assert!(outcome.integrity_ok);
+        let backup = Connection::open(&outcome.path).expect("open backup");
+        for (sql, label) in [
+            ("SELECT rowid FROM messages ORDER BY rowid", "messages"),
+            (
+                "SELECT rowid FROM episode_events ORDER BY rowid",
+                "episode_events",
+            ),
+            (
+                "SELECT rowid FROM episode_rollups ORDER BY rowid",
+                "episode_rollups",
+            ),
+        ] {
+            let rowids: Vec<i64> = backup
+                .prepare(sql)
+                .expect("prepare backup rowid query")
+                .query_map([], |row| row.get(0))
+                .expect("query backup rowids")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect backup rowids");
+            assert_eq!(rowids, vec![1, 3], "{label} rowid gap must survive backup");
+        }
+
+        let ids = |sql: &str, query: &str| -> Vec<String> {
+            backup
+                .prepare(sql)
+                .expect("prepare backup fts query")
+                .query_map([query], |row| row.get(0))
+                .expect("query backup fts")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("collect backup fts")
+        };
+        let message_sql = "SELECT m.id FROM messages_fts
+             JOIN messages m ON m.rowid = messages_fts.rowid
+             WHERE messages_fts MATCH ?1 ORDER BY m.id";
+        assert_eq!(ids(message_sql, "alphabackupmsg"), vec!["msg-a"]);
+        assert_eq!(ids(message_sql, "charliebackupmsg"), vec!["msg-c"]);
+        assert!(ids(message_sql, "bravobackupmsg").is_empty());
+
+        let event_sql = "SELECT e.id FROM episode_events_fts
+             JOIN episode_events e ON e.rowid = episode_events_fts.rowid
+             WHERE episode_events_fts MATCH ?1 ORDER BY e.id";
+        assert_eq!(ids(event_sql, "alphabackupevent"), vec!["evt-a"]);
+        assert_eq!(ids(event_sql, "charliebackupevent"), vec!["evt-c"]);
+        assert!(ids(event_sql, "bravobackupevent").is_empty());
+
+        let rollup_sql = "SELECT r.id FROM episode_rollups_fts
+             JOIN episode_rollups r ON r.rowid = episode_rollups_fts.rowid
+             WHERE episode_rollups_fts MATCH ?1 ORDER BY r.id";
+        assert_eq!(ids(rollup_sql, "alphabackuprollup"), vec!["rollup-a"]);
+        assert_eq!(ids(rollup_sql, "charliebackuprollup"), vec!["rollup-c"]);
+        assert!(ids(rollup_sql, "bravobackuprollup").is_empty());
+
+        backup
+            .execute_batch(
+                "INSERT INTO episode_events_fts(episode_events_fts) VALUES('integrity-check');
+                 INSERT INTO episode_rollups_fts(episode_rollups_fts) VALUES('integrity-check');
+                 INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');",
+            )
+            .expect("backup fts integrity check");
+    }
 }

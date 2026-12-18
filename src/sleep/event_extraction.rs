@@ -653,6 +653,8 @@ pub(super) fn to_episode_events(
                 source_refs_json,
                 created_at: now.clone(),
                 updated_at: now.clone(),
+                recall_count: 0,
+                last_recalled_at: None,
             })
         })
         .collect()

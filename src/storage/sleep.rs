@@ -544,8 +544,8 @@ impl Database {
                 "INSERT INTO episode_events
                      (id, agent_id, experienced_at, encoded_at, kind, title, body_md,
                       ripple_strength, certainty, sleep_run_id, source_refs_json,
-                      created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                      created_at, updated_at, recall_count, last_recalled_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     event.id,
                     event.agent_id,
@@ -560,6 +560,8 @@ impl Database {
                     event.source_refs_json,
                     event.created_at,
                     event.updated_at,
+                    event.recall_count,
+                    event.last_recalled_at,
                 ],
             )?;
         }

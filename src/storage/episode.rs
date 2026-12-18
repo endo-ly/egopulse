@@ -12,6 +12,10 @@ use super::{
 
 use super::chat::row_to_stored_message;
 
+const EPISODE_EVENT_COLUMNS: &str = "id, agent_id, experienced_at, encoded_at, kind, title, body_md, \
+     ripple_strength, certainty, sleep_run_id, source_refs_json, created_at, updated_at, \
+     recall_count, last_recalled_at";
+
 fn parse_experienced_at(value: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(value).ok()
 }
@@ -38,6 +42,8 @@ fn row_to_episode_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeEven
         source_refs_json: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+        recall_count: row.get(13)?,
+        last_recalled_at: row.get(14)?,
     })
 }
 
@@ -74,14 +80,13 @@ impl Database {
         sleep_run_id: &str,
     ) -> Result<Vec<EpisodeEvent>, StorageError> {
         let conn = self.get_conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, agent_id, experienced_at, encoded_at, kind, title, body_md,
-                    ripple_strength, certainty, sleep_run_id, source_refs_json,
-                    created_at, updated_at
+        let sql = format!(
+            "SELECT {EPISODE_EVENT_COLUMNS}
              FROM episode_events
              WHERE sleep_run_id = ?1
-             ORDER BY julianday(experienced_at) DESC, id DESC",
-        )?;
+             ORDER BY julianday(experienced_at) DESC, id DESC"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
         stmt.query_map(params![sleep_run_id], row_to_episode_event)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
@@ -103,15 +108,14 @@ impl Database {
         })?;
 
         let conn = self.get_conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, agent_id, experienced_at, encoded_at, kind, title, body_md,
-                    ripple_strength, certainty, sleep_run_id, source_refs_json,
-                    created_at, updated_at
+        let sql = format!(
+            "SELECT {EPISODE_EVENT_COLUMNS}
              FROM episode_events
              WHERE agent_id = ?1
                AND julianday(experienced_at) >= julianday(?2) - ?4
-               AND julianday(experienced_at) < julianday(?3) + ?4",
-        )?;
+               AND julianday(experienced_at) < julianday(?3) + ?4"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt
             .query_map(
                 params![agent_id, start, end_exclusive, RANGE_MARGIN_DAYS],
@@ -204,16 +208,15 @@ impl Database {
     ) -> Result<Vec<EpisodeEvent>, StorageError> {
         let conn = self.get_conn()?;
         let (cursor_at, cursor_id) = cursor.unzip();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, agent_id, experienced_at, encoded_at, kind, title, body_md,
-                    ripple_strength, certainty, sleep_run_id, source_refs_json,
-                    created_at, updated_at
+        let sql = format!(
+            "SELECT {EPISODE_EVENT_COLUMNS}
              FROM episode_events
              WHERE agent_id = ?1
                AND (?2 IS NULL OR (encoded_at, id) > (?2, ?3))
                AND (encoded_at, id) <= (?4, ?5)
-             ORDER BY encoded_at ASC, id ASC",
-        )?;
+             ORDER BY encoded_at ASC, id ASC"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
         stmt.query_map(
             params![agent_id, cursor_at, cursor_id, upper_bound.0, upper_bound.1],
             row_to_episode_event,
@@ -383,8 +386,8 @@ impl Database {
                 "INSERT INTO episode_events
                      (id, agent_id, experienced_at, encoded_at, kind, title, body_md,
                       ripple_strength, certainty, sleep_run_id, source_refs_json,
-                      created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                      created_at, updated_at, recall_count, last_recalled_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     event.id,
                     event.agent_id,
@@ -399,6 +402,8 @@ impl Database {
                     event.source_refs_json,
                     event.created_at,
                     event.updated_at,
+                    event.recall_count,
+                    event.last_recalled_at,
                 ],
             )?;
         }
@@ -734,6 +739,8 @@ mod tests {
             source_refs_json: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
+            recall_count: 0,
+            last_recalled_at: None,
         }
     }
 

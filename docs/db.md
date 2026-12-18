@@ -20,6 +20,7 @@ egopulse.db (SQLite / WAL mode) — ConversationScope::Normal のストレージ
 ├── schema_migrations        — マイグレーション適用履歴
 ├── chats                    — チャットメタデータ・チャンネルアイデンティティ
 ├── messages                 — メッセージ履歴
+├── messages_fts             — messages 全文検索用 External Content FTS5
 ├── sessions                 — セッションスナップショット（シリアライズ済み会話）
 ├── tool_calls               — ツール呼び出し記録
 ├── llm_usage_logs           — LLM API 使用量ログ
@@ -28,7 +29,9 @@ egopulse.db (SQLite / WAL mode) — ConversationScope::Normal のストレージ
 ├── sleep_step_checkpoints   — Step処理checkpoint（agent×step×source state）
 ├── pulse_runs               — Pulse（注意活性化）実行履歴
 ├── episode_events           — エピソード記憶台帳（Event Extraction で蓄積）
+├── episode_events_fts       — episode_events 全文検索用 External Content FTS5
 ├── episode_rollups          — エピソード記憶の週次/月次派生要約（rollup で生成）
+├── episode_rollups_fts      — episode_rollups 全文検索用 External Content FTS5
 ├── memory_snapshots         — スリープ実行中のメモリファイル更新履歴（run×file log）
 ├── turn_runs                — Turn実行状態機械（durable turn lifecycle）
 ├── turn_origins             — origin（人間入力の chain）ごとの実行 turn 数・終端理由
@@ -120,6 +123,8 @@ egopulse.db (SQLite / WAL mode) — ConversationScope::Normal のストレージ
         │ agent_id         │
         │ kind             │
         │ sleep_run_id     │
+        │ recall_count     │
+        │ last_recalled_at │
         │ (agent_id,       │
         │  experienced_at) │
         └──────────────────┘
@@ -464,6 +469,8 @@ Pulse（注意活性化）の実行履歴。due 判定・重複防止・通知�
 | certainty | TEXT | NOT NULL DEFAULT 'stated' | 断定度 |
 | sleep_run_id | TEXT | NOT NULL | 抽出元 Sleep Run ID |
 | source_refs_json | TEXT | nullable | 根拠メッセージ参照（JSON 配列） |
+| recall_count | INTEGER | NOT NULL DEFAULT 0 | 想起参照の累積回数 |
+| last_recalled_at | TEXT | nullable | 最後に想起参照された時刻（RFC3339） |
 | created_at | TEXT | NOT NULL | DB管理用作成時刻（RFC3339） |
 | updated_at | TEXT | NOT NULL | DB管理用更新時刻（RFC3339） |
 
@@ -478,6 +485,7 @@ Pulse（注意活性化）の実行履歴。due 判定・重複防止・通知�
 - **append-only 台帳**: 同一 run_id での再抽出時のみ全削除→再挿入（冪等性担保）。それ以外は追記専用で不変性を維持
 - **4 つの複合インデックス**: agent_id 起点 + kind/ripple_strength のフィルタリングと experienced_at ソートをカバー
 - **source_refs_json**: 根拠となったメッセージの `(chat_id, message_id)` ペアを JSON 配列として保持。イベントのトレーサビリティを確保
+- **recall_count / last_recalled_at**: 想起実績の更新はこの 2 列だけを書き換える。FTS5 同期トリガーは `title` / `body_md` の更新に限定されるため、想起実績の更新で索引は再構築されない
 
 ---
 
@@ -502,6 +510,42 @@ episodic_update の rollup で生成される週次・月次の派生要約。
 | updated_at | TEXT | NOT NULL | 更新時刻 |
 
 *UNIQUE 制約は `(agent_id, granularity, period_key)` の複合。
+
+---
+
+### 全文検索インデックス（FTS5）
+
+`episode_events` / `episode_rollups` / `messages` を検索するための External Content FTS5 仮想テーブル。本文の正本は元テーブルにあり、FTS5 は転置索引だけを保持する。
+
+| 仮想テーブル | 対象テーブル | 索引列 | tokenizer |
+|---|---|---|---|
+| `episode_events_fts` | `episode_events` | `title`, `body_md` | `trigram` |
+| `episode_rollups_fts` | `episode_rollups` | `summary_md` | `trigram` |
+| `messages_fts` | `messages` | `content` | `trigram` |
+
+**共通仕様**:
+- `content='<元テーブル>'` / `content_rowid='rowid'` を指定する。元テーブルは TEXT 主キーを持つが通常の rowid テーブルなので、暗黙の `rowid` を対応キーに使う。途中行の削除で rowid に欠番ができても、検索結果は `rowid` で元テーブルへ JOIN して正しい行を返す
+- 索引対象列の INSERT / DELETE / UPDATE は同期トリガーで FTS5 に反映する。`episode_events_fts` / `episode_rollups_fts` の初期投入には `'rebuild'` を使うが、`messages_fts` には使わない（後述）
+
+**同期トリガー**:
+| 対象 | INSERT | DELETE | UPDATE |
+|---|---|---|---|
+| `episode_events` | `episode_events_ai` | `episode_events_ad` | `episode_events_au`（`title`, `body_md` 更新時） |
+| `episode_rollups` | `episode_rollups_ai` | `episode_rollups_ad` | `episode_rollups_au`（`summary_md` 更新時） |
+| `messages` | `messages_ai` | `messages_ad` | `messages_au_del` / `messages_au_ins`（`content`, `message_kind`, `sender_kind` 更新時） |
+
+- `episode_events_au` は `AFTER UPDATE OF title, body_md` に限定する。`recall_count` / `last_recalled_at` の更新では発火しない
+- `episode_rollups_au` は `AFTER UPDATE OF summary_md` に限定する。`upsert_episode_rollup` の `ON CONFLICT DO UPDATE` は `AFTER UPDATE` トリガーを発火するため、rollup 内容の更新も同期される
+- `messages` の同期トリガーは `WHEN` 条件で索引対象行だけを扱う。索引対象は `message_kind = 'message'` かつ `sender_kind IN ('user', 'assistant')` のみで、`tool_call` / `system_event` / `agent_send` や `system` / `tool` 送信者、巨大な tool JSON は索引しない
+- `messages_au_del` は更新前が索引対象だった行を処理し、旧内容の削除と（更新後も索引対象なら）新内容の挿入を 1 トリガー内で行う。`messages_au_ins` は更新前は索引対象外で更新後に索引対象へ入った行だけを挿入する。両者の `WHEN` 条件は排他的なので、SQLite のトリガー発火順に依存しない
+
+**初期投入**:
+- `episode_events_fts` / `episode_rollups_fts` はマイグレーション時に `'rebuild'` で既存行を全量投入する
+- `messages_fts` は `'rebuild'` を使わず、`message_kind = 'message'` かつ `sender_kind IN ('user', 'assistant')` の行だけを `INSERT ... SELECT` で投入する。マイグレーション再実行に備えて `'delete-all'` で索引を空にしてから同じ条件で再投入する
+
+**書き込み契約**:
+- 本番コードで `messages` に書き込む際は `INSERT OR REPLACE` / `REPLACE INTO` を使わない。SQLite の既定設定（`recursive_triggers = OFF`）では REPLACE による既存行の削除で `AFTER DELETE` トリガーが発火せず、FTS5 に旧内容の索引が残るため。`messages` は append-only で、更新は明示的な `UPDATE` を使う
+- バックアップは `VACUUM INTO` で取得し、元テーブルの rowid と FTS5 索引の対応を維持する
 
 ---
 
@@ -677,7 +721,7 @@ WebUI で表示する agent アイコン画像。ユーザーがデバイスか�
 2. `schema_version(conn)` で `db_meta` テーブルから現在のバージョンを取得（未設定時は `0`）
 3. `if version < N` ブロックで未適用のマイグレーションを逐次実行
 4. 各マイグレーション適用後に `set_schema_version(conn, N, "note")` でバージョンを更新し `schema_migrations` に履歴を記録
-5. `SCHEMA_VERSION` 定数（現行 `26`）に到達したら完了。`debug_assert_eq!` で検証
+5. `SCHEMA_VERSION` 定数（現行 `28`）に到達したら完了。`debug_assert_eq!` で検証
 
 起動時には、DDL/DMLの前に既存の `schema_version` を読み取る。検出した版が対応する `SCHEMA_VERSION` より新しい場合は、DB種別・検出版・対応版を含む `storage_unsupported_schema_version` で起動を拒否し、既存データや版番号を書き換えない。
 
@@ -688,7 +732,7 @@ WebUI で表示する agent アイコン画像。ユーザーがデバイスか�
 4. 破壊的 DDL や複数ステートメントを伴う場合は transaction 内で実行する
 5. `set_schema_version(conn, 6, "description")` または transaction 用 helper を呼び出し
 
-> **Note**: 現行のコードラインでは v1 から v26 までを順に適用する。以下は主要なマイグレーションの履歴。
+> **Note**: 現行のコードラインでは v1 から v28 までを順に適用する。以下は主要なマイグレーションの履歴。
 
 #### v3: add episode_events table + 4 indexes
 
@@ -747,6 +791,16 @@ Turn 永続化の導入。新規 `turn_runs` テーブル（CHECK 制約付き s
 
 失敗した Turn / Pulse run の回復台帳 `recoveries` と、部分索引 `idx_recoveries_pending`・索引 `idx_recoveries_chain` を追加する。Secret DB にも同じテーブルを追加する（secret schema 12）。
 
+#### v27: rollup source_fingerprint と experienced_at インデックス
+
+`episode_rollups` に `source_fingerprint`（nullable）を追加し、`idx_episode_events_agent_exp_jd`（`agent_id`, `julianday(experienced_at)`）を追加する。
+
+#### v28: recall tracking と FTS5 全文検索インデックス
+
+`episode_events` に `recall_count`（`INTEGER NOT NULL DEFAULT 0`）と `last_recalled_at`（`TEXT` nullable）を追加する。あわせて `episode_events_fts` / `episode_rollups_fts` / `messages_fts` の External Content FTS5 仮想テーブルと同期トリガーを作成し、既存行を初期投入する。列追加・索引作成・初期投入・バージョン更新は単一 transaction で実行する。詳細は [§2 全文検索インデックス](#全文検索インデックスfts5) を参照。
+
+Secret DB には同じ `MESSAGES_FTS_DDL` を使って `messages_fts` のみを追加し、`episode_*` テーブル・索引は作成しない（secret schema 13）。
+
 ### 外部キー制約が最小限
 
 明示的な FK は `tool_calls.chat_id`、`sleep_run_steps.sleep_run_id`、`memory_snapshots.run_id` の 3 つ。`messages.chat_id` や `sessions.chat_id` には FK がない。整合性はアプリケーション層で担保。
@@ -767,7 +821,7 @@ Turn 永続化の導入。新規 `turn_runs` テーブル（CHECK 制約付き s
 |------|----|
 | ファイルパス | `{state_root}/runtime/secret.db` |
 | 初期化条件 | `channels.discord.channels.*` または `channels.telegram.telegram_channels.*` に `secret: true` エントリが1件以上ある場合 |
-| スキーマバージョン管理 | `SECRET_SCHEMA_VERSION` 定数。`egopulse.db` の `SCHEMA_VERSION` とは独立 |
+| スキーマバージョン管理 | `SECRET_SCHEMA_VERSION` 定数（現行 `13`）。`egopulse.db` の `SCHEMA_VERSION`（現行 `28`）とは独立 |
 
 ### 4.2 テーブル構成
 
@@ -777,6 +831,7 @@ Turn 永続化の導入。新規 `turn_runs` テーブル（CHECK 制約付き s
 |---|---|---|
 | `chats` | `egopulse.db.chats` と同 schema | `chat_type` に `secret` 等の特殊値は使わない。DB ファイル自体で隔離を表現 |
 | `messages` | `egopulse.db.messages` と同 schema | |
+| `messages_fts` | `egopulse.db.messages_fts` と同 schema | External Content FTS5 仮想テーブルと 4 トリガー・条件付き初期投入。`messages` の索引対象条件は通常 DB と同じ |
 | `sessions` | `egopulse.db.sessions` と同 schema | `messages_json` に tool call block も包含されるため LLM context 復元に影響なし |
 | `tool_calls` | `egopulse.db.tool_calls` と同 schema | Secret スコープの Tool 実行台帳。claim・input hash・状態遷移・結果保存を担い、Secret Tool の入出力が通常 DB へ漏れない |
 | `llm_usage_logs` | `egopulse.db.llm_usage_logs` と同 schema | この DB 内のレコードはすべて Secret スコープとして扱われる |
@@ -792,7 +847,7 @@ Turn 永続化の導入。新規 `turn_runs` テーブル（CHECK 制約付き s
 
 `run_migrations()` とは別に `run_secret_migrations()` を使用。`Database::new_secret()` 経由で起動時に呼ばれる。
 
-`egopulse.db` 側の `SCHEMA_VERSION` と衝突しないよう、別定数・別関数で管理する。
+`egopulse.db` 側の `SCHEMA_VERSION` と衝突しないよう、別定数・別関数で管理する。`messages_fts` の仮想テーブル・4 トリガー・条件付き初期投入は Main / Secret 共通の `MESSAGES_FTS_DDL` 定数を使う（secret schema 13）。
 
 ### 4.4 バックアップ
 
@@ -813,7 +868,7 @@ Turn 永続化の導入。新規 `turn_runs` テーブル（CHECK 制約付き s
 
 ### 5.1 バックアップ方式
 
-EgoPulse は SQLite の `VACUUM INTO` コマンドで一貫性スナップショットを取得する。WAL モード稼働中でも schema lock を一瞬取得するだけであり、夜間実行なら書き込みブロックは無視できる。バックアップファイルはパーミッション `0600`（所有者のみ読み書き可）で作成される。
+EgoPulse は SQLite の `VACUUM INTO` コマンドで一貫性スナップショットを取得する。WAL モード稼働中でも schema lock を一瞬取得するだけであり、夜間実行なら書き込みブロックは無視できる。バックアップファイルはパーミッション `0600`（所有者のみ読み書き可）で作成される。FTS5 の External Content 索引も元テーブルの rowid 対応を保ったまま複製される。
 
 ### 5.2 バックアップのタイミング
 

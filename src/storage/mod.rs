@@ -800,6 +800,8 @@ pub(crate) struct EpisodeEvent {
     pub source_refs_json: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub recall_count: i64,
+    pub last_recalled_at: Option<String>,
 }
 
 /// A derived summary rollup over a week or month of episode events.
