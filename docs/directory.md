@@ -194,23 +194,6 @@ SkillManager は両方をスキャンし、同名スキルがある場合はユ�
 
 ## 4. パス解決ルール
 
-エージェントのファイルアクセスは jail なし。相対パスは `workspace/` 基準、絶対パスはそのまま通る。
+エージェントのファイルアクセスは jail なし。相対パスは `workspace/` 基準、絶対パスはそのまま通る。解決済みパスは `path_guard` が正規化と symlink 検査のうえ `RuntimePathPolicy` で検査し、read / write / edit / grep / find / ls に適用する。
 
-### 4.1 隔離境界
-
-`path_guard` は解決済みパスを正規化してから `RuntimePathPolicy` で検査し、次の領域を遮断する。検査は read / write / edit / grep / find / ls に適用される。
-
-| 対象 | 拒否する操作 | 理由 |
-|---|---|---|
-| `<state_root>/runtime/` 配下 | 読み取り・書き込み | DB・バックアップ・会話アーカイブ・添付スナップショット等の私有データ |
-| `<state_root>/agents/` ディレクトリ自体 | 読み取り・書き込み | 他エージェント一覧・横断検索の防止 |
-| `<state_root>/agents/{other_id}/` 配下 | 読み取り・書き込み | 他エージェント領域の隔離 |
-| `<state_root>/agents/{self_id}/memory/` 配下 | 書き込み | 記憶公開（MemoryLoader）との競合防止。読み取りは許可 |
-| `<state_root>/agents/{self_id}/PULSE.yaml` | 書き込み | 編集は `pulse` ツール経由に限定。読み取りは許可 |
-| `<state_root>/agents/{self_id}/SECRET.md` | Normal スコープでの読み取り・書き込み | Secret スコープでは許可 |
-
-`grep` / `find` は検索ルートが `runtime/` または `agents/` の祖先にある場合、検索ルートからの相対パスで保護ディレクトリを `rg` の `--glob` / `fd` の `--exclude` から除外し、出力も同じ境界でフィルタする。`ls` は一覧エントリを同じ境界でフィルタする。`workspace/my-app/runtime/` のような保護ディレクトリとは無関係な同名ディレクトリは除外しない。
-
-### 4.2 機密パス
-
-機密パス（`.ssh`, `.aws`, `.gnupg`, `.env`, `/proc/self/*` 等）は `path_guard` がブロックする。このチェックは read / write / edit / grep / find / ls / bash の全ツールで適用される。パスは symlink と `..` を正規化してから比較し、保護領域への symlink 経由の迂回も拒否する。詳細は [security.md §2](./security.md#2-事前検査) を参照。
+`<state_root>/runtime/` 配下、他エージェントの `agents/{other_id}/` 配下、自エージェントの保護ファイル（`memory/` への書き込み・`PULSE.yaml` への書き込み・Normal スコープでの `SECRET.md`）は隔離される。検索ルートが保護ディレクトリの祖先にある場合も、`grep` / `find` は保護ディレクトリを結果に含めない。拒否ルールの詳細と機密パス検査は [security.md §2](./security.md#2-事前検査) を参照。

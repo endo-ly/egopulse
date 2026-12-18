@@ -22,6 +22,8 @@ mod text;
 mod web_fetch;
 
 pub(crate) use files::*;
+#[cfg(test)]
+pub(crate) use path_guard::RuntimePathPolicy;
 pub(crate) use pulse::PulseTool;
 pub(crate) use sanitizer::*;
 pub(crate) use search::*;

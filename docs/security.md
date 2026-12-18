@@ -101,7 +101,7 @@ LLM エージェントによるシークレット窃取を防ぐ多層防御。
 
 #### ランタイム隔離境界
 
-`RuntimePathPolicy` は `state_root` から導出した `runtime_dir` / `agents_dir` / `workspace_dir` を正規化して保持し、ファイルツールが解決済みパスに対して `check_path_with_policy()` で検査する。
+`RuntimePathPolicy` は `state_root` から導出した `runtime_dir` / `agents_dir` / `workspace_dir` を正規化して保持し、ファイルツールが解決済みパスに対して `RuntimePathPolicy::check()` で検査する。
 
 | 対象 | モード | 拒否 |
 |---|---|---|
@@ -113,15 +113,15 @@ LLM エージェントによるシークレット窃取を防ぐ多層防御。
 | `agents/{self_id}/SECRET.md` | Normal スコープの Read / Write | 拒否（Secret スコープでは許可） |
 
 - パス比較は最長の既存祖先を canonicalize し、未存在の末尾を論理正規化してから行う。symlink を含む親ディレクトリ配下でも境界判定が一致する
-- symlink 検査は `workspace_dir` 自体より上の祖先ディレクトリを誤って拒否せず、workspace 配下の相対成分を検査する
-- `grep` / `find` は検索ルートが `runtime_dir` または `agents_dir` の祖先である場合、正規化した検索ルートからの相対パスを glob 特殊文字ごとエスケープして `rg --glob !/{rel}/**` / `fd --exclude /{rel}` に渡す。さらに出力パスを `check_path_with_policy()` でフィルタし、`.gitignore` 探索は保護ディレクトリへ立ち入らない。Normal スコープで自エージェント領域を検索する場合は `SECRET.md` も除外し、件数上限や early-exit が除外対象の行に消費されないようにする
+- symlink 検査は入力パスと正規化後パスの両方に適用し、未存在要素に続く `..` の先に残る symlink も拒否する。`workspace_dir` に入るまでは canonicalize した現在位置が workspace の祖先または一致する間だけ検査を省略し、workspace に入った後の要素は全て検査する
+- `grep` / `find` は検索ルートが `runtime_dir` または `agents_dir` の祖先である場合、正規化した検索ルートからの相対パスを glob 特殊文字ごとエスケープしたアンカーパターン `/runtime` 形式にして、`rg --glob !/{rel}` / `fd --exclude /{rel}` に渡す。さらに出力パスを `RuntimePathPolicy::check()` でフィルタし、`.gitignore` 探索は `runtime_dir` / `agents_dir` と一致するディレクトリへ立ち入らない。Normal スコープで自エージェント領域を検索する場合は `SECRET.md` も除外対象に加え、件数上限や early-exit が除外対象の行に消費されないようにする
 - `ls` は一覧エントリを同じ境界でフィルタする
 
 #### 検証機能
 
 - **パス正規化**: `..` によるトラバーサルを正規化してから検査
 - **境界の正規化比較**: 最長の既存祖先を canonicalize し、未存在の末尾を論理正規化してから比較する
-- **symlink 検証**: 各パスコンポーネントのメタデータを確認し、シンボリックリンクを検出したらブロック（`/tmp`, `/var` は例外）。`workspace_dir` 配下のパスでは workspace 自体より上の祖先ディレクトリを検査対象外にし、workspace 以降の相対成分だけを検査する
+- **symlink 検証**: 入力パスと、最長の既存祖先を canonicalize して `..` を解決した正規化後パスの両方について各パスコンポーネントのメタデータを確認し、シンボリックリンクを検出したらブロック（`/tmp`, `/var` は例外）。正規化後パスに残る symlink は必ず拒否する。`workspace_dir` に入るまでは canonicalize した現在位置が workspace の祖先または一致する間だけ検査を省略し、workspace に入った後の要素は全て検査する
 - **`/proc/` 包括チェック**: `/proc/self/` または `/proc/<数値>/` をコマンド経由・ファイルツール経由を問わずブロック
 - **シェル文字列検査**: Bash の完全な構文解析は行わず、コメントを含むコマンド文字列全体をパス検査する。コメント中の機密語が誤検知される場合がある。エスケープ引用符やコマンド置換を含む文字列を、コメント扱いで検査対象から除外しない。
 
@@ -134,10 +134,10 @@ Bash は `--noprofile --norc -c` で起動し、ログイン設定や起動フ�
 | ツール | チェック関数 |
 |---|---|
 | `bash` | `check_command_paths()` — コマンド文字列内のパスを検査（機密ファイルに加えて機密ディレクトリ/サブパスも検出） |
-| `read` / `write` / `edit` | `check_path_with_policy()` — `resolve_workspace_path()` 後の解決済みパスを Read / Write モードで検査 |
-| `grep` | `check_path_with_policy()` + `rg --glob` 除外 — 検索ルートを検査し、機密配下と保護ディレクトリの再帰検索を除外。出力パスも再検査する |
-| `find` | `check_path_with_policy()` + `fd --exclude` 除外 — 検索ルートと出力パスを検査し、保護ディレクトリを除外。`.gitignore` 探索は保護ディレクトリへ立ち入らない |
-| `ls` | `check_path_with_policy()` — 検索パスと一覧エントリを検査 |
+| `read` / `write` / `edit` | `RuntimePathPolicy::check()` — `resolve_workspace_path()` 後の解決済みパスを Read / Write モードで検査 |
+| `grep` | `RuntimePathPolicy::check()` + `rg --glob !{rel}` — 検索ルートを検査し、機密配下と保護ディレクトリを除外する `--glob` を渡す。出力パスも再検査する |
+| `find` | `RuntimePathPolicy::check()` + `fd --exclude /{rel}` — 検索ルートと出力パスを検査し、保護ディレクトリを除外する。`.gitignore` 探索は保護ディレクトリへ立ち入らない |
+| `ls` | `RuntimePathPolicy::check()` — 検索パスと一覧エントリを検査 |
 | `send_attachment` | `check_path()` — workspace 内に正規化したパスを静的ブラックリスト検査 |
 
 ---

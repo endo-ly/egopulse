@@ -29,7 +29,7 @@
 - workspace ルート: `~/.egopulse/workspace`
 - skills ルート: `~/.egopulse/workspace/skills`
 - 相対パスの解決基準は workspace ルート。絶対パスも指定できるが、`path_guard` の隔離境界と機密パス検査を通過したものだけがアクセスできる
-- `path_guard` は `<state_root>/runtime/` 配下、`agents/` ディレクトリ自体、他エージェントの `agents/{other_id}/`、自エージェントの `memory/` への書き込み、`PULSE.yaml` への書き込み、Normal スコープでの `SECRET.md` へのアクセスを拒否する。検索ルートが保護ディレクトリの祖先の場合、`grep` / `find` は保護ディレクトリを除外して検索する。詳細は [security.md §2](./security.md#2-事前検査) と [directory.md §4](./directory.md#4-パス解決ルール)
+- `path_guard` は `<state_root>/runtime/` 配下、他エージェント領域、自エージェントの保護ファイル等を遮断する。拒否ルールと検索時の除外は [security.md §2](./security.md#2-事前検査) を参照
 - tool 実行結果は turn loop で `{"tool":"...","status":"success|error","result":"...","details":{...}}` の JSON に包まれて LLM に返る
 - `details` は tool によって `truncation`、`diff`、`firstChangedLine`、`fullOutputPath` などを含む
 - LLM が有効な JSON 以外の引数を返した tool call は、パースエラーを含む `status: error` の tool result をモデルへ返して再送を促す（Turn / Pulse を失敗させない）。引数は会話履歴に `{}` として保存し、実行と台帳記録の対象外

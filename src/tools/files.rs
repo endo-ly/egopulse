@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::llm::{MessageContent, MessageContentPart, ToolDefinition};
 
-use super::path_guard::{self, PathAccessMode, RuntimePathPolicy};
+use super::path_guard::{PathAccessMode, RuntimePathPolicy};
 use super::search::resolve_workspace_path;
 use super::text::{
     EditSpec, apply_edits_to_normalized_content, detect_line_ending, first_changed_line,
@@ -125,13 +125,7 @@ impl Tool for ReadTool {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = path_guard::check_path_with_policy(
-            &resolved,
-            &context.agent_id,
-            context.scope,
-            PathAccessMode::Read,
-            &self.policy,
-        ) {
+        if let Err(reason) = self.policy.check(&resolved, context, PathAccessMode::Read) {
             return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
         }
 
@@ -251,13 +245,7 @@ impl Tool for WriteTool {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = path_guard::check_path_with_policy(
-            &resolved,
-            &context.agent_id,
-            context.scope,
-            PathAccessMode::Write,
-            &self.policy,
-        ) {
+        if let Err(reason) = self.policy.check(&resolved, context, PathAccessMode::Write) {
             return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
         }
         if let Some(parent) = resolved.parent()
@@ -350,13 +338,7 @@ impl Tool for EditTool {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = path_guard::check_path_with_policy(
-            &resolved,
-            &context.agent_id,
-            context.scope,
-            PathAccessMode::Write,
-            &self.policy,
-        ) {
+        if let Err(reason) = self.policy.check(&resolved, context, PathAccessMode::Write) {
             return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
         }
 
@@ -538,6 +520,7 @@ fn parse_edit_spec(edit: &serde_json::Value) -> Result<EditSpec, String> {
 mod tests {
     use super::*;
     use crate::conversation::ConversationScope;
+    use crate::test_util::test_policy;
     use serde_json::json;
 
     #[test]
@@ -569,16 +552,6 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].old_text, "before");
         assert_eq!(edits[0].new_text, "after");
-    }
-
-    fn test_policy(state_root: &Path) -> (RuntimePathPolicy, PathBuf) {
-        let config = crate::test_util::test_config(state_root.to_str().expect("utf8"));
-        let workspace = config.workspace_dir().expect("workspace_dir");
-        std::fs::create_dir_all(&workspace).expect("create workspace");
-        (
-            RuntimePathPolicy::new(config.runtime_dir(), config.agents_dir(), workspace.clone()),
-            workspace,
-        )
     }
 
     #[tokio::test]
@@ -798,6 +771,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn write_rejects_symlink_targets_behind_nonexistent_traversal() {
+        use std::os::unix::fs::symlink;
+
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let (policy, workspace) = test_policy(root);
+        std::fs::create_dir_all(root.join("runtime")).expect("runtime");
+        std::fs::create_dir_all(root.join("agents/other")).expect("other agent");
+        symlink(root.join("runtime"), workspace.join("runtime-link")).expect("runtime link");
+        symlink(root.join("agents/other"), workspace.join("other-link")).expect("other link");
+        symlink(
+            root.join("runtime/broken-target.db"),
+            workspace.join("broken-link"),
+        )
+        .expect("broken link");
+        let context = crate::test_util::test_tool_context();
+        let write = WriteTool::new(workspace.clone(), policy);
+        let cases = [
+            ("nope/../runtime-link/new.db", root.join("runtime/new.db")),
+            (
+                "nope/../other-link/new.db",
+                root.join("agents/other/new.db"),
+            ),
+            ("nope/../broken-link", root.join("runtime/broken-target.db")),
+        ];
+
+        // Act
+        let mut results = Vec::new();
+        for (path, protected_target) in &cases {
+            let result = write
+                .execute(json!({"path": path, "content": "changed"}), &context)
+                .await;
+            results.push((path, result, protected_target));
+        }
+
+        // Assert
+        for (path, result, protected_target) in results {
+            assert_eq!(
+                result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "write {path}"
+            );
+            assert!(
+                !protected_target.exists(),
+                "{path} created a protected file"
+            );
+        }
+        assert!(!workspace.join("nope").exists());
+    }
+
+    #[tokio::test]
     async fn workspace_with_symlinked_parent_allows_reads_and_blocks_protected_write() {
         use std::os::unix::fs::symlink;
 
@@ -819,6 +844,11 @@ mod tests {
         let context = crate::test_util::test_tool_context();
         let read = ReadTool::new(workspace.clone(), policy.clone());
         let write = WriteTool::new(workspace, policy);
+        symlink(
+            real_root.join("runtime/broken-target.db"),
+            real_root.join("workspace/broken-link"),
+        )
+        .expect("broken symlink");
 
         // Act
         let read_result = read.execute(json!({"path": "notes.txt"}), &context).await;
@@ -828,11 +858,6 @@ mod tests {
                 &context,
             )
             .await;
-        symlink(
-            real_root.join("runtime/broken-target.db"),
-            real_root.join("workspace/broken-link"),
-        )
-        .expect("broken symlink");
         let broken_link_write = write
             .execute(
                 json!({"path": "broken-link", "content": "changed"}),
