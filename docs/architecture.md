@@ -60,7 +60,7 @@ EgoPulse は単一バイナリの Rust (Tokio) 製 AI エージェントラン�
 | **ランタイム** | 依存注入、チャネル起動、ライフサイクル管理 | `runtime/` |
 | **チャネル** | 外部プラットフォームとの通信、受信イベントの正規化 | `channels/` |
 | **エージェントループ** | 会話ターン処理、LLM 呼び出し、ツール実行 | `agent_loop/` |
-| **ドメインサービス** | LLM 抽象化、ツール、セッション管理、SOUL/AGENTS 読み込み | `llm/`, `tools/`, `agent_loop/session.rs`, `agent_loop/prompt/` |
+| **ドメインサービス** | LLM 抽象化、ツール、記憶想起、セッション管理、SOUL/AGENTS 読み込み | `llm/`, `tools/`, `recall/`, `agent_loop/session.rs`, `agent_loop/prompt/` |
 | **インフラ** | 永続化、設定、セキュリティ | `storage/`, `config/`, `tools/mcp.rs`, `skills.rs` |
 
 ---

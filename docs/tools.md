@@ -513,7 +513,7 @@ Environment variables:
   - `memory_recall: not found: ...` — 対象イベント・ロールアップ・メッセージ・チャットの不在
   - `memory_recall: secret database is not configured` — Secret Mode で `secret.db` 未設定のメッセージ操作
 
-実装: [egopulse/src/tools/memory_recall.rs](../src/tools/memory_recall.rs)
+実装: [egopulse/src/tools/memory_recall/mod.rs](../src/tools/memory_recall/mod.rs) · [egopulse/src/recall/mod.rs](../src/recall/mod.rs)
 
 ## 15. Skill Catalog
 

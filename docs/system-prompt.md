@@ -347,7 +347,7 @@ built-in tool は次の 13 個を登録する。
 | `send_attachment` | `src/tools/send_attachment.rs` |
 | `agent_send` | `src/tools/agent_send.rs` |
 | `pulse` | `src/tools/pulse.rs` |
-| `memory_recall` | `src/tools/memory_recall.rs` |
+| `memory_recall` | `src/tools/memory_recall/mod.rs` |
 | `mcp_*`（動的） | `src/tools/mcp.rs` |
 
 Compaction 時は `tools = None`（ツール定義なし）。
