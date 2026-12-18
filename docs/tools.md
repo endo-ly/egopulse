@@ -496,7 +496,7 @@ Environment variables:
 - `op = "context"`:
   - `(chat_id, seq)` の組か `event_id` のちょうど一方が必須（違反・`seq < 1`・`before`/`after` 範囲外は `invalid_input`）
   - `(chat_id, seq)`: 現在スコープの DB で自エージェント所有のチャットを検証し、前後窓の会話メッセージを昇順で返す（他エージェント・不在は `not_found`）
-  - `event_id`: 通常 DB のイベントから文脈を再構成する。`source_refs_json` があれば参照メッセージ周辺を返し、`NULL` または空なら `experienced_at` 近傍のメッセージを返して `[APPROXIMATE CONTEXT: source_refs not recorded; showing messages near <experienced_at>]` を明示する
+  - `event_id`: 通常 DB のイベントから文脈を再構成する。`source_refs_json` に有効な参照メッセージが1件以上あればその周辺を返し、`NULL`・空・参照先メッセージがすべて見つからない場合は `experienced_at` 近傍のメッセージを返して `[APPROXIMATE CONTEXT: source_refs not recorded; showing messages near <experienced_at>]` を明示する
   - 各メッセージ本文は最大 1,000 文字
   - `details`: `{"op": "context", "mode": ..., "returned": N, "truncated": bool}`（`event_id` 時は `eventId` も含む）
 - 想起実績:

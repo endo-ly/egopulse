@@ -38,12 +38,18 @@ macro_rules! define_enum {
     (
         $(#[$outer:meta])*
         $vis:vis enum $name:ident {
-            $($variant:ident => $str:expr),+ $(,)?
+            $(
+                $(#[$variant_attr:meta])*
+                $variant:ident => $str:expr
+            ),+ $(,)?
         }
     ) => {
         $(#[$outer])*
         $vis enum $name {
-            $($variant,)+
+            $(
+                $(#[$variant_attr])*
+                $variant,
+            )+
         }
 
         impl fmt::Display for $name {
@@ -651,8 +657,10 @@ define_enum! {
 }
 
 define_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
     pub(crate) enum EpisodeEventKind {
+        #[serde(rename = "self")]
         Self_ => "self",
         Relationship => "relationship",
         World => "world",
@@ -665,7 +673,8 @@ define_enum! {
 }
 
 define_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
     pub(crate) enum EpisodeEventCertainty {
         Stated => "stated",
         Derived => "derived",

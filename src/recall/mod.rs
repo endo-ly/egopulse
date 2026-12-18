@@ -25,7 +25,8 @@ const APPROXIMATE_CONTEXT_MINUTES: i64 = 30;
 const APPROXIMATE_CONTEXT_EXTENDED_MINUTES: i64 = 120;
 
 /// Memory source selectable in [`RecallSearchRequest::sources`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum RecallSource {
     Events,
     Rollups,
@@ -43,7 +44,8 @@ impl RecallSource {
 }
 
 /// Ordering applied to recall hits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum RecallSort {
     /// Weighted lexical, ripple and recency score, highest first.
     Relevance,
