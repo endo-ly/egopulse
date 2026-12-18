@@ -1,5 +1,6 @@
 //! Event extraction step — extracts episode events from session chunks.
 
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -12,11 +13,12 @@ use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
 use crate::channels::utils::text::truncate_by_chars;
 use crate::llm::{LlmProvider, Message};
 use crate::storage::{
-    EpisodeEvent, EpisodeEventCertainty, EpisodeEventKind, SenderKind, StoredMessage,
+    EpisodeEvent, EpisodeEventCertainty, EpisodeEventKind, EpisodeSourceRef, SenderKind,
+    StoredMessage,
 };
 
 use super::SleepBatchError;
-use super::prompt::{escape_xml_content, normalize_llm_response};
+use super::prompt::{escape_xml_attr, escape_xml_content, normalize_llm_response};
 
 /// Guard message injected on retry when the event extraction response is not valid JSON.
 const EVENTS_RETRY_GUARD: &str = "\
@@ -26,6 +28,8 @@ You must respond with ONLY a JSON object containing exactly one key: \
 Do not include any other keys, markdown formatting, code blocks, or explanatory text. \
 Output the raw JSON object and nothing else.";
 
+const MESSAGE_CLOSE_TAG: &str = "</message>";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExtractedEvent {
     pub experienced_at: String,
@@ -34,11 +38,51 @@ pub(crate) struct ExtractedEvent {
     pub body_md: String,
     pub ripple_strength: i64,
     pub certainty: EpisodeEventCertainty,
+    pub source_message_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResolvedExtractedEvent {
+    experienced_at: String,
+    kind: EpisodeEventKind,
+    title: String,
+    body_md: String,
+    ripple_strength: i64,
+    certainty: EpisodeEventCertainty,
+    source_refs: Vec<EpisodeSourceRef>,
+}
+
+impl ResolvedExtractedEvent {
+    fn from_extracted(event: ExtractedEvent, source_refs: Vec<EpisodeSourceRef>) -> Self {
+        Self {
+            experienced_at: event.experienced_at,
+            kind: event.kind,
+            title: event.title,
+            body_md: event.body_md,
+            ripple_strength: event.ripple_strength,
+            certainty: event.certainty,
+            source_refs,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ExtractEventsOutput {
     pub events: Vec<ExtractedEvent>,
+}
+
+#[derive(Debug)]
+pub(super) struct ExtractSession {
+    pub(super) channel: String,
+    pub(super) external_chat_id: String,
+    pub(super) messages: Vec<StoredMessage>,
+}
+
+#[derive(Debug)]
+pub(super) struct ExtractChunk {
+    text: String,
+    /// message_id -> (chat_id, timestamp) for messages present in this chunk only.
+    message_refs: HashMap<String, Vec<(i64, String)>>,
 }
 
 pub(crate) fn parse_extract_events_response(
@@ -119,6 +163,27 @@ pub(crate) fn parse_extract_events_response(
         let certainty =
             EpisodeEventCertainty::from_str(certainty_str).map_err(SleepBatchError::ParseFailed)?;
 
+        let source_message_ids = match obj.get("source_message_ids") {
+            None => Vec::new(),
+            Some(value) => {
+                let ids = value.as_array().ok_or_else(|| {
+                    SleepBatchError::ParseFailed(format!(
+                        "events[{i}]: source_message_ids must be an array"
+                    ))
+                })?;
+                let mut parsed = Vec::with_capacity(ids.len());
+                for (j, id) in ids.iter().enumerate() {
+                    let id = id.as_str().ok_or_else(|| {
+                        SleepBatchError::ParseFailed(format!(
+                            "events[{i}]: source_message_ids[{j}] must be a string"
+                        ))
+                    })?;
+                    parsed.push(id.to_string());
+                }
+                parsed
+            }
+        };
+
         events.push(ExtractedEvent {
             experienced_at,
             kind,
@@ -126,6 +191,7 @@ pub(crate) fn parse_extract_events_response(
             body_md,
             ripple_strength,
             certainty,
+            source_message_ids,
         });
     }
 
@@ -137,7 +203,7 @@ pub(crate) fn build_extract_system_prompt(agent_id: &str, sessions_text: &str) -
 
     if !sessions_text.is_empty() {
         prompt.push_str("\n\n## 入力データ\n\n<sessions>\n");
-        prompt.push_str(&escape_xml_content(sessions_text));
+        prompt.push_str(sessions_text);
         prompt.push_str("\n</sessions>\n");
     }
 
@@ -219,23 +285,24 @@ pub(crate) async fn send_extract_events_request(
     Ok((output, input_tokens, output_tokens))
 }
 
-pub(crate) async fn run_extract_events_for_chunks(
+pub(super) async fn run_extract_events_for_chunks(
     provider: &Arc<dyn LlmProvider>,
     agent_id: &str,
-    session_chunks: Vec<String>,
+    session_chunks: Vec<ExtractChunk>,
     total_chunks: usize,
-) -> Result<(Vec<ExtractedEvent>, i64, i64), SleepBatchError> {
+) -> Result<(Vec<ResolvedExtractedEvent>, i64, i64), SleepBatchError> {
     let mut all_events = Vec::new();
     let mut total_input = 0_i64;
     let mut total_output = 0_i64;
 
-    for (index, sessions_text) in session_chunks.into_iter().enumerate() {
-        let system_prompt = build_extract_system_prompt(agent_id, &sessions_text);
+    for (index, chunk) in session_chunks.into_iter().enumerate() {
+        let chunk_index = index + 1;
+        let system_prompt = build_extract_system_prompt(agent_id, &chunk.text);
         match send_extract_events_request(
             provider,
             agent_id,
             &system_prompt,
-            index + 1,
+            chunk_index,
             total_chunks,
         )
         .await
@@ -243,12 +310,21 @@ pub(crate) async fn run_extract_events_for_chunks(
             Ok((output, in_tok, out_tok)) => {
                 total_input = total_input.saturating_add(in_tok);
                 total_output = total_output.saturating_add(out_tok);
-                all_events.extend(output.events);
+                for event in output.events {
+                    let source_refs = resolve_source_refs(
+                        &event,
+                        &chunk.message_refs,
+                        agent_id,
+                        chunk_index,
+                        total_chunks,
+                    );
+                    all_events.push(ResolvedExtractedEvent::from_extracted(event, source_refs));
+                }
             }
             Err(e) => {
                 warn!(
                     agent_id = %agent_id,
-                    chunk_index = index + 1,
+                    chunk_index,
                     total_chunks,
                     error = %e,
                     "event extraction failed for chunk"
@@ -261,167 +337,319 @@ pub(crate) async fn run_extract_events_for_chunks(
     Ok((all_events, total_input, total_output))
 }
 
-pub(crate) fn messages_to_extract_text(messages: &[StoredMessage]) -> String {
+fn message_role(sender_kind: SenderKind) -> &'static str {
+    match sender_kind {
+        SenderKind::User => "user",
+        SenderKind::Assistant => "assistant",
+        SenderKind::System => "system",
+        SenderKind::Tool => "tool",
+    }
+}
+
+fn sanitized_message_body(msg: &StoredMessage) -> String {
+    let content = if msg.sender_kind == SenderKind::Tool {
+        truncate_by_chars(&msg.content, MAX_TOOL_RESULT_TEXT_CHARS)
+    } else {
+        msg.content.clone()
+    };
+    strip_thinking(&content).replace('\n', "\\n")
+}
+
+fn message_open_tag(msg: &StoredMessage) -> String {
+    format!(
+        "<message id=\"{}\" ts=\"{}\" role=\"{}\">",
+        escape_xml_attr(&msg.id),
+        escape_xml_attr(&msg.timestamp),
+        escape_xml_attr(message_role(msg.sender_kind)),
+    )
+}
+
+fn messages_to_extract_lines(messages: &[StoredMessage]) -> Vec<String> {
     messages
         .iter()
         .map(|msg| {
-            let role = match msg.sender_kind {
-                SenderKind::User => "user",
-                SenderKind::Assistant => "assistant",
-                SenderKind::System => "system",
-                SenderKind::Tool => "tool",
-            };
-            let content = if msg.sender_kind == SenderKind::Tool {
-                truncate_by_chars(&msg.content, MAX_TOOL_RESULT_TEXT_CHARS)
-            } else {
-                msg.content.clone()
-            };
-            let content = strip_thinking(&content).replace('\n', "\\n");
-            format!("{} [{}]: {}", msg.timestamp, role, content)
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-pub(crate) fn build_extract_chunks(
-    db: &crate::storage::Database,
-    sources: &[(i64, &str, &str)],
-    from: Option<&str>,
-    to: Option<&str>,
-    max_tokens: usize,
-) -> Result<Vec<String>, SleepBatchError> {
-    let max_chars = max_tokens.saturating_mul(3);
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-
-    for &(chat_id, channel, external_chat_id) in sources {
-        let messages = db
-            .get_messages_between(chat_id, from, to)
-            .map_err(SleepBatchError::Storage)?;
-        if messages.is_empty() {
-            continue;
-        }
-        let text = messages_to_extract_text(&messages);
-        let session_info = crate::storage::AgentSessionInfo {
-            chat_id,
-            channel: channel.to_string(),
-            external_chat_id: external_chat_id.to_string(),
-            updated_at: String::new(),
-            message_count: 0,
-            estimated_tokens: 0,
-        };
-        let blocks = session_blocks(&session_info, &text, max_chars);
-        for block in blocks {
-            append_chunk_block(&mut chunks, &mut current, block, max_chars);
-        }
-    }
-
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    Ok(chunks)
-}
-
-pub(super) fn session_blocks(
-    session: &crate::storage::AgentSessionInfo,
-    messages: &str,
-    max_chars: usize,
-) -> Vec<String> {
-    let open = format!(
-        "<session channel=\"{}\" chat=\"{}\">",
-        session.channel, session.external_chat_id
-    );
-    let close = "</session>";
-    let wrapper_chars = open.len() + close.len() + 3;
-    let body_max_chars = max_chars.saturating_sub(wrapper_chars).max(1);
-    let parts = split_text_by_chars(messages, body_max_chars);
-    let total = parts.len();
-
-    parts
-        .into_iter()
-        .enumerate()
-        .map(|(index, part)| {
-            if total == 1 {
-                format!("{open}\n{part}\n{close}\n")
-            } else {
-                format!(
-                    "<session channel=\"{}\" chat=\"{}\" chunk=\"{}\" chunks=\"{}\">\n{}\n</session>\n",
-                    session.channel,
-                    session.external_chat_id,
-                    index + 1,
-                    total,
-                    part
-                )
-            }
+            format!(
+                "{}{}{}",
+                message_open_tag(msg),
+                escape_xml_content(&sanitized_message_body(msg)),
+                MESSAGE_CLOSE_TAG
+            )
         })
         .collect()
 }
 
-pub(super) fn append_chunk_block(
-    chunks: &mut Vec<String>,
-    current: &mut String,
-    block: String,
-    max_chars: usize,
-) {
-    if !current.is_empty() && current.len().saturating_add(block.len()) > max_chars {
-        chunks.push(std::mem::take(current));
+fn escaped_content_width(ch: char) -> usize {
+    match ch {
+        '&' => 5,
+        '<' | '>' => 4,
+        _ => 1,
     }
-    current.push_str(&block);
 }
 
-fn split_text_by_chars(text: &str, max_chars: usize) -> Vec<String> {
-    if text.is_empty() || text.chars().count() <= max_chars {
-        return vec![text.to_string()];
-    }
-
-    let mut parts = Vec::new();
-    let mut start = 0;
-    while start < text.len() {
-        let mut end = nth_char_boundary(text, start, max_chars).unwrap_or(text.len());
-        if end < text.len()
-            && let Some(relative_newline) = text[start..end].rfind('\n')
-        {
-            let newline_end = start + relative_newline + 1;
-            if newline_end > start {
-                end = newline_end;
-            }
+fn truncate_escaped_content(value: &str, max_chars: usize) -> String {
+    let mut used = 0usize;
+    let mut take = 0usize;
+    for ch in value.chars() {
+        let width = escaped_content_width(ch);
+        if used + width > max_chars {
+            break;
         }
-        parts.push(text[start..end].trim().to_string());
-        start = end;
+        used += width;
+        take += 1;
+    }
+    let prefix: String = value.chars().take(take).collect();
+    escape_xml_content(&prefix)
+}
+
+fn truncate_message_line(
+    msg: &StoredMessage,
+    max_line_chars: usize,
+) -> Result<String, SleepBatchError> {
+    let open = message_open_tag(msg);
+    let overhead = open.chars().count() + MESSAGE_CLOSE_TAG.chars().count();
+    if overhead > max_line_chars {
+        return Err(SleepBatchError::Internal(format!(
+            "event extraction chunk budget is too small for message tags ({max_line_chars} chars)"
+        )));
+    }
+    let body_budget = max_line_chars - overhead;
+    let mut line = open;
+    line.push_str(&truncate_escaped_content(
+        &sanitized_message_body(msg),
+        body_budget,
+    ));
+    line.push_str(MESSAGE_CLOSE_TAG);
+    Ok(line)
+}
+
+pub(super) fn build_extract_chunks(
+    sessions: &[ExtractSession],
+    max_chars: usize,
+) -> Result<Vec<ExtractChunk>, SleepBatchError> {
+    let mut fragments = Vec::new();
+    for session in sessions {
+        if session.messages.is_empty() {
+            continue;
+        }
+        fragments.extend(build_session_fragments(session, max_chars)?);
+    }
+    Ok(pack_chunks(fragments, max_chars))
+}
+
+struct SessionFragment {
+    lines: Vec<String>,
+    total_chars: usize,
+    message_refs: HashMap<String, Vec<(i64, String)>>,
+}
+
+impl SessionFragment {
+    fn new(wrapper_chars: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            total_chars: wrapper_chars,
+            message_refs: HashMap::new(),
+        }
     }
 
-    parts
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    fn can_append(&self, line_chars: usize, max_chars: usize) -> bool {
+        let separator = usize::from(!self.lines.is_empty());
+        self.total_chars
+            .saturating_add(separator)
+            .saturating_add(line_chars)
+            <= max_chars
+    }
+
+    fn push(&mut self, line: String, message: &StoredMessage) {
+        let line_chars = line.chars().count();
+        let separator = usize::from(!self.lines.is_empty());
+        self.total_chars += separator + line_chars;
+        self.lines.push(line);
+        self.message_refs
+            .entry(message.id.clone())
+            .or_default()
+            .push((message.chat_id, message.timestamp.clone()));
+    }
+
+    fn into_chunk(self, open: &str) -> ExtractChunk {
+        let mut text = String::new();
+        text.push_str(open);
+        text.push('\n');
+        text.push_str(&self.lines.join("\n"));
+        text.push_str("\n</session>\n");
+        ExtractChunk {
+            text,
+            message_refs: self.message_refs,
+        }
+    }
 }
 
-fn nth_char_boundary(text: &str, start: usize, max_chars: usize) -> Option<usize> {
-    text[start..]
-        .char_indices()
-        .nth(max_chars)
-        .map(|(index, _)| start + index)
+fn build_session_fragments(
+    session: &ExtractSession,
+    max_chars: usize,
+) -> Result<Vec<ExtractChunk>, SleepBatchError> {
+    let open = format!(
+        "<session channel=\"{}\" chat=\"{}\">",
+        escape_xml_attr(&session.channel),
+        escape_xml_attr(&session.external_chat_id),
+    );
+    let wrapper_chars = open.chars().count() + "</session>".chars().count() + 3;
+    if max_chars <= wrapper_chars {
+        return Err(SleepBatchError::Internal(format!(
+            "event extraction chunk budget {max_chars} is too small for session wrapper"
+        )));
+    }
+    let max_line_chars = max_chars - wrapper_chars;
+    let lines = messages_to_extract_lines(&session.messages);
+    let mut fragments = Vec::new();
+    let mut current = SessionFragment::new(wrapper_chars);
+
+    for (message, full_line) in session.messages.iter().zip(lines) {
+        let full_line_chars = full_line.chars().count();
+        if current.can_append(full_line_chars, max_chars) {
+            current.push(full_line, message);
+            continue;
+        }
+
+        if !current.is_empty() {
+            let finished = std::mem::replace(&mut current, SessionFragment::new(wrapper_chars));
+            fragments.push(finished.into_chunk(&open));
+        }
+
+        if current.can_append(full_line_chars, max_chars) {
+            current.push(full_line, message);
+        } else {
+            let line = truncate_message_line(message, max_line_chars)?;
+            current.push(line, message);
+        }
+    }
+
+    if !current.is_empty() {
+        fragments.push(current.into_chunk(&open));
+    }
+
+    Ok(fragments)
 }
 
-pub(crate) fn to_episode_events(
-    events: Vec<ExtractedEvent>,
+fn pack_chunks(fragments: Vec<ExtractChunk>, max_chars: usize) -> Vec<ExtractChunk> {
+    let mut chunks: Vec<ExtractChunk> = Vec::new();
+    for fragment in fragments {
+        let fits = chunks.last().is_some_and(|current| {
+            current.text.chars().count() + fragment.text.chars().count() <= max_chars
+        });
+        if fits {
+            let current = chunks.last_mut().expect("checked last chunk");
+            current.text.push_str(&fragment.text);
+            for (message_id, entries) in fragment.message_refs {
+                current
+                    .message_refs
+                    .entry(message_id)
+                    .or_default()
+                    .extend(entries);
+            }
+        } else {
+            chunks.push(fragment);
+        }
+    }
+    chunks
+}
+
+fn resolve_source_refs(
+    event: &ExtractedEvent,
+    message_refs: &HashMap<String, Vec<(i64, String)>>,
+    agent_id: &str,
+    chunk_index: usize,
+    total_chunks: usize,
+) -> Vec<EpisodeSourceRef> {
+    let event_time = DateTime::parse_from_rfc3339(&event.experienced_at).ok();
+    let mut resolved = Vec::new();
+    let mut seen = HashSet::new();
+    let mut missing = 0usize;
+
+    for message_id in &event.source_message_ids {
+        let Some(candidates) = message_refs.get(message_id) else {
+            missing += 1;
+            continue;
+        };
+        let Some(chat_id) = nearest_chat_id(event_time, candidates) else {
+            missing += 1;
+            continue;
+        };
+        if seen.insert((chat_id, message_id.clone())) {
+            resolved.push(EpisodeSourceRef {
+                chat_id,
+                message_id: message_id.clone(),
+            });
+        }
+    }
+
+    if missing > 0 {
+        warn!(
+            agent_id = %agent_id,
+            chunk_index,
+            total_chunks,
+            missing_source_refs = missing,
+            "event extraction referenced message ids not present in chunk"
+        );
+    }
+
+    resolved
+}
+
+fn nearest_chat_id(
+    event_time: Option<DateTime<chrono::FixedOffset>>,
+    candidates: &[(i64, String)],
+) -> Option<i64> {
+    let mut best: Option<(i64, u64)> = None;
+    for (chat_id, timestamp) in candidates {
+        let distance = match (event_time, DateTime::parse_from_rfc3339(timestamp).ok()) {
+            (Some(event_time), Some(candidate_time)) => event_time
+                .signed_duration_since(candidate_time)
+                .num_milliseconds()
+                .unsigned_abs(),
+            _ => u64::MAX,
+        };
+        if best.is_none_or(|(_, best_distance)| distance < best_distance) {
+            best = Some((*chat_id, distance));
+        }
+    }
+    best.map(|(chat_id, _)| chat_id)
+}
+
+pub(super) fn to_episode_events(
+    events: Vec<ResolvedExtractedEvent>,
     agent_id: &str,
     run_id: &str,
-) -> Vec<EpisodeEvent> {
+) -> Result<Vec<EpisodeEvent>, SleepBatchError> {
     let now = chrono::Utc::now().to_rfc3339();
     events
         .into_iter()
-        .map(|e| EpisodeEvent {
-            id: uuid::Uuid::new_v4().to_string(),
-            agent_id: agent_id.to_string(),
-            experienced_at: e.experienced_at,
-            encoded_at: now.clone(),
-            kind: e.kind,
-            title: e.title,
-            body_md: e.body_md,
-            ripple_strength: e.ripple_strength,
-            certainty: e.certainty,
-            sleep_run_id: run_id.to_string(),
-            source_refs_json: None,
-            created_at: now.clone(),
-            updated_at: now.clone(),
+        .map(|e| {
+            let source_refs_json = if e.source_refs.is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&e.source_refs).map_err(|error| {
+                    SleepBatchError::Internal(format!("serialize source_refs_json: {error}"))
+                })?)
+            };
+            Ok(EpisodeEvent {
+                id: uuid::Uuid::new_v4().to_string(),
+                agent_id: agent_id.to_string(),
+                experienced_at: e.experienced_at,
+                encoded_at: now.clone(),
+                kind: e.kind,
+                title: e.title,
+                body_md: e.body_md,
+                ripple_strength: e.ripple_strength,
+                certainty: e.certainty,
+                sleep_run_id: run_id.to_string(),
+                source_refs_json,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            })
         })
         .collect()
 }
@@ -429,6 +657,93 @@ pub(crate) fn to_episode_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::{MessagesResponse, ToolDefinition};
+    use async_trait::async_trait;
+
+    fn make_message(
+        id: &str,
+        chat_id: i64,
+        sender_kind: SenderKind,
+        content: &str,
+        timestamp: &str,
+    ) -> StoredMessage {
+        StoredMessage {
+            id: id.to_string(),
+            chat_id,
+            sender_id: "sender".to_string(),
+            content: content.to_string(),
+            sender_kind,
+            timestamp: timestamp.to_string(),
+            message_kind: crate::storage::MessageKind::Message,
+            recipient_agent_id: None,
+            seq: None,
+            turn_id: None,
+            parent_message_id: None,
+            finish_reason: None,
+        }
+    }
+
+    fn make_session(external_chat_id: &str, messages: Vec<StoredMessage>) -> ExtractSession {
+        ExtractSession {
+            channel: "test".to_string(),
+            external_chat_id: external_chat_id.to_string(),
+            messages,
+        }
+    }
+
+    fn assert_valid_xml_entities(text: &str) {
+        let entities = ["&amp;", "&lt;", "&gt;", "&quot;", "&apos;"];
+        let mut rest = text;
+        while let Some(position) = rest.find('&') {
+            let after = &rest[position..];
+            assert!(
+                entities.iter().any(|entity| after.starts_with(entity)),
+                "broken XML entity near {:?}",
+                &after[..after.len().min(12)]
+            );
+            rest = &after[1..];
+        }
+    }
+
+    struct FixedResponseProvider {
+        response: String,
+    }
+
+    #[async_trait]
+    impl LlmProvider for FixedResponseProvider {
+        fn provider_name(&self) -> &str {
+            "fixed-mock"
+        }
+
+        fn model_name(&self) -> &str {
+            "fixed-mock-model"
+        }
+
+        async fn send_message(
+            &self,
+            _system: &str,
+            _messages: Arc<Vec<Message>>,
+            _tools: Option<Arc<Vec<ToolDefinition>>>,
+        ) -> Result<MessagesResponse, crate::error::LlmError> {
+            Ok(MessagesResponse {
+                content: self.response.clone(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                usage: None,
+            })
+        }
+
+        async fn send_message_streaming(
+            &self,
+            system: &str,
+            messages: Arc<Vec<Message>>,
+            tools: Option<Arc<Vec<ToolDefinition>>>,
+            on_delta: &(dyn Fn(String) + Send + Sync),
+        ) -> Result<MessagesResponse, crate::error::LlmError> {
+            let _ = on_delta;
+            self.send_message(system, messages, tools).await
+        }
+    }
 
     #[test]
     fn parse_extract_events_response_valid() {
@@ -439,6 +754,43 @@ mod tests {
         assert_eq!(result.events[0].kind, EpisodeEventKind::Decision);
         assert_eq!(result.events[0].ripple_strength, 3);
         assert_eq!(result.events[0].certainty, EpisodeEventCertainty::Stated);
+        assert!(result.events[0].source_message_ids.is_empty());
+    }
+
+    #[test]
+    fn parse_extract_events_response_reads_source_message_ids() {
+        // Arrange
+        let response = r#"{"events":[{"experienced_at":"2025-01-01T00:01:00Z","kind":"decision","title":"t","body_md":"b","ripple_strength":3,"certainty":"stated","source_message_ids":["m1","m2"]}]}"#;
+
+        // Act
+        let result = parse_extract_events_response(response).expect("parse");
+
+        // Assert
+        assert_eq!(result.events[0].source_message_ids, vec!["m1", "m2"]);
+    }
+
+    #[test]
+    fn parse_extract_events_response_rejects_non_array_source_message_ids() {
+        // Arrange
+        let response = r#"{"events":[{"experienced_at":"2025-01-01T00:01:00Z","kind":"decision","title":"t","body_md":"b","ripple_strength":3,"certainty":"stated","source_message_ids":"m1"}]}"#;
+
+        // Act
+        let result = parse_extract_events_response(response);
+
+        // Assert
+        assert!(matches!(result, Err(SleepBatchError::ParseFailed(_))));
+    }
+
+    #[test]
+    fn parse_extract_events_response_rejects_non_string_source_message_id() {
+        // Arrange
+        let response = r#"{"events":[{"experienced_at":"2025-01-01T00:01:00Z","kind":"decision","title":"t","body_md":"b","ripple_strength":3,"certainty":"stated","source_message_ids":["m1",42]}]}"#;
+
+        // Act
+        let result = parse_extract_events_response(response);
+
+        // Assert
+        assert!(matches!(result, Err(SleepBatchError::ParseFailed(_))));
     }
 
     #[test]
@@ -505,188 +857,431 @@ mod tests {
         );
     }
 
-    // --- messages_to_extract_text ---
+    #[test]
+    fn messages_to_extract_lines_escape_attributes_and_content() {
+        // Arrange
+        let message = make_message(
+            "m&\"1'",
+            7,
+            SenderKind::User,
+            "line1 & <tag> \"q\" 's'\nline2",
+            "2025-01-01T00:00:00Z",
+        );
+
+        // Act
+        let lines = messages_to_extract_lines(&[message]);
+
+        // Assert
+        assert_eq!(
+            lines,
+            vec![
+                "<message id=\"m&amp;&quot;1&apos;\" ts=\"2025-01-01T00:00:00Z\" role=\"user\">line1 &amp; &lt;tag&gt; \"q\" 's'\\nline2</message>"
+            ]
+        );
+    }
 
     #[test]
-    fn messages_to_extract_text_formats_and_sanitizes_a_conversation_fixture() {
+    fn messages_to_extract_lines_format_and_sanitize_a_conversation_fixture() {
+        // Arrange
         let long_content = "A".repeat(300);
         let messages = vec![
-            StoredMessage {
-                id: "m1".to_string(),
-                chat_id: 1,
-                sender_id: "alice".to_string(),
-                content: "hello world".to_string(),
-                sender_kind: SenderKind::User,
-                timestamp: "2025-01-01T00:00:00Z".to_string(),
-                message_kind: crate::storage::MessageKind::Message,
-                recipient_agent_id: None,
-                seq: None,
-                turn_id: None,
-                parent_message_id: None,
-                finish_reason: None,
-            },
-            StoredMessage {
-                id: "m2".to_string(),
-                chat_id: 1,
-                sender_id: "lyre".to_string(),
-                content: "<thinking>internal</thinking>visible".to_string(),
-                sender_kind: SenderKind::Assistant,
-                timestamp: "2025-01-01T00:00:01Z".to_string(),
-                message_kind: crate::storage::MessageKind::Message,
-                recipient_agent_id: None,
-                seq: None,
-                turn_id: None,
-                parent_message_id: None,
-                finish_reason: None,
-            },
-            StoredMessage {
-                id: "m3".to_string(),
-                chat_id: 1,
-                sender_id: "tool-1".to_string(),
-                content: long_content,
-                sender_kind: SenderKind::Tool,
-                timestamp: "2025-01-01T00:00:02Z".to_string(),
-                message_kind: crate::storage::MessageKind::Message,
-                recipient_agent_id: Some("lyre".to_string()),
-                seq: None,
-                turn_id: None,
-                parent_message_id: None,
-                finish_reason: None,
-            },
-            StoredMessage {
-                id: "m4".to_string(),
-                chat_id: 1,
-                sender_id: "tool-1".to_string(),
-                content: "short".to_string(),
-                sender_kind: SenderKind::Tool,
-                timestamp: "2025-01-01T00:00:03Z".to_string(),
-                message_kind: crate::storage::MessageKind::Message,
-                recipient_agent_id: Some("lyre".to_string()),
-                seq: None,
-                turn_id: None,
-                parent_message_id: None,
-                finish_reason: None,
-            },
+            make_message(
+                "m1",
+                1,
+                SenderKind::User,
+                "hello world",
+                "2025-01-01T00:00:00Z",
+            ),
+            make_message(
+                "m2",
+                1,
+                SenderKind::Assistant,
+                "<thinking>internal</thinking>visible",
+                "2025-01-01T00:00:01Z",
+            ),
+            make_message(
+                "m3",
+                1,
+                SenderKind::Tool,
+                &long_content,
+                "2025-01-01T00:00:02Z",
+            ),
+            make_message("m4", 1, SenderKind::Tool, "short", "2025-01-01T00:00:03Z"),
         ];
-        let text = messages_to_extract_text(&messages);
-        let lines: Vec<&str> = text.lines().collect();
+
+        // Act
+        let lines = messages_to_extract_lines(&messages);
+
+        // Assert
         assert_eq!(lines.len(), 4);
-        assert!(lines[0].contains("2025-01-01T00:00:00Z [user]: hello world"));
-        assert!(lines[1].contains("[assistant]: visible"));
+        assert_eq!(
+            lines[0],
+            "<message id=\"m1\" ts=\"2025-01-01T00:00:00Z\" role=\"user\">hello world</message>"
+        );
+        assert!(lines[1].contains(">visible</message>"));
         assert!(!lines[1].contains("thinking"));
         assert!(!lines[1].contains("internal"));
-        assert!(lines[2].contains("[tool]:"));
-        assert!(lines[2].contains("..."));
-        assert!(lines[2].contains(&"A".repeat(50)));
-        assert!(lines[3].contains("[tool]: short"));
+        assert!(lines[2].contains("role=\"tool\""));
+        assert!(lines[2].contains(&format!(">{}...</message>", "A".repeat(197))));
+        assert!(lines[3].contains(">short</message>"));
         assert!(!lines[3].contains("..."));
     }
 
-    // --- build_extract_chunks ---
+    #[test]
+    fn build_extract_system_prompt_embeds_preescaped_sessions() {
+        // Arrange
+        let session = make_session(
+            "chat\"1",
+            vec![make_message(
+                "m&1",
+                1,
+                SenderKind::User,
+                "x & <y> \"q\"\nz",
+                "2025-01-01T00:00:00Z",
+            )],
+        );
+        let chunks = build_extract_chunks(&[session], 1000).expect("chunks");
+        let sessions_text = &chunks[0].text;
 
-    fn test_db() -> (crate::storage::Database, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("runtime").join("egopulse.db");
-        let db = crate::storage::Database::new(&db_path).expect("db");
-        (db, dir)
-    }
+        // Act
+        let prompt = build_extract_system_prompt("test-agent", sessions_text);
 
-    fn create_chat(db: &crate::storage::Database, agent_id: &str, suffix: &str) -> i64 {
-        db.resolve_or_create_chat_id("test", &format!("test:chat{suffix}"), "direct", agent_id)
-            .expect("create chat")
-    }
-
-    fn store_msg(db: &crate::storage::Database, id: &str, chat_id: i64, content: &str, ts: &str) {
-        let conn = db.get_conn().expect("pool");
-        conn.execute(
-            "INSERT OR REPLACE INTO messages (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind, seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE chat_id = ?2))",
-            rusqlite::params![id, chat_id, "alice", content, "user", ts, "message"],
-        )
-        .expect("store message");
+        // Assert
+        assert!(sessions_text.contains("<session channel=\"test\" chat=\"chat&quot;1\">"));
+        assert!(sessions_text.contains(
+            "<message id=\"m&amp;1\" ts=\"2025-01-01T00:00:00Z\" role=\"user\">x &amp; &lt;y&gt; \"q\"\\nz</message>"
+        ));
+        assert!(prompt.contains(&format!("<sessions>\n{sessions_text}\n</sessions>")));
+        assert!(!prompt.contains("&amp;amp;"));
+        assert!(!prompt.contains("&lt;message"));
+        assert!(!prompt.contains("&lt;session"));
     }
 
     #[test]
     fn build_extract_chunks_returns_no_chunks_when_no_messages() {
-        let (db, _dir) = test_db();
-        let sources: Vec<(i64, &str, &str)> = vec![];
-        let chunks = build_extract_chunks(&db, &sources, None, None, 1000).expect("chunks");
+        // Arrange
+        let sessions = vec![
+            make_session("empty", vec![]),
+            make_session("also-empty", vec![]),
+        ];
+
+        // Act
+        let chunks = build_extract_chunks(&sessions, 1000).expect("chunks");
+
+        // Assert
         assert!(chunks.is_empty());
     }
 
     #[test]
-    fn build_extract_chunks_includes_messages_from_source() {
-        let (db, _dir) = test_db();
-        let chat_id = create_chat(&db, "test-agent", "1");
-        store_msg(&db, "m1", chat_id, "hello", "2025-01-01T00:00:00Z");
-        store_msg(&db, "m2", chat_id, "world", "2025-01-01T00:00:01Z");
+    fn build_extract_chunks_wraps_messages_and_tracks_refs() {
+        // Arrange
+        let session = make_session(
+            "chat-9",
+            vec![
+                make_message("m1", 9, SenderKind::User, "hello", "2025-01-01T00:00:00Z"),
+                make_message(
+                    "m2",
+                    9,
+                    SenderKind::Assistant,
+                    "world",
+                    "2025-01-01T00:00:01Z",
+                ),
+            ],
+        );
 
-        let sources = vec![(chat_id, "test", "test:chat1")];
-        let chunks = build_extract_chunks(&db, &sources, None, None, 10000).expect("chunks");
-        let combined = chunks.join("\n");
-        assert!(combined.contains("hello"));
-        assert!(combined.contains("world"));
+        // Act
+        let chunks = build_extract_chunks(&[session], 1000).expect("chunks");
+
+        // Assert
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(
+            chunks[0].text,
+            "<session channel=\"test\" chat=\"chat-9\">\n\
+             <message id=\"m1\" ts=\"2025-01-01T00:00:00Z\" role=\"user\">hello</message>\n\
+             <message id=\"m2\" ts=\"2025-01-01T00:00:01Z\" role=\"assistant\">world</message>\n\
+             </session>\n"
+        );
+        assert_eq!(
+            chunks[0].message_refs.get("m1"),
+            Some(&vec![(9, "2025-01-01T00:00:00Z".to_string())])
+        );
+        assert_eq!(
+            chunks[0].message_refs.get("m2"),
+            Some(&vec![(9, "2025-01-01T00:00:01Z".to_string())])
+        );
+        assert_eq!(chunks[0].message_refs.len(), 2);
     }
 
     #[test]
-    fn build_extract_chunks_respects_from_cutoff() {
-        let (db, _dir) = test_db();
-        let chat_id = create_chat(&db, "test-agent", "2");
-        store_msg(&db, "old", chat_id, "old message", "2025-01-01T00:00:00Z");
-        store_msg(&db, "new", chat_id, "new message", "2025-01-02T00:00:00Z");
+    fn build_extract_chunks_splits_long_sessions_on_message_boundaries() {
+        // Arrange
+        let messages: Vec<StoredMessage> = (0..10)
+            .map(|i| {
+                make_message(
+                    &format!("m{i}"),
+                    5,
+                    SenderKind::User,
+                    &"あ".repeat(120),
+                    &format!("2025-01-01T00:{i:02}:00Z"),
+                )
+            })
+            .collect();
+        let session = make_session("chat-5", messages);
 
-        let sources = vec![(chat_id, "test", "test:chat2")];
-        let chunks = build_extract_chunks(&db, &sources, Some("2025-01-01T12:00:00Z"), None, 10000)
-            .expect("chunks");
-        let combined = chunks.join("\n");
-        assert!(!combined.contains("old message"));
-        assert!(combined.contains("new message"));
-    }
+        // Act
+        let chunks = build_extract_chunks(&[session], 400).expect("chunks");
 
-    #[test]
-    fn build_extract_chunks_respects_to_cutoff() {
-        let (db, _dir) = test_db();
-        let chat_id = create_chat(&db, "test-agent", "3");
-        store_msg(&db, "early", chat_id, "early msg", "2025-01-01T00:00:00Z");
-        store_msg(&db, "late", chat_id, "late msg", "2025-01-03T00:00:00Z");
-
-        let sources = vec![(chat_id, "test", "test:chat3")];
-        let chunks = build_extract_chunks(&db, &sources, None, Some("2025-01-02T00:00:00Z"), 10000)
-            .expect("chunks");
-        let combined = chunks.join("\n");
-        assert!(combined.contains("early msg"));
-        assert!(!combined.contains("late msg"));
-    }
-
-    #[test]
-    fn build_extract_chunks_skips_sources_with_no_matching_messages() {
-        let (db, _dir) = test_db();
-        let chat_id = create_chat(&db, "test-agent", "4");
-        store_msg(&db, "m1", chat_id, "old", "2025-01-01T00:00:00Z");
-
-        let sources = vec![(chat_id, "test", "test:chat4")];
-        let chunks = build_extract_chunks(&db, &sources, Some("2025-12-31T00:00:00Z"), None, 10000)
-            .expect("chunks");
-        assert!(chunks.is_empty());
-    }
-
-    #[test]
-    fn build_extract_chunks_splits_large_sessions() {
-        let (db, _dir) = test_db();
-        let chat_id = create_chat(&db, "test-agent", "5");
-        let long_content = "X".repeat(500);
-        for i in 0..10 {
-            store_msg(
-                &db,
-                &format!("m{i}"),
-                chat_id,
-                &long_content,
-                &format!("2025-01-01T00:00:{i:02}Z"),
-            );
-        }
-
-        let sources = vec![(chat_id, "test", "test:chat5")];
-        let chunks = build_extract_chunks(&db, &sources, None, None, 200).expect("chunks");
+        // Assert
         assert!(chunks.len() > 1, "should split into multiple chunks");
+        for chunk in &chunks {
+            let chars = chunk.text.chars().count();
+            assert!(chars <= 400, "chunk has {chars} chars");
+            assert!(
+                chunk
+                    .text
+                    .starts_with("<session channel=\"test\" chat=\"chat-5\">\n")
+            );
+            assert!(chunk.text.ends_with("\n</session>\n"));
+            assert_eq!(chunk.text.matches("<message ").count(), 1);
+            assert_eq!(chunk.text.matches("</message>").count(), 1);
+            assert_eq!(chunk.message_refs.len(), 1);
+            assert_eq!(chunk.text.chars().filter(|ch| *ch == 'あ').count(), 120);
+            assert_valid_xml_entities(&chunk.text);
+        }
+        let refs: HashSet<&str> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.message_refs.keys().map(String::as_str))
+            .collect();
+        for i in 0..10 {
+            assert!(refs.contains(format!("m{i}").as_str()));
+        }
+    }
+
+    #[test]
+    fn build_extract_chunks_truncates_single_oversized_message_and_closes_tag() {
+        // Arrange
+        let session = make_session(
+            "chat-1",
+            vec![make_message(
+                "m1",
+                1,
+                SenderKind::User,
+                &"A".repeat(1000),
+                "2025-01-01T00:00:00Z",
+            )],
+        );
+
+        // Act
+        let chunks = build_extract_chunks(&[session], 220).expect("chunks");
+
+        // Assert
+        assert_eq!(chunks.len(), 1);
+        let text = &chunks[0].text;
+        assert!(
+            text.chars().count() <= 220,
+            "chars={}",
+            text.chars().count()
+        );
+        assert!(text.starts_with("<session channel=\"test\" chat=\"chat-1\">\n"));
+        assert!(text.contains("<message id=\"m1\" ts=\"2025-01-01T00:00:00Z\" role=\"user\">"));
+        assert!(text.contains("</message>\n</session>\n"));
+        assert_eq!(text.matches("<message ").count(), 1);
+        assert_eq!(text.matches("</message>").count(), 1);
+        let a_count = text.chars().filter(|ch| *ch == 'A').count();
+        assert!(a_count > 0 && a_count < 1000, "a_count={a_count}");
+        assert_eq!(chunks[0].message_refs.len(), 1);
+    }
+
+    #[test]
+    fn build_extract_chunks_truncates_without_breaking_escaped_entities() {
+        // Arrange
+        let session = make_session(
+            "c",
+            vec![make_message(
+                "m1",
+                1,
+                SenderKind::User,
+                &"&".repeat(500),
+                "2025-01-01T00:00:00Z",
+            )],
+        );
+
+        // Act
+        let chunks = build_extract_chunks(&[session], 200).expect("chunks");
+
+        // Assert
+        assert_eq!(chunks.len(), 1);
+        let text = &chunks[0].text;
+        assert!(
+            text.chars().count() <= 200,
+            "chars={}",
+            text.chars().count()
+        );
+        assert!(text.contains("</message>\n</session>\n"));
+        assert!(text.contains("&amp;"));
+        assert_valid_xml_entities(text);
+    }
+
+    #[tokio::test]
+    async fn run_extract_events_for_chunks_resolves_refs_only_within_each_chunk() {
+        // Arrange
+        let session_a = make_session(
+            "chat-a",
+            vec![make_message(
+                "shared",
+                1,
+                SenderKind::User,
+                &"A".repeat(140),
+                "2025-01-01T00:00:00Z",
+            )],
+        );
+        let session_b = make_session(
+            "chat-b",
+            vec![make_message(
+                "shared",
+                2,
+                SenderKind::User,
+                &"B".repeat(140),
+                "2025-01-01T01:00:00Z",
+            )],
+        );
+        let chunks = build_extract_chunks(&[session_a, session_b], 320).expect("chunks");
+        assert_eq!(chunks.len(), 2);
+        let response = serde_json::json!({
+            "events": [{
+                "experienced_at": "2025-01-01T00:00:00Z",
+                "kind": "decision",
+                "title": "t",
+                "body_md": "b",
+                "ripple_strength": 3,
+                "certainty": "stated",
+                "source_message_ids": ["shared", "ghost", "shared"]
+            }]
+        })
+        .to_string();
+        let provider: Arc<dyn LlmProvider> = Arc::new(FixedResponseProvider { response });
+
+        // Act
+        let (events, _, _) = run_extract_events_for_chunks(&provider, "test-agent", chunks, 2)
+            .await
+            .expect("extract");
+
+        // Assert
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0].source_refs,
+            vec![EpisodeSourceRef {
+                chat_id: 1,
+                message_id: "shared".to_string(),
+            }]
+        );
+        assert_eq!(
+            events[1].source_refs,
+            vec![EpisodeSourceRef {
+                chat_id: 2,
+                message_id: "shared".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn resolve_source_refs_prefers_nearest_timestamp_and_preserves_first_seen_order() {
+        // Arrange
+        let mut refs: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+        refs.insert(
+            "dup".to_string(),
+            vec![
+                (10, "2025-01-01T00:00:00Z".to_string()),
+                (20, "2025-01-01T01:00:00Z".to_string()),
+            ],
+        );
+        refs.insert(
+            "first".to_string(),
+            vec![(10, "2025-01-01T00:30:00Z".to_string())],
+        );
+        refs.insert(
+            "second".to_string(),
+            vec![(10, "2025-01-01T00:40:00Z".to_string())],
+        );
+        let event = ExtractedEvent {
+            experienced_at: "2025-01-01T01:00:00Z".to_string(),
+            kind: EpisodeEventKind::Decision,
+            title: "t".to_string(),
+            body_md: "b".to_string(),
+            ripple_strength: 3,
+            certainty: EpisodeEventCertainty::Stated,
+            source_message_ids: vec![
+                "second".to_string(),
+                "dup".to_string(),
+                "missing".to_string(),
+                "first".to_string(),
+                "dup".to_string(),
+            ],
+        };
+
+        // Act
+        let resolved = resolve_source_refs(&event, &refs, "test-agent", 1, 1);
+
+        // Assert
+        assert_eq!(
+            resolved,
+            vec![
+                EpisodeSourceRef {
+                    chat_id: 10,
+                    message_id: "second".to_string(),
+                },
+                EpisodeSourceRef {
+                    chat_id: 20,
+                    message_id: "dup".to_string(),
+                },
+                EpisodeSourceRef {
+                    chat_id: 10,
+                    message_id: "first".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn to_episode_events_serializes_source_refs_json() {
+        // Arrange
+        let event = ResolvedExtractedEvent {
+            experienced_at: "2025-01-01T00:00:00Z".to_string(),
+            kind: EpisodeEventKind::Decision,
+            title: "t".to_string(),
+            body_md: "b".to_string(),
+            ripple_strength: 3,
+            certainty: EpisodeEventCertainty::Stated,
+            source_refs: vec![
+                EpisodeSourceRef {
+                    chat_id: 3,
+                    message_id: "m2".to_string(),
+                },
+                EpisodeSourceRef {
+                    chat_id: 1,
+                    message_id: "m1".to_string(),
+                },
+            ],
+        };
+        let event_without_refs = ResolvedExtractedEvent {
+            experienced_at: "2025-01-01T00:00:00Z".to_string(),
+            kind: EpisodeEventKind::Insight,
+            title: "t2".to_string(),
+            body_md: "b2".to_string(),
+            ripple_strength: 4,
+            certainty: EpisodeEventCertainty::Derived,
+            source_refs: vec![],
+        };
+
+        // Act
+        let events = to_episode_events(vec![event, event_without_refs], "test-agent", "run-1")
+            .expect("events");
+
+        // Assert
+        assert_eq!(
+            events[0].source_refs_json.as_deref(),
+            Some(r#"[{"chat_id":3,"message_id":"m2"},{"chat_id":1,"message_id":"m1"}]"#)
+        );
+        assert_eq!(events[1].source_refs_json, None);
     }
 }

@@ -16,6 +16,11 @@ pub(super) fn chunk_token_budget(context_window_tokens: usize) -> usize {
     )
 }
 
+/// Character budget for one sleep prompt chunk derived from the token budget.
+pub(super) fn chunk_char_budget(context_window_tokens: usize) -> usize {
+    chunk_token_budget(context_window_tokens).saturating_mul(ESTIMATED_CHARS_PER_TOKEN)
+}
+
 /// Normalizes a raw LLM response into a string that is more likely to parse as JSON.
 ///
 /// Applies in order:
@@ -58,6 +63,16 @@ pub(crate) fn escape_xml_content(content: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Escapes XML special characters for use inside a double-quoted attribute value.
+pub(crate) fn escape_xml_attr(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +96,17 @@ mod tests {
         let input = "just plain text";
         let result = normalize_llm_response(input);
         assert_eq!(result, "just plain text");
+    }
+
+    #[test]
+    fn escape_xml_attr_escapes_quotes_and_entities() {
+        // Arrange
+        let value = "a&b<c>d\"e'f";
+
+        // Act
+        let escaped = escape_xml_attr(value);
+
+        // Assert
+        assert_eq!(escaped, "a&amp;b&lt;c&gt;d&quot;e&apos;f");
     }
 }

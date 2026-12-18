@@ -776,6 +776,12 @@ pub(crate) struct PulseRun {
     pub attention_snapshot: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EpisodeSourceRef {
+    pub chat_id: i64,
+    pub message_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EpisodeEvent {
     pub id: String,
