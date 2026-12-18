@@ -41,29 +41,11 @@ pub(crate) struct ExtractedEvent {
     pub source_message_ids: Vec<String>,
 }
 
+/// Extracted event whose message references were resolved within its own chunk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResolvedExtractedEvent {
-    experienced_at: String,
-    kind: EpisodeEventKind,
-    title: String,
-    body_md: String,
-    ripple_strength: i64,
-    certainty: EpisodeEventCertainty,
+    event: ExtractedEvent,
     source_refs: Vec<EpisodeSourceRef>,
-}
-
-impl ResolvedExtractedEvent {
-    fn from_extracted(event: ExtractedEvent, source_refs: Vec<EpisodeSourceRef>) -> Self {
-        Self {
-            experienced_at: event.experienced_at,
-            kind: event.kind,
-            title: event.title,
-            body_md: event.body_md,
-            ripple_strength: event.ripple_strength,
-            certainty: event.certainty,
-            source_refs,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -318,7 +300,7 @@ pub(super) async fn run_extract_events_for_chunks(
                         chunk_index,
                         total_chunks,
                     );
-                    all_events.push(ResolvedExtractedEvent::from_extracted(event, source_refs));
+                    all_events.push(ResolvedExtractedEvent { event, source_refs });
                 }
             }
             Err(e) => {
@@ -607,20 +589,18 @@ fn nearest_chat_id(
     event_time: Option<DateTime<chrono::FixedOffset>>,
     candidates: &[(i64, String)],
 ) -> Option<i64> {
-    let mut best: Option<(i64, u64)> = None;
-    for (chat_id, timestamp) in candidates {
-        let distance = match (event_time, DateTime::parse_from_rfc3339(timestamp).ok()) {
-            (Some(event_time), Some(candidate_time)) => event_time
-                .signed_duration_since(candidate_time)
-                .num_milliseconds()
-                .unsigned_abs(),
-            _ => u64::MAX,
-        };
-        if best.is_none_or(|(_, best_distance)| distance < best_distance) {
-            best = Some((*chat_id, distance));
-        }
-    }
-    best.map(|(chat_id, _)| chat_id)
+    candidates
+        .iter()
+        .min_by_key(|(_, timestamp)| {
+            match (event_time, DateTime::parse_from_rfc3339(timestamp).ok()) {
+                (Some(event_time), Some(candidate_time)) => event_time
+                    .signed_duration_since(candidate_time)
+                    .num_milliseconds()
+                    .unsigned_abs(),
+                _ => u64::MAX,
+            }
+        })
+        .map(|(chat_id, _)| *chat_id)
 }
 
 pub(super) fn to_episode_events(
@@ -631,24 +611,24 @@ pub(super) fn to_episode_events(
     let now = chrono::Utc::now().to_rfc3339();
     events
         .into_iter()
-        .map(|e| {
-            let source_refs_json = if e.source_refs.is_empty() {
+        .map(|ResolvedExtractedEvent { event, source_refs }| {
+            let source_refs_json = if source_refs.is_empty() {
                 None
             } else {
-                Some(serde_json::to_string(&e.source_refs).map_err(|error| {
+                Some(serde_json::to_string(&source_refs).map_err(|error| {
                     SleepBatchError::Internal(format!("serialize source_refs_json: {error}"))
                 })?)
             };
             Ok(EpisodeEvent {
                 id: uuid::Uuid::new_v4().to_string(),
                 agent_id: agent_id.to_string(),
-                experienced_at: e.experienced_at,
+                experienced_at: event.experienced_at,
                 encoded_at: now.clone(),
-                kind: e.kind,
-                title: e.title,
-                body_md: e.body_md,
-                ripple_strength: e.ripple_strength,
-                certainty: e.certainty,
+                kind: event.kind,
+                title: event.title,
+                body_md: event.body_md,
+                ripple_strength: event.ripple_strength,
+                certainty: event.certainty,
                 sleep_run_id: run_id.to_string(),
                 source_refs_json,
                 created_at: now.clone(),
@@ -1251,13 +1231,17 @@ mod tests {
     #[test]
     fn to_episode_events_serializes_source_refs_json() {
         // Arrange
-        let event = ResolvedExtractedEvent {
+        let event = ExtractedEvent {
             experienced_at: "2025-01-01T00:00:00Z".to_string(),
             kind: EpisodeEventKind::Decision,
             title: "t".to_string(),
             body_md: "b".to_string(),
             ripple_strength: 3,
             certainty: EpisodeEventCertainty::Stated,
+            source_message_ids: Vec::new(),
+        };
+        let event_with_refs = ResolvedExtractedEvent {
+            event: event.clone(),
             source_refs: vec![
                 EpisodeSourceRef {
                     chat_id: 3,
@@ -1270,18 +1254,17 @@ mod tests {
             ],
         };
         let event_without_refs = ResolvedExtractedEvent {
-            experienced_at: "2025-01-01T00:00:00Z".to_string(),
-            kind: EpisodeEventKind::Insight,
-            title: "t2".to_string(),
-            body_md: "b2".to_string(),
-            ripple_strength: 4,
-            certainty: EpisodeEventCertainty::Derived,
-            source_refs: vec![],
+            event,
+            source_refs: Vec::new(),
         };
 
         // Act
-        let events = to_episode_events(vec![event, event_without_refs], "test-agent", "run-1")
-            .expect("events");
+        let events = to_episode_events(
+            vec![event_with_refs, event_without_refs],
+            "test-agent",
+            "run-1",
+        )
+        .expect("events");
 
         // Assert
         assert_eq!(
