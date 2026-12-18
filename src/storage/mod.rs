@@ -94,6 +94,7 @@ mod meta;
 mod metrics;
 mod migration;
 mod pulse;
+mod recall;
 mod recovery;
 mod sleep;
 mod tool;
@@ -103,6 +104,10 @@ pub(crate) use backup::BackupSettings;
 pub(crate) use metrics::{
     AgentActivity, FailureRecord, FailureSource, PulseIntentionUsage, SleepRunCount,
     SleepUsageMinute, ToolCallCount, TurnFact, UsageMinute,
+};
+pub(crate) use recall::{
+    EpisodeEventCandidate, EpisodeRollupCandidate, EpisodeSearchFilter, MessageCandidate,
+    MessageSearchFilter, RecalledMessage, RollupSearchFilter, SearchTokens,
 };
 pub(crate) use recovery::{FailureEntry, Recovery, RecoveryPlan};
 pub(crate) use tool::{
