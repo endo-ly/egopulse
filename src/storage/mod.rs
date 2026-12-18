@@ -106,8 +106,7 @@ pub(crate) use metrics::{
     SleepUsageMinute, ToolCallCount, TurnFact, UsageMinute,
 };
 pub(crate) use recall::{
-    EpisodeEventCandidate, EpisodeRollupCandidate, EpisodeSearchFilter, MessageCandidate,
-    MessageSearchFilter, RecalledMessage, RollupSearchFilter, SearchTokens,
+    EpisodeSearchFilter, MessageSearchFilter, RecalledMessage, RollupSearchFilter, SearchTokens,
 };
 pub(crate) use recovery::{FailureEntry, Recovery, RecoveryPlan};
 pub(crate) use tool::{

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Days, LocalResult, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Days, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 
 use crate::storage::SearchTokens;
@@ -15,9 +15,12 @@ const GAP_SCAN_LIMIT_MINUTES: i64 = 7 * 24 * 60;
 
 type ResolvedRange = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
 
+/// Search parameters after token splitting, range resolution and defaults.
 pub(super) struct ValidatedSearch {
     pub tokens: SearchTokens,
+    /// Inclusive lower bound.
     pub from: Option<DateTime<Utc>>,
+    /// Exclusive upper bound.
     pub to: Option<DateTime<Utc>>,
     pub sort: RecallSort,
     pub limit: usize,
@@ -107,7 +110,7 @@ fn parse_endpoint(value: &str, field: &str) -> Result<Endpoint, RecallError> {
     )))
 }
 
-pub(super) fn resolve_range(
+fn resolve_range(
     from: Option<&str>,
     to: Option<&str>,
     timezone: &str,
@@ -145,25 +148,23 @@ fn resolve_endpoint(
             } else {
                 date
             };
-            Ok(local_day_start(date, tz))
+            local_day_start(date, tz)
         }
     }
 }
 
-pub(super) fn local_day_start(date: NaiveDate, tz: Tz) -> DateTime<Utc> {
-    resolve_local_datetime(date.and_time(NaiveTime::MIN), tz)
-}
-
-fn resolve_local_datetime(naive: NaiveDateTime, tz: Tz) -> DateTime<Utc> {
-    let mut candidate = naive;
+fn local_day_start(date: NaiveDate, tz: Tz) -> Result<DateTime<Utc>, RecallError> {
+    let mut candidate = date.and_time(NaiveTime::MIN);
     for _ in 0..=GAP_SCAN_LIMIT_MINUTES {
         match tz.from_local_datetime(&candidate) {
-            LocalResult::Single(dt) => return dt.with_timezone(&Utc),
-            LocalResult::Ambiguous(earliest, _) => return earliest.with_timezone(&Utc),
+            LocalResult::Single(dt) => return Ok(dt.with_timezone(&Utc)),
+            LocalResult::Ambiguous(earliest, _) => return Ok(earliest.with_timezone(&Utc)),
             LocalResult::None => candidate += chrono::Duration::minutes(1),
         }
     }
-    naive.and_utc()
+    Err(RecallError::InvalidInput(format!(
+        "{date} has no valid local start time in {tz}"
+    )))
 }
 
 #[cfg(test)]
@@ -235,26 +236,22 @@ mod tests {
     fn resolve_range_uses_runtime_timezone_and_rfc3339_offsets_for_dst_days() {
         // Arrange: Los Angeles springs forward on 2026-03-08 (08:00Z is local
         // midnight) and falls back on 2026-11-01.
-        let spring = resolve_range(
-            Some("2026-03-08"),
-            Some("2026-03-08"),
-            "America/Los_Angeles",
-        )
-        .expect("spring range");
-        let fall = resolve_range(
-            Some("2026-11-01"),
-            Some("2026-11-01"),
-            "America/Los_Angeles",
-        )
-        .expect("fall range");
+        let la = "America/Los_Angeles";
+        let utc = "UTC";
+        let invalid_zone = "Invalid/Zone";
+
+        // Act
+        let spring =
+            resolve_range(Some("2026-03-08"), Some("2026-03-08"), la).expect("spring range");
+        let fall = resolve_range(Some("2026-11-01"), Some("2026-11-01"), la).expect("fall range");
         let rfc = resolve_range(
             Some("2026-01-01T09:00:00+09:00"),
             Some("2026-01-02T00:00:00Z"),
-            "UTC",
+            utc,
         )
         .expect("rfc range");
         let invalid_tz =
-            resolve_range(Some("2026-01-01"), Some("2026-01-02"), "Invalid/Zone").expect("tz");
+            resolve_range(Some("2026-01-01"), Some("2026-01-02"), invalid_zone).expect("tz");
 
         // Assert
         assert_eq!(
@@ -281,35 +278,49 @@ mod tests {
             invalid_tz.0.expect("from").to_rfc3339(),
             "2026-01-01T00:00:00+00:00"
         );
+        assert_eq!(
+            invalid_tz.1.expect("to").to_rfc3339(),
+            "2026-01-03T00:00:00+00:00"
+        );
     }
 
     #[test]
-    fn local_day_start_handles_fold_and_whole_day_or_midnight_gaps() {
-        // Arrange
-        let la: Tz = "America/Los_Angeles".parse().expect("la");
-        let apia: Tz = "Pacific/Apia".parse().expect("apia");
-        let sao_paulo: Tz = "America/Sao_Paulo".parse().expect("sao paulo");
-        let fold_naive = NaiveDate::from_ymd_opt(2026, 11, 1)
-            .expect("date")
-            .and_hms_opt(1, 30, 0)
-            .expect("time");
+    fn resolve_range_uses_earliest_instant_for_midnight_fold() {
+        // Arrange: America/Havana falls back at midnight on 2026-11-01, so local
+        // midnight occurs twice and the range must start at the earlier instant.
 
         // Act
-        let folded = resolve_local_datetime(fold_naive, la);
+        let range = resolve_range(Some("2026-11-01"), Some("2026-11-01"), "America/Havana")
+            .expect("fold range");
+
+        // Assert
+        assert_eq!(
+            range.0.expect("from").to_rfc3339(),
+            "2026-11-01T04:00:00+00:00"
+        );
+        assert_eq!(
+            range.1.expect("to").to_rfc3339(),
+            "2026-11-02T05:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn local_day_start_handles_whole_day_and_midnight_gaps() {
+        // Arrange
+        let apia: Tz = "Pacific/Apia".parse().expect("apia");
+        let sao_paulo: Tz = "America/Sao_Paulo".parse().expect("sao paulo");
+
+        // Act
         let skipped_day =
-            local_day_start(NaiveDate::from_ymd_opt(2011, 12, 30).expect("date"), apia);
+            local_day_start(NaiveDate::from_ymd_opt(2011, 12, 30).expect("date"), apia)
+                .expect("apia start");
         let midnight_gap = local_day_start(
             NaiveDate::from_ymd_opt(2018, 11, 4).expect("date"),
             sao_paulo,
-        );
+        )
+        .expect("sao paulo start");
 
         // Assert
-        let expected_fold = la
-            .with_ymd_and_hms(2026, 11, 1, 1, 30, 0)
-            .earliest()
-            .expect("fold")
-            .with_timezone(&Utc);
-        assert_eq!(folded, expected_fold);
         let expected_apia = apia
             .with_ymd_and_hms(2011, 12, 31, 0, 0, 0)
             .single()

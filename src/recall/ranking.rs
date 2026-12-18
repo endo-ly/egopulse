@@ -22,16 +22,12 @@ const RIPPLE_MIN: f64 = 1.0;
 const RIPPLE_SPAN: f64 = 4.0;
 const LIKE_LEXICAL_SCORE: f64 = 0.5;
 
-pub(super) fn lexical_score(bm25: Option<f64>, has_fts: bool, has_like: bool) -> f64 {
+pub(super) fn lexical_score(bm25: Option<f64>, has_tokens: bool) -> f64 {
     if let Some(bm25) = bm25 {
         let raw = (-bm25).max(0.0);
         return raw / (1.0 + raw);
     }
-    if !has_fts && has_like {
-        LIKE_LEXICAL_SCORE
-    } else {
-        0.0
-    }
+    if has_tokens { LIKE_LEXICAL_SCORE } else { 0.0 }
 }
 
 fn ripple_norm(strength: i64) -> f64 {

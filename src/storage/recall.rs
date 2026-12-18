@@ -38,6 +38,7 @@ pub(crate) struct SearchTokens {
     pub like: Vec<String>,
 }
 
+/// Raw event search row before scoring; `bm25` is `None` for LIKE-only queries.
 #[derive(Debug, Clone)]
 pub(crate) struct EpisodeEventCandidate {
     pub id: String,
@@ -46,6 +47,7 @@ pub(crate) struct EpisodeEventCandidate {
     pub bm25: Option<f64>,
 }
 
+/// Raw rollup search row before scoring; `bm25` is `None` for LIKE-only queries.
 #[derive(Debug, Clone)]
 pub(crate) struct EpisodeRollupCandidate {
     pub id: String,
@@ -55,21 +57,23 @@ pub(crate) struct EpisodeRollupCandidate {
     pub bm25: Option<f64>,
 }
 
+/// Raw message search row before scoring; `bm25` is `None` for LIKE-only queries.
 #[derive(Debug, Clone)]
 pub(crate) struct MessageCandidate {
     pub id: String,
     pub chat_id: i64,
-    pub seq: i64,
     pub timestamp: String,
     pub bm25: Option<f64>,
 }
 
+/// Stored message paired with its chat's channel label.
 #[derive(Debug, Clone)]
 pub(crate) struct RecalledMessage {
     pub message: StoredMessage,
     pub channel: String,
 }
 
+/// Filters for event recall; `from` is inclusive and `to` is exclusive.
 pub(crate) struct EpisodeSearchFilter<'a> {
     pub agent_id: &'a str,
     pub tokens: &'a SearchTokens,
@@ -80,6 +84,8 @@ pub(crate) struct EpisodeSearchFilter<'a> {
     pub to: Option<DateTime<Utc>>,
 }
 
+/// Filters for rollup recall; a rollup matches when its period overlaps
+/// `[from, to)`.
 pub(crate) struct RollupSearchFilter<'a> {
     pub agent_id: &'a str,
     pub tokens: &'a SearchTokens,
@@ -88,6 +94,7 @@ pub(crate) struct RollupSearchFilter<'a> {
     pub to: Option<DateTime<Utc>>,
 }
 
+/// Filters for message recall; `from` is inclusive and `to` is exclusive.
 pub(crate) struct MessageSearchFilter<'a> {
     pub agent_id: &'a str,
     pub tokens: &'a SearchTokens,
@@ -142,6 +149,90 @@ fn append_in_text_clause(
     sql.push(')');
 }
 
+fn bm25_column(fts_match: Option<&str>, fts_table: &str) -> String {
+    if fts_match.is_some() {
+        format!("bm25({fts_table})")
+    } else {
+        "NULL".to_string()
+    }
+}
+
+fn append_fts_join(sql: &mut String, fts_match: Option<&str>, fts_table: &str, alias: &str) {
+    if fts_match.is_some() {
+        sql.push_str(&format!(
+            " JOIN {fts_table} ON {fts_table}.rowid = {alias}.rowid"
+        ));
+    }
+}
+
+fn append_fts_match(
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+    fts_match: Option<&str>,
+    fts_table: &str,
+) {
+    if let Some(fts_match) = fts_match {
+        sql.push_str(&format!(" AND {fts_table} MATCH ?"));
+        params.push(SqlValue::Text(fts_match.to_string()));
+    }
+}
+
+fn append_julianday_lower_bound(
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+    column: &str,
+    operator: &str,
+    bound: DateTime<Utc>,
+) {
+    sql.push_str(&format!(
+        " AND julianday({column}) {operator} julianday(?) - ?"
+    ));
+    params.push(SqlValue::Text(bound.to_rfc3339()));
+    params.push(SqlValue::Real(RANGE_MARGIN_DAYS));
+}
+
+fn append_julianday_upper_bound(
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+    column: &str,
+    operator: &str,
+    bound: DateTime<Utc>,
+) {
+    sql.push_str(&format!(
+        " AND julianday({column}) {operator} julianday(?) + ?"
+    ));
+    params.push(SqlValue::Text(bound.to_rfc3339()));
+    params.push(SqlValue::Real(RANGE_MARGIN_DAYS));
+}
+
+fn widened_message_timestamp(instant: DateTime<Utc>, offset_days: i64) -> String {
+    (instant + chrono::Duration::days(offset_days))
+        .format("%Y-%m-%dT%H:%M:%S")
+        .to_string()
+}
+
+fn append_message_time_range(
+    sql: &mut String,
+    params: &mut Vec<SqlValue>,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+) {
+    if let Some(from) = from {
+        sql.push_str(" AND m.timestamp >= ?");
+        params.push(SqlValue::Text(widened_message_timestamp(
+            from,
+            -MESSAGE_PREFIX_WIDENING_DAYS,
+        )));
+    }
+    if let Some(to) = to {
+        sql.push_str(" AND m.timestamp < ?");
+        params.push(SqlValue::Text(widened_message_timestamp(
+            to,
+            MESSAGE_PREFIX_WIDENING_DAYS,
+        )));
+    }
+}
+
 fn within_range(timestamp: &str, from: Option<DateTime<Utc>>, to: Option<DateTime<Utc>>) -> bool {
     let Some(timestamp) = parse_experienced_at(timestamp) else {
         return false;
@@ -150,23 +241,33 @@ fn within_range(timestamp: &str, from: Option<DateTime<Utc>>, to: Option<DateTim
     from.is_none_or(|from| timestamp >= from) && to.is_none_or(|to| timestamp < to)
 }
 
+fn compare_message_position(a: &StoredMessage, b: &StoredMessage) -> std::cmp::Ordering {
+    a.chat_id
+        .cmp(&b.chat_id)
+        .then_with(|| a.seq.cmp(&b.seq))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+struct TimedMessage {
+    distance: chrono::TimeDelta,
+    timestamp: DateTime<Utc>,
+    message: StoredMessage,
+}
+
 impl Database {
+    /// Returns events matching token and field filters. `from`/`to` bounds are
+    /// enforced on exact instants after a widened SQL prefilter.
     pub(crate) fn search_episode_events(
         &self,
         filter: &EpisodeSearchFilter<'_>,
     ) -> Result<Vec<EpisodeEventCandidate>, StorageError> {
         let conn = self.get_conn()?;
         let fts_match = escape_fts_tokens(&filter.tokens.fts);
-        let mut sql = String::from("SELECT e.id, e.experienced_at, e.ripple_strength, ");
-        sql.push_str(if fts_match.is_some() {
-            "bm25(episode_events_fts)"
-        } else {
-            "NULL"
-        });
-        sql.push_str(" FROM episode_events e");
-        if fts_match.is_some() {
-            sql.push_str(" JOIN episode_events_fts ON episode_events_fts.rowid = e.rowid");
-        }
+        let mut sql = format!(
+            "SELECT e.id, e.experienced_at, e.ripple_strength, {} FROM episode_events e",
+            bm25_column(fts_match.as_deref(), "episode_events_fts")
+        );
+        append_fts_join(&mut sql, fts_match.as_deref(), "episode_events_fts", "e");
         sql.push_str(" WHERE e.agent_id = ?");
         let mut params = vec![SqlValue::Text(filter.agent_id.to_string())];
 
@@ -187,19 +288,17 @@ impl Database {
             params.push(SqlValue::Integer(min_ripple));
         }
         if let Some(from) = filter.from {
-            sql.push_str(" AND julianday(e.experienced_at) >= julianday(?) - ?");
-            params.push(SqlValue::Text(from.to_rfc3339()));
-            params.push(SqlValue::Real(RANGE_MARGIN_DAYS));
+            append_julianday_lower_bound(&mut sql, &mut params, "e.experienced_at", ">=", from);
         }
         if let Some(to) = filter.to {
-            sql.push_str(" AND julianday(e.experienced_at) < julianday(?) + ?");
-            params.push(SqlValue::Text(to.to_rfc3339()));
-            params.push(SqlValue::Real(RANGE_MARGIN_DAYS));
+            append_julianday_upper_bound(&mut sql, &mut params, "e.experienced_at", "<", to);
         }
-        if let Some(fts_match) = fts_match {
-            sql.push_str(" AND episode_events_fts MATCH ?");
-            params.push(SqlValue::Text(fts_match));
-        }
+        append_fts_match(
+            &mut sql,
+            &mut params,
+            fts_match.as_deref(),
+            "episode_events_fts",
+        );
         for token in &filter.tokens.like {
             let pattern = like_pattern(token);
             sql.push_str(" AND (e.title LIKE ? ESCAPE '\\' OR e.body_md LIKE ? ESCAPE '\\')");
@@ -228,23 +327,20 @@ impl Database {
             .collect())
     }
 
+    /// Returns rollups matching token and ripple filters; a rollup matches the
+    /// time window when its stored period overlaps `[from, to)`.
     pub(crate) fn search_episode_rollups(
         &self,
         filter: &RollupSearchFilter<'_>,
     ) -> Result<Vec<EpisodeRollupCandidate>, StorageError> {
         let conn = self.get_conn()?;
         let fts_match = escape_fts_tokens(&filter.tokens.fts);
-        let mut sql =
-            String::from("SELECT r.id, r.period_start, r.period_end_exclusive, r.max_ripple, ");
-        sql.push_str(if fts_match.is_some() {
-            "bm25(episode_rollups_fts)"
-        } else {
-            "NULL"
-        });
-        sql.push_str(" FROM episode_rollups r");
-        if fts_match.is_some() {
-            sql.push_str(" JOIN episode_rollups_fts ON episode_rollups_fts.rowid = r.rowid");
-        }
+        let mut sql = format!(
+            "SELECT r.id, r.period_start, r.period_end_exclusive, r.max_ripple, {} \
+             FROM episode_rollups r",
+            bm25_column(fts_match.as_deref(), "episode_rollups_fts")
+        );
+        append_fts_join(&mut sql, fts_match.as_deref(), "episode_rollups_fts", "r");
         sql.push_str(" WHERE r.agent_id = ?");
         let mut params = vec![SqlValue::Text(filter.agent_id.to_string())];
 
@@ -253,19 +349,23 @@ impl Database {
             params.push(SqlValue::Integer(min_ripple));
         }
         if let Some(from) = filter.from {
-            sql.push_str(" AND julianday(r.period_end_exclusive) > julianday(?) - ?");
-            params.push(SqlValue::Text(from.to_rfc3339()));
-            params.push(SqlValue::Real(RANGE_MARGIN_DAYS));
+            append_julianday_lower_bound(
+                &mut sql,
+                &mut params,
+                "r.period_end_exclusive",
+                ">",
+                from,
+            );
         }
         if let Some(to) = filter.to {
-            sql.push_str(" AND julianday(r.period_start) < julianday(?) + ?");
-            params.push(SqlValue::Text(to.to_rfc3339()));
-            params.push(SqlValue::Real(RANGE_MARGIN_DAYS));
+            append_julianday_upper_bound(&mut sql, &mut params, "r.period_start", "<", to);
         }
-        if let Some(fts_match) = fts_match {
-            sql.push_str(" AND episode_rollups_fts MATCH ?");
-            params.push(SqlValue::Text(fts_match));
-        }
+        append_fts_match(
+            &mut sql,
+            &mut params,
+            fts_match.as_deref(),
+            "episode_rollups_fts",
+        );
         for token in &filter.tokens.like {
             sql.push_str(" AND r.summary_md LIKE ? ESCAPE '\\'");
             params.push(SqlValue::Text(like_pattern(token)));
@@ -303,22 +403,20 @@ impl Database {
             .collect())
     }
 
+    /// Returns conversational user/assistant messages from searchable chats
+    /// owned by `agent_id`, with exact instant filtering on `[from, to)`.
     pub(crate) fn search_agent_messages(
         &self,
         filter: &MessageSearchFilter<'_>,
     ) -> Result<Vec<MessageCandidate>, StorageError> {
         let conn = self.get_conn()?;
         let fts_match = escape_fts_tokens(&filter.tokens.fts);
-        let mut sql = String::from("SELECT m.id, m.chat_id, m.seq, m.timestamp, ");
-        sql.push_str(if fts_match.is_some() {
-            "bm25(messages_fts)"
-        } else {
-            "NULL"
-        });
-        sql.push_str(" FROM messages m JOIN chats c ON c.chat_id = m.chat_id");
-        if fts_match.is_some() {
-            sql.push_str(" JOIN messages_fts ON messages_fts.rowid = m.rowid");
-        }
+        let mut sql = format!(
+            "SELECT m.id, m.chat_id, m.timestamp, {} FROM messages m \
+             JOIN chats c ON c.chat_id = m.chat_id",
+            bm25_column(fts_match.as_deref(), "messages_fts")
+        );
+        append_fts_join(&mut sql, fts_match.as_deref(), "messages_fts", "m");
         sql.push_str(" WHERE c.agent_id = ?");
         sql.push_str(" AND ");
         sql.push_str(SEARCHABLE_CHAT_PREDICATE);
@@ -326,24 +424,8 @@ impl Database {
         sql.push_str(CONVERSATIONAL_MESSAGE_PREDICATE);
         let mut params = vec![SqlValue::Text(filter.agent_id.to_string())];
 
-        if let Some(from) = filter.from {
-            let bound = (from - chrono::Duration::days(MESSAGE_PREFIX_WIDENING_DAYS))
-                .format("%Y-%m-%dT%H:%M:%S")
-                .to_string();
-            sql.push_str(" AND m.timestamp >= ?");
-            params.push(SqlValue::Text(bound));
-        }
-        if let Some(to) = filter.to {
-            let bound = (to + chrono::Duration::days(MESSAGE_PREFIX_WIDENING_DAYS))
-                .format("%Y-%m-%dT%H:%M:%S")
-                .to_string();
-            sql.push_str(" AND m.timestamp < ?");
-            params.push(SqlValue::Text(bound));
-        }
-        if let Some(fts_match) = fts_match {
-            sql.push_str(" AND messages_fts MATCH ?");
-            params.push(SqlValue::Text(fts_match));
-        }
+        append_message_time_range(&mut sql, &mut params, filter.from, filter.to);
+        append_fts_match(&mut sql, &mut params, fts_match.as_deref(), "messages_fts");
         for token in &filter.tokens.like {
             sql.push_str(" AND m.content LIKE ? ESCAPE '\\'");
             params.push(SqlValue::Text(like_pattern(token)));
@@ -355,9 +437,8 @@ impl Database {
                 Ok(MessageCandidate {
                     id: row.get(0)?,
                     chat_id: row.get(1)?,
-                    seq: row.get(2)?,
-                    timestamp: row.get(3)?,
-                    bm25: row.get(4)?,
+                    timestamp: row.get(2)?,
+                    bm25: row.get(3)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -371,6 +452,7 @@ impl Database {
             .collect())
     }
 
+    /// Returns `None` when the event is absent or owned by another agent.
     pub(crate) fn get_episode_event(
         &self,
         agent_id: &str,
@@ -385,6 +467,8 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// Returns `None` when no rollup for `agent_id` has `period_key`, which is
+    /// unique within an agent.
     pub(crate) fn get_episode_rollup_by_period_key(
         &self,
         agent_id: &str,
@@ -393,15 +477,14 @@ impl Database {
         let conn = self.get_conn()?;
         let sql = format!(
             "SELECT {EPISODE_ROLLUP_COLUMNS} FROM episode_rollups
-             WHERE agent_id = ?1 AND period_key = ?2
-             ORDER BY granularity
-             LIMIT 1"
+             WHERE agent_id = ?1 AND period_key = ?2"
         );
         conn.query_row(&sql, params![agent_id, period_key], row_to_episode_rollup)
             .optional()
             .map_err(Into::into)
     }
 
+    /// Returns the matching events owned by `agent_id`; missing ids are omitted.
     pub(crate) fn get_episode_events_by_ids(
         &self,
         agent_id: &str,
@@ -424,6 +507,7 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// Returns the matching rollups owned by `agent_id`; missing ids are omitted.
     pub(crate) fn get_episode_rollups_by_ids(
         &self,
         agent_id: &str,
@@ -446,6 +530,7 @@ impl Database {
             .map_err(Into::into)
     }
 
+    /// Returns messages with their chat channel; missing or foreign keys are omitted.
     pub(crate) fn get_recalled_messages(
         &self,
         agent_id: &str,
@@ -477,6 +562,10 @@ impl Database {
         .map_err(Into::into)
     }
 
+    /// Returns up to `before` and `after` conversational neighbors around `seq`
+    /// in ascending order; a non-conversational anchor row is omitted. Returns
+    /// `None` when the chat does not belong to `agent_id` or the target `seq`
+    /// does not exist in it.
     pub(crate) fn get_message_context_window(
         &self,
         agent_id: &str,
@@ -547,6 +636,8 @@ impl Database {
         Ok(Some(messages))
     }
 
+    /// Returns the message `seq` only when the message belongs to a chat owned
+    /// by `agent_id` and has a non-null `seq`.
     pub(crate) fn find_message_seq_in_chat(
         &self,
         agent_id: &str,
@@ -568,6 +659,8 @@ impl Database {
         Ok(seq)
     }
 
+    /// Returns up to `limit` messages within `±window` of `anchor`, closest
+    /// first, then re-sorted chronologically.
     pub(crate) fn find_nearest_messages_by_time(
         &self,
         agent_id: &str,
@@ -581,62 +674,54 @@ impl Database {
         let conn = self.get_conn()?;
         let lower = anchor - window;
         let upper = anchor + window;
-        let sql = format!(
+        let mut sql = format!(
             "SELECT {MESSAGE_SELECT_COLUMNS}
              FROM messages m JOIN chats c ON c.chat_id = m.chat_id
-             WHERE c.agent_id = ?1
+             WHERE c.agent_id = ?
                AND {SEARCHABLE_CHAT_PREDICATE}
-               AND {CONVERSATIONAL_MESSAGE_PREDICATE}
-               AND julianday(m.timestamp) >= julianday(?2) - ?4
-               AND julianday(m.timestamp) <= julianday(?3) + ?4"
+               AND {CONVERSATIONAL_MESSAGE_PREDICATE}"
         );
+        let mut params = vec![SqlValue::Text(agent_id.to_string())];
+        append_message_time_range(&mut sql, &mut params, Some(lower), Some(upper));
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map(
-                params![
-                    agent_id,
-                    lower.to_rfc3339(),
-                    upper.to_rfc3339(),
-                    RANGE_MARGIN_DAYS
-                ],
-                row_to_stored_message,
-            )?
+            .query_map(params_from_iter(params.iter()), row_to_stored_message)?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut matched: Vec<(chrono::TimeDelta, DateTime<Utc>, StoredMessage)> = Vec::new();
+        let mut matched: Vec<TimedMessage> = Vec::new();
         for message in rows {
             let Some(timestamp) = parse_experienced_at(&message.timestamp) else {
                 continue;
             };
             let timestamp = timestamp.with_timezone(&Utc);
             let diff = timestamp - anchor;
-            if diff < -window || diff > window {
+            let distance = diff.abs();
+            if distance > window {
                 continue;
             }
-            let distance = if diff < chrono::TimeDelta::zero() {
-                -diff
-            } else {
-                diff
-            };
-            matched.push((distance, timestamp, message));
+            matched.push(TimedMessage {
+                distance,
+                timestamp,
+                message,
+            });
         }
         matched.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.2.chat_id.cmp(&b.2.chat_id))
-                .then_with(|| a.2.seq.cmp(&b.2.seq))
-                .then_with(|| a.2.id.cmp(&b.2.id))
+            a.distance
+                .cmp(&b.distance)
+                .then_with(|| a.timestamp.cmp(&b.timestamp))
+                .then_with(|| compare_message_position(&a.message, &b.message))
         });
         matched.truncate(limit);
         matched.sort_by(|a, b| {
-            a.1.cmp(&b.1)
-                .then_with(|| a.2.chat_id.cmp(&b.2.chat_id))
-                .then_with(|| a.2.seq.cmp(&b.2.seq))
-                .then_with(|| a.2.id.cmp(&b.2.id))
+            a.timestamp
+                .cmp(&b.timestamp)
+                .then_with(|| compare_message_position(&a.message, &b.message))
         });
-        Ok(matched.into_iter().map(|(_, _, message)| message).collect())
+        Ok(matched.into_iter().map(|item| item.message).collect())
     }
 
+    /// Increments `recall_count` and sets `last_recalled_at` for the listed
+    /// events owned by `agent_id`.
     pub(crate) fn record_episode_event_recalls(
         &self,
         agent_id: &str,
@@ -647,7 +732,6 @@ impl Database {
             return Ok(());
         }
         let conn = self.get_conn()?;
-        let tx = conn.unchecked_transaction()?;
         let sql = format!(
             "UPDATE episode_events
              SET recall_count = recall_count + 1, last_recalled_at = ?
@@ -659,8 +743,7 @@ impl Database {
             SqlValue::Text(agent_id.to_string()),
         ];
         params.extend(event_ids.iter().cloned().map(SqlValue::Text));
-        tx.execute(&sql, params_from_iter(params.iter()))?;
-        tx.commit()?;
+        conn.execute(&sql, params_from_iter(params.iter()))?;
         Ok(())
     }
 }
@@ -668,99 +751,11 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{EpisodeEventKind, RollupGranularity};
-
-    fn test_db() -> (Database, tempfile::TempDir) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("runtime").join("egopulse.db");
-        let db = Database::new(&db_path).expect("db");
-        (db, dir)
-    }
-
-    fn insert_chat(db: &Database, chat_id: i64, agent_id: &str, chat_type: &str) {
-        let conn = db.get_conn().expect("conn");
-        conn.execute(
-            "INSERT INTO chats (chat_id, chat_title, chat_type, last_message_time, channel, external_chat_id, agent_id)
-             VALUES (?1, NULL, ?2, '2026-01-01T00:00:00Z', 'web', ?3, ?4)",
-            params![
-                chat_id,
-                chat_type,
-                format!("ext-{chat_id}"),
-                agent_id
-            ],
-        )
-        .expect("insert chat");
-    }
-
-    macro_rules! insert_message {
-        ($db:expr, $id:expr, $chat_id:expr, $seq:expr, $sender_kind:expr, $message_kind:expr, $timestamp:expr, $content:expr $(,)?) => {{
-            let seq: Option<i64> = $seq;
-            let conn = $db.get_conn().expect("conn");
-            conn.execute(
-                "INSERT INTO messages
-                     (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind, seq)
-                 VALUES (?1, ?2, 'sender', ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    $id,
-                    $chat_id,
-                    $content,
-                    $sender_kind,
-                    $timestamp,
-                    $message_kind,
-                    seq
-                ],
-            )
-            .expect("insert message");
-        }};
-    }
-
-    macro_rules! insert_event {
-        ($db:expr, $id:expr, $agent_id:expr, $experienced_at:expr, $kind:expr, $title:expr, $body_md:expr, $ripple:expr, $certainty:expr, $source_refs_json:expr $(,)?) => {{
-            let source_refs_json: Option<&str> = $source_refs_json;
-            let conn = $db.get_conn().expect("conn");
-            conn.execute(
-                "INSERT INTO episode_events
-                     (id, agent_id, experienced_at, encoded_at, kind, title, body_md,
-                      ripple_strength, certainty, sleep_run_id, source_refs_json,
-                      created_at, updated_at)
-                 VALUES (?1, ?2, ?3, '2026-01-01T00:00:00Z', ?4, ?5, ?6,
-                         ?7, ?8, 'run-test', ?9, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-                params![
-                    $id,
-                    $agent_id,
-                    $experienced_at,
-                    $kind,
-                    $title,
-                    $body_md,
-                    $ripple,
-                    $certainty,
-                    source_refs_json
-                ],
-            )
-            .expect("insert event");
-        }};
-    }
-
-    macro_rules! insert_rollup {
-        ($db:expr, $id:expr, $agent_id:expr, $granularity:expr, $period_key:expr, $period_start:expr, $period_end_exclusive:expr, $summary_md:expr, $max_ripple:expr $(,)?) => {{
-            let rollup = EpisodeRollup {
-                id: $id.to_string(),
-                agent_id: $agent_id.to_string(),
-                granularity: $granularity,
-                period_key: $period_key.to_string(),
-                period_start: $period_start.to_string(),
-                period_end_exclusive: $period_end_exclusive.to_string(),
-                summary_md: $summary_md.to_string(),
-                max_ripple: $max_ripple,
-                event_count: 2,
-                source_fingerprint: None,
-                generated_run_id: "run-test".to_string(),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                updated_at: "2026-01-01T00:00:00Z".to_string(),
-            };
-            $db.upsert_episode_rollup(&rollup).expect("insert rollup");
-        }};
-    }
+    use crate::storage::{MessageKind, SenderKind};
+    use crate::test_util::recall_fixture::{
+        EventRow, MessageRow, RollupRow, insert_chat, insert_event, insert_message, insert_rollup,
+        test_db,
+    };
 
     fn tokens(fts: &[&str], like: &[&str]) -> SearchTokens {
         SearchTokens {
@@ -773,41 +768,32 @@ mod tests {
     fn event_search_combines_fts_and_like_tokens_with_and_semantics() {
         // Arrange
         let (db, _dir) = test_db();
-        insert_event!(
+        insert_event(
             &db,
-            "evt-match",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "insight",
-            "東京の天気",
-            "東京 は 晴れ 50% complete_match",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-match".into(),
+                title: "東京の天気".into(),
+                body_md: "東京 は 晴れ 50% complete_match".into(),
+                ..Default::default()
+            },
         );
-        insert_event!(
+        insert_event(
             &db,
-            "evt-missing-short",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "insight",
-            "東京の天気",
-            "東京 は 曇り 50x complete_match",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-missing-short".into(),
+                title: "東京の天気".into(),
+                body_md: "東京 は 曇り 50x complete_match".into(),
+                ..Default::default()
+            },
         );
-        insert_event!(
+        insert_event(
             &db,
-            "evt-missing-fts",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "insight",
-            "大阪の天気",
-            "東京 は 晴れ 50% complete_match",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-missing-fts".into(),
+                title: "大阪の天気".into(),
+                body_md: "東京 は 晴れ 50% complete_match".into(),
+                ..Default::default()
+            },
         );
 
         // Act: long tokens via FTS (including a literal '%') and a short token via LIKE.
@@ -833,29 +819,21 @@ mod tests {
     fn event_search_treats_fts_syntax_as_literal_phrases() {
         // Arrange
         let (db, _dir) = test_db();
-        insert_event!(
+        insert_event(
             &db,
-            "evt-literal",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "insight",
-            "title",
-            "prefix \"foo:bar (baz)\" suffix",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-literal".into(),
+                body_md: "prefix \"foo:bar (baz)\" suffix".into(),
+                ..Default::default()
+            },
         );
-        insert_event!(
+        insert_event(
             &db,
-            "evt-other",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "insight",
-            "title",
-            "prefix foobar baz suffix",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-other".into(),
+                body_md: "prefix foobar baz suffix".into(),
+                ..Default::default()
+            },
         );
 
         // Act
@@ -880,29 +858,23 @@ mod tests {
     fn fts_tokens_with_star_percent_and_underscore_are_literal() {
         // Arrange
         let (db, _dir) = test_db();
-        insert_event!(
+        insert_event(
             &db,
-            "evt-special",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "insight",
-            "記号",
-            "foo*bar p%q a_b literal",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-special".into(),
+                title: "記号".into(),
+                body_md: "foo*bar p%q a_b literal".into(),
+                ..Default::default()
+            },
         );
-        insert_event!(
+        insert_event(
             &db,
-            "evt-bait",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "insight",
-            "記号",
-            "fooxbar pxq aXb literal",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-bait".into(),
+                title: "記号".into(),
+                body_md: "fooxbar pxq aXb literal".into(),
+                ..Default::default()
+            },
         );
 
         // Act
@@ -927,63 +899,67 @@ mod tests {
     fn event_and_rollup_search_filter_agent_kind_ripple_and_certainty() {
         // Arrange
         let (db, _dir) = test_db();
-        insert_event!(
+        insert_event(
             &db,
-            "evt-own",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "decision",
-            "共同計画",
-            "decision body",
-            4,
-            "derived",
-            None,
+            EventRow {
+                id: "evt-own".into(),
+                kind: EpisodeEventKind::Decision,
+                title: "共同計画".into(),
+                body_md: "decision body".into(),
+                ripple_strength: 4,
+                certainty: EpisodeEventCertainty::Derived,
+                ..Default::default()
+            },
         );
-        insert_event!(
+        insert_event(
             &db,
-            "evt-low-ripple",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "decision",
-            "共同計画",
-            "decision body",
-            2,
-            "derived",
-            None,
+            EventRow {
+                id: "evt-low-ripple".into(),
+                kind: EpisodeEventKind::Decision,
+                title: "共同計画".into(),
+                body_md: "decision body".into(),
+                ripple_strength: 2,
+                certainty: EpisodeEventCertainty::Derived,
+                ..Default::default()
+            },
         );
-        insert_event!(
+        insert_event(
             &db,
-            "evt-other-agent",
-            "agent-b",
-            "2026-01-01T00:00:00Z",
-            "decision",
-            "共同計画",
-            "decision body",
-            5,
-            "derived",
-            None,
+            EventRow {
+                id: "evt-other-agent".into(),
+                agent_id: "agent-b".into(),
+                kind: EpisodeEventKind::Decision,
+                title: "共同計画".into(),
+                body_md: "decision body".into(),
+                ripple_strength: 5,
+                certainty: EpisodeEventCertainty::Derived,
+                ..Default::default()
+            },
         );
-        insert_rollup!(
+        insert_rollup(
             &db,
-            "rollup-own",
-            "agent-a",
-            RollupGranularity::Week,
-            "2026-W01",
-            "2025-12-29T00:00:00Z",
-            "2026-01-05T00:00:00Z",
-            "共同計画 summary",
-            4,
+            RollupRow {
+                id: "rollup-own".into(),
+                period_key: "2026-W01".into(),
+                period_start: "2025-12-29T00:00:00Z".into(),
+                period_end_exclusive: "2026-01-05T00:00:00Z".into(),
+                summary_md: "共同計画 summary".into(),
+                max_ripple: 4,
+                ..Default::default()
+            },
         );
-        insert_rollup!(
+        insert_rollup(
             &db,
-            "rollup-other-agent",
-            "agent-b",
-            RollupGranularity::Week,
-            "2026-W01",
-            "2025-12-29T00:00:00Z",
-            "2026-01-05T00:00:00Z",
-            "共同計画 summary",
-            5,
+            RollupRow {
+                id: "rollup-other-agent".into(),
+                agent_id: "agent-b".into(),
+                period_key: "2026-W01".into(),
+                period_start: "2025-12-29T00:00:00Z".into(),
+                period_end_exclusive: "2026-01-05T00:00:00Z".into(),
+                summary_md: "共同計画 summary".into(),
+                max_ripple: 5,
+                ..Default::default()
+            },
         );
 
         // Act
@@ -1019,44 +995,34 @@ mod tests {
     fn search_ranges_compare_instants_across_timezone_offsets() {
         // Arrange
         let (db, _dir) = test_db();
-        insert_event!(
+        insert_event(
             &db,
-            "evt-jst",
-            "agent-a",
-            "2026-11-05T12:00:00+09:00",
-            "insight",
-            "一",
-            "body",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-jst".into(),
+                experienced_at: "2026-11-05T12:00:00+09:00".into(),
+                title: "一".into(),
+                ..Default::default()
+            },
         );
-        insert_event!(
+        insert_event(
             &db,
-            "evt-z",
-            "agent-a",
-            "2026-11-05T03:00:00Z",
-            "insight",
-            "二",
-            "body",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-z".into(),
+                experienced_at: "2026-11-05T03:00:00Z".into(),
+                title: "二".into(),
+                ..Default::default()
+            },
         );
-        insert_event!(
+        insert_event(
             &db,
-            "evt-outside",
-            "agent-a",
-            "2026-11-05T17:00:00+09:00",
-            "insight",
-            "三",
-            "body",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-outside".into(),
+                experienced_at: "2026-11-05T17:00:00+09:00".into(),
+                title: "三".into(),
+                ..Default::default()
+            },
         );
-
-        // Act: [2026-11-04 00:00 PST, 2026-11-05 00:00 PST) is
+        // [2026-11-04 00:00 PST, 2026-11-05 00:00 PST) is
         // [2026-11-04T08:00:00Z, 2026-11-05T08:00:00Z).
         let from = DateTime::parse_from_rfc3339("2026-11-04T08:00:00Z")
             .expect("from")
@@ -1064,6 +1030,8 @@ mod tests {
         let to = DateTime::parse_from_rfc3339("2026-11-05T08:00:00Z")
             .expect("to")
             .with_timezone(&Utc);
+
+        // Act
         let found = db
             .search_episode_events(&EpisodeSearchFilter {
                 agent_id: "agent-a",
@@ -1085,49 +1053,49 @@ mod tests {
     fn rollup_range_matches_periods_overlapping_the_window() {
         // Arrange
         let (db, _dir) = test_db();
-        insert_rollup!(
+        insert_rollup(
             &db,
-            "rollup-before",
-            "agent-a",
-            RollupGranularity::Week,
-            "2026-W01",
-            "2025-12-29T00:00:00Z",
-            "2026-01-05T00:00:00Z",
-            "one",
-            3,
+            RollupRow {
+                id: "rollup-before".into(),
+                period_key: "2026-W01".into(),
+                period_start: "2025-12-29T00:00:00Z".into(),
+                period_end_exclusive: "2026-01-05T00:00:00Z".into(),
+                summary_md: "one".into(),
+                ..Default::default()
+            },
         );
-        insert_rollup!(
+        insert_rollup(
             &db,
-            "rollup-overlap-start",
-            "agent-a",
-            RollupGranularity::Week,
-            "2026-W02",
-            "2026-01-05T00:00:00Z",
-            "2026-01-12T00:00:00Z",
-            "two",
-            3,
+            RollupRow {
+                id: "rollup-overlap-start".into(),
+                period_key: "2026-W02".into(),
+                period_start: "2026-01-05T00:00:00Z".into(),
+                period_end_exclusive: "2026-01-12T00:00:00Z".into(),
+                summary_md: "two".into(),
+                ..Default::default()
+            },
         );
-        insert_rollup!(
+        insert_rollup(
             &db,
-            "rollup-overlap-end",
-            "agent-a",
-            RollupGranularity::Week,
-            "2026-W03",
-            "2026-01-12T00:00:00Z",
-            "2026-01-19T00:00:00Z",
-            "three",
-            3,
+            RollupRow {
+                id: "rollup-overlap-end".into(),
+                period_key: "2026-W03".into(),
+                period_start: "2026-01-12T00:00:00Z".into(),
+                period_end_exclusive: "2026-01-19T00:00:00Z".into(),
+                summary_md: "three".into(),
+                ..Default::default()
+            },
         );
-        insert_rollup!(
+        insert_rollup(
             &db,
-            "rollup-after",
-            "agent-a",
-            RollupGranularity::Week,
-            "2026-W04",
-            "2026-01-19T00:00:00Z",
-            "2026-01-26T00:00:00Z",
-            "four",
-            3,
+            RollupRow {
+                id: "rollup-after".into(),
+                period_key: "2026-W04".into(),
+                period_start: "2026-01-19T00:00:00Z".into(),
+                period_end_exclusive: "2026-01-26T00:00:00Z".into(),
+                summary_md: "four".into(),
+                ..Default::default()
+            },
         );
         let from = DateTime::parse_from_rfc3339("2026-01-10T00:00:00Z")
             .expect("from")
@@ -1160,75 +1128,70 @@ mod tests {
         insert_chat(&db, 2, "agent-a", "channel_log");
         insert_chat(&db, 3, "agent-a", "voice");
         insert_chat(&db, 4, "agent-b", "private");
-        insert_message!(
+        insert_message(
             &db,
-            "msg-ok",
-            1,
-            Some(1),
-            "user",
-            "message",
-            "2026-01-01T00:00:00Z",
-            "検索対象のキーワード",
+            MessageRow {
+                id: "msg-ok".into(),
+                content: "検索対象のキーワード".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "msg-no-seq",
-            1,
-            None,
-            "user",
-            "message",
-            "2026-01-01T00:00:00Z",
-            "検索対象のキーワード",
+            MessageRow {
+                id: "msg-no-seq".into(),
+                seq: None,
+                content: "検索対象のキーワード".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "msg-kind",
-            1,
-            Some(2),
-            "assistant",
-            "tool_call",
-            "2026-01-01T00:00:00Z",
-            "検索対象のキーワード",
+            MessageRow {
+                id: "msg-kind".into(),
+                seq: Some(2),
+                sender_kind: SenderKind::Assistant,
+                message_kind: MessageKind::ToolCall,
+                content: "検索対象のキーワード".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "msg-sender",
-            1,
-            Some(3),
-            "system",
-            "message",
-            "2026-01-01T00:00:00Z",
-            "検索対象のキーワード",
+            MessageRow {
+                id: "msg-sender".into(),
+                seq: Some(3),
+                sender_kind: SenderKind::System,
+                content: "検索対象のキーワード".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "msg-channel-log",
-            2,
-            Some(1),
-            "user",
-            "message",
-            "2026-01-01T00:00:00Z",
-            "検索対象のキーワード",
+            MessageRow {
+                id: "msg-channel-log".into(),
+                chat_id: 2,
+                content: "検索対象のキーワード".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "msg-voice",
-            3,
-            Some(1),
-            "user",
-            "message",
-            "2026-01-01T00:00:00Z",
-            "検索対象のキーワード",
+            MessageRow {
+                id: "msg-voice".into(),
+                chat_id: 3,
+                content: "検索対象のキーワード".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "msg-other-agent",
-            4,
-            Some(1),
-            "user",
-            "message",
-            "2026-01-01T00:00:00Z",
-            "検索対象のキーワード",
+            MessageRow {
+                id: "msg-other-agent".into(),
+                chat_id: 4,
+                content: "検索対象のキーワード".into(),
+                ..Default::default()
+            },
         );
 
         // Act
@@ -1251,55 +1214,55 @@ mod tests {
         // Arrange
         let (db, _dir) = test_db();
         insert_chat(&db, 1, "agent-a", "private");
-        insert_message!(
+        insert_message(
             &db,
-            "msg-z",
-            1,
-            Some(1),
-            "user",
-            "message",
-            "2026-01-01T01:00:00Z",
-            "日付テスト",
+            MessageRow {
+                id: "msg-z".into(),
+                seq: Some(1),
+                timestamp: "2026-01-01T01:00:00Z".into(),
+                content: "日付テスト".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "msg-offset",
-            1,
-            Some(2),
-            "user",
-            "message",
-            "2026-01-01T10:30:00+09:00",
-            "日付テスト",
+            MessageRow {
+                id: "msg-offset".into(),
+                seq: Some(2),
+                timestamp: "2026-01-01T10:30:00+09:00".into(),
+                content: "日付テスト".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "msg-early",
-            1,
-            Some(3),
-            "user",
-            "message",
-            "2026-01-01T00:59:59.500Z",
-            "日付テスト",
+            MessageRow {
+                id: "msg-early".into(),
+                seq: Some(3),
+                timestamp: "2026-01-01T00:59:59.500Z".into(),
+                content: "日付テスト".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "msg-fraction",
-            1,
-            Some(4),
-            "user",
-            "message",
-            "2026-01-01T01:00:00.500Z",
-            "日付テスト",
+            MessageRow {
+                id: "msg-fraction".into(),
+                seq: Some(4),
+                timestamp: "2026-01-01T01:00:00.500Z".into(),
+                content: "日付テスト".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "msg-late",
-            1,
-            Some(5),
-            "user",
-            "message",
-            "2026-01-01T02:00:00+00:00",
-            "日付テスト",
+            MessageRow {
+                id: "msg-late".into(),
+                seq: Some(5),
+                timestamp: "2026-01-01T02:00:00+00:00".into(),
+                content: "日付テスト".into(),
+                ..Default::default()
+            },
         );
         let from = DateTime::parse_from_rfc3339("2026-01-01T01:00:00Z")
             .expect("from")
@@ -1329,84 +1292,86 @@ mod tests {
         // Arrange: seq 2 and seq 4 are non-conversational tool rows.
         let (db, _dir) = test_db();
         insert_chat(&db, 1, "agent-a", "private");
-        insert_message!(
+        insert_message(
             &db,
-            "m1",
-            1,
-            Some(1),
-            "user",
-            "message",
-            "2026-01-01T00:00:01Z",
-            "before-2",
+            MessageRow {
+                id: "m1".into(),
+                seq: Some(1),
+                timestamp: "2026-01-01T00:00:01Z".into(),
+                content: "before-2".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "m2",
-            1,
-            Some(2),
-            "tool",
-            "message",
-            "2026-01-01T00:00:02Z",
-            "tool-row",
+            MessageRow {
+                id: "m2".into(),
+                seq: Some(2),
+                sender_kind: SenderKind::Tool,
+                timestamp: "2026-01-01T00:00:02Z".into(),
+                content: "tool-row".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "m3",
-            1,
-            Some(3),
-            "assistant",
-            "message",
-            "2026-01-01T00:00:03Z",
-            "target",
+            MessageRow {
+                id: "m3".into(),
+                seq: Some(3),
+                sender_kind: SenderKind::Assistant,
+                timestamp: "2026-01-01T00:00:03Z".into(),
+                content: "target".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "m4",
-            1,
-            Some(4),
-            "tool",
-            "tool_call",
-            "2026-01-01T00:00:04Z",
-            "tool-call",
+            MessageRow {
+                id: "m4".into(),
+                seq: Some(4),
+                sender_kind: SenderKind::Tool,
+                message_kind: MessageKind::ToolCall,
+                timestamp: "2026-01-01T00:00:04Z".into(),
+                content: "tool-call".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "m5",
-            1,
-            Some(5),
-            "user",
-            "message",
-            "2026-01-01T00:00:05Z",
-            "after-1",
+            MessageRow {
+                id: "m5".into(),
+                seq: Some(5),
+                timestamp: "2026-01-01T00:00:05Z".into(),
+                content: "after-1".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "m6",
-            1,
-            Some(6),
-            "assistant",
-            "message",
-            "2026-01-01T00:00:06Z",
-            "after-2",
+            MessageRow {
+                id: "m6".into(),
+                seq: Some(6),
+                sender_kind: SenderKind::Assistant,
+                timestamp: "2026-01-01T00:00:06Z".into(),
+                content: "after-2".into(),
+                ..Default::default()
+            },
         );
 
-        // Act: one conversational message on each side of seq 3.
+        // Act: one conversational message on each side of seq 3, then anchor
+        // on a tool row where neighbors still count by conversation.
         let context = db
             .get_message_context_window("agent-a", 1, 3, 1, 1)
             .expect("context")
             .expect("found");
-
-        // Assert
-        let ids: Vec<&str> = context.iter().map(|m| m.id.as_str()).collect();
-        assert_eq!(ids, vec!["m1", "m3", "m5"]);
-
-        // Act: anchor on a tool row; neighbors still count by conversation.
         let anchored_on_tool = db
             .get_message_context_window("agent-a", 1, 4, 1, 1)
             .expect("context")
             .expect("found");
 
         // Assert
+        let ids: Vec<&str> = context.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m1", "m3", "m5"]);
         let ids: Vec<&str> = anchored_on_tool.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["m3", "m5"]);
     }
@@ -1417,25 +1382,26 @@ mod tests {
         let (db, _dir) = test_db();
         insert_chat(&db, 1, "agent-a", "private");
         insert_chat(&db, 2, "agent-b", "private");
-        insert_message!(
+        insert_message(
             &db,
-            "m1",
-            1,
-            Some(1),
-            "user",
-            "message",
-            "2026-01-01T00:00:01Z",
-            "hi",
+            MessageRow {
+                id: "m1".into(),
+                seq: Some(1),
+                timestamp: "2026-01-01T00:00:01Z".into(),
+                content: "hi".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "m2",
-            2,
-            Some(1),
-            "user",
-            "message",
-            "2026-01-01T00:00:01Z",
-            "other",
+            MessageRow {
+                id: "m2".into(),
+                chat_id: 2,
+                seq: Some(1),
+                timestamp: "2026-01-01T00:00:01Z".into(),
+                content: "other".into(),
+                ..Default::default()
+            },
         );
 
         // Act
@@ -1461,55 +1427,57 @@ mod tests {
         let (db, _dir) = test_db();
         insert_chat(&db, 1, "agent-a", "private");
         insert_chat(&db, 2, "agent-a", "channel_log");
-        insert_message!(
+        insert_message(
             &db,
-            "m-out-window",
-            1,
-            Some(1),
-            "user",
-            "message",
-            "2026-01-01T00:00:00Z",
-            "too-early",
+            MessageRow {
+                id: "m-out-window".into(),
+                seq: Some(1),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                content: "too-early".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "m-far",
-            1,
-            Some(2),
-            "user",
-            "message",
-            "2026-01-01T00:11:00Z",
-            "far",
+            MessageRow {
+                id: "m-far".into(),
+                seq: Some(2),
+                timestamp: "2026-01-01T00:11:00Z".into(),
+                content: "far".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "m-near-before",
-            1,
-            Some(3),
-            "user",
-            "message",
-            "2026-01-01T00:14:00Z",
-            "near-before",
+            MessageRow {
+                id: "m-near-before".into(),
+                seq: Some(3),
+                timestamp: "2026-01-01T00:14:00Z".into(),
+                content: "near-before".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "m-near-after",
-            1,
-            Some(4),
-            "assistant",
-            "message",
-            "2026-01-01T00:16:00Z",
-            "near-after",
+            MessageRow {
+                id: "m-near-after".into(),
+                seq: Some(4),
+                sender_kind: SenderKind::Assistant,
+                timestamp: "2026-01-01T00:16:00Z".into(),
+                content: "near-after".into(),
+                ..Default::default()
+            },
         );
-        insert_message!(
+        insert_message(
             &db,
-            "m-excluded-channel",
-            2,
-            Some(1),
-            "user",
-            "message",
-            "2026-01-01T00:15:00Z",
-            "channel-log",
+            MessageRow {
+                id: "m-excluded-channel".into(),
+                chat_id: 2,
+                seq: Some(1),
+                timestamp: "2026-01-01T00:15:00Z".into(),
+                content: "channel-log".into(),
+                ..Default::default()
+            },
         );
         let anchor = DateTime::parse_from_rfc3339("2026-01-01T00:15:00Z")
             .expect("anchor")
@@ -1529,29 +1497,23 @@ mod tests {
     fn like_tokens_treat_percent_underscore_and_backslash_as_literals() {
         // Arrange
         let (db, _dir) = test_db();
-        insert_event!(
+        insert_event(
             &db,
-            "evt-literal",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "insight",
-            "記号",
-            "rate 5% done_ok back\\slash",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-literal".into(),
+                title: "記号".into(),
+                body_md: "rate 5% done_ok back\\slash".into(),
+                ..Default::default()
+            },
         );
-        insert_event!(
+        insert_event(
             &db,
-            "evt-wildcard-bait",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "insight",
-            "記号",
-            "rate 5x doneXok back/slash",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-wildcard-bait".into(),
+                title: "記号".into(),
+                body_md: "rate 5x doneXok back/slash".into(),
+                ..Default::default()
+            },
         );
 
         // Act
@@ -1600,29 +1562,20 @@ mod tests {
     fn record_recalls_increments_only_own_events_and_preserves_updated_at() {
         // Arrange
         let (db, _dir) = test_db();
-        insert_event!(
+        insert_event(
             &db,
-            "evt-own",
-            "agent-a",
-            "2026-01-01T00:00:00Z",
-            "insight",
-            "title",
-            "body",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-own".into(),
+                ..Default::default()
+            },
         );
-        insert_event!(
+        insert_event(
             &db,
-            "evt-other",
-            "agent-b",
-            "2026-01-01T00:00:00Z",
-            "insight",
-            "title",
-            "body",
-            3,
-            "stated",
-            None,
+            EventRow {
+                id: "evt-other".into(),
+                agent_id: "agent-b".into(),
+                ..Default::default()
+            },
         );
 
         // Act
