@@ -215,8 +215,9 @@ const EPISODE_FTS_DDL: &str = "
 ///
 /// Shared by both databases. Only conversational rows are indexed; system
 /// events, tool payloads, and agent-to-agent traffic stay out of the index.
-/// The update triggers have disjoint `WHEN` clauses so the result does not
-/// depend on SQLite's unspecified trigger firing order.
+/// Updates use one trigger because SQLite does not define the firing order of
+/// separate triggers, and the old entry must be removed before the new one is
+/// added.
 const MESSAGES_FTS_DDL: &str = "
     CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
         content,
@@ -240,23 +241,15 @@ const MESSAGES_FTS_DDL: &str = "
         VALUES ('delete', old.rowid, old.content);
     END;
 
-    CREATE TRIGGER IF NOT EXISTS messages_au_del
+    CREATE TRIGGER IF NOT EXISTS messages_au
     AFTER UPDATE OF content, message_kind, sender_kind ON messages
-    WHEN old.message_kind = 'message' AND old.sender_kind IN ('user', 'assistant')
     BEGIN
         INSERT INTO messages_fts(messages_fts, rowid, content)
-        VALUES ('delete', old.rowid, old.content);
+        SELECT 'delete', old.rowid, old.content
+        WHERE old.message_kind = 'message' AND old.sender_kind IN ('user', 'assistant');
         INSERT INTO messages_fts(rowid, content)
         SELECT new.rowid, new.content
         WHERE new.message_kind = 'message' AND new.sender_kind IN ('user', 'assistant');
-    END;
-
-    CREATE TRIGGER IF NOT EXISTS messages_au_ins
-    AFTER UPDATE OF content, message_kind, sender_kind ON messages
-    WHEN NOT (old.message_kind = 'message' AND old.sender_kind IN ('user', 'assistant'))
-      AND new.message_kind = 'message' AND new.sender_kind IN ('user', 'assistant')
-    BEGIN
-        INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
     END;
 
     INSERT INTO messages_fts(messages_fts) VALUES('delete-all');
@@ -3868,8 +3861,7 @@ mod tests {
              DROP TRIGGER IF EXISTS episode_rollups_au;
              DROP TRIGGER IF EXISTS messages_ai;
              DROP TRIGGER IF EXISTS messages_ad;
-             DROP TRIGGER IF EXISTS messages_au_del;
-             DROP TRIGGER IF EXISTS messages_au_ins;
+             DROP TRIGGER IF EXISTS messages_au;
              DROP TABLE IF EXISTS episode_events_fts;
              DROP TABLE IF EXISTS episode_rollups_fts;
              DROP TABLE IF EXISTS messages_fts;
@@ -3884,8 +3876,7 @@ mod tests {
         conn.execute_batch(
             "DROP TRIGGER IF EXISTS messages_ai;
              DROP TRIGGER IF EXISTS messages_ad;
-             DROP TRIGGER IF EXISTS messages_au_del;
-             DROP TRIGGER IF EXISTS messages_au_ins;
+             DROP TRIGGER IF EXISTS messages_au;
              DROP TABLE IF EXISTS messages_fts;
              UPDATE db_meta SET value = '12' WHERE key = 'schema_version';",
         )
@@ -3937,10 +3928,12 @@ mod tests {
         .expect("collect message fts")
     }
 
+    /// Rank 1 also compares the index with the content table. `messages_fts`
+    /// indexes a subset of `messages`, so only its internal structure is checked.
     fn assert_all_fts_integrity(conn: &rusqlite::Connection) {
         conn.execute_batch(
-            "INSERT INTO episode_events_fts(episode_events_fts) VALUES('integrity-check');
-             INSERT INTO episode_rollups_fts(episode_rollups_fts) VALUES('integrity-check');
+            "INSERT INTO episode_events_fts(episode_events_fts, rank) VALUES('integrity-check', 1);
+             INSERT INTO episode_rollups_fts(episode_rollups_fts, rank) VALUES('integrity-check', 1);
              INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');",
         )
         .expect("fts integrity check");

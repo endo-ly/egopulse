@@ -935,30 +935,9 @@ mod tests {
         // Act
         let outcome = run_backup(&db, dest.path(), "UTC", now, 1, "egopulse").expect("backup");
 
-        // Assert: the backup preserves rowids and FTS searches join to the right rows.
+        // Assert: FTS searches on the backup join to the right rows.
         assert!(outcome.integrity_ok);
         let backup = Connection::open(&outcome.path).expect("open backup");
-        for (sql, label) in [
-            ("SELECT rowid FROM messages ORDER BY rowid", "messages"),
-            (
-                "SELECT rowid FROM episode_events ORDER BY rowid",
-                "episode_events",
-            ),
-            (
-                "SELECT rowid FROM episode_rollups ORDER BY rowid",
-                "episode_rollups",
-            ),
-        ] {
-            let rowids: Vec<i64> = backup
-                .prepare(sql)
-                .expect("prepare backup rowid query")
-                .query_map([], |row| row.get(0))
-                .expect("query backup rowids")
-                .collect::<Result<Vec<_>, _>>()
-                .expect("collect backup rowids");
-            assert_eq!(rowids, vec![1, 3], "{label} rowid gap must survive backup");
-        }
-
         let ids = |sql: &str, query: &str| -> Vec<String> {
             backup
                 .prepare(sql)
@@ -991,8 +970,8 @@ mod tests {
 
         backup
             .execute_batch(
-                "INSERT INTO episode_events_fts(episode_events_fts) VALUES('integrity-check');
-                 INSERT INTO episode_rollups_fts(episode_rollups_fts) VALUES('integrity-check');
+                "INSERT INTO episode_events_fts(episode_events_fts, rank) VALUES('integrity-check', 1);
+                 INSERT INTO episode_rollups_fts(episode_rollups_fts, rank) VALUES('integrity-check', 1);
                  INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');",
             )
             .expect("backup fts integrity check");

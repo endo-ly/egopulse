@@ -532,12 +532,12 @@ episodic_update の rollup で生成される週次・月次の派生要約。
 |---|---|---|---|
 | `episode_events` | `episode_events_ai` | `episode_events_ad` | `episode_events_au`（`title`, `body_md` 更新時） |
 | `episode_rollups` | `episode_rollups_ai` | `episode_rollups_ad` | `episode_rollups_au`（`summary_md` 更新時） |
-| `messages` | `messages_ai` | `messages_ad` | `messages_au_del` / `messages_au_ins`（`content`, `message_kind`, `sender_kind` 更新時） |
+| `messages` | `messages_ai` | `messages_ad` | `messages_au`（`content`, `message_kind`, `sender_kind` 更新時） |
 
 - `episode_events_au` は `AFTER UPDATE OF title, body_md` に限定する。`recall_count` / `last_recalled_at` の更新では発火しない
 - `episode_rollups_au` は `AFTER UPDATE OF summary_md` に限定する。`upsert_episode_rollup` の `ON CONFLICT DO UPDATE` は `AFTER UPDATE` トリガーを発火するため、rollup 内容の更新も同期される
-- `messages` の同期トリガーは `WHEN` 条件で索引対象行だけを扱う。索引対象は `message_kind = 'message'` かつ `sender_kind IN ('user', 'assistant')` のみで、`tool_call` / `system_event` / `agent_send` や `system` / `tool` 送信者、巨大な tool JSON は索引しない
-- `messages_au_del` は更新前が索引対象だった行を処理し、旧内容の削除と（更新後も索引対象なら）新内容の挿入を 1 トリガー内で行う。`messages_au_ins` は更新前は索引対象外で更新後に索引対象へ入った行だけを挿入する。両者の `WHEN` 条件は排他的なので、SQLite のトリガー発火順に依存しない
+- `messages` の同期トリガーは索引対象行だけを扱う。索引対象は `message_kind = 'message'` かつ `sender_kind IN ('user', 'assistant')` のみで、`tool_call` / `system_event` / `agent_send` や `system` / `tool` 送信者、巨大な tool JSON は索引しない
+- `messages_au` は更新前が索引対象なら旧内容を削除し、更新後が索引対象なら新内容を挿入する。複数トリガーの発火順は SQLite で保証されないため、この 2 段階を 1 トリガーで順に行う
 
 **初期投入**:
 - `episode_events_fts` / `episode_rollups_fts` はマイグレーション時に `'rebuild'` で既存行を全量投入する
@@ -831,7 +831,7 @@ Secret DB には同じ `MESSAGES_FTS_DDL` を使って `messages_fts` のみを�
 |---|---|---|
 | `chats` | `egopulse.db.chats` と同 schema | `chat_type` に `secret` 等の特殊値は使わない。DB ファイル自体で隔離を表現 |
 | `messages` | `egopulse.db.messages` と同 schema | |
-| `messages_fts` | `egopulse.db.messages_fts` と同 schema | External Content FTS5 仮想テーブルと 4 トリガー・条件付き初期投入。`messages` の索引対象条件は通常 DB と同じ |
+| `messages_fts` | `egopulse.db.messages_fts` と同 schema | External Content FTS5 仮想テーブルと同期トリガー・条件付き初期投入。`messages` の索引対象条件は通常 DB と同じ |
 | `sessions` | `egopulse.db.sessions` と同 schema | `messages_json` に tool call block も包含されるため LLM context 復元に影響なし |
 | `tool_calls` | `egopulse.db.tool_calls` と同 schema | Secret スコープの Tool 実行台帳。claim・input hash・状態遷移・結果保存を担い、Secret Tool の入出力が通常 DB へ漏れない |
 | `llm_usage_logs` | `egopulse.db.llm_usage_logs` と同 schema | この DB 内のレコードはすべて Secret スコープとして扱われる |
@@ -847,7 +847,7 @@ Secret DB には同じ `MESSAGES_FTS_DDL` を使って `messages_fts` のみを�
 
 `run_migrations()` とは別に `run_secret_migrations()` を使用。`Database::new_secret()` 経由で起動時に呼ばれる。
 
-`egopulse.db` 側の `SCHEMA_VERSION` と衝突しないよう、別定数・別関数で管理する。`messages_fts` の仮想テーブル・4 トリガー・条件付き初期投入は Main / Secret 共通の `MESSAGES_FTS_DDL` 定数を使う（secret schema 13）。
+`egopulse.db` 側の `SCHEMA_VERSION` と衝突しないよう、別定数・別関数で管理する。`messages_fts` の仮想テーブル・同期トリガー・条件付き初期投入は Main / Secret 共通の `MESSAGES_FTS_DDL` 定数を使う（secret schema 13）。
 
 ### 4.4 バックアップ
 
