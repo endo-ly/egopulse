@@ -8,7 +8,7 @@ const MAX_SLEEP_CHUNK_SESSION_TOKENS: usize = 12_000;
 const MIN_SLEEP_CHUNK_SESSION_TOKENS: usize = 4_000;
 
 /// Token budget for one sleep prompt chunk.
-pub(super) fn chunk_token_budget(context_window_tokens: usize) -> usize {
+fn chunk_token_budget(context_window_tokens: usize) -> usize {
     let threshold = (context_window_tokens as f64 * SLEEP_BATCH_OVERFLOW_RATIO) as usize;
     threshold.saturating_div(3).clamp(
         MIN_SLEEP_CHUNK_SESSION_TOKENS,

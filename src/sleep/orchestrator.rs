@@ -25,7 +25,7 @@ use super::SleepBatchError;
 use super::episodic_renderer;
 use super::event_extraction;
 use super::event_rollup;
-use super::prompt::{chunk_char_budget, chunk_token_budget};
+use super::prompt::chunk_char_budget;
 use super::semantic_update;
 
 /// Threshold (≤ 64) at which sleep is skipped due to too few new messages.
@@ -1480,7 +1480,7 @@ async fn run_semantic_update_step(
         return Ok(());
     }
 
-    let max_chars = chunk_token_budget(ctx.context_tokens).saturating_mul(3);
+    let max_chars = chunk_char_budget(ctx.context_tokens);
     let batches = semantic_update::build_event_batches(&events, max_chars);
     let total_batches = batches.len();
     let mut working = ctx.candidate_memory.semantic.clone();

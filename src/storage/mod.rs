@@ -776,6 +776,9 @@ pub(crate) struct PulseRun {
     pub attention_snapshot: Option<String>,
 }
 
+/// Reference to a conversation message that an episode event was extracted from.
+///
+/// Persisted as elements of the `episode_events.source_refs_json` array.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct EpisodeSourceRef {
     pub chat_id: i64,

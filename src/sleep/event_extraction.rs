@@ -360,7 +360,7 @@ fn message_open_tag(msg: &StoredMessage) -> String {
         "<message id=\"{}\" ts=\"{}\" role=\"{}\">",
         escape_xml_attr(&msg.id),
         escape_xml_attr(&msg.timestamp),
-        escape_xml_attr(message_role(msg.sender_kind)),
+        message_role(msg.sender_kind),
     )
 }
 
@@ -386,19 +386,23 @@ fn escaped_content_width(ch: char) -> usize {
     }
 }
 
+/// Escapes the longest prefix of `value` that fits in `max_chars` together with
+/// a trailing ellipsis, never cutting through an escaped entity.
 fn truncate_escaped_content(value: &str, max_chars: usize) -> String {
+    const ELLIPSIS: &str = "...";
+
+    let budget = max_chars.saturating_sub(ELLIPSIS.len());
     let mut used = 0usize;
-    let mut take = 0usize;
-    for ch in value.chars() {
-        let width = escaped_content_width(ch);
-        if used + width > max_chars {
-            break;
-        }
-        used += width;
-        take += 1;
-    }
-    let prefix: String = value.chars().take(take).collect();
-    escape_xml_content(&prefix)
+    let prefix: String = value
+        .chars()
+        .take_while(|ch| {
+            used += escaped_content_width(*ch);
+            used <= budget
+        })
+        .collect();
+    let mut escaped = escape_xml_content(&prefix);
+    escaped.extend(ELLIPSIS.chars().take(max_chars));
+    escaped
 }
 
 fn truncate_message_line(
@@ -1084,7 +1088,7 @@ mod tests {
         );
         assert!(text.starts_with("<session channel=\"test\" chat=\"chat-1\">\n"));
         assert!(text.contains("<message id=\"m1\" ts=\"2025-01-01T00:00:00Z\" role=\"user\">"));
-        assert!(text.contains("</message>\n</session>\n"));
+        assert!(text.ends_with("...</message>\n</session>\n"));
         assert_eq!(text.matches("<message ").count(), 1);
         assert_eq!(text.matches("</message>").count(), 1);
         let a_count = text.chars().filter(|ch| *ch == 'A').count();

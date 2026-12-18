@@ -171,7 +171,7 @@ Markdown、コードブロック、説明文、余計なキーは一切出力し
       "ripple_strength": 4,
       "certainty": "stated",
       "source_message_ids": ["msg-001", "msg-003"]
-    },
+    }
   ]
 }
 ```
