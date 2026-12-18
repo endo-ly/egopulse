@@ -355,19 +355,24 @@ impl ToolRegistry {
             );
         }
 
+        let policy = path_guard::RuntimePathPolicy::new(
+            config.runtime_dir(),
+            config.agents_dir(),
+            workspace_dir.clone(),
+        );
         let tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(ReadTool::new(workspace_dir.clone())),
+            Box::new(ReadTool::new(workspace_dir.clone(), policy.clone())),
             Box::new(BashTool::new(
                 workspace_dir.clone(),
                 Arc::clone(&skill_manager),
                 dotenv.clone(),
                 bash_sandbox,
             )),
-            Box::new(EditTool::new(workspace_dir.clone())),
-            Box::new(WriteTool::new(workspace_dir.clone())),
-            Box::new(GrepTool::new(workspace_dir.clone())),
-            Box::new(FindTool::new(workspace_dir.clone())),
-            Box::new(LsTool::new(workspace_dir)),
+            Box::new(EditTool::new(workspace_dir.clone(), policy.clone())),
+            Box::new(WriteTool::new(workspace_dir.clone(), policy.clone())),
+            Box::new(GrepTool::new(workspace_dir.clone(), policy.clone())),
+            Box::new(FindTool::new(workspace_dir.clone(), policy.clone())),
+            Box::new(LsTool::new(workspace_dir, policy)),
             Box::new(ActivateSkillTool::new(skill_manager, dotenv.clone())),
             Box::new(WebFetchTool::new(Arc::new(config.clone()))),
         ];

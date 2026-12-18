@@ -294,6 +294,11 @@ impl Config {
         Path::new(&self.state_root).join("runtime")
     }
 
+    /// エージェント別ディレクトリ: `state_root/agents`。
+    pub(crate) fn agents_dir(&self) -> PathBuf {
+        PathBuf::from(&self.state_root).join("agents")
+    }
+
     /// データベースファイルパス: `state_root/runtime/egopulse.db`。
     pub(crate) fn db_path(&self) -> PathBuf {
         self.runtime_dir().join("egopulse.db")

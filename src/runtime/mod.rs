@@ -674,9 +674,7 @@ fn build_app_state_dependencies(
             tracing::warn!("failed to provision default SOUL.md: {error}");
         }
     }
-    let memory_loader = Arc::new(MemoryLoader::new(
-        PathBuf::from(&config.state_root).join("agents"),
-    ));
+    let memory_loader = Arc::new(MemoryLoader::new(config.agents_dir()));
 
     Ok(AppStateDependencies {
         db,

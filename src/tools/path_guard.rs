@@ -2,7 +2,10 @@
 //!
 //! 機密情報を含むパス（.ssh, .aws, .env など）へのアクセスをブロックする。
 
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
+
+use crate::conversation::ConversationScope;
 
 use super::GUARD_POLICY_NOTE;
 
@@ -95,16 +98,250 @@ pub(crate) fn blocked_fd_exclude_patterns() -> Vec<String> {
     patterns
 }
 
+/// ランタイムの隔離境界。構築時にパスを正規化して保持する。
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimePathPolicy {
+    runtime_dir: PathBuf,
+    agents_dir: PathBuf,
+    workspace_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathAccessMode {
+    Read,
+    Write,
+}
+
+#[derive(Default)]
+struct RelativeSearchExcludes {
+    dirs: Vec<String>,
+    files: Vec<String>,
+}
+
+impl RuntimePathPolicy {
+    pub(crate) fn new(runtime_dir: PathBuf, agents_dir: PathBuf, workspace_dir: PathBuf) -> Self {
+        Self {
+            runtime_dir: canonicalize_with_nonexistent_tail(&runtime_dir),
+            agents_dir: canonicalize_with_nonexistent_tail(&agents_dir),
+            workspace_dir: canonicalize_with_nonexistent_tail(&workspace_dir),
+        }
+    }
+
+    fn relative_search_excludes(
+        &self,
+        search_root: &Path,
+        agent_id: &str,
+        scope: ConversationScope,
+    ) -> RelativeSearchExcludes {
+        let root = canonicalize_with_nonexistent_tail(search_root);
+        let mut excludes = RelativeSearchExcludes::default();
+        for dir in [&self.runtime_dir, &self.agents_dir] {
+            if let Ok(relative) = dir.strip_prefix(&root)
+                && let Some(path) = relative_glob_path(relative)
+            {
+                excludes.dirs.push(path);
+            }
+        }
+        if scope == ConversationScope::Normal && !self.agents_dir.starts_with(&root) {
+            let secret = self.agents_dir.join(agent_id).join("SECRET.md");
+            if let Ok(relative) = secret.strip_prefix(&root)
+                && let Some(path) = relative_glob_path(relative)
+            {
+                excludes.files.push(path);
+            }
+        }
+        excludes
+    }
+
+    pub(crate) fn ripgrep_search_excludes(
+        &self,
+        search_root: &Path,
+        agent_id: &str,
+        scope: ConversationScope,
+    ) -> Vec<String> {
+        let excludes = self.relative_search_excludes(search_root, agent_id, scope);
+        let mut patterns = Vec::with_capacity(excludes.dirs.len() + excludes.files.len());
+        for dir in excludes.dirs {
+            patterns.push(format!("!/{}/**", escape_glob_literal(&dir)));
+        }
+        for file in excludes.files {
+            patterns.push(format!("!/{}", escape_glob_literal(&file)));
+        }
+        patterns
+    }
+
+    pub(crate) fn fd_search_excludes(
+        &self,
+        search_root: &Path,
+        agent_id: &str,
+        scope: ConversationScope,
+    ) -> Vec<String> {
+        let excludes = self.relative_search_excludes(search_root, agent_id, scope);
+        excludes
+            .dirs
+            .into_iter()
+            .chain(excludes.files)
+            .map(|path| format!("/{}", escape_glob_literal(&path)))
+            .collect()
+    }
+}
+
 /// パスがセキュリティポリシーでブロックされるか検査する。
 pub(crate) fn check_path(path: &str) -> Result<(), String> {
-    let candidate = Path::new(path);
-    validate_symlink_safety(candidate)?;
-    if is_blocked(candidate) {
-        return Err(format!(
-            "Access denied: '{path}' is a sensitive path and cannot be accessed.{GUARD_POLICY_NOTE}"
+    check_static_path(Path::new(path), None)
+}
+
+/// ランタイムの隔離境界を適用してパスを検査する。
+pub(crate) fn check_path_with_policy(
+    resolved_path: &Path,
+    agent_id: &str,
+    scope: ConversationScope,
+    mode: PathAccessMode,
+    policy: &RuntimePathPolicy,
+) -> Result<(), String> {
+    check_static_path(resolved_path, Some(&policy.workspace_dir))?;
+    let normalized = canonicalize_with_nonexistent_tail(resolved_path);
+
+    if normalized.starts_with(&policy.runtime_dir) {
+        return Err(access_denied(
+            resolved_path,
+            "is inside the runtime directory and cannot be accessed",
+        ));
+    }
+
+    if normalized == policy.agents_dir {
+        return Err(access_denied(
+            resolved_path,
+            "is the agents directory and cannot be accessed directly",
+        ));
+    }
+
+    let Ok(relative) = normalized.strip_prefix(&policy.agents_dir) else {
+        return Ok(());
+    };
+    let Some(Component::Normal(owner)) = relative.components().next() else {
+        return Err(access_denied(
+            resolved_path,
+            "is inside the agents directory and cannot be accessed directly",
+        ));
+    };
+    if owner != OsStr::new(agent_id) {
+        return Err(access_denied(
+            resolved_path,
+            "belongs to another agent and cannot be accessed",
+        ));
+    }
+    let inside_agent = relative
+        .strip_prefix(Path::new(owner))
+        .unwrap_or_else(|_| Path::new(""));
+    if mode == PathAccessMode::Write && inside_agent.starts_with("memory") {
+        return Err(access_denied(
+            resolved_path,
+            "is protected agent memory and cannot be modified",
+        ));
+    }
+    if mode == PathAccessMode::Write && inside_agent == Path::new("PULSE.yaml") {
+        return Err(access_denied(
+            resolved_path,
+            "must be edited through the pulse tool",
+        ));
+    }
+    if scope == ConversationScope::Normal && inside_agent == Path::new("SECRET.md") {
+        return Err(access_denied(
+            resolved_path,
+            "is a secret file and cannot be accessed in normal conversations",
         ));
     }
     Ok(())
+}
+
+fn access_denied(path: &Path, detail: &str) -> String {
+    format!(
+        "Access denied: '{}' {detail}.{GUARD_POLICY_NOTE}",
+        path.display()
+    )
+}
+
+fn check_static_path(path: &Path, workspace_dir: Option<&Path>) -> Result<(), String> {
+    validate_symlink_safety(path, workspace_dir)?;
+    if is_blocked(path) {
+        return Err(format!(
+            "Access denied: '{}' is a sensitive path and cannot be accessed.{GUARD_POLICY_NOTE}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn canonicalize_with_nonexistent_tail(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut existing = PathBuf::new();
+    let mut suffix: Vec<Component<'_>> = Vec::new();
+    let mut missing = false;
+    for component in absolute.components() {
+        if missing {
+            suffix.push(component);
+            continue;
+        }
+        let mut candidate = existing.clone();
+        push_path_component(&mut candidate, component);
+        if candidate.exists() {
+            existing = candidate;
+        } else {
+            missing = true;
+            suffix.push(component);
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for component in suffix {
+        push_path_component(&mut resolved, component);
+    }
+    normalize_path(&resolved)
+}
+
+fn push_path_component(path: &mut PathBuf, component: Component<'_>) {
+    match component {
+        Component::RootDir => path.push(Path::new("/")),
+        Component::Prefix(prefix) => path.push(prefix.as_os_str()),
+        Component::CurDir | Component::ParentDir | Component::Normal(_) => {
+            path.push(component.as_os_str());
+        }
+    }
+}
+
+fn relative_glob_path(path: &Path) -> Option<String> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn escape_glob_literal(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '!') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
 }
 
 /// コマンド文字列内に含まれるパス参照がブロック対象か検査する。
@@ -308,16 +545,7 @@ fn is_blocked_filename(name: &str) -> bool {
 }
 
 pub(crate) fn is_blocked(path: &Path) -> bool {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| {
-        let abs = if path.is_relative() {
-            std::env::current_dir()
-                .map(|cwd| cwd.join(path))
-                .unwrap_or_else(|_| path.to_path_buf())
-        } else {
-            path.to_path_buf()
-        };
-        normalize_path(&abs)
-    });
+    let resolved = canonicalize_with_nonexistent_tail(path);
 
     let original_str = path.to_string_lossy();
     let resolved_str = resolved.to_string_lossy();
@@ -393,9 +621,10 @@ fn normalize_path(path: &Path) -> PathBuf {
     parts.iter().collect()
 }
 
-fn validate_symlink_safety(path: &Path) -> Result<(), String> {
+fn validate_symlink_safety(path: &Path, workspace_dir: Option<&Path>) -> Result<(), String> {
+    let boundary = workspace_dir.and_then(|workspace| workspace_boundary_index(path, workspace));
     let mut cur = PathBuf::new();
-    for component in path.components() {
+    for (index, component) in path.components().enumerate() {
         match component {
             Component::RootDir => {
                 cur.push(Path::new("/"));
@@ -405,12 +634,27 @@ fn validate_symlink_safety(path: &Path) -> Result<(), String> {
             }
             Component::Normal(part) => {
                 cur.push(part);
-                if !cur.exists() {
+                if boundary.is_some_and(|boundary| index <= boundary) {
                     continue;
                 }
-                let meta = std::fs::symlink_metadata(&cur).map_err(|e| {
-                    format!("failed to inspect path component '{}': {e}", cur.display())
-                })?;
+                if boundary.is_none()
+                    && workspace_dir.is_some_and(|workspace| {
+                        std::fs::canonicalize(&cur)
+                            .is_ok_and(|canonical| workspace.starts_with(canonical))
+                    })
+                {
+                    continue;
+                }
+                let meta = match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => meta,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(format!(
+                            "failed to inspect path component '{}': {error}",
+                            cur.display()
+                        ));
+                    }
+                };
                 if meta.file_type().is_symlink() {
                     if cur == Path::new("/tmp") || cur == Path::new("/var") {
                         continue;
@@ -418,10 +662,30 @@ fn validate_symlink_safety(path: &Path) -> Result<(), String> {
                     return Err(format!("symlink component detected at '{}'", cur.display()));
                 }
             }
-            Component::CurDir | Component::ParentDir => {}
+            Component::CurDir | Component::ParentDir => cur.push(component.as_os_str()),
         }
     }
     Ok(())
+}
+
+fn workspace_boundary_index(path: &Path, workspace_dir: &Path) -> Option<usize> {
+    let mut cur = PathBuf::new();
+    for (index, component) in path.components().enumerate() {
+        match component {
+            Component::RootDir => {
+                cur.push(Path::new("/"));
+            }
+            Component::Prefix(prefix) => {
+                cur.push(prefix.as_os_str());
+            }
+            Component::Normal(part) => cur.push(part),
+            Component::CurDir | Component::ParentDir => cur.push(component.as_os_str()),
+        }
+        if canonicalize_with_nonexistent_tail(&cur) == workspace_dir {
+            return Some(index);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -563,5 +827,302 @@ mod tests {
         assert!(patterns.iter().any(|p| p == ".ssh"));
         assert!(patterns.iter().any(|p| p == "**/.env*"));
         assert!(patterns.iter().any(|p| p == "**/.config/gcloud/**"));
+    }
+
+    fn new_policy(root: &Path) -> RuntimePathPolicy {
+        RuntimePathPolicy::new(
+            root.join("runtime"),
+            root.join("agents"),
+            root.join("workspace"),
+        )
+    }
+
+    #[test]
+    fn policy_enforces_runtime_agent_and_protected_file_boundaries() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let policy = new_policy(root);
+        let cases = [
+            (
+                "runtime dir",
+                root.join("runtime"),
+                ConversationScope::Normal,
+                PathAccessMode::Read,
+                false,
+            ),
+            (
+                "runtime db write",
+                root.join("runtime/egopulse.db"),
+                ConversationScope::Normal,
+                PathAccessMode::Write,
+                false,
+            ),
+            (
+                "agents dir",
+                root.join("agents"),
+                ConversationScope::Normal,
+                PathAccessMode::Read,
+                false,
+            ),
+            (
+                "other agent soul read",
+                root.join("agents/other/SOUL.md"),
+                ConversationScope::Normal,
+                PathAccessMode::Read,
+                false,
+            ),
+            (
+                "other agent memory write",
+                root.join("agents/other/memory/episodic.md"),
+                ConversationScope::Normal,
+                PathAccessMode::Write,
+                false,
+            ),
+            (
+                "own memory read",
+                root.join("agents/default/memory/episodic.md"),
+                ConversationScope::Normal,
+                PathAccessMode::Read,
+                true,
+            ),
+            (
+                "own memory write",
+                root.join("agents/default/memory/episodic.md"),
+                ConversationScope::Normal,
+                PathAccessMode::Write,
+                false,
+            ),
+            (
+                "own pulse read",
+                root.join("agents/default/PULSE.yaml"),
+                ConversationScope::Normal,
+                PathAccessMode::Read,
+                true,
+            ),
+            (
+                "own pulse write",
+                root.join("agents/default/PULSE.yaml"),
+                ConversationScope::Normal,
+                PathAccessMode::Write,
+                false,
+            ),
+            (
+                "secret file normal read",
+                root.join("agents/default/SECRET.md"),
+                ConversationScope::Normal,
+                PathAccessMode::Read,
+                false,
+            ),
+            (
+                "secret file normal write",
+                root.join("agents/default/SECRET.md"),
+                ConversationScope::Normal,
+                PathAccessMode::Write,
+                false,
+            ),
+            (
+                "secret file secret read",
+                root.join("agents/default/SECRET.md"),
+                ConversationScope::Secret,
+                PathAccessMode::Read,
+                true,
+            ),
+            (
+                "secret file secret write",
+                root.join("agents/default/SECRET.md"),
+                ConversationScope::Secret,
+                PathAccessMode::Write,
+                true,
+            ),
+            (
+                "own soul write",
+                root.join("agents/default/SOUL.md"),
+                ConversationScope::Normal,
+                PathAccessMode::Write,
+                true,
+            ),
+            (
+                "workspace nested runtime",
+                root.join("workspace/my-app/runtime/out.txt"),
+                ConversationScope::Normal,
+                PathAccessMode::Write,
+                true,
+            ),
+        ];
+
+        for (label, path, scope, mode, allowed) in cases {
+            // Act
+            let result = check_path_with_policy(&path, "default", scope, mode, &policy);
+
+            // Assert
+            assert_eq!(result.is_ok(), allowed, "{label}: {result:?}");
+            if let Err(error) = result {
+                assert!(error.contains("Access denied"), "{label}: {error}");
+                assert!(error.contains(GUARD_POLICY_NOTE), "{label}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn policy_handles_symlinked_parent_and_nonexistent_tail_bypass() {
+        use std::os::unix::fs::symlink;
+
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_root = dir.path().join("deep/real");
+        std::fs::create_dir_all(real_root.join("workspace")).expect("workspace");
+        std::fs::create_dir_all(real_root.join("runtime")).expect("runtime");
+        std::fs::create_dir_all(real_root.join("agents")).expect("agents");
+        std::fs::write(real_root.join("workspace/notes.txt"), "ok").expect("note");
+        let link_root = dir.path().join("link");
+        symlink(&real_root, &link_root).expect("symlink");
+        let policy = RuntimePathPolicy::new(
+            link_root.join("runtime"),
+            link_root.join("agents"),
+            link_root.join("workspace"),
+        );
+
+        // Act
+        let allowed = check_path_with_policy(
+            &link_root.join("workspace/notes.txt"),
+            "default",
+            ConversationScope::Normal,
+            PathAccessMode::Read,
+            &policy,
+        );
+        let relative_bypass = check_path_with_policy(
+            &link_root.join("workspace/../runtime/new.db"),
+            "default",
+            ConversationScope::Normal,
+            PathAccessMode::Write,
+            &policy,
+        );
+        let symlink_parent_dotdot_bypass = check_path_with_policy(
+            &dir.path().join("link/../real/runtime/new.db"),
+            "default",
+            ConversationScope::Normal,
+            PathAccessMode::Write,
+            &policy,
+        );
+
+        // Assert
+        assert!(allowed.is_ok(), "{allowed:?}");
+        let error = relative_bypass.expect_err("protected nonexistent tail must be denied");
+        assert!(error.contains("runtime directory"), "{error}");
+        let error = symlink_parent_dotdot_bypass
+            .expect_err("symlinked parent plus dotdot with nonexistent tail must be denied");
+        assert!(error.contains("runtime directory"), "{error}");
+    }
+
+    #[test]
+    fn search_excludes_only_protected_directories_below_search_root() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_root = dir.path().join("state");
+        std::fs::create_dir_all(state_root.join("workspace")).expect("workspace");
+        let policy = new_policy(&state_root);
+
+        // Act
+        let from_parent =
+            policy.ripgrep_search_excludes(dir.path(), "default", ConversationScope::Normal);
+        let from_state_root =
+            policy.ripgrep_search_excludes(&state_root, "default", ConversationScope::Normal);
+        let from_workspace = policy.ripgrep_search_excludes(
+            &state_root.join("workspace"),
+            "default",
+            ConversationScope::Normal,
+        );
+        let fd_from_parent =
+            policy.fd_search_excludes(dir.path(), "default", ConversationScope::Normal);
+
+        // Assert
+        assert!(
+            from_parent.contains(&"!/state/runtime/**".to_string()),
+            "{from_parent:?}"
+        );
+        assert!(
+            from_parent.contains(&"!/state/agents/**".to_string()),
+            "{from_parent:?}"
+        );
+        assert!(
+            from_state_root.contains(&"!/runtime/**".to_string()),
+            "{from_state_root:?}"
+        );
+        assert!(
+            from_state_root.contains(&"!/agents/**".to_string()),
+            "{from_state_root:?}"
+        );
+        assert!(from_workspace.is_empty(), "{from_workspace:?}");
+        assert!(
+            fd_from_parent.contains(&"/state/runtime".to_string()),
+            "{fd_from_parent:?}"
+        );
+        assert!(
+            fd_from_parent.contains(&"/state/agents".to_string()),
+            "{fd_from_parent:?}"
+        );
+    }
+
+    #[test]
+    fn search_excludes_escape_glob_special_characters() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_root = dir.path().join("state[1]");
+        let policy = new_policy(&state_root);
+
+        // Act
+        let rg_patterns =
+            policy.ripgrep_search_excludes(dir.path(), "default", ConversationScope::Normal);
+        let fd_patterns =
+            policy.fd_search_excludes(dir.path(), "default", ConversationScope::Normal);
+
+        // Assert
+        assert!(
+            rg_patterns
+                .iter()
+                .any(|pattern| pattern == "!/state\\[1\\]/runtime/**"),
+            "{rg_patterns:?}"
+        );
+        assert!(
+            fd_patterns
+                .iter()
+                .any(|pattern| pattern == "/state\\[1\\]/runtime"),
+            "{fd_patterns:?}"
+        );
+    }
+
+    #[test]
+    fn search_excludes_secret_md_only_in_normal_scope_and_resolves_symlink_roots() {
+        use std::os::unix::fs::symlink;
+
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_root = dir.path().join("state");
+        let agent_dir = state_root.join("agents/default");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        let policy = new_policy(&state_root);
+        let link_root = dir.path().join("link");
+        symlink(&state_root, &link_root).expect("symlink");
+
+        // Act
+        let normal =
+            policy.ripgrep_search_excludes(&agent_dir, "default", ConversationScope::Normal);
+        let secret =
+            policy.ripgrep_search_excludes(&agent_dir, "default", ConversationScope::Secret);
+        let via_link =
+            policy.ripgrep_search_excludes(&link_root, "default", ConversationScope::Normal);
+
+        // Assert
+        assert_eq!(normal, vec!["!/SECRET.md".to_string()]);
+        assert!(secret.is_empty(), "{secret:?}");
+        assert!(
+            via_link.contains(&"!/runtime/**".to_string()),
+            "{via_link:?}"
+        );
+        assert!(
+            via_link.contains(&"!/agents/**".to_string()),
+            "{via_link:?}"
+        );
     }
 }

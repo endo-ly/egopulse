@@ -99,10 +99,29 @@ LLM エージェントによるシークレット窃取を防ぐ多層防御。
 
 ※ `/proc/cpuinfo`, `/proc/meminfo` 等の数値以外のエントリはシステム情報のため許可。
 
+#### ランタイム隔離境界
+
+`RuntimePathPolicy` は `state_root` から導出した `runtime_dir` / `agents_dir` / `workspace_dir` を正規化して保持し、ファイルツールが解決済みパスに対して `check_path_with_policy()` で検査する。
+
+| 対象 | モード | 拒否 |
+|---|---|---|
+| `runtime_dir`（`<state_root>/runtime/`）配下 | Read / Write | 常に拒否 |
+| `agents_dir` 自体 | Read / Write | 常に拒否（他エージェント一覧・横断検索の防止） |
+| `agents/{other_id}/` 配下 | Read / Write | 常に拒否 |
+| `agents/{self_id}/memory/` 配下 | Write | 拒否（読み取りは許可） |
+| `agents/{self_id}/PULSE.yaml` | Write | 拒否（`pulse` ツール経由を強制） |
+| `agents/{self_id}/SECRET.md` | Normal スコープの Read / Write | 拒否（Secret スコープでは許可） |
+
+- パス比較は最長の既存祖先を canonicalize し、未存在の末尾を論理正規化してから行う。symlink を含む親ディレクトリ配下でも境界判定が一致する
+- symlink 検査は `workspace_dir` 自体より上の祖先ディレクトリを誤って拒否せず、workspace 配下の相対成分を検査する
+- `grep` / `find` は検索ルートが `runtime_dir` または `agents_dir` の祖先である場合、正規化した検索ルートからの相対パスを glob 特殊文字ごとエスケープして `rg --glob !/{rel}/**` / `fd --exclude /{rel}` に渡す。さらに出力パスを `check_path_with_policy()` でフィルタし、`.gitignore` 探索は保護ディレクトリへ立ち入らない。Normal スコープで自エージェント領域を検索する場合は `SECRET.md` も除外し、件数上限や early-exit が除外対象の行に消費されないようにする
+- `ls` は一覧エントリを同じ境界でフィルタする
+
 #### 検証機能
 
 - **パス正規化**: `..` によるトラバーサルを正規化してから検査
-- **symlink 検証**: 各パスコンポーネントのメタデータを確認し、シンボリックリンクを検出したらブロック（`/tmp`, `/var` は例外）
+- **境界の正規化比較**: 最長の既存祖先を canonicalize し、未存在の末尾を論理正規化してから比較する
+- **symlink 検証**: 各パスコンポーネントのメタデータを確認し、シンボリックリンクを検出したらブロック（`/tmp`, `/var` は例外）。`workspace_dir` 配下のパスでは workspace 自体より上の祖先ディレクトリを検査対象外にし、workspace 以降の相対成分だけを検査する
 - **`/proc/` 包括チェック**: `/proc/self/` または `/proc/<数値>/` をコマンド経由・ファイルツール経由を問わずブロック
 - **シェル文字列検査**: Bash の完全な構文解析は行わず、コメントを含むコマンド文字列全体をパス検査する。コメント中の機密語が誤検知される場合がある。エスケープ引用符やコマンド置換を含む文字列を、コメント扱いで検査対象から除外しない。
 
@@ -115,9 +134,11 @@ Bash は `--noprofile --norc -c` で起動し、ログイン設定や起動フ�
 | ツール | チェック関数 |
 |---|---|
 | `bash` | `check_command_paths()` — コマンド文字列内のパスを検査（機密ファイルに加えて機密ディレクトリ/サブパスも検出） |
-| `read` / `write` / `edit` | `check_path()` — ファイルパスを検査 |
-| `grep` | `check_path()` + `rg --glob` 除外 — 検索ルート検査に加えて機密配下（`.ssh` / `.env` / `.config/gcloud` 等）の再帰検索を除外 |
-| `find` / `ls` | `check_path()` — 検索パスを検査 |
+| `read` / `write` / `edit` | `check_path_with_policy()` — `resolve_workspace_path()` 後の解決済みパスを Read / Write モードで検査 |
+| `grep` | `check_path_with_policy()` + `rg --glob` 除外 — 検索ルートを検査し、機密配下と保護ディレクトリの再帰検索を除外。出力パスも再検査する |
+| `find` | `check_path_with_policy()` + `fd --exclude` 除外 — 検索ルートと出力パスを検査し、保護ディレクトリを除外。`.gitignore` 探索は保護ディレクトリへ立ち入らない |
+| `ls` | `check_path_with_policy()` — 検索パスと一覧エントリを検査 |
+| `send_attachment` | `check_path()` — workspace 内に正規化したパスを静的ブラックリスト検査 |
 
 ---
 

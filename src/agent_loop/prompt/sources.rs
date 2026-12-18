@@ -83,7 +83,7 @@ impl SoulAgentsLoader {
             state_root: PathBuf::from(&config.state_root),
             soul_path: config.soul_path(),
             agents_path: config.agents_path(),
-            agents_dir: PathBuf::from(&config.state_root).join("agents"),
+            agents_dir: config.agents_dir(),
             soul_cache: Mutex::new(None),
             agents_cache: Mutex::new(None),
             write_lock: Mutex::new(()),
