@@ -21,6 +21,7 @@ Self-hosted AI agent runtime (Rust/Tokio). TUI / Web UI / Discord / Telegram in 
 - `setup/` - 初回セットアップウィザード
 - `sleep/` - Sleep バッチ。会話履歴を episode_events に符号化し、episodic（エピソード）/ semantic（意味）の記憶ファイルへ蒸留して長期記憶へ昇格。手動実行とスケジューラ双方に対応
 - `pulse/` - Pulse。時間・記憶・外界からの signal を受け取り、いま意識へ上げるべきものを選んで短く活性化
+- `recall/` - 記憶想起エンジン（`RecallEngine`）。エピソード・ロールアップ・会話履歴の検索、日付範囲解決、スコア合成、文脈再構成を担う
 - `memory.rs` - 長期記憶ファイル（episodic / semantic）の読み込みと原子的な公開・リカバリ
 - `skills.rs` - スキル管理。発見・読み込み・カタログ生成。SOUL.md / AGENTS.md によるエージェント人格と規約の定義もここで読み込む
 - `slash_commands.rs` - スラッシュコマンドのディスパッチと LLM プロファイル管理

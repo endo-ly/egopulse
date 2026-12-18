@@ -418,6 +418,12 @@ async fn build_runtime_tooling(
         Arc::clone(&deps.db),
     )));
 
+    tools.register_tool(Box::new(crate::tools::MemoryRecallTool::new(
+        Arc::clone(config_manager),
+        Arc::clone(&deps.db),
+        deps.secret_db.clone(),
+    )));
+
     Ok(RuntimeTooling {
         tools: Arc::new(tools),
         mcp_manager,

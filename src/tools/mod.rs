@@ -1,8 +1,10 @@
-//! LLM エージェント向けファイル操作・シェルツール群。
+//! LLM エージェント向けの built-in ツール群。
 //!
-//! ワークスペース内で動作する read / write / edit / bash / grep / find / ls の
-//! 7 種のファイル操作ツールと、スキル遅延読み込み用の activate_skill を提供する。
-//! 各ツールは出力を行数・バイト数で切り詰め、LLM のコンテキストウィンドウに収まるよう制御する。
+//! ワークスペース内で動作するファイル操作・シェル実行・検索（read / write / edit /
+//! bash / grep / find / ls）、スキル読み込み（activate_skill）、メッセージ送信
+//! （send_attachment / agent_send）、Pulse 管理（pulse）、記憶想起（memory_recall）、
+//! Web 取得（web_fetch）を提供する。各ツールは出力を行数・バイト数で切り詰め、
+//! LLM のコンテキストウィンドウに収まるよう制御する。
 
 mod activate_skill;
 mod agent_send;
@@ -12,6 +14,7 @@ mod contextual_redaction;
 mod dotenv_secrets;
 mod files;
 pub(crate) mod mcp;
+mod memory_recall;
 mod path_guard;
 mod pulse;
 mod sanitizer;
@@ -22,6 +25,7 @@ mod text;
 mod web_fetch;
 
 pub(crate) use files::*;
+pub(crate) use memory_recall::MemoryRecallTool;
 #[cfg(test)]
 pub(crate) use path_guard::RuntimePathPolicy;
 pub(crate) use pulse::PulseTool;

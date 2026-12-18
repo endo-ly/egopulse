@@ -9,6 +9,7 @@ You have access to the following capabilities:
 - Search file contents using regex (`grep`)
 - List directory contents with `ls`
 - Activate agent skills (`activate_skill`) for specialized tasks
+- Recall long-term memory and past conversations using the `memory_recall` tool
 
 IMPORTANT: When you need to run a shell command, execute it using the actual `bash` tool call. Do NOT simply write the command as text.
 

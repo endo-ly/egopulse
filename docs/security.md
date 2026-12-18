@@ -258,6 +258,7 @@ Sleep Batch・PULSE は `ConversationScope::Normal` の DB（`egopulse.db`）の
 - Secret スコープのチャットメッセージは `episodic.md` 等に昇格しない
 - PULSE は Secret スコープのチャットで発火・投稿しない
 - `pulse` ツールは Secret 会話からの呼び出しを拒否する（Pulse の実行・配送は通常スコープで行われるため、秘匿内容の取り込みを構造的に防ぐ）
+- `memory_recall` は Secret スコープでも、エピソード・ロールアップ・`event_id` 起点の文脈を `egopulse.db` から read-only で参照し、`messages` 検索と `(chat_id, seq)` の会話文脈だけを `secret.db` から参照する。Secret スコープでは想起実績（`recall_count` / `last_recalled_at`）を更新せず、Normal スコープから `secret.db` の内容は見えない。`secret.db` が未設定の場合、メッセージ系の操作だけがエラーになり、通常記憶の参照は継続できる
 
 ### 5.3 ログ Redaction
 
