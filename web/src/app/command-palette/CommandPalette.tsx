@@ -112,10 +112,6 @@ export function CommandPalette({
     return acc;
   }, new Map());
 
-  if (!sections.has("Schedule Runs") && !query) {
-    sections.set("Schedule Runs", []);
-  }
-
   let runningIndex = 0;
 
   return (

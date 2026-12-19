@@ -5,8 +5,7 @@ import { CommandPalette } from "./command-palette/CommandPalette";
 import { ChatTab } from "../features/chat/ChatTab";
 import { AgentPanel } from "../features/agent/AgentPanel";
 import { AGENT_QUERY_PREFIX } from "../features/agent/agentQuery";
-import { SchedulePanel } from "../features/schedule/SchedulePanel";
-import { SCHEDULE_QUERY_PREFIX } from "../features/schedule/scheduleQuery";
+import { hasAttention, useAgentOutlook } from "../features/agent/outlook";
 import { MetricsPanel, type MetricsFilters } from "../features/metrics/MetricsPanel";
 import { METRICS_QUERY_PREFIX } from "../features/metrics/metricsQuery";
 import { ConfigPanel } from "../features/config/ConfigPanel";
@@ -27,12 +26,12 @@ import { invalidateQueries, useServerState } from "../shared/hooks/useServerStat
 import { useAgentAvatars } from "../shared/hooks/useAgentAvatars";
 import { useUnreadSessions } from "../shared/hooks/useUnreadSessions";
 import {
+  AGENT_OVERVIEW,
   buildRoutePath,
   parseRoute,
-  SCHEDULE_ACTIVITY,
-  type AgentSection,
+  resetAgentViewSelection,
+  type AgentView,
   type AppRoute,
-  type ScheduleView,
 } from "./router";
 import { isAgentTab, type TabId } from "./navigation";
 import { resolveAutoSessionKey } from "./sessionSelection";
@@ -108,8 +107,7 @@ function syncMetricsFilters(filters: MetricsFilters | null): void {
 /** Per-screen selections that a route carries besides the tab and agent. */
 interface ScreenSelection {
   sessionKey: string | null;
-  agentSection: AgentSection;
-  scheduleView: ScheduleView;
+  agentView: AgentView;
   configSection: ConfigSection;
 }
 
@@ -118,14 +116,31 @@ function composeRoute(tab: TabId, agentId: string, selection: ScreenSelection): 
     case "chat":
       return { tab, agentId, sessionKey: selection.sessionKey };
     case "agent":
-      return { tab, agentId, section: selection.agentSection };
-    case "schedule":
-      return { tab, agentId, view: selection.scheduleView };
+      return { tab, agentId, view: selection.agentView };
     case "metrics":
       return { tab };
     case "config":
       return { tab, section: selection.configSection };
   }
+}
+
+/** Subscribes to the selected agent's autonomy status so the nav tab can flag problems. */
+function AgentAttentionWatcher({
+  agentId,
+  authToken,
+  onChange,
+}: {
+  agentId: string;
+  authToken: string;
+  onChange: (attention: boolean) => void;
+}) {
+  // Polling is owned by AgentPanel while Activity is open; the shared cache notifies here.
+  const { pulse, lastSleep } = useAgentOutlook(agentId, authToken, { poll: false });
+  const attention = hasAttention(pulse.data, lastSleep.data);
+  useEffect(() => {
+    onChange(attention);
+  }, [attention, onChange]);
+  return null;
 }
 
 /** Navigates to `route`, pushing a history entry unless `replace` is set. */
@@ -153,12 +168,10 @@ export function WebUI() {
   const [sessionExplicit, setSessionExplicit] = useState(
     bootRoute?.tab === "chat" && bootRoute.sessionKey !== null,
   );
-  const [agentSection, setAgentSection] = useState<AgentSection>(
-    bootRoute?.tab === "agent" ? bootRoute.section : "overview",
+  const [agentView, setAgentView] = useState<AgentView>(
+    bootRoute?.tab === "agent" ? bootRoute.view : AGENT_OVERVIEW,
   );
-  const [scheduleView, setScheduleView] = useState<ScheduleView>(
-    bootRoute?.tab === "schedule" ? bootRoute.view : SCHEDULE_ACTIVITY,
-  );
+  const [agentAttention, setAgentAttention] = useState(false);
   const [configSection, setConfigSection] = useState<ConfigSection>(
     bootRoute?.tab === "config" ? bootRoute.section : "general",
   );
@@ -243,13 +256,12 @@ export function WebUI() {
     navigateTo(
       composeRoute(activeTab, selectedAgent, {
         sessionKey: urlSessionKey,
-        agentSection,
-        scheduleView,
+        agentView,
         configSection,
       }),
       true,
     );
-  }, [activeTab, agentSection, configSection, scheduleView, selectedAgent, urlSessionKey]);
+  }, [activeTab, agentView, configSection, selectedAgent, urlSessionKey]);
 
   useEffect(() => {
     syncMetricsFilters(activeTab === "metrics" ? metricsFilters : null);
@@ -284,8 +296,7 @@ export function WebUI() {
       }
       setActiveTab(route.tab);
       if ("agentId" in route && route.agentId) setSelectedAgent(route.agentId);
-      if (route.tab === "agent") setAgentSection(route.section);
-      if (route.tab === "schedule") setScheduleView(route.view);
+      if (route.tab === "agent") setAgentView(route.view);
       if (route.tab === "config") setConfigSection(route.section);
       if (route.tab === "metrics") setMetricsFilters(readMetricsFilters());
       if (route.tab === "chat" && route.sessionKey) {
@@ -324,12 +335,13 @@ export function WebUI() {
       setSessionExplicit(false);
       setDraftSessionKey(createSessionKey());
       // Runs and intentions belong to the previous agent.
-      setScheduleView(SCHEDULE_ACTIVITY);
+      const nextAgentView = resetAgentViewSelection(agentView);
+      setAgentView(nextAgentView);
       navigateTo(
-        composeRoute(tab, id, { sessionKey: null, agentSection, scheduleView: SCHEDULE_ACTIVITY, configSection }),
+        composeRoute(tab, id, { sessionKey: null, agentView: nextAgentView, configSection }),
       );
     },
-    [activeTab, agentSection, configSection],
+    [activeTab, agentView, configSection],
   );
 
   const handleTabChange = useCallback(
@@ -339,13 +351,12 @@ export function WebUI() {
       navigateTo(
         composeRoute(tab, selectedAgent, {
           sessionKey: urlSessionKey,
-          agentSection,
-          scheduleView,
+          agentView,
           configSection,
         }),
       );
     },
-    [activeTab, agentSection, configSection, scheduleView, selectedAgent, urlSessionKey],
+    [activeTab, agentView, configSection, selectedAgent, urlSessionKey],
   );
 
   // Config sections share one page, so switching among them keeps any open
@@ -362,8 +373,7 @@ export function WebUI() {
     if (!confirmDiscardUnsaved()) return;
     setSelectedAgent(agentId);
     setActiveTab(route.tab);
-    if (route.tab === "agent") setAgentSection(route.section);
-    if (route.tab === "schedule") setScheduleView(route.view);
+    if (route.tab === "agent") setAgentView(route.view);
     if (route.tab === "chat" && route.sessionKey) {
       setSelectedSession(route.sessionKey);
       setSessionExplicit(true);
@@ -372,27 +382,18 @@ export function WebUI() {
     navigateTo(route);
   }, []);
 
-  const handleSelectAgentSection = useCallback(
-    (section: AgentSection) => {
-      if (section !== agentSection && !confirmDiscardUnsaved()) return;
+  const handleChangeAgentView = useCallback(
+    (view: AgentView) => {
+      if (view.section !== agentView.section && !confirmDiscardUnsaved()) return;
       setActiveTab("agent");
-      setAgentSection(section);
-      navigateTo({ tab: "agent", agentId: selectedAgent, section });
+      setAgentView(view);
+      navigateTo({ tab: "agent", agentId: selectedAgent, view });
     },
-    [agentSection, selectedAgent],
-  );
-
-  const handleChangeScheduleView = useCallback(
-    (view: ScheduleView) => {
-      setActiveTab("schedule");
-      setScheduleView(view);
-      navigateTo({ tab: "schedule", agentId: selectedAgent, view });
-    },
-    [selectedAgent],
+    [agentView.section, selectedAgent],
   );
 
   const handleOpenAgentOverview = useCallback(
-    (agentId: string) => openAgentScreen(agentId, { tab: "agent", agentId, section: "overview" }),
+    (agentId: string) => openAgentScreen(agentId, { tab: "agent", agentId, view: AGENT_OVERVIEW }),
     [openAgentScreen],
   );
   const handleOpenAgentSession = useCallback(
@@ -401,18 +402,13 @@ export function WebUI() {
   );
   const handleOpenAgentRun = useCallback(
     (agentId: string, kind: "pulse" | "sleep", runId: string) =>
-      openAgentScreen(agentId, { tab: "schedule", agentId, view: { section: "activity", run: { kind, id: runId } } }),
+      openAgentScreen(agentId, { tab: "agent", agentId, view: { section: "activity", run: { kind, id: runId } } }),
     [openAgentScreen],
   );
-  const handleOpenAgentSchedule = useCallback(
+  const handleOpenAgentPulse = useCallback(
     (agentId: string) =>
-      openAgentScreen(agentId, { tab: "schedule", agentId, view: { section: "pulse", intentionId: null } }),
+      openAgentScreen(agentId, { tab: "agent", agentId, view: { section: "pulse", intentionId: null } }),
     [openAgentScreen],
-  );
-
-  const handleOpenSleepRun = useCallback(
-    (runId: string) => handleChangeScheduleView({ section: "activity", run: { kind: "sleep", id: runId } }),
-    [handleChangeScheduleView],
   );
 
   const handleSessionResolved = useCallback((key: string) => {
@@ -534,8 +530,6 @@ export function WebUI() {
     if (activeTab === "chat") {
       history.invalidate();
       sessionsState.invalidate();
-    } else if (activeTab === "schedule") {
-      invalidateQueries(SCHEDULE_QUERY_PREFIX);
     } else if (activeTab === "agent") {
       invalidateQueries(AGENT_QUERY_PREFIX);
     } else if (activeTab === "metrics") {
@@ -580,23 +574,31 @@ export function WebUI() {
     />
   );
 
+  const visibleAgentAttention = selectedAgent && authToken ? agentAttention : false;
+
   return (
     <>
+      {selectedAgent && authToken && (
+        <AgentAttentionWatcher
+          agentId={selectedAgent}
+          authToken={authToken}
+          onChange={setAgentAttention}
+        />
+      )}
       <App
         agents={agents}
         sessions={sessions}
         selectedAgent={selectedAgent}
         selectedSession={selectedSession}
         activeTab={activeTab}
-        agentSection={agentSection}
-        scheduleView={scheduleView}
+        agentView={agentView}
         configSection={configSection}
         activeConfigSection={activeConfigSection}
         metricsFilters={metricsFilters}
         onSelectConfigSection={handleSelectConfigSection}
-        onSelectAgentSection={handleSelectAgentSection}
-        onChangeScheduleView={handleChangeScheduleView}
+        onChangeAgentView={handleChangeAgentView}
         healthStatus={transport.connectionState === "closed" ? "degraded" : "ok"}
+        agentAttention={visibleAgentAttention}
         onTabChange={handleTabChange}
         onSelectAgent={handleSelectAgent}
         onSelectSession={handleSelectSession}
@@ -617,19 +619,10 @@ export function WebUI() {
             <AgentPanel
               agentId={selectedAgent}
               authToken={authToken}
-              section={agentSection}
+              view={agentView}
               avatarUrl={agentAvatars[selectedAgent]}
               sessions={sessions}
-              onSelectSection={handleSelectAgentSection}
-              onOpenSleepRun={handleOpenSleepRun}
-            />
-          ) : activeTab === "schedule" && selectedAgent ? (
-            <SchedulePanel
-              agentId={selectedAgent}
-              authToken={authToken}
-              view={scheduleView}
-              sessions={sessions}
-              onChangeView={handleChangeScheduleView}
+              onChangeView={handleChangeAgentView}
               onOpenSession={handleSelectSession}
             />
           ) : activeTab === "metrics" ? (
@@ -649,7 +642,7 @@ export function WebUI() {
               activeSection={activeConfigSection}
               onSelectSection={handleSelectConfigSection}
               onActiveSectionChange={setActiveConfigSection}
-              onOpenSchedule={handleOpenAgentSchedule}
+              onOpenPulse={handleOpenAgentPulse}
             />
           ) : null
         }

@@ -1,5 +1,5 @@
 /** Screens scoped to the selected agent. */
-export type AgentTabId = "chat" | "agent" | "schedule";
+export type AgentTabId = "chat" | "agent";
 /** Runtime-wide screens, independent of the selected agent. */
 export type GlobalTabId = "metrics" | "config";
 export type TabId = AgentTabId | GlobalTabId;
@@ -14,7 +14,6 @@ export interface NavTab<T extends TabId = TabId> {
 export const AGENT_TABS: NavTab<AgentTabId>[] = [
   { id: "chat", label: "Chat", disabled: false },
   { id: "agent", label: "Agent", disabled: false },
-  { id: "schedule", label: "Schedule", disabled: false },
 ];
 
 /** Global screens in display order (sidebar footer). */

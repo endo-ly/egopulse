@@ -8,24 +8,35 @@ import { WebUI } from "../WebUI";
 // shell wires navigation, so each screen renders as a marker.
 vi.mock("../../features/chat/ChatTab", () => ({ ChatTab: () => <div>chat screen</div> }));
 vi.mock("../../features/agent/AgentPanel", () => ({
-  AgentPanel: ({ onSelectSection }: { onSelectSection: (section: string) => void }) => (
+  AgentPanel: ({
+    view,
+    onChangeView,
+  }: {
+    view: { section: string };
+    onChangeView: (view: { section: string; intentionId?: string | null }) => void;
+  }) => (
     <div>
-      agent screen
-      <button type="button" onClick={() => onSelectSection("rules")}>
+      agent screen:{view.section}
+      <button type="button" onClick={() => onChangeView({ section: "rules" })}>
         open rules
       </button>
     </div>
   ),
 }));
-vi.mock("../../features/schedule/SchedulePanel", () => ({
-  SchedulePanel: () => <div>schedule screen</div>,
+vi.mock("../../features/agent/outlook", () => ({
+  hasAttention: () => false,
+  useAgentOutlook: () => ({
+    pulse: { data: undefined, loading: false, error: null },
+    sleep: { data: undefined, loading: false, error: null },
+    lastSleep: { data: undefined, loading: false, error: null },
+  }),
 }));
 vi.mock("../../features/config/ConfigPanel", () => ({
-  ConfigPanel: ({ onOpenSchedule }: { onOpenSchedule: (agentId: string) => void }) => (
+  ConfigPanel: ({ onOpenPulse }: { onOpenPulse: (agentId: string) => void }) => (
     <div>
       config screen
-      <button type="button" onClick={() => onOpenSchedule("lyre")}>
-        open schedule
+      <button type="button" onClick={() => onOpenPulse("lyre")}>
+        open pulse
       </button>
     </div>
   ),
@@ -83,7 +94,7 @@ vi.mock("../../shared/api/sessions", () => ({
 
 describe("WebUI", () => {
   beforeEach(() => {
-    globalThis.history.replaceState({}, "", "/agents/lyre/schedule");
+    globalThis.history.replaceState({}, "", "/agents/lyre/activity");
   });
 
   afterEach(() => {
@@ -93,16 +104,16 @@ describe("WebUI", () => {
   });
 
   it("opens the chat screen when a session is picked from the command palette", async () => {
-    // Arrange: the Schedule screen is showing.
+    // Arrange: the Agent Activity screen is showing.
     render(<WebUI />);
-    await screen.findByText("schedule screen");
+    await screen.findByText("agent screen:activity");
 
     // Act: pick a session in the palette.
     fireEvent.click(screen.getByRole("button", { name: /open command palette/i }));
     fireEvent.click(await screen.findByText("Design chat"));
 
     // Assert: the chat screen takes over and the URL follows it, instead of
-    // the Schedule route being restored under the new selection.
+    // the Activity route being restored under the new selection.
     expect(await screen.findByText("chat screen")).toBeTruthy();
     expect(globalThis.location.pathname).toBe("/agents/lyre/chat/s/chat:1");
   });
@@ -115,8 +126,8 @@ describe("WebUI", () => {
     render(<WebUI />);
     await screen.findByText("config screen");
 
-    // Act: open Schedule from the Config screen.
-    fireEvent.click(screen.getByRole("button", { name: "open schedule" }));
+    // Act: open Pulse from the Config screen.
+    fireEvent.click(screen.getByRole("button", { name: "open pulse" }));
 
     // Assert: the draft is not discarded and the screen stays put.
     expect(confirm).toHaveBeenCalledTimes(1);
@@ -125,11 +136,11 @@ describe("WebUI", () => {
 
     // Act: accept the discard.
     confirm.mockReturnValue(true);
-    fireEvent.click(screen.getByRole("button", { name: "open schedule" }));
+    fireEvent.click(screen.getByRole("button", { name: "open pulse" }));
 
-    // Assert: the navigation now goes through.
-    expect(await screen.findByText("schedule screen")).toBeTruthy();
-    expect(globalThis.location.pathname.startsWith("/agents/lyre/schedule")).toBe(true);
+    // Assert: the navigation now goes through to Agent Pulse.
+    expect(await screen.findByText("agent screen:pulse")).toBeTruthy();
+    expect(globalThis.location.pathname).toBe("/agents/lyre/pulse");
     confirm.mockRestore();
   });
 
@@ -139,7 +150,7 @@ describe("WebUI", () => {
     setUnsavedChanges("agent-file", true);
     const confirm = vi.spyOn(globalThis, "confirm").mockReturnValue(false);
     render(<WebUI />);
-    await screen.findByText("agent screen");
+    await screen.findByText("agent screen:soul");
 
     // Act: switch to another section and refuse the discard.
     fireEvent.click(screen.getByRole("button", { name: "open rules" }));
@@ -163,7 +174,7 @@ describe("WebUI", () => {
     setUnsavedChanges("agent-file", true);
     const confirm = vi.spyOn(globalThis, "confirm").mockReturnValue(false);
     render(<WebUI />);
-    await screen.findByText("agent screen");
+    await screen.findByText("agent screen:soul");
 
     const startNewSession = async () => {
       fireEvent.click(screen.getByRole("button", { name: /open command palette/i }));
@@ -177,7 +188,7 @@ describe("WebUI", () => {
     // Assert: the editor stays mounted.
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(globalThis.location.pathname).toBe("/agents/lyre/soul");
-    expect(screen.getByText("agent screen")).toBeTruthy();
+    expect(screen.getByText("agent screen:soul")).toBeTruthy();
 
     // Act: accept the discard.
     confirm.mockReturnValue(true);

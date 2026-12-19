@@ -7,10 +7,10 @@ import { formatDuration, formatTokens } from "../../shared/lib/format";
 import { DiffViewer } from "../../shared/ui/DiffViewer";
 import { QueryState } from "../../shared/ui/QueryState";
 import { Spinner } from "../../shared/ui/Spinner";
+import { useAgentQuery } from "./agentQuery";
 import { OutcomeLabel } from "./parts";
 import { statusLabel, statusTone, stepLabel } from "./runStatus";
 import { formatRunTime, sleepTitle } from "./scheduleFormat";
-import { useScheduleQuery } from "./scheduleQuery";
 
 export interface SleepRunBodyProps {
   runId: string;
@@ -22,7 +22,9 @@ const PUBLISHED = new Set(["success", "partial_failure"]);
 
 /** One sleep run: what it changed in memory, then how its pipeline went. */
 export function SleepRunBody({ runId, authToken }: SleepRunBodyProps) {
-  const state = useScheduleQuery(authToken, ["sleep-run", runId], () => fetchSleepRunDetail(runId, authToken));
+  const state = useAgentQuery(authToken, ["sleep-run", runId], () => fetchSleepRunDetail(runId, authToken), {
+    pollIntervalMs: 10_000,
+  });
   return (
     <QueryState state={state}>
       {(detail) => <SleepRunContent run={detail.run} snapshots={detail.snapshots} steps={detail.steps} />}

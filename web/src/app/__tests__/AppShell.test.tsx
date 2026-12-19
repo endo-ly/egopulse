@@ -115,10 +115,10 @@ describe("App shell", () => {
     openSidebar();
 
     // Act
-    fireEvent.click(screen.getByRole("button", { name: "Schedule" }));
+    fireEvent.click(screen.getByRole("button", { name: "Agent" }));
 
     // Assert
-    expect(onTabChange).toHaveBeenCalledWith("schedule");
+    expect(onTabChange).toHaveBeenCalledWith("agent");
     expect(sidebar().className).toContain("closed");
 
     // Arrange: agent tap
@@ -349,13 +349,13 @@ describe("App shell", () => {
   it("context_section_follows_the_active_screen", () => {
     // Arrange
     mockViewport(false);
-    const onSelectAgentSection = vi.fn();
+    const onChangeAgentView = vi.fn();
     const props = {
       agents: [{ id: "lyre", label: "Lyre", is_default: true }],
       sessions: [],
       selectedAgent: "lyre",
-      agentSection: "overview" as const,
-      onSelectAgentSection,
+      agentView: { section: "overview" as const },
+      onChangeAgentView,
     };
 
     // Act
@@ -372,12 +372,12 @@ describe("App shell", () => {
     // Assert: agent shows its section list
     expect(screen.queryByText("SESSIONS")).toBeNull();
     expect(screen.getByRole("navigation", { name: "Agent sections" })).toBeTruthy();
-    expect(onSelectAgentSection).toHaveBeenCalledWith("soul");
+    expect(onChangeAgentView).toHaveBeenCalledWith({ section: "soul" });
 
     // Act
-    rerender(<App {...props} activeTab="schedule" />);
+    rerender(<App {...props} activeTab="metrics" />);
 
-    // Assert: other screens have no context section yet
+    // Assert: global screens do not show agent sections
     expect(screen.queryByText("SESSIONS")).toBeNull();
     expect(screen.queryByRole("navigation", { name: "Agent sections" })).toBeNull();
   });

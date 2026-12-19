@@ -198,9 +198,21 @@
   }
 
   .nav-row-icon {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+  }
+
+  .nav-row-dot {
+    position: absolute;
+    top: -2px;
+    right: -3px;
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-full);
+    background: var(--color-danger);
+    box-shadow: 0 0 0 1.5px var(--color-panel);
   }
 
   .nav-row-label {
@@ -1725,7 +1737,7 @@
     color: var(--color-danger);
   }
 
-  /* Schedule: Pulse and Sleep are separate mechanisms, each with its own glyph color. */
+  /* Autonomy: Pulse and Sleep are separate mechanisms, each with its own glyph color. */
   [data-lane="pulse"] {
     --lane: var(--color-accent-2);
   }
@@ -2378,15 +2390,6 @@
     color: var(--lane);
   }
 
-  .context-icon .lane-glyph svg {
-    width: 10px;
-    height: 10px;
-  }
-
-  .context-row[data-inactive] .context-text {
-    opacity: 0.55;
-  }
-
   .diff-show-all {
     margin-top: var(--space-md);
     padding: var(--space-xs) var(--space-md);
@@ -2438,9 +2441,21 @@
   .agent-section-nav {
     display: flex;
     flex-direction: column;
-    gap: var(--space-sm);
     flex: 1 1 0;
     min-height: 0;
+  }
+
+  .context-scroll {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-xs);
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  .context-scroll .section-title {
+    margin-top: var(--space-sm);
   }
 
   .context-list {
@@ -2448,9 +2463,15 @@
     flex-direction: column;
     gap: 2px;
     margin: 0;
-    padding: var(--space-xs) 0;
+    padding: 0;
     list-style: none;
-    overflow-y: auto;
+  }
+
+  .context-title-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
   }
 
   .context-row {
@@ -2467,7 +2488,7 @@
     height: 10px;
   }
 
-  .context-row.active .context-icon {
+  .context-row.active .context-icon:not([data-lane]) {
     border-color: var(--color-border-strong);
     color: var(--color-text);
   }
@@ -2504,6 +2525,29 @@
     border: 1px solid var(--color-border);
     border-radius: var(--radius-md);
     background: var(--color-panel);
+  }
+
+  .agent-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm);
+    margin-bottom: var(--space-sm);
+  }
+
+  .agent-card-head .run-section-title {
+    margin: 0;
+  }
+
+  .next-sleep-heading {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-xs);
+  }
+
+  .next-sleep-heading .lane-glyph svg {
+    width: 14px;
+    height: 14px;
   }
 
   .agent-card-note {
@@ -2867,7 +2911,7 @@
 
   .agent-activity-row {
     display: grid;
-    grid-template-columns: auto minmax(120px, 200px) minmax(0, 1fr) auto;
+    grid-template-columns: 16px minmax(120px, 200px) minmax(0, 1fr) auto;
     align-items: center;
     gap: var(--space-md);
     width: 100%;
@@ -2881,7 +2925,20 @@
     cursor: pointer;
   }
 
+  .agent-activity-row > :first-child {
+    justify-self: center;
+  }
+
+  .agent-activity-row > .lane-glyph svg {
+    width: 14px;
+    height: 14px;
+  }
+
   .agent-activity-detail {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     color: var(--color-muted);
     font-size: var(--text-xs);
   }
@@ -3396,7 +3453,7 @@
     }
 
     .agent-activity-row {
-      grid-template-columns: auto minmax(0, 1fr) auto;
+      grid-template-columns: 16px minmax(0, 1fr) auto;
     }
 
     .agent-activity-detail {

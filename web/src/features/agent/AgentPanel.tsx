@@ -1,22 +1,24 @@
-import type { AgentSection } from "../../app/router";
+import type { AgentView } from "../../app/router";
 import type { SessionEntry } from "../../shared/api/types";
+import { ActivitySection } from "./ActivitySection";
 import { AgentOverview } from "./AgentOverview";
 import { MemorySection } from "./MemorySection";
+import { useAgentOutlook } from "./outlook";
 import { PromptFileView } from "./PromptFileView";
+import { PulseSection } from "./PulseSection";
 import { SkillsSection } from "./SkillsSection";
 
 export interface AgentPanelProps {
   agentId: string;
   authToken: string;
-  section: AgentSection;
+  view: AgentView;
   avatarUrl: string | undefined;
   sessions: SessionEntry[];
-  onSelectSection: (section: AgentSection) => void;
-  /** Opens a sleep run in the Schedule screen. */
-  onOpenSleepRun: (runId: string) => void;
+  onChangeView: (view: AgentView) => void;
+  onOpenSession: (sessionKey: string) => void;
 }
 
-const HEADINGS: Record<AgentSection, { title: string; description?: string }> = {
+const HEADINGS = {
   overview: { title: "Overview" },
   soul: {
     title: "Soul",
@@ -38,54 +40,78 @@ const HEADINGS: Record<AgentSection, { title: string; description?: string }> = 
     title: "Skills",
     description: "Skills available to every agent, listed in the prompt as a catalog.",
   },
-};
+  pulse: {
+    title: "Pulse",
+    description: "Wakes the agent at set times to check on something.",
+  },
+} as const;
 
-/** Agent screen: what the selected agent is, remembers, and can do. */
+/** Unified Agent screen: identity, prompt context, memory, and autonomous activity. */
 export function AgentPanel(props: AgentPanelProps) {
-  const heading = HEADINGS[props.section];
+  const { agentId, authToken, view, avatarUrl, sessions, onChangeView, onOpenSession } = props;
+  const { pulse, sleep, lastSleep } = useAgentOutlook(agentId, authToken, {
+    poll: view.section === "activity",
+  });
+
+  if (view.section === "activity") {
+    return (
+      <ActivitySection
+        agentId={agentId}
+        authToken={authToken}
+        pulse={pulse.data}
+        outlook={sleep.data}
+        lastSleep={lastSleep.data}
+        sessions={sessions}
+        run={view.run}
+        onOpenRun={(run) => onChangeView({ section: "activity", run })}
+        onOpenSession={onOpenSession}
+        onOpenIntention={(intentionId) => onChangeView({ section: "pulse", intentionId })}
+        onOpenSleep={() => onChangeView({ section: "memory" })}
+      />
+    );
+  }
+
+  const heading = HEADINGS[view.section];
   return (
     <div className="screen-panel">
       <header className="screen-header">
         <h1 className="panel-title">{heading.title}</h1>
-        {heading.description && <p className="panel-description">{heading.description}</p>}
+        {"description" in heading && <p className="panel-description">{heading.description}</p>}
       </header>
       <div className="agent-panel-body">
-        <AgentSectionBody {...props} />
+        {view.section === "overview" ? (
+          <AgentOverview
+            agentId={agentId}
+            authToken={authToken}
+            avatarUrl={avatarUrl}
+            sessions={sessions}
+            pulse={pulse.data}
+            outlook={sleep.data}
+            lastSleep={lastSleep.data}
+            onChangeView={onChangeView}
+          />
+        ) : view.section === "soul" || view.section === "rules" || view.section === "secret" ? (
+          <PromptFileView key={`${agentId}:${view.section}`} agentId={agentId} authToken={authToken} kind={view.section} />
+        ) : view.section === "memory" ? (
+          <MemorySection
+            agentId={agentId}
+            authToken={authToken}
+            sleepOutlook={sleep}
+            onOpenActivity={() => onChangeView({ section: "activity", run: null })}
+            onOpenSleepRun={(runId) => onChangeView({ section: "activity", run: { kind: "sleep", id: runId } })}
+          />
+        ) : view.section === "skills" ? (
+          <SkillsSection authToken={authToken} />
+        ) : view.section === "pulse" ? (
+          <PulseSection
+            pulse={pulse}
+            sessions={sessions}
+            intentionId={view.intentionId}
+            onSelectIntention={(intentionId) => onChangeView({ section: "pulse", intentionId })}
+            onOpenSession={onOpenSession}
+          />
+        ) : null}
       </div>
     </div>
   );
-}
-
-function AgentSectionBody({
-  agentId,
-  authToken,
-  section,
-  avatarUrl,
-  sessions,
-  onSelectSection,
-  onOpenSleepRun,
-}: AgentPanelProps) {
-  switch (section) {
-    case "overview":
-      return (
-        <AgentOverview
-          agentId={agentId}
-          authToken={authToken}
-          avatarUrl={avatarUrl}
-          sessions={sessions}
-          onSelectSection={onSelectSection}
-          onOpenSleepRun={onOpenSleepRun}
-        />
-      );
-    case "soul":
-    case "rules":
-    case "secret":
-      return (
-        <PromptFileView key={`${agentId}:${section}`} agentId={agentId} authToken={authToken} kind={section} />
-      );
-    case "memory":
-      return <MemorySection agentId={agentId} authToken={authToken} onOpenSleepRun={onOpenSleepRun} />;
-    case "skills":
-      return <SkillsSection authToken={authToken} />;
-  }
 }

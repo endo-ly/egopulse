@@ -27,10 +27,35 @@ describe("Sidebar", () => {
     const navList = container.querySelector(".sidebar-nav-list") as HTMLElement;
     const rows = Array.from(navList.querySelectorAll(".nav-row"));
     const labels = rows.map((row) => row.querySelector(".nav-row-label")?.textContent);
-    expect(labels).toEqual(["Chat", "Agent", "Schedule"]);
+    expect(labels).toEqual(["Chat", "Agent"]);
     for (const row of rows) {
       expect(row.hasAttribute("disabled")).toBe(false);
     }
+  });
+
+  it("renders_attention_dot_on_agent_tab_when_flagged", () => {
+    // Arrange / Act
+    const { rerender } = renderSidebar({ agentAttention: false });
+
+    // Assert
+    expect(document.querySelector(".nav-row-dot")).toBeNull();
+
+    // Act
+    rerender(
+      <Sidebar
+        activeTab="chat"
+        onTabChange={vi.fn()}
+        onOpenPalette={vi.fn()}
+        healthStatus="ok"
+        agentAttention
+      />,
+    );
+
+    // Assert
+    const dot = document.querySelector(".nav-row-dot");
+    expect(dot).not.toBeNull();
+    expect(dot?.getAttribute("aria-hidden")).toBe("true");
+    expect(screen.getByRole("button", { name: "Agent (needs attention)" }).contains(dot)).toBe(true);
   });
 
   it("nav_row_click_changes_tab", () => {

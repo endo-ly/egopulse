@@ -16,7 +16,7 @@ export interface ConfigSectionContext {
   onEdit: (key: string | null) => void;
   onSave: (edit: EditTarget, changes: FormValues) => Promise<void>;
   onReload: () => void;
-  onOpenSchedule: (agentId: string) => void;
+  onOpenPulse: (agentId: string) => void;
 }
 
 export function Card({

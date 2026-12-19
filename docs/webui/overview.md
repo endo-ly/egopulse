@@ -18,12 +18,11 @@ WebUI は単一ブラウザセッションから agent との対話、人格・�
 | 区分 | 画面 | 役割 |
 |---|---|---|
 | agent | **Chat** | Web セッションの対話と他チャネルセッションの観測 |
-| agent | **Agent** | 人格・規約・秘密指示・長期記憶・スキル・実効モデルの確認と編集 |
-| agent | **Schedule** | Pulse / Sleep の予定・実行履歴の監査と Pulse intention の管理 |
+| agent | **Agent** | 人格・規約・秘密指示・長期記憶（次回 Sleep 見込み含む）・スキル・実効モデル・自律動作（Activity / Pulse）の確認と編集 |
 | global | **Metrics** | ランタイムの健全性と agent 別の利用・信頼性の推移 |
 | global | **Config** | 全設定の確認と、再起動不要な項目のその場編集 |
 
-agent 画面は Sidebar の選択 agent を対象とし、agent を切り替えても画面を維持する（Schedule のみ Activity へ戻る）。グローバル画面で agent を選ぶと、その agent の Agent 画面へ遷移する。
+agent 画面は Sidebar の選択 agent を対象とし、agent を切り替えても画面を維持する（run ID・intention ID など agent 固有の詳細選択のみ親一覧へ戻す）。グローバル画面で agent を選ぶと、その agent の Agent 画面へ遷移する。
 
 ### Sidebar と Context Section
 
@@ -32,9 +31,9 @@ Desktop は Sidebar と Main の 2 領域、Mobile（`< 640px`）は高さ 44px 
 | 領域 | 契約 |
 |---|---|
 | Brand Row | 左に製品名、右端に検索ボタン（Command Palette）と collapse ボタン |
-| Nav | agent 画面（Chat / Agent / Schedule）のミニタブ。現在位置を `aria-current="page"` で示す |
+| Nav | agent 画面（Chat / Agent）のミニタブ。現在位置を `aria-current="page"` で示し、Agent タブに異常ドットを表示する |
 | Agents | 設定済み全 agent（`/api/agents`）。選択中を強調し、`default` タグを付与。アバター画像はアップロード・トリミング可（[api.md §4.2](../api.md#42-アバター)）。StatusDot は未読セッションがある agent を示す |
-| Context Section | 表示中の画面に応じて切り替わる。Chat は SESSIONS、他画面は各セクション一覧（名前 + 実効値の 1 行要約） |
+| Context Section | 表示中の画面に応じて切り替わる。Chat は SESSIONS、Agent は Overview / CONTEXT / AUTONOMY の各セクション一覧（名前 + 実効値の 1 行要約）、グローバル画面は各セクション一覧 |
 | Footer | 左に WS 接続状態（`ok` / `degraded`）、右にグローバル画面（Metrics / Config） |
 | Collapse | Desktop で 48px の icon-only 幅に縮小可能。状態は `?sidebar=collapsed` で保持 |
 
@@ -47,7 +46,7 @@ Chat 画面の Context Section（SESSIONS）:
 
 ### レスポンシブと状態表示
 
-| 幅 | Sidebar | 2 ペイン画面（Schedule 等） | DiffViewer 既定 |
+| 幅 | Sidebar | 2 ペイン画面（Activity 等） | DiffViewer 既定 |
 |---|---|---|---|
 | `< 640px`（`sm`） | hamburger overlay（左右スワイプ開閉可。開閉は URL 非保持） | 1 ペイン（詳細時は全画面） | unified |
 | `640–1023px`（`md`） | 常時表示 | 1 ペイン | unified |
@@ -60,8 +59,7 @@ Chat 画面の Context Section（SESSIONS）:
 | 画面 | URL | スコープ |
 |---|---|---|
 | Chat | `/agents/:agentId/chat`、`/agents/:agentId/chat/s/:sessionKey` | agent |
-| Agent | `/agents/:agentId`（Overview）、`/agents/:agentId/{soul\|rules\|secret\|memory\|skills}` | agent |
-| Schedule | `/agents/:agentId/schedule`（Activity）、`/agents/:agentId/schedule/runs/{pulse\|sleep}/:runId`、`/agents/:agentId/schedule/pulse`、`/agents/:agentId/schedule/pulse/:intentionId`、`/agents/:agentId/schedule/sleep` | agent |
+| Agent | `/agents/:agentId`（Overview）、`/agents/:agentId/{soul\|rules\|secret\|memory\|skills}`、`/agents/:agentId/activity`、`/agents/:agentId/activity/runs/{pulse\|sleep}/:runId`、`/agents/:agentId/pulse`、`/agents/:agentId/pulse/:intentionId` | agent |
 | Metrics | `/metrics`（`?range=&agent=`、既定値は省略） | global |
 | Config | `/config`（General）、`/config/:section` | global |
 
@@ -90,7 +88,7 @@ Chat 画面の Context Section（SESSIONS）:
 | トリガ | 無効化対象 |
 |---|---|
 | チャット送信完了 / `session_updated` | セッション一覧・当該セッション履歴 |
-| Pulse / Sleep の開始・終了 | Schedule 関連・Agent の Memory |
+| Pulse / Sleep の開始・終了 | Agent の Autonomy（Activity / Pulse）・Memory |
 | ファイル・設定の保存成功 | 当該ファイル / 設定 |
 
 表示中の無効化キーは既存内容を維持したまま再取得し、非表示のキーは破棄して次回表示時に取得する。楽観的更新はチャット送信時のユーザーメッセージ挿入のみに限定する。
@@ -119,7 +117,7 @@ Command Palette は検索対象にサーバー状態キャッシュのみを使�
 |---|---|
 | Recent | 直近に実行した項目（最大 5 件、`{ id, label, section }` を `egopulse.paletteHistory` に保存） |
 | Quick Actions | `New Session` / `Refresh current tab` |
-| Navigation | Chat / Agent / Schedule / Metrics / Config への遷移 |
+| Navigation | Chat / Agent / Metrics / Config への遷移 |
 | Agents | 選択中以外の agent への切替（現在の画面を維持） |
 | Sessions | 選択 agent の非アーカイブセッション先頭 5 件 |
 | Messages | クエリ入力時のみアクティブセッションの本文を検索（`tool_call` 除外、上限 20 件、Recent 非記録）。別タブ実行時は Chat へ遷移してジャンプ |

@@ -1,16 +1,35 @@
 import { useMemo, type ReactNode } from "react";
 
-import type { AgentSection } from "../../app/router";
+import { AGENT_ACTIVITY, type AgentSection, type AgentView } from "../../app/router";
 import { fetchAgentProfile, fetchMemoryHistory } from "../../shared/api/agents";
+import { fetchPulseRuns } from "../../shared/api/pulse";
 import { WORKED_SLEEP_STATUSES, fetchSleepRuns } from "../../shared/api/sleep";
-import type { AgentProfile, MemoryChange, SessionEntry, SleepRun } from "../../shared/api/types";
+import type {
+  AgentProfile,
+  AgentPulse,
+  MemoryChange,
+  PulseRun,
+  SessionEntry,
+  SleepOutlook,
+  SleepRun,
+} from "../../shared/api/types";
 import { countLineChanges } from "../../shared/lib/diff";
 import { channelLabel, formatRelativeTime } from "../../shared/lib/format";
-import { StatusDot } from "../../shared/ui/StatusDot";
-import { statusLabel, statusTone, triggerLabel } from "../schedule/runStatus";
-import { useAgentQuery } from "./agentQuery";
-import { formatChars, llmSourceKey, totalMemoryChars } from "./profileFormat";
 import { QueryState } from "../../shared/ui/QueryState";
+import { StatusDot } from "../../shared/ui/StatusDot";
+import { useAgentQuery } from "./agentQuery";
+import { sleepWillRun, upcomingItems, type UpcomingItem } from "./outlook";
+import { LaneGlyph, OutcomeLabel, ProblemsBanner } from "./parts";
+import { formatChars, llmSourceKey, totalMemoryChars } from "./profileFormat";
+import { pulseTone, statusLabel, statusTone, triggerLabel } from "./runStatus";
+import {
+  describeDelivery,
+  describeSchedule,
+  formatUpcomingTime,
+  markdownPreview,
+  pulseOutcomeLabel,
+} from "./scheduleFormat";
+import { isQuiet } from "./timeline";
 
 export interface AgentOverviewProps {
   agentId: string;
@@ -18,45 +37,73 @@ export interface AgentOverviewProps {
   avatarUrl: string | undefined;
   /** All sessions; the overview keeps the ones of this agent. */
   sessions: SessionEntry[];
-  onSelectSection: (section: AgentSection) => void;
-  onOpenSleepRun: (runId: string) => void;
+  pulse: AgentPulse | undefined;
+  outlook: SleepOutlook | undefined;
+  lastSleep: SleepRun | undefined;
+  onChangeView: (view: AgentView) => void;
 }
 
 const RECENT_ACTIVITY = 5;
+const UP_NEXT_LIMIT = 3;
+const PULSE_RECENT_PAGE = 20;
 
-/** The agent at a glance: identity, usage, model, prompt makeup, recent activity. */
+/** The agent at a glance: alerts, identity, usage, model, prompt makeup, upcoming and recent activity. */
 export function AgentOverview(props: AgentOverviewProps) {
-  const { agentId, authToken } = props;
+  const { agentId, authToken, pulse, outlook, lastSleep, onChangeView } = props;
   const profileState = useAgentQuery(authToken, ["profile", agentId], () =>
     fetchAgentProfile(agentId, authToken),
   );
   const historyState = useAgentQuery(authToken, ["memory-history", agentId], () =>
     fetchMemoryHistory(agentId, authToken),
   );
-  // Skipped checks are recorded daily; only runs that did work are activity.
-  const runsState = useAgentQuery(authToken, ["sleep-runs", agentId], () =>
+  // Separate key from Timeline's unfiltered `sleep-runs` page so worked-only
+  // filtering never overwrites the full timeline cache.
+  const sleepRunsState = useAgentQuery(authToken, ["sleep-runs-worked", agentId], () =>
     fetchSleepRuns(agentId, authToken, { limit: RECENT_ACTIVITY, statuses: WORKED_SLEEP_STATUSES }),
+  );
+  // Reuses Timeline's `pulse-runs` cache and filters out quiet firings.
+  const pulseRunsState = useAgentQuery(authToken, ["pulse-runs", agentId], () =>
+    fetchPulseRuns(agentId, authToken, { limit: PULSE_RECENT_PAGE }),
+  );
+
+  const agentSessions = useMemo(
+    () => props.sessions.filter((session) => session.agent_id === agentId),
+    [agentId, props.sessions],
   );
 
   return (
     <QueryState state={profileState}>
       {(profile) => (
         <div className="agent-overview">
+          <ProblemsBanner
+            pulse={pulse}
+            lastSleep={lastSleep}
+            onOpenRun={(run) => onChangeView({ section: "activity", run })}
+          />
           <Hero profile={profile} avatarUrl={props.avatarUrl} />
           <Stats
             profile={profile}
-            sessions={props.sessions.filter((session) => session.agent_id === agentId)}
+            sessions={agentSessions}
+            outlook={outlook}
             lastMemoryChange={historyState.data?.[0]}
           />
           <div className="agent-overview-grid">
             <ModelCard profile={profile} />
-            <PromptCard profile={profile} onSelectSection={props.onSelectSection} />
+            <PromptCard profile={profile} onSelectSection={(section) => onChangeView({ section })} />
           </div>
+          {pulse && outlook && (
+            <UpNextCard
+              pulse={pulse}
+              outlook={outlook}
+              sessions={props.sessions}
+              onChangeView={onChangeView}
+            />
+          )}
           <ActivityCard
-            runs={runsState.data?.runs ?? []}
+            pulseRuns={pulseRunsState.data?.runs ?? []}
+            sleepRuns={sleepRunsState.data?.runs ?? []}
             changes={historyState.data ?? []}
-            onOpenSleepRun={props.onOpenSleepRun}
-            onSelectSection={props.onSelectSection}
+            onChangeView={onChangeView}
           />
         </div>
       )}
@@ -64,13 +111,24 @@ export function AgentOverview(props: AgentOverviewProps) {
   );
 }
 
-function Card({ title, children }: { title: string; children: ReactNode }) {
+function Card({
+  title,
+  action,
+  children,
+}: {
+  title: string;
+  action?: ReactNode;
+  children: ReactNode;
+}) {
   const id = `agent-card-${title.toLowerCase().replace(/\s+/g, "-")}`;
   return (
     <section className="agent-card" aria-labelledby={id}>
-      <h2 id={id} className="run-section-title">
-        {title}
-      </h2>
+      <div className={action ? "agent-card-head" : undefined}>
+        <h2 id={id} className="run-section-title">
+          {title}
+        </h2>
+        {action}
+      </div>
       {children}
     </section>
   );
@@ -121,10 +179,12 @@ function Hero({ profile, avatarUrl }: { profile: AgentProfile; avatarUrl: string
 function Stats({
   profile,
   sessions,
+  outlook,
   lastMemoryChange,
 }: {
   profile: AgentProfile;
   sessions: SessionEntry[];
+  outlook: SleepOutlook | undefined;
   lastMemoryChange: MemoryChange | undefined;
 }) {
   const active = sessions.filter((session) => !session.archived);
@@ -133,6 +193,12 @@ function Stats({
   const byChannel = [...counts].sort((a, b) => b[1] - a[1]);
   const lastActive = sessions.reduce((latest, session) => Math.max(latest, session.last_message_time), 0);
   const memoryChars = totalMemoryChars(profile);
+  const sleepHint =
+    outlook?.scheduler_enabled && outlook.targeted && outlook.next_check_at !== null
+      ? `Sleep ${outlook.pending_messages}/${outlook.threshold + 1} msgs`
+      : lastMemoryChange
+        ? `${lastMemoryChange.file} updated ${formatRelativeTime(lastMemoryChange.created_at)}`
+        : "No sleep changes yet";
 
   return (
     <dl className="agent-stats">
@@ -146,15 +212,7 @@ function Stats({
         value={lastActive > 0 ? formatRelativeTime(new Date(lastActive).toISOString()) : "—"}
         hint={lastActive > 0 ? new Date(lastActive).toLocaleString() : "No conversations yet"}
       />
-      <Stat
-        label="Memory"
-        value={memoryChars > 0 ? formatChars(memoryChars) : "Empty"}
-        hint={
-          lastMemoryChange
-            ? `${lastMemoryChange.file} updated ${formatRelativeTime(lastMemoryChange.created_at)}`
-            : "No sleep changes yet"
-        }
-      />
+      <Stat label="Memory" value={memoryChars > 0 ? formatChars(memoryChars) : "Empty"} hint={sleepHint} />
       <Stat label="Skills" value={String(profile.prompt_sources.skills)} hint="Shared by all agents" />
     </dl>
   );
@@ -173,7 +231,6 @@ function Stat({ label, value, hint }: { label: string; value: string; hint: stri
 }
 
 function ModelCard({ profile }: { profile: AgentProfile }) {
-  // The channel-less row covers every channel without a profile.
   const defaultLabel = profile.llm.length > 1 ? "Other channels" : "All channels";
   return (
     <Card title="Model">
@@ -228,10 +285,10 @@ function PromptCard({
   onSelectSection,
 }: {
   profile: AgentProfile;
-  onSelectSection: (section: AgentSection) => void;
+  onSelectSection: (section: "soul" | "rules" | "secret" | "memory") => void;
 }) {
   const { soul, rules, secret, skills } = profile.prompt_sources;
-  const parts: PromptPart[] = [
+  const parts: (PromptPart & { section: "soul" | "rules" | "memory" })[] = [
     { section: "soul", label: "Soul", chars: soul?.chars ?? 0, detail: soul?.path ?? "Not set" },
     {
       section: "rules",
@@ -279,53 +336,196 @@ function PromptCard({
   );
 }
 
+function UpNextCard({
+  pulse,
+  outlook,
+  sessions,
+  onChangeView,
+}: {
+  pulse: AgentPulse;
+  outlook: SleepOutlook;
+  sessions: readonly SessionEntry[];
+  onChangeView: (view: AgentView) => void;
+}) {
+  const items = upcomingItems(pulse, outlook).slice(0, UP_NEXT_LIMIT);
+  return (
+    <Card
+      title="Up next"
+      action={
+        <button type="button" className="text-link" onClick={() => onChangeView(AGENT_ACTIVITY)}>
+          View activity
+        </button>
+      }
+    >
+      {items.length === 0 ? (
+        <p className="agent-card-note">Nothing scheduled.</p>
+      ) : (
+        <ul className="agent-activity">
+          {items.map((item) => (
+            <UpNextRow
+              key={item.kind === "pulse" ? `pulse:${item.intention.id}` : "sleep"}
+              item={item}
+              pulse={pulse}
+              sessions={sessions}
+              onClick={() =>
+                onChangeView(
+                  item.kind === "pulse"
+                    ? { section: "pulse", intentionId: item.intention.id }
+                    : { section: "memory" },
+                )
+              }
+            />
+          ))}
+        </ul>
+      )}
+    </Card>
+  );
+}
+
+function UpNextRow({
+  item,
+  pulse,
+  sessions,
+  onClick,
+}: {
+  item: UpcomingItem;
+  pulse: AgentPulse;
+  sessions: readonly SessionEntry[];
+  onClick: () => void;
+}) {
+  const when = item.at === null ? "Due now" : formatUpcomingTime(item.at);
+  if (item.kind === "sleep") {
+    const { pending_messages: pending, threshold } = item.outlook;
+    const willRun = sleepWillRun(item.outlook);
+    return (
+      <li>
+        <button type="button" className="agent-activity-row" onClick={onClick}>
+          <LaneGlyph kind="sleep" />
+          <span className="agent-activity-title">Sleep</span>
+          <span className="agent-activity-detail">
+            <OutcomeLabel tone={willRun ? "success" : "idle"}>
+              {willRun ? "Expected to run" : "Likely to skip"}
+            </OutcomeLabel>{" "}
+            · {pending}/{threshold + 1} msgs
+          </span>
+          <time dateTime={item.at ?? undefined}>{when}</time>
+        </button>
+      </li>
+    );
+  }
+  const delivery = describeDelivery(item.intention, pulse.default_delivery, sessions);
+  return (
+    <li>
+      <button type="button" className="agent-activity-row" onClick={onClick}>
+        <LaneGlyph kind="pulse" />
+        <span className="agent-activity-title">{item.intention.id}</span>
+        <span className="agent-activity-detail">
+          {delivery.sessionKey === null ? (
+            <>
+              <OutcomeLabel tone="warning">Not deliverable</OutcomeLabel> ·{" "}
+            </>
+          ) : null}
+          {describeSchedule(item.intention.schedule)} → {delivery.label}
+        </span>
+        <time dateTime={item.at ?? undefined}>{when}</time>
+      </button>
+    </li>
+  );
+}
+
 type Activity =
+  | { kind: "pulse"; at: string; run: PulseRun }
   | { kind: "sleep"; at: string; run: SleepRun }
   | { kind: "memory"; at: string; change: MemoryChange };
 
+function pulseActivityDetail(run: PulseRun): string {
+  const outcome = pulseOutcomeLabel(run);
+  if (run.status === "failed" || run.status === "skipped") {
+    return run.error_message ? `${outcome} · ${run.error_message}` : outcome;
+  }
+  if (run.output_kind === "notify" && run.output_text) {
+    const preview = markdownPreview(run.output_text);
+    return preview ? `${outcome} · ${preview}` : outcome;
+  }
+  return outcome;
+}
+
 function ActivityCard({
-  runs,
+  pulseRuns,
+  sleepRuns,
   changes,
-  onOpenSleepRun,
-  onSelectSection,
+  onChangeView,
 }: {
-  runs: SleepRun[];
+  pulseRuns: PulseRun[];
+  sleepRuns: SleepRun[];
   changes: MemoryChange[];
-  onOpenSleepRun: (runId: string) => void;
-  onSelectSection: (section: AgentSection) => void;
+  onChangeView: (view: AgentView) => void;
 }) {
   const items: Activity[] = [
-    ...runs.map((run): Activity => ({ kind: "sleep", at: run.started_at, run })),
+    ...pulseRuns
+      .filter((run) => !isQuiet({ kind: "pulse", run }))
+      .map((run): Activity => ({ kind: "pulse", at: run.started_at, run })),
+    ...sleepRuns.map((run): Activity => ({ kind: "sleep", at: run.started_at, run })),
     ...changes.map((change): Activity => ({ kind: "memory", at: change.created_at, change })),
   ]
-    .sort((a, b) => b.at.localeCompare(a.at))
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
     .slice(0, RECENT_ACTIVITY);
 
   return (
-    <Card title="Recent activity">
+    <Card
+      title="Recent activity"
+      action={
+        <button type="button" className="text-link" onClick={() => onChangeView(AGENT_ACTIVITY)}>
+          View all
+        </button>
+      }
+    >
       {items.length === 0 ? (
-        <p className="agent-card-note">No sleep runs or memory changes yet.</p>
+        <p className="agent-card-note">No Pulse runs, sleep runs, or memory changes yet.</p>
       ) : (
         <ul className="agent-activity">
-          {items.map((item) =>
-            item.kind === "sleep" ? (
-              <li key={`sleep:${item.run.id}`}>
-                <button type="button" className="agent-activity-row" onClick={() => onOpenSleepRun(item.run.id)}>
-                  <StatusDot tone={statusTone(item.run.status)} />
-                  <span className="agent-activity-title">Sleep · {triggerLabel(item.run.trigger)}</span>
-                  <span className="agent-activity-detail">
-                    {statusLabel(item.run.status)} · {item.run.session_count}{" "}
-                    {item.run.session_count === 1 ? "session" : "sessions"}
-                  </span>
-                  <time dateTime={item.at}>{formatRelativeTime(item.at)}</time>
-                </button>
-              </li>
-            ) : (
+          {items.map((item) => {
+            if (item.kind === "pulse") {
+              return (
+                <li key={`pulse:${item.run.id}`}>
+                  <button
+                    type="button"
+                    className="agent-activity-row"
+                    onClick={() => onChangeView({ section: "activity", run: { kind: "pulse", id: item.run.id } })}
+                  >
+                    <StatusDot tone={pulseTone(item.run.status)} />
+                    <span className="agent-activity-title">Pulse · {item.run.intention_id}</span>
+                    <span className="agent-activity-detail">{pulseActivityDetail(item.run)}</span>
+                    <time dateTime={item.at}>{formatRelativeTime(item.at)}</time>
+                  </button>
+                </li>
+              );
+            }
+            if (item.kind === "sleep") {
+              return (
+                <li key={`sleep:${item.run.id}`}>
+                  <button
+                    type="button"
+                    className="agent-activity-row"
+                    onClick={() => onChangeView({ section: "activity", run: { kind: "sleep", id: item.run.id } })}
+                  >
+                    <StatusDot tone={statusTone(item.run.status)} />
+                    <span className="agent-activity-title">Sleep · {triggerLabel(item.run.trigger)}</span>
+                    <span className="agent-activity-detail">
+                      {statusLabel(item.run.status)} · {item.run.session_count}{" "}
+                      {item.run.session_count === 1 ? "session" : "sessions"}
+                    </span>
+                    <time dateTime={item.at}>{formatRelativeTime(item.at)}</time>
+                  </button>
+                </li>
+              );
+            }
+            return (
               <li key={`memory:${item.change.run_id}:${item.change.file}`}>
                 <button
                   type="button"
                   className="agent-activity-row"
-                  onClick={() => onSelectSection("memory")}
+                  onClick={() => onChangeView({ section: "memory" })}
                 >
                   <StatusDot tone="idle" />
                   <span className="agent-activity-title">Memory · {item.change.file}</span>
@@ -333,8 +533,8 @@ function ActivityCard({
                   <time dateTime={item.at}>{formatRelativeTime(item.at)}</time>
                 </button>
               </li>
-            ),
-          )}
+            );
+          })}
         </ul>
       )}
     </Card>

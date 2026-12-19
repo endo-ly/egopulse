@@ -1,8 +1,7 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
-import { SchedulePanel } from "../SchedulePanel";
-import { ScheduleSectionNav } from "../ScheduleSectionNav";
-import { SCHEDULE_ACTIVITY, type ScheduleView } from "../../../app/router";
+import { AgentPanel } from "../AgentPanel";
+import { AGENT_ACTIVITY, type AgentView } from "../../../app/router";
 import type {
   AgentPulse,
   PulseIntention,
@@ -149,6 +148,8 @@ function stubApi({
       let body: unknown;
       if (url.pathname.endsWith("/pulse")) body = { ok: true, pulse };
       else if (url.pathname.endsWith("/sleep/next")) body = { ok: true, outlook };
+      else if (url.pathname.endsWith("/memory")) body = { ok: true, memory: { episodic: "", semantic: "" } };
+      else if (url.pathname.endsWith("/memory/history")) body = { ok: true, changes: [] };
       else if (url.pathname === "/api/pulse/runs") body = { ok: true, ...pageOf(pulseRuns, url) };
       else if (url.pathname === "/api/sleep/runs") body = { ok: true, ...pageOf(sleepRuns, url) };
       else if (url.pathname.startsWith("/api/pulse/runs/")) {
@@ -162,17 +163,18 @@ function stubApi({
 
 function renderPanel(
   authToken: string,
-  view: ScheduleView = SCHEDULE_ACTIVITY,
+  view: AgentView = AGENT_ACTIVITY,
   sessions: readonly SessionEntry[] = SESSIONS,
 ) {
   const onChangeView = vi.fn();
   const onOpenSession = vi.fn();
   const utils = render(
-    <SchedulePanel
+    <AgentPanel
       agentId="lyre"
       authToken={authToken}
       view={view}
-      sessions={sessions}
+      avatarUrl={undefined}
+      sessions={[...sessions]}
       onChangeView={onChangeView}
       onOpenSession={onOpenSession}
     />,
@@ -186,7 +188,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("SchedulePanel", () => {
+describe("ActivitySection and PulseSection in AgentPanel", () => {
   it("lists_upcoming_firings_soonest_first_with_where_they_go", async () => {
     // Arrange
     stubApi({});
@@ -281,7 +283,7 @@ describe("SchedulePanel", () => {
       delivery: { channel: "discord", external_chat_id: "discord:1", session_key: "chat:7" },
     };
     stubApi({ pulseRuns: [run], pulseDetails: { notify: detail } });
-    const view: ScheduleView = { section: "activity", run: { kind: "pulse", id: "notify" } };
+    const view: AgentView = { section: "activity", run: { kind: "pulse", id: "notify" } };
     const { getByRole, onChangeView, onOpenSession } = renderPanel("t-detail", view);
     const pane = getByRole("complementary", { name: "Pulse run" });
     await waitFor(() => {
@@ -348,11 +350,11 @@ describe("SchedulePanel", () => {
 
     // Act
     fireEvent.click(within(upcoming).getByRole("button", { name: "Open intention morning in Pulse" }));
-    fireEvent.click(within(upcoming).getByRole("button", { name: "Open Sleep" }));
+    fireEvent.click(within(upcoming).getByRole("button", { name: "Open Sleep in Memory" }));
 
     // Assert
     expect(onChangeView).toHaveBeenNthCalledWith(1, { section: "pulse", intentionId: "morning" });
-    expect(onChangeView).toHaveBeenNthCalledWith(2, { section: "sleep" });
+    expect(onChangeView).toHaveBeenNthCalledWith(2, { section: "memory" });
   });
 
   it("opens_the_intention_a_pulse_run_fired", async () => {
@@ -360,7 +362,7 @@ describe("SchedulePanel", () => {
     const run = pulseRun("notify", "morning", 0.2);
     const detail: PulseRunDetail = { ...run, attention_snapshot: "Check the calendar.", delivery: null };
     stubApi({ pulseRuns: [run], pulseDetails: { notify: detail } });
-    const view: ScheduleView = { section: "activity", run: { kind: "pulse", id: "notify" } };
+    const view: AgentView = { section: "activity", run: { kind: "pulse", id: "notify" } };
     const { getByRole, onChangeView } = renderPanel("t-intention-nav", view);
     const pane = getByRole("complementary", { name: "Pulse run" });
     await waitFor(() => {
@@ -379,7 +381,7 @@ describe("SchedulePanel", () => {
     const run = pulseRun("removed-run", "removed", 0.2);
     const detail: PulseRunDetail = { ...run, attention_snapshot: "Old attention.", delivery: null };
     stubApi({ pulseRuns: [run], pulseDetails: { "removed-run": detail } });
-    const view: ScheduleView = { section: "activity", run: { kind: "pulse", id: "removed-run" } };
+    const view: AgentView = { section: "activity", run: { kind: "pulse", id: "removed-run" } };
     const { getByRole } = renderPanel("t-removed-intention", view);
     const pane = getByRole("complementary", { name: "Pulse run" });
     await waitFor(() => {
@@ -404,7 +406,7 @@ describe("SchedulePanel", () => {
       pulseRuns: [run],
       pulseDetails: { "unreadable-run": detail },
     });
-    const view: ScheduleView = { section: "activity", run: { kind: "pulse", id: "unreadable-run" } };
+    const view: AgentView = { section: "activity", run: { kind: "pulse", id: "unreadable-run" } };
     const { getByRole } = renderPanel("t-unreadable-intention", view);
     const pane = getByRole("complementary", { name: "Pulse run" });
     await waitFor(() => {
@@ -426,11 +428,12 @@ describe("SchedulePanel", () => {
     stubApi({});
     const onChangeView = vi.fn();
     const { findByRole, container } = render(
-      <SchedulePanel
+      <AgentPanel
         agentId="lyre"
         authToken="t-pulse"
         view={{ section: "pulse", intentionId: "evening" }}
-        sessions={SESSIONS}
+        avatarUrl={undefined}
+        sessions={[...SESSIONS]}
         onChangeView={onChangeView}
         onOpenSession={vi.fn()}
       />,
@@ -558,17 +561,18 @@ describe("SchedulePanel", () => {
     expect(line?.textContent).not.toContain(output);
   });
 
-  it("shows_the_sleep_outlook_in_the_sleep_section", async () => {
+  it("shows_the_sleep_outlook_in_the_memory_section", async () => {
     // Arrange
     stubApi({});
 
     // Act
     const { findByRole, container } = render(
-      <SchedulePanel
+      <AgentPanel
         agentId="lyre"
         authToken="t-sleep"
-        view={{ section: "sleep" }}
-        sessions={SESSIONS}
+        view={{ section: "memory" }}
+        avatarUrl={undefined}
+        sessions={[...SESSIONS]}
         onChangeView={vi.fn()}
         onOpenSession={vi.fn()}
       />,
@@ -589,11 +593,12 @@ describe("SchedulePanel", () => {
 
     // Act
     const { findByRole, container } = render(
-      <SchedulePanel
+      <AgentPanel
         agentId="lyre"
         authToken="t-sleep-manual"
-        view={{ section: "sleep" }}
-        sessions={SESSIONS}
+        view={{ section: "memory" }}
+        avatarUrl={undefined}
+        sessions={[...SESSIONS]}
         onChangeView={vi.fn()}
         onOpenSession={vi.fn()}
       />,
@@ -614,11 +619,12 @@ describe("SchedulePanel", () => {
 
     // Act
     const { findByRole, container } = render(
-      <SchedulePanel
+      <AgentPanel
         agentId="lyre"
         authToken="t-sleep-untargeted"
-        view={{ section: "sleep" }}
-        sessions={SESSIONS}
+        view={{ section: "memory" }}
+        avatarUrl={undefined}
+        sessions={[...SESSIONS]}
         onChangeView={vi.fn()}
         onOpenSession={vi.fn()}
       />,
@@ -629,46 +635,5 @@ describe("SchedulePanel", () => {
     expect(container.textContent).toContain("This agent is not included in scheduled sleep.");
     expect(container.textContent).toContain("Manual run would skip");
     expect(container.textContent).not.toContain("Likely to skip");
-  });
-});
-
-describe("ScheduleSectionNav", () => {
-  it("lists_the_sections_with_summaries_and_switches_between_them", async () => {
-    // Arrange
-    stubApi({});
-    const onChangeView = vi.fn();
-    const { container, findByText } = render(
-      <ScheduleSectionNav agentId="lyre" authToken="t-nav" section="pulse" onChangeView={onChangeView} />,
-    );
-    await findByText("2 of 2 active");
-
-    // Act
-    fireEvent.click(container.querySelectorAll(".context-row")[2]);
-
-    // Assert
-    const rows = Array.from(container.querySelectorAll(".context-row"));
-    expect(rows.map((row) => row.querySelector(".context-title")!.textContent)).toEqual(["Activity", "Pulse", "Sleep"]);
-    expect(rows[0].querySelector(".context-sub")!.textContent).toBe("1 needs attention");
-    expect(rows[1].getAttribute("aria-current")).toBe("page");
-    expect(onChangeView).toHaveBeenCalledWith({ section: "sleep" });
-  });
-
-  it("reports_a_pulse_parse_error_in_the_activity_summary", async () => {
-    // Arrange
-    stubApi({
-      pulse: { ...PULSE, enabled: null, error: "bad yaml", default_delivery: null, intentions: [] },
-    });
-
-    // Act
-    const { container } = render(
-      <ScheduleSectionNav agentId="lyre" authToken="t-nav-error" section="activity" onChangeView={vi.fn()} />,
-    );
-
-    // Assert
-    await waitFor(() => {
-      expect(container.querySelectorAll(".context-row")[0].querySelector(".context-sub")!.textContent).toBe(
-        "PULSE.yaml error",
-      );
-    });
   });
 });

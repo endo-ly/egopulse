@@ -1,4 +1,4 @@
-import type { ScheduleRun } from "../../app/router";
+import type { RunRef } from "../../app/router";
 import type { AgentPulse, PulseRun, RunPage, SleepRun } from "../../shared/api/types";
 import { dayKey } from "./scheduleFormat";
 
@@ -85,7 +85,7 @@ export function groupTimeline(runs: readonly TimelineRun[], showQuiet: boolean):
 export interface Problem {
   /** The intention for a Pulse run; null for Sleep. */
   intentionId: string | null;
-  run: ScheduleRun;
+  run: RunRef;
   status: string;
   startedAt: string;
 }

@@ -1,5 +1,14 @@
 import { describe, it, expect } from "vitest";
-import { parseRoute, buildRoutePath, SCHEDULE_ACTIVITY, type AppRoute, type ScheduleView } from "../router";
+import {
+  AGENT_ACTIVITY,
+  AGENT_OVERVIEW,
+  AGENT_PULSE,
+  buildRoutePath,
+  parseRoute,
+  resetAgentViewSelection,
+  type AgentView,
+  type AppRoute,
+} from "../router";
 
 describe("router", () => {
   it("router_parses_chat_and_global_paths", () => {
@@ -21,28 +30,25 @@ describe("router", () => {
     expect(parseRoute("/config/web-fetch")).toEqual({ tab: "config", section: "web-fetch" });
   });
 
-  it("router_parses_agent_sections", () => {
-    // Arrange / Act / Assert
-    expect(parseRoute("/agents/lyre")).toEqual({ tab: "agent", agentId: "lyre", section: "overview" });
-    for (const section of ["soul", "rules", "secret", "memory", "skills"] as const) {
-      expect(parseRoute(`/agents/lyre/${section}`)).toEqual({ tab: "agent", agentId: "lyre", section });
-    }
-  });
-
-  it("router_parses_schedule_sections", () => {
+  it("router_parses_agent_sections_and_autonomy_views", () => {
     // Arrange
-    const cases: [string, ScheduleView][] = [
-      ["/agents/lyre/schedule", { section: "activity", run: null }],
-      ["/agents/lyre/schedule/runs/sleep/run-123", { section: "activity", run: { kind: "sleep", id: "run-123" } }],
-      ["/agents/lyre/schedule/runs/pulse/run-9", { section: "activity", run: { kind: "pulse", id: "run-9" } }],
-      ["/agents/lyre/schedule/pulse", { section: "pulse", intentionId: null }],
-      ["/agents/lyre/schedule/pulse/morning", { section: "pulse", intentionId: "morning" }],
-      ["/agents/lyre/schedule/sleep", { section: "sleep" }],
+    const cases: [string, AgentView][] = [
+      ["/agents/lyre", AGENT_OVERVIEW],
+      ["/agents/lyre/soul", { section: "soul" }],
+      ["/agents/lyre/rules", { section: "rules" }],
+      ["/agents/lyre/secret", { section: "secret" }],
+      ["/agents/lyre/memory", { section: "memory" }],
+      ["/agents/lyre/skills", { section: "skills" }],
+      ["/agents/lyre/activity", AGENT_ACTIVITY],
+      ["/agents/lyre/activity/runs/sleep/run-123", { section: "activity", run: { kind: "sleep", id: "run-123" } }],
+      ["/agents/lyre/activity/runs/pulse/run-9", { section: "activity", run: { kind: "pulse", id: "run-9" } }],
+      ["/agents/lyre/pulse", AGENT_PULSE],
+      ["/agents/lyre/pulse/morning", { section: "pulse", intentionId: "morning" }],
     ];
 
     // Act / Assert
     for (const [path, view] of cases) {
-      expect(parseRoute(path), path).toEqual({ tab: "schedule", agentId: "lyre", view });
+      expect(parseRoute(path), path).toEqual({ tab: "agent", agentId: "lyre", view });
     }
   });
 
@@ -54,16 +60,17 @@ describe("router", () => {
       "/agents/lyre/chat/s/",
       "/agents/lyre/chat/extra",
       "/agents/lyre/config",
+      "/agents/lyre/schedule",
+      "/agents/lyre/schedule/pulse",
       "/agents/lyre/sleep",
       "/agents/lyre/overview",
       "/agents/lyre/memory/semantic",
       "/agents/lyre/soul/extra",
-      "/agents/lyre/schedule/intentions/morning",
-      "/agents/lyre/schedule/pulse/morning/extra",
-      "/agents/lyre/schedule/runs/r1",
-      "/agents/lyre/schedule/runs/chat/r1",
-      "/agents/lyre/schedule/runs/pulse/r1/extra",
-      "/agents/lyre/schedule/sleep/r1",
+      "/agents/lyre/pulse/morning/extra",
+      "/agents/lyre/activity/runs/r1",
+      "/agents/lyre/activity/runs/chat/r1",
+      "/agents/lyre/activity/runs/pulse/r1/extra",
+      "/agents/lyre/activity/extra",
       "/metrics/extra",
       "/config/general",
       "/config/unknown",
@@ -89,12 +96,11 @@ describe("router", () => {
       "/agents/lyre/secret",
       "/agents/lyre/skills",
       "/agents/lyre/memory",
-      "/agents/lyre/schedule",
-      "/agents/lyre/schedule/runs/sleep/r1",
-      "/agents/lyre/schedule/runs/pulse/r2",
-      "/agents/lyre/schedule/pulse",
-      "/agents/lyre/schedule/pulse/morning",
-      "/agents/lyre/schedule/sleep",
+      "/agents/lyre/activity",
+      "/agents/lyre/activity/runs/sleep/r1",
+      "/agents/lyre/activity/runs/pulse/r2",
+      "/agents/lyre/pulse",
+      "/agents/lyre/pulse/morning",
       "/metrics",
       "/config",
       "/config/agents",
@@ -109,12 +115,21 @@ describe("router", () => {
     }
   });
 
+  it("router_resets_only_agent_specific_detail_selections", () => {
+    // Arrange / Act / Assert
+    expect(resetAgentViewSelection({ section: "soul" })).toEqual({ section: "soul" });
+    expect(resetAgentViewSelection({ section: "memory" })).toEqual({ section: "memory" });
+    expect(resetAgentViewSelection({ section: "activity", run: { kind: "pulse", id: "r1" } })).toEqual(
+      AGENT_ACTIVITY,
+    );
+    expect(resetAgentViewSelection({ section: "pulse", intentionId: "morning" })).toEqual(AGENT_PULSE);
+  });
+
   it("router_cannot_represent_agent_scoped_routes_without_an_agent", () => {
     // Arrange
     const routes: AppRoute[] = [
       { tab: "chat", agentId: "", sessionKey: "s1" },
-      { tab: "agent", agentId: "", section: "overview" },
-      { tab: "schedule", agentId: "", view: SCHEDULE_ACTIVITY },
+      { tab: "agent", agentId: "", view: AGENT_OVERVIEW },
     ];
 
     // Act / Assert

@@ -5,12 +5,11 @@ import { MobileBar } from "./shell/MobileBar";
 import { AgentsSection } from "./shell/AgentsSection";
 import { SessionsSection } from "./shell/SessionsSection";
 import { AgentSectionNav } from "../features/agent/AgentSectionNav";
-import { ScheduleSectionNav } from "../features/schedule/ScheduleSectionNav";
 import { MetricsSectionNav } from "../features/metrics/MetricsSectionNav";
 import type { MetricsFilters } from "../features/metrics/MetricsPanel";
 import { ConfigSectionNav } from "../features/config/ConfigSectionNav";
 import type { ConfigSection } from "../features/config/configSections";
-import { SCHEDULE_ACTIVITY, type AgentSection, type ScheduleView } from "./router";
+import { AGENT_OVERVIEW, type AgentView } from "./router";
 import type { HealthStatus } from "./runtimeStatus";
 import type { TabId } from "./navigation";
 import type { AgentEntry, SessionEntry } from "../shared/api/types";
@@ -22,10 +21,8 @@ export interface AppProps {
   selectedAgent?: string;
   selectedSession?: string;
   activeTab?: TabId;
-  /** Current Agent screen section; drives the Agent sidebar context. */
-  agentSection?: AgentSection;
-  /** Current Schedule screen state; drives the Schedule sidebar context. */
-  scheduleView?: ScheduleView;
+  /** Current Agent screen state; drives the Agent sidebar context. */
+  agentView?: AgentView;
   /** Current Config section; drives the Config sidebar context. */
   configSection?: ConfigSection;
   /** The Config section currently under the sticky bar. */
@@ -34,14 +31,14 @@ export interface AppProps {
   metricsFilters?: MetricsFilters;
   onSelectConfigSection?: (section: ConfigSection) => void;
   healthStatus?: HealthStatus;
+  agentAttention?: boolean;
   onSelectAgent?: (id: string) => void;
   onSelectSession?: (key: string) => void;
   onTabChange?: (tab: TabId) => void;
   onOpenPalette?: () => void;
   onNewSession?: (name?: string) => void;
   onUpdateSession?: (chatId: number, patch: SessionPatch) => void;
-  onSelectAgentSection?: (section: AgentSection) => void;
-  onChangeScheduleView?: (view: ScheduleView) => void;
+  onChangeAgentView?: (view: AgentView) => void;
   main?: ReactNode;
   authToken?: string;
   agentAvatars?: Readonly<Record<string, string>>;
@@ -61,21 +58,20 @@ export function App({
   selectedAgent = "",
   selectedSession = "",
   activeTab = "chat",
-  agentSection = "overview",
-  scheduleView = SCHEDULE_ACTIVITY,
+  agentView = AGENT_OVERVIEW,
   configSection = "general",
   activeConfigSection = null,
   metricsFilters = { range: "7d", agentId: null },
   onSelectConfigSection = noop,
   healthStatus = "ok",
+  agentAttention = false,
   onSelectAgent = noop,
   onSelectSession = noop,
   onTabChange = noop,
   onOpenPalette = noop,
   onNewSession = noop,
   onUpdateSession,
-  onSelectAgentSection = noop,
-  onChangeScheduleView = noop,
+  onChangeAgentView = noop,
   main,
   authToken,
   agentAvatars,
@@ -182,12 +178,8 @@ export function App({
     onNewSession(name);
     dismissOverlayOnMobile();
   };
-  const handleSelectAgentSection = (section: AgentSection) => {
-    onSelectAgentSection(section);
-    dismissOverlayOnMobile();
-  };
-  const handleChangeScheduleView = (view: ScheduleView) => {
-    onChangeScheduleView(view);
+  const handleChangeAgentView = (view: AgentView) => {
+    onChangeAgentView(view);
     dismissOverlayOnMobile();
   };
   const handleSelectConfigSection = (section: ConfigSection) => {
@@ -213,17 +205,8 @@ export function App({
       <AgentSectionNav
         agentId={selectedAgent}
         authToken={authToken ?? ""}
-        section={agentSection}
-        onSelectSection={handleSelectAgentSection}
-      />
-    );
-  } else if (activeTab === "schedule" && selectedAgent) {
-    context = (
-      <ScheduleSectionNav
-        agentId={selectedAgent}
-        authToken={authToken ?? ""}
-        section={scheduleView.section}
-        onChangeView={handleChangeScheduleView}
+        section={agentView.section}
+        onChangeView={handleChangeAgentView}
       />
     );
   } else if (activeTab === "metrics") {
@@ -248,6 +231,7 @@ export function App({
           onTabChange={handleTabChange}
           onOpenPalette={onOpenPalette}
           healthStatus={healthStatus}
+          agentAttention={agentAttention}
           collapsed={!isMobile && sidebarCollapsed}
           onToggleCollapse={isMobile ? undefined : toggleSidebarCollapse}
           agents={

@@ -1,19 +1,41 @@
 import { fetchAgentPulse } from "../../shared/api/pulse";
 import { WORKED_SLEEP_STATUSES, fetchSleepOutlook, fetchSleepRuns } from "../../shared/api/sleep";
-import type { AgentPulse, PulseIntention, SleepOutlook } from "../../shared/api/types";
-import { useScheduleQuery } from "./scheduleQuery";
+import type { AgentPulse, PulseIntention, SleepOutlook, SleepRun } from "../../shared/api/types";
+import { useAgentQuery } from "./agentQuery";
+import { latestProblems } from "./timeline";
+
+export interface AgentOutlookOptions {
+  /** Poll every 10s while the tab is visible (used on the Activity monitor). */
+  poll?: boolean;
+}
+
+const OUTLOOK_POLL_MS = 10_000;
 
 /**
  * What the agent is set to do and how it last went: the Pulse definition,
  * the sleep outlook, and the latest sleep run that did work.
  */
-export function useScheduleOutlook(agentId: string, authToken: string) {
-  const pulse = useScheduleQuery(authToken, ["pulse", agentId], () => fetchAgentPulse(agentId, authToken));
-  const sleep = useScheduleQuery(authToken, ["sleep-outlook", agentId], () => fetchSleepOutlook(agentId, authToken));
-  const lastSleep = useScheduleQuery(authToken, ["sleep-last", agentId], () =>
-    fetchSleepRuns(agentId, authToken, { limit: 1, statuses: WORKED_SLEEP_STATUSES }),
+export function useAgentOutlook(
+  agentId: string,
+  authToken: string,
+  { poll = false }: AgentOutlookOptions = {},
+) {
+  const options = poll ? { pollIntervalMs: OUTLOOK_POLL_MS } : undefined;
+  const pulse = useAgentQuery(authToken, ["pulse", agentId], () => fetchAgentPulse(agentId, authToken), options);
+  const sleep = useAgentQuery(authToken, ["sleep-outlook", agentId], () => fetchSleepOutlook(agentId, authToken), options);
+  const lastSleep = useAgentQuery(
+    authToken,
+    ["sleep-last", agentId],
+    () => fetchSleepRuns(agentId, authToken, { limit: 1, statuses: WORKED_SLEEP_STATUSES }),
+    options,
   );
   return { pulse, sleep, lastSleep: { ...lastSleep, data: lastSleep.data?.runs[0] } };
+}
+
+/** Whether Pulse has a parse error or any active routine failed its latest run. */
+export function hasAttention(pulse: AgentPulse | undefined, lastSleep: SleepRun | undefined): boolean {
+  if (pulse?.error) return true;
+  return latestProblems(pulse, lastSleep).length > 0;
 }
 
 /** Whether a sleep check would run on the messages so far. */

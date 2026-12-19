@@ -13,7 +13,7 @@ Header に設定ファイルパスと `revision` を表示し、上部 sticky �
 | Providers | base URL・API key 状態・default model・models・追加ヘッダ名・利用 agent | provider ごと（名前・base URL・models・default model・API key Replace / Remove） |
 | Channels | Web / Discord / Telegram / Voice の状態と許可チャネル | — |
 | Sleep | 実行時刻・対象 agent・実効モデル・reasoning effort・retry | Sleep batch カード |
-| Pulse | `tick_interval`（agent 別定義は Schedule 側） | Scheduler カード |
+| Pulse | `tick_interval`（agent 別定義は Agent の Pulse 側） | Scheduler カード |
 | Webhooks | receiver ごとの配送先・agent・token 状態 | — |
 | Backup / Web Fetch | 設定値一覧 | —（再起動必須） |
 | MCP | サーバー定義・接続状態・探索順 | — |

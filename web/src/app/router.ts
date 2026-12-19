@@ -1,44 +1,81 @@
 import { isConfigSection, type ConfigSection } from "../features/config/configSections";
 
 /** Agent screen sections; `overview` is the agent's root page. */
-export const AGENT_SECTIONS = ["overview", "soul", "rules", "secret", "memory", "skills"] as const;
+export const AGENT_SECTIONS = [
+  "overview",
+  "soul",
+  "rules",
+  "secret",
+  "memory",
+  "skills",
+  "activity",
+  "pulse",
+] as const;
 export type AgentSection = (typeof AGENT_SECTIONS)[number];
 
 /** One Pulse or Sleep run. */
-export interface ScheduleRun {
+export interface RunRef {
   kind: "pulse" | "sleep";
   id: string;
 }
 
 /**
- * The Schedule screen's section and its selection: Activity with the run
- * open beside the timeline, Pulse with the selected intention (null for the
- * first), or Sleep.
+ * The Agent screen's section and its detail selection: Activity with an
+ * optional open run, Pulse with an optional intention (null for the first),
+ * or one of the single-view sections.
  */
-export type ScheduleView =
-  | { section: "activity"; run: ScheduleRun | null }
-  | { section: "pulse"; intentionId: string | null }
-  | { section: "sleep" };
+export type AgentView =
+  | { section: "overview" | "soul" | "rules" | "secret" | "memory" | "skills" }
+  | { section: "activity"; run: RunRef | null }
+  | { section: "pulse"; intentionId: string | null };
 
-export const SCHEDULE_ACTIVITY: ScheduleView = { section: "activity", run: null };
+export const AGENT_OVERVIEW: AgentView = { section: "overview" };
+export const AGENT_ACTIVITY: AgentView = { section: "activity", run: null };
+export const AGENT_PULSE: AgentView = { section: "pulse", intentionId: null };
+
+export function defaultAgentView(section: AgentSection): AgentView {
+  if (section === "activity") return AGENT_ACTIVITY;
+  if (section === "pulse") return AGENT_PULSE;
+  return { section };
+}
+
+/** Drops agent-specific detail selections when switching to another agent. */
+export function resetAgentViewSelection(view: AgentView): AgentView {
+  if (view.section === "activity") return AGENT_ACTIVITY;
+  if (view.section === "pulse") return AGENT_PULSE;
+  return view;
+}
 
 export type AppRoute =
   /** `sessionKey` is null when the session is left to auto-selection. */
   | { tab: "chat"; agentId: string; sessionKey: string | null }
-  | { tab: "agent"; agentId: string; section: AgentSection }
-  | { tab: "schedule"; agentId: string; view: ScheduleView }
+  | { tab: "agent"; agentId: string; view: AgentView }
   | { tab: "metrics" }
   /** `general` is the config root, so it has no segment of its own. */
   | { tab: "config"; section: ConfigSection };
 
-function isAgentSection(value: string): value is AgentSection {
-  return (AGENT_SECTIONS as readonly string[]).includes(value);
+function isRunKind(value: string | undefined): value is RunRef["kind"] {
+  return value === "pulse" || value === "sleep";
+}
+
+function parseActivityView(tail: string[]): AgentView | null {
+  if (tail.length === 0) return AGENT_ACTIVITY;
+  if (tail[0] === "runs" && tail.length === 3 && isRunKind(tail[1]) && tail[2]) {
+    return { section: "activity", run: { kind: tail[1], id: tail[2] } };
+  }
+  return null;
+}
+
+function parsePulseView(tail: string[]): AgentView | null {
+  if (tail.length === 0) return AGENT_PULSE;
+  if (tail.length === 1 && tail[0]) return { section: "pulse", intentionId: tail[0] };
+  return null;
 }
 
 function parseAgentScoped(agentId: string, rest: string[]): AppRoute | null {
   const [scope, ...tail] = rest;
   if (scope === undefined) {
-    return { tab: "agent", agentId, section: "overview" };
+    return { tab: "agent", agentId, view: AGENT_OVERVIEW };
   }
   if (scope === "chat") {
     if (tail.length === 0) return { tab: "chat", agentId, sessionKey: null };
@@ -47,50 +84,34 @@ function parseAgentScoped(agentId: string, rest: string[]): AppRoute | null {
     }
     return null;
   }
-  if (scope === "schedule") {
-    const view = parseScheduleView(tail);
-    return view ? { tab: "schedule", agentId, view } : null;
+  if (scope === "activity") {
+    const view = parseActivityView(tail);
+    return view ? { tab: "agent", agentId, view } : null;
+  }
+  if (scope === "pulse") {
+    const view = parsePulseView(tail);
+    return view ? { tab: "agent", agentId, view } : null;
   }
   // The overview is the agent root, so it has no segment of its own.
-  if (scope !== "overview" && isAgentSection(scope) && tail.length === 0) {
-    return { tab: "agent", agentId, section: scope };
+  if (
+    tail.length === 0 &&
+    (scope === "soul" || scope === "rules" || scope === "secret" || scope === "memory" || scope === "skills")
+  ) {
+    return { tab: "agent", agentId, view: { section: scope } };
   }
   return null;
 }
 
-function isRunKind(value: string | undefined): value is ScheduleRun["kind"] {
-  return value === "pulse" || value === "sleep";
-}
-
-/**
- * Parses the segments after `schedule`: Activity (nothing, or
- * `runs/{pulse|sleep}/:id`), Pulse (`pulse`, `pulse/:intentionId`), or Sleep
- * (`sleep`).
- */
-function parseScheduleView(tail: string[]): ScheduleView | null {
-  const [first, second, third] = tail;
-  if (tail.length === 0) return SCHEDULE_ACTIVITY;
-  if (first === "runs") {
-    return tail.length === 3 && isRunKind(second) && third
-      ? { section: "activity", run: { kind: second, id: third } }
-      : null;
-  }
-  if (first === "pulse" && tail.length <= 2) {
-    if (tail.length === 1) return { section: "pulse", intentionId: null };
-    return second ? { section: "pulse", intentionId: second } : null;
-  }
-  if (first === "sleep" && tail.length === 1) return { section: "sleep" };
-  return null;
-}
-
-function scheduleViewPath(view: ScheduleView): string {
+function agentViewPath(view: AgentView): string {
   switch (view.section) {
+    case "overview":
+      return "";
     case "activity":
-      return view.run === null ? "" : `/runs/${view.run.kind}/${view.run.id}`;
+      return view.run === null ? "/activity" : `/activity/runs/${view.run.kind}/${view.run.id}`;
     case "pulse":
       return view.intentionId === null ? "/pulse" : `/pulse/${view.intentionId}`;
-    case "sleep":
-      return "/sleep";
+    default:
+      return `/${view.section}`;
   }
 }
 
@@ -140,8 +161,6 @@ export function buildRoutePath(route: AppRoute): string | null {
     case "chat":
       return route.sessionKey ? `${base}/chat/s/${route.sessionKey}` : `${base}/chat`;
     case "agent":
-      return route.section === "overview" ? base : `${base}/${route.section}`;
-    case "schedule":
-      return `${base}/schedule${scheduleViewPath(route.view)}`;
+      return `${base}${agentViewPath(route.view)}`;
   }
 }

@@ -1,35 +1,47 @@
 import type { SleepOutlook } from "../../shared/api/types";
 import { QueryState } from "../../shared/ui/QueryState";
 import { sleepWillRun } from "./outlook";
-import { OutcomeLabel } from "./parts";
+import { LaneGlyph, OutcomeLabel } from "./parts";
 import { formatUpcomingTime } from "./scheduleFormat";
 
-export interface SleepSectionProps {
+export interface NextSleepCardProps {
   outlook: { data: SleepOutlook | undefined; loading: boolean; error: Error | null };
+  onOpenActivity: () => void;
 }
 
 function nextCheck(outlook: SleepOutlook): string {
   if (!outlook.scheduler_enabled) return "Scheduled sleep is off; it runs only when started by hand.";
-  if (!outlook.targeted || outlook.next_check_at === null) return "This agent is not included in scheduled sleep.";
+  if (!outlook.targeted || outlook.next_check_at === null) {
+    return "This agent is not included in scheduled sleep.";
+  }
   return formatUpcomingTime(outlook.next_check_at);
 }
 
-/** Sleep: when the scheduler next checks, and whether it would run. */
-export function SleepSection({ outlook }: SleepSectionProps) {
+/** Compact Sleep status placed above Memory files so pending input and output stay together. */
+export function NextSleepCard({ outlook, onOpenActivity }: NextSleepCardProps) {
   return (
-    <QueryState state={outlook}>
-      {(data) => {
-        const willRun = sleepWillRun(data);
-        const scheduled = data.scheduler_enabled && data.targeted && data.next_check_at !== null;
-        const decision = scheduled
-          ? willRun
-            ? "Expected to run"
-            : "Likely to skip"
-          : willRun
-            ? "Manual run would proceed"
-            : "Manual run would skip";
-        return (
-          <div className="agent-page" data-lane="sleep">
+    <section className="agent-card next-sleep-card" data-lane="sleep" aria-labelledby="next-sleep-title">
+      <div className="agent-card-head">
+        <h2 id="next-sleep-title" className="run-section-title next-sleep-heading">
+          <LaneGlyph kind="sleep" />
+          Next sleep
+        </h2>
+        <button type="button" className="text-link" onClick={onOpenActivity}>
+          View sleep runs
+        </button>
+      </div>
+      <QueryState state={outlook}>
+        {(data) => {
+          const willRun = sleepWillRun(data);
+          const scheduled = data.scheduler_enabled && data.targeted && data.next_check_at !== null;
+          const decision = scheduled
+            ? willRun
+              ? "Expected to run"
+              : "Likely to skip"
+            : willRun
+              ? "Manual run would proceed"
+              : "Manual run would skip";
+          return (
             <dl className="agent-kv">
               <div className="agent-kv-row">
                 <dt>Next check</dt>
@@ -59,9 +71,9 @@ export function SleepSection({ outlook }: SleepSectionProps) {
                 </dd>
               </div>
             </dl>
-          </div>
-        );
-      }}
-    </QueryState>
+          );
+        }}
+      </QueryState>
+    </section>
   );
 }

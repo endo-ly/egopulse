@@ -30,7 +30,7 @@ export interface ConfigPanelProps {
   activeSection: ConfigSection | null;
   onSelectSection: (section: ConfigSection) => void;
   onActiveSectionChange: (section: ConfigSection | null) => void;
-  onOpenSchedule: (agentId: string) => void;
+  onOpenPulse: (agentId: string) => void;
 }
 
 /** Where the active-section line sits below the top of the scrolling body. */
@@ -118,7 +118,7 @@ export function ConfigPanel(props: ConfigPanelProps) {
               onEdit: setEditing,
               onSave: save,
               onReload: reload,
-              onOpenSchedule: props.onOpenSchedule,
+              onOpenPulse: props.onOpenPulse,
             };
             return (
               <div className="config-page">

@@ -3,10 +3,10 @@ import type { AgentPulse, PulseRunDetail, SessionEntry } from "../../shared/api/
 import { formatDuration } from "../../shared/lib/format";
 import { MarkdownRenderer } from "../../shared/ui/MarkdownRenderer";
 import { QueryState } from "../../shared/ui/QueryState";
+import { useAgentQuery } from "./agentQuery";
 import { MetaLine, OutcomeLabel } from "./parts";
 import { pulseTone } from "./runStatus";
 import { deliveryLabel, formatRunTime, pulseOutcomeLabel } from "./scheduleFormat";
-import { useScheduleQuery } from "./scheduleQuery";
 
 export interface PulseRunBodyProps {
   runId: string;
@@ -28,7 +28,9 @@ export function PulseRunBody({
   onOpenSession,
   onOpenIntention,
 }: PulseRunBodyProps) {
-  const state = useScheduleQuery(authToken, ["pulse-run", runId], () => fetchPulseRunDetail(runId, authToken));
+  const state = useAgentQuery(authToken, ["pulse-run", runId], () => fetchPulseRunDetail(runId, authToken), {
+    pollIntervalMs: 10_000,
+  });
   return (
     <QueryState state={state}>
       {(run) => (

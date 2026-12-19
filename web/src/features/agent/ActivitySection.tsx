@@ -1,12 +1,8 @@
-import type { ScheduleRun } from "../../app/router";
+import type { RunRef } from "../../app/router";
 import type { AgentPulse, SessionEntry, SleepOutlook, SleepRun } from "../../shared/api/types";
-import { StatusDot } from "../../shared/ui/StatusDot";
-import { LaneGlyph } from "./parts";
+import { LaneGlyph, ProblemsBanner } from "./parts";
 import { PulseRunBody } from "./PulseRunBody";
-import { pulseTone, statusTone } from "./runStatus";
-import { formatRunTime } from "./scheduleFormat";
 import { SleepRunBody } from "./SleepRunBody";
-import { latestProblems, type Problem } from "./timeline";
 import { Timeline } from "./Timeline";
 
 export interface ActivitySectionProps {
@@ -17,12 +13,12 @@ export interface ActivitySectionProps {
   lastSleep: SleepRun | undefined;
   sessions: readonly SessionEntry[];
   /** The run open beside the timeline. */
-  run: ScheduleRun | null;
-  onOpenRun: (run: ScheduleRun | null) => void;
+  run: RunRef | null;
+  onOpenRun: (run: RunRef | null) => void;
   onOpenSession: (sessionKey: string) => void;
   /** Opens an intention in the Pulse section, where it is set up. */
   onOpenIntention: (intentionId: string) => void;
-  /** Opens the Sleep section, where the check is set up. */
+  /** Opens Memory, where Next sleep is shown. */
   onOpenSleep: () => void;
 }
 
@@ -48,7 +44,7 @@ export function ActivitySection({
             <h1 className="panel-title">Activity</h1>
             <p className="panel-description">What this agent does on its own: what comes next, and what happened.</p>
           </header>
-          <Problems pulse={pulse} lastSleep={lastSleep} onOpenRun={onOpenRun} />
+          <ProblemsBanner pulse={pulse} lastSleep={lastSleep} onOpenRun={onOpenRun} />
           <Timeline
             key={agentId}
             agentId={agentId}
@@ -79,58 +75,6 @@ export function ActivitySection({
   );
 }
 
-function problemText(problem: Problem): string {
-  if (problem.run.kind === "sleep") {
-    return problem.status === "failed" ? "failed on its last run" : "partly failed on its last run";
-  }
-  return problem.status === "failed" ? "failed on its last firing" : "could not deliver its last notification";
-}
-
-/** Intentions and Sleep whose latest run went wrong, and a PULSE.yaml that does not parse. */
-function Problems({
-  pulse,
-  lastSleep,
-  onOpenRun,
-}: {
-  pulse: AgentPulse | undefined;
-  lastSleep: SleepRun | undefined;
-  onOpenRun: (run: ScheduleRun) => void;
-}) {
-  const problems = latestProblems(pulse, lastSleep);
-  const parseError = pulse?.error ?? null;
-  if (problems.length === 0 && parseError === null) return null;
-
-  return (
-    <div className="schedule-alert" role="alert">
-      {parseError !== null && (
-        <div className="schedule-alert-item">
-          <p>PULSE.yaml could not be read, so no intention fires until it is fixed.</p>
-          <pre className="row-error">{parseError}</pre>
-        </div>
-      )}
-      {problems.length > 0 && (
-        <ul className="schedule-alert-list">
-          {problems.map((problem) => {
-            return (
-              <li key={`${problem.run.kind}:${problem.run.id}`} className="schedule-alert-item">
-                <StatusDot tone={problem.run.kind === "pulse" ? pulseTone(problem.status) : statusTone(problem.status)} />
-                <span>
-                  <strong>{problem.intentionId ?? "Sleep"}</strong>{" "}
-                  {problemText(problem)}
-                  <span className="schedule-alert-time"> · {formatRunTime(problem.startedAt)}</span>
-                </span>
-                <button type="button" className="text-link" onClick={() => onOpenRun(problem.run)}>
-                  View
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-    </div>
-  );
-}
-
 function RunDetail({
   run,
   authToken,
@@ -140,7 +84,7 @@ function RunDetail({
   onOpenSession,
   onOpenIntention,
 }: {
-  run: ScheduleRun;
+  run: RunRef;
   authToken: string;
   sessions: readonly SessionEntry[];
   pulse: AgentPulse | undefined;

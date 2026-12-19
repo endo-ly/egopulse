@@ -11,6 +11,7 @@ export interface SidebarProps {
   /** Screen-specific section below the agent list (sessions, agent sections, …). */
   context?: ReactNode;
   healthStatus?: HealthStatus;
+  agentAttention?: boolean;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
 }
@@ -37,7 +38,6 @@ const CHAT_ICON_PATH = "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1
 /** An ID card: the agent's identity, memory, and abilities. */
 const AGENT_ICON_PATH =
   "M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM7 11a2 2 0 1 0 4 0a2 2 0 1 0-4 0M6 16.5c.6-1.2 1.7-2 3-2s2.4.8 3 2M14 10h4M14 14h3";
-const SCHEDULE_ICON_PATH = "M8 2v4M16 2v4M3 10h18M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z";
 const METRICS_ICON_PATH = "M18 20V10M12 20V4M6 20v-6";
 const CONFIG_ICON_PATH =
   "M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6";
@@ -61,7 +61,6 @@ const SEARCH_ICON = (
 const TAB_ICON_PATHS: Record<TabId, string> = {
   chat: CHAT_ICON_PATH,
   agent: AGENT_ICON_PATH,
-  schedule: SCHEDULE_ICON_PATH,
   metrics: METRICS_ICON_PATH,
   config: CONFIG_ICON_PATH,
 };
@@ -73,6 +72,7 @@ export function Sidebar({
   agents,
   context,
   healthStatus = "ok",
+  agentAttention = false,
   collapsed = false,
   onToggleCollapse,
 }: SidebarProps) {
@@ -132,10 +132,16 @@ export function Sidebar({
             className={`nav-row ${activeTab === tab.id ? "active" : ""}`}
             aria-current={activeTab === tab.id ? "page" : undefined}
             disabled={tab.disabled}
+            aria-label={tab.id === "agent" && agentAttention ? "Agent (needs attention)" : undefined}
             title={tabTitle(tab)}
             onClick={() => onTabChange(tab.id)}
           >
-            <span className="nav-row-icon">{navIcon(TAB_ICON_PATHS[tab.id])}</span>
+            <span className="nav-row-icon">
+              {navIcon(TAB_ICON_PATHS[tab.id])}
+              {tab.id === "agent" && agentAttention && (
+                <span className="nav-row-dot" aria-hidden="true" />
+              )}
+            </span>
             <span className="nav-row-label">{tab.label}</span>
           </button>
         ))}

@@ -15,7 +15,7 @@
 |---|---|
 | Health | 異常なしは `All systems normal`、異常時は件数と一覧（右に Version / Uptime / Running turns）。下段に Channels / MCP servers / Runtime。`danger`: critical task failure・DB 不良・チャネル `failed`・MCP 接続失敗。`warning`: shutdown 中・入力受付停止・bash 隔離なし |
 | Usage | KPI（Tokens 前期間比 / LLM calls / Cache hit / Per call）、積み上げ棒グラフ（`24h` は UTC 時単位、`7d`/`30d` は `Config.timezone` 日単位、`By agent` / `By use` 切替）、用途別割合（Conversation / Pulse / Sleep / Compaction）、provider・model 別、Pulse intention 別（未帰属は `Unattributed`） |
-| Reliability | KPI（Turns / Turn failures / Turn duration / Tool failures / Pulse & Sleep 失敗数）、`error_kind` 別内訳、失敗 tool 上位 10 件、Recent failures 最新 20 件（turn → Chat、run → Schedule 詳細へ遷移） |
+| Reliability | KPI（Turns / Turn failures / Turn duration / Tool failures / Pulse & Sleep 失敗数）、`error_kind` 別内訳、失敗 tool 上位 10 件、Recent failures 最新 20 件（turn → Chat、run → Agent の Activity 詳細へ遷移） |
 | Agents | 全 agent の Turns / Tokens（割合バー）/ Failures / Pulse / Last sleep（`skipped` 除外）/ Last active（期間非依存）。行クリックで Agent 画面へ遷移 |
 
 主な KPI 計算ルール:

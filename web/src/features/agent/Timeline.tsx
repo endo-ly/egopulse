@@ -1,10 +1,11 @@
 import { useState } from "react";
 
-import type { ScheduleRun } from "../../app/router";
+import type { RunRef } from "../../app/router";
 import { fetchPulseRuns } from "../../shared/api/pulse";
 import { fetchSleepRuns } from "../../shared/api/sleep";
 import type { AgentPulse, PulseRun, RunPage, SessionEntry, SleepOutlook, SleepRun } from "../../shared/api/types";
 import { Spinner } from "../../shared/ui/Spinner";
+import { useAgentQuery } from "./agentQuery";
 import { sleepWillRun, upcomingItems, type UpcomingItem } from "./outlook";
 import { LaneGlyph, OutcomeLabel } from "./parts";
 import { pulseTone, statusLabel, statusTone } from "./runStatus";
@@ -18,7 +19,6 @@ import {
   pulseOutcomeLabel,
   sleepTitle,
 } from "./scheduleFormat";
-import { useScheduleQuery } from "./scheduleQuery";
 import { groupTimeline, isQuiet, mergeRunPages, type TimelineEntry, type TimelineRun } from "./timeline";
 
 const PAGE_SIZE = 20;
@@ -29,11 +29,11 @@ export interface TimelineProps {
   pulse: AgentPulse | undefined;
   outlook: SleepOutlook | undefined;
   sessions: readonly SessionEntry[];
-  openRun: ScheduleRun | null;
-  onOpenRun: (run: ScheduleRun) => void;
+  openRun: RunRef | null;
+  onOpenRun: (run: RunRef) => void;
   /** Opens an intention in the Pulse section, where it is set up. */
   onOpenIntention: (intentionId: string) => void;
-  /** Opens the Sleep section, where the check is set up. */
+  /** Opens Memory, where Next sleep is shown. */
   onOpenSleep: () => void;
 }
 
@@ -73,7 +73,7 @@ function Upcoming({ pulse, outlook, sessions, onOpenIntention, onOpenSleep }: Ti
                 aria-label={
                   item.kind === "pulse"
                     ? `Open intention ${item.intention.id} in Pulse`
-                    : "Open Sleep"
+                    : "Open Sleep in Memory"
                 }
                 onClick={() =>
                   item.kind === "pulse" ? onOpenIntention(item.intention.id) : onOpenSleep()
@@ -174,17 +174,17 @@ function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
   const [olderError, setOlderError] = useState<string | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
 
-  const pulseRuns = useScheduleQuery(
+  const pulseRuns = useAgentQuery(
     authToken,
     ["pulse-runs", agentId],
     () => fetchPulseRuns(agentId, authToken, { limit: PAGE_SIZE }),
-    { poll: paged === null },
+    { pollIntervalMs: paged === null ? 10_000 : undefined },
   );
-  const sleepRuns = useScheduleQuery(
+  const sleepRuns = useAgentQuery(
     authToken,
     ["sleep-runs", agentId],
     () => fetchSleepRuns(agentId, authToken, { limit: PAGE_SIZE }),
-    { poll: paged === null },
+    { pollIntervalMs: paged === null ? 10_000 : undefined },
   );
 
   const loadEarlier = async () => {

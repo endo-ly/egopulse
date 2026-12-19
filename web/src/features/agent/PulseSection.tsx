@@ -3,7 +3,7 @@ import { channelLabel } from "../../shared/lib/format";
 import { EmptyState } from "../../shared/ui/EmptyState";
 import { PULSE_ICON } from "../../shared/ui/icons";
 import { QueryState } from "../../shared/ui/QueryState";
-import { DocumentCard } from "../agent/DocumentCard";
+import { DocumentCard } from "./DocumentCard";
 import { MetaLine, OutcomeLabel } from "./parts";
 import { describeDelivery, describeNextDue, describeNextDueInList, describeSchedule } from "./scheduleFormat";
 

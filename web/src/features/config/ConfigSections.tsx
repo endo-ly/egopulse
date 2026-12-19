@@ -465,8 +465,8 @@ function PulseSection({ ctx }: SectionProps) {
         extra={
           <p className="config-card-foot">
             Whether Pulse runs and what each intention does is set per agent in its PULSE.yaml.{" "}
-            <button type="button" className="text-link" onClick={() => ctx.onOpenSchedule(config.general.default_agent)}>
-              Open Schedule
+            <button type="button" className="text-link" onClick={() => ctx.onOpenPulse(config.general.default_agent)}>
+              Open Pulse
             </button>
           </p>
         }

@@ -3,12 +3,15 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { invalidateQuery } from "../../../shared/hooks/useServerState";
 import { agentQueryKey } from "../agentQuery";
 import { AgentPanel } from "../AgentPanel";
-import type { AgentSection } from "../../../app/router";
+import type { AgentSection, AgentView } from "../../../app/router";
 import type {
   AgentProfile,
+  AgentPulse,
   MemoryChange,
   PromptFileLayer,
+  PulseRun,
   SessionEntry,
+  SleepOutlook,
   SleepRun,
 } from "../../../shared/api/types";
 
@@ -128,15 +131,21 @@ const CHANGE: MemoryChange = {
 };
 
 function renderPanel(section: AgentSection, overrides: Partial<Parameters<typeof AgentPanel>[0]> = {}) {
+  const view: AgentView =
+    section === "activity"
+      ? { section: "activity", run: null }
+      : section === "pulse"
+        ? { section: "pulse", intentionId: null }
+        : { section };
   const props = {
     agentId: "lyre",
     // A distinct token per render keeps the module-level query cache isolated.
     authToken: `token-${++tokenSeq}`,
-    section,
+    view,
     avatarUrl: undefined,
     sessions: SESSIONS,
-    onSelectSection: vi.fn(),
-    onOpenSleepRun: vi.fn(),
+    onChangeView: vi.fn(),
+    onOpenSession: vi.fn(),
     ...overrides,
   };
   render(<AgentPanel {...props} />);
@@ -167,10 +176,60 @@ describe("AgentPanel", () => {
       session_count: 2,
       changed_memory: [],
     };
+    const pulseRunNotify: PulseRun = {
+      id: "run-pulse-notify",
+      agent_id: "lyre",
+      intention_id: "morning",
+      status: "success",
+      started_at: "2026-10-30T04:00:00+00:00",
+      finished_at: "2026-10-30T04:00:05+00:00",
+      output_kind: "notify",
+      output_text: "Calendar check ready.",
+      error_message: null,
+    };
+    const pulseRunSilent: PulseRun = {
+      id: "run-pulse-silent",
+      agent_id: "lyre",
+      intention_id: "evening",
+      status: "success",
+      started_at: "2026-10-30T05:00:00+00:00",
+      finished_at: "2026-10-30T05:00:02+00:00",
+      output_kind: "silent",
+      output_text: "PULSE_OK",
+      error_message: null,
+    };
+    const pulse: AgentPulse = {
+      enabled: true,
+      error: null,
+      timezone: "Asia/Tokyo",
+      default_delivery: { channel: "discord", external_chat_id: "123" },
+      intentions: [
+        {
+          id: "morning",
+          enabled: true,
+          schedule: { kind: "daily", at: "09:00" },
+          attention: "Check calendar.",
+          delivery: null,
+          target: { channel: "discord", session_key: "chat:1" },
+          next: { state: "scheduled", at: new Date(Date.now() + 2 * 3_600_000).toISOString() },
+          recent_runs: [{ id: "morning-fail", status: "failed", output_kind: null, started_at: "2026-10-30T02:00:00+00:00" }],
+        },
+      ],
+    };
+    const outlook: SleepOutlook = {
+      scheduler_enabled: true,
+      targeted: true,
+      next_check_at: new Date(Date.now() + 3 * 3_600_000).toISOString(),
+      pending_messages: 41,
+      threshold: 64,
+    };
     stubApi({
       "/api/agents/lyre/profile": { profile: PROFILE },
       "/api/agents/lyre/memory/history": { changes: [CHANGE] },
-      "/api/sleep/runs": { runs: [run] },
+      "/api/agents/lyre/pulse": { pulse },
+      "/api/agents/lyre/sleep/next": { outlook },
+      "/api/sleep/runs": { runs: [run], has_more: false },
+      "/api/pulse/runs": { runs: [pulseRunSilent, pulseRunNotify], has_more: false },
     });
 
     // Act
@@ -182,11 +241,21 @@ describe("AgentPanel", () => {
     expect(hero.textContent).toContain("sakura / Kimi-K2.6");
     expect(hero.textContent).toContain("Discord lyre");
 
-    // Assert: usage counts only this agent's sessions
+    // Assert: attention banner surfaces Pulse failures right on Overview
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("morning failed on its last firing");
+    fireEvent.click(within(alert).getByRole("button", { name: "View" }));
+    expect(props.onChangeView).toHaveBeenCalledWith({
+      section: "activity",
+      run: { kind: "pulse", id: "morning-fail" },
+    });
+
+    // Assert: usage counts only this agent's sessions and shows Sleep progress
     const stats = document.querySelector(".agent-stats") as HTMLElement;
     expect(stats.textContent).toContain("Sessions2");
     expect(stats.textContent).toContain("Discord 1 · Web 1");
     expect(stats.textContent).toContain("Last active5m");
+    expect(stats.textContent).toContain("Sleep 41/65 msgs");
 
     // Assert: model rows name the config key that set them
     const model = screen.getByRole("region", { name: "Model" });
@@ -199,13 +268,25 @@ describe("AgentPanel", () => {
     const prompt = screen.getByRole("region", { name: "System prompt" });
     expect(prompt.textContent).toContain("agents/lyre/SOUL.md");
     fireEvent.click(screen.getByRole("button", { name: /Rules/ }));
-    expect(props.onSelectSection).toHaveBeenCalledWith("rules");
+    expect(props.onChangeView).toHaveBeenCalledWith({ section: "rules" });
 
-    // Assert: recent activity merges sleep runs and memory changes
-    await waitFor(() => expect(screen.getByText("Sleep · Scheduled")).toBeTruthy());
+    // Assert: Up next links Pulse to Pulse and Sleep to Memory
+    const upNext = await screen.findByRole("region", { name: "Up next" });
+    expect(upNext.textContent).toContain("morning");
+    expect(upNext.textContent).toContain("Sleep");
+    fireEvent.click(within(upNext).getByText("Sleep"));
+    expect(props.onChangeView).toHaveBeenCalledWith({ section: "memory" });
+
+    // Assert: recent activity merges notified Pulse runs, sleep runs, and memory changes, excluding silent Pulse runs
+    await waitFor(() => expect(screen.getByText("Pulse · morning")).toBeTruthy());
+    expect(screen.queryByText("Pulse · evening")).toBeNull();
+    expect(screen.getByText("Sleep · Scheduled")).toBeTruthy();
     expect(screen.getByText("Memory · semantic")).toBeTruthy();
     fireEvent.click(screen.getByText("Sleep · Scheduled"));
-    expect(props.onOpenSleepRun).toHaveBeenCalledWith("run-sleep1");
+    expect(props.onChangeView).toHaveBeenCalledWith({
+      section: "activity",
+      run: { kind: "sleep", id: "run-sleep1" },
+    });
   });
 
   it("soul_marks_the_applied_layer_and_the_fallback", async () => {
@@ -561,17 +642,32 @@ describe("AgentPanel", () => {
     expect(screen.queryByLabelText("Content")).toBeNull();
   });
 
-  it("memory_shows_all_layers_and_their_changes_on_one_page", async () => {
+  it("memory_shows_next_sleep_all_layers_and_their_changes_on_one_page", async () => {
     // Arrange
+    const outlook: SleepOutlook = {
+      scheduler_enabled: true,
+      targeted: true,
+      next_check_at: new Date(Date.now() + 3 * 3_600_000).toISOString(),
+      pending_messages: 41,
+      threshold: 64,
+    };
     stubApi({
       "/api/agents/lyre/memory": {
         memory: { episodic: "", semantic: "# Facts\n- tea" },
       },
       "/api/agents/lyre/memory/history": { changes: [CHANGE] },
+      "/api/agents/lyre/sleep/next": { outlook },
     });
 
     // Act
     const props = renderPanel("memory");
+
+    // Assert: Next sleep card sits above the memory files with meter and Activity link
+    const meter = await screen.findByRole("meter", { name: "New messages" });
+    expect(meter.getAttribute("aria-valuenow")).toBe("41");
+    expect(screen.getByText("Likely to skip")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "View sleep runs" }));
+    expect(props.onChangeView).toHaveBeenCalledWith({ section: "activity", run: null });
 
     // Assert: every layer is a card, rendered as Markdown
     await waitFor(() => expect(screen.getByRole("heading", { name: "Facts" })).toBeTruthy());
@@ -583,11 +679,14 @@ describe("AgentPanel", () => {
     expect(cards[1].textContent).toContain("updated");
     expect(screen.queryByRole("tab")).toBeNull();
 
-    // Assert: the newest change is open with its diff
+    // Assert: the newest change is open with its diff and links to Activity
     await waitFor(() => expect(document.querySelector(".diff-container")).not.toBeNull());
     expect(document.querySelector(".memory-change")!.textContent).toContain("+1 −1");
     fireEvent.click(screen.getByRole("button", { name: /Sleep run #run-ab/ }));
-    expect(props.onOpenSleepRun).toHaveBeenCalledWith("run-abcdef");
+    expect(props.onChangeView).toHaveBeenCalledWith({
+      section: "activity",
+      run: { kind: "sleep", id: "run-abcdef" },
+    });
   });
 
   it("memory_folds_long_files", async () => {

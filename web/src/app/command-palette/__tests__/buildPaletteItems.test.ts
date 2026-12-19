@@ -50,7 +50,6 @@ describe("buildPaletteItems", () => {
     expect(navigation).toEqual([
       ["Go to Chat", false],
       ["Go to Agent", false],
-      ["Go to Schedule", false],
       ["Go to Metrics", false],
       ["Go to Config", false],
     ]);

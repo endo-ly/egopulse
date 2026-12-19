@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 
 import { fetchAgentMemory, fetchMemoryHistory } from "../../shared/api/agents";
-import { MEMORY_LAYERS, type MemoryChange } from "../../shared/api/types";
+import { MEMORY_LAYERS, type MemoryChange, type SleepOutlook } from "../../shared/api/types";
 import { countLineChanges } from "../../shared/lib/diff";
 import { formatRelativeTime } from "../../shared/lib/format";
 import { DiffViewer } from "../../shared/ui/DiffViewer";
@@ -9,16 +9,25 @@ import { MOON_ICON } from "../../shared/ui/icons";
 import { EmptyState } from "../../shared/ui/EmptyState";
 import { useAgentQuery } from "./agentQuery";
 import { DocumentCard } from "./DocumentCard";
+import { NextSleepCard } from "./NextSleepCard";
 import { QueryState } from "../../shared/ui/QueryState";
 
 export interface MemorySectionProps {
   agentId: string;
   authToken: string;
+  sleepOutlook: { data: SleepOutlook | undefined; loading: boolean; error: Error | null };
+  onOpenActivity: () => void;
   onOpenSleepRun: (runId: string) => void;
 }
 
-/** Long-term memory: the published layers, then how Sleep changed them. */
-export function MemorySection({ agentId, authToken, onOpenSleepRun }: MemorySectionProps) {
+/** Long-term memory: next sleep check, the published layers, then how Sleep changed them. */
+export function MemorySection({
+  agentId,
+  authToken,
+  sleepOutlook,
+  onOpenActivity,
+  onOpenSleepRun,
+}: MemorySectionProps) {
   const memoryState = useAgentQuery(authToken, ["memory", agentId], () =>
     fetchAgentMemory(agentId, authToken),
   );
@@ -28,6 +37,7 @@ export function MemorySection({ agentId, authToken, onOpenSleepRun }: MemorySect
 
   return (
     <div className="agent-page">
+      <NextSleepCard outlook={sleepOutlook} onOpenActivity={onOpenActivity} />
       <section className="agent-page-section" aria-labelledby="memory-files-title">
         <h2 id="memory-files-title" className="run-section-title">
           Files
@@ -129,7 +139,7 @@ function MemoryChangeItem({
           type="button"
           className="doc-card-action"
           onClick={() => onOpenSleepRun(change.run_id)}
-          title="Open the sleep run in Schedule"
+          title="Open sleep run"
         >
           Sleep run #{change.run_id.slice(0, 6)}
         </button>

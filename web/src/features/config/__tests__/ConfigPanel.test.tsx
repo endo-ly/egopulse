@@ -34,7 +34,7 @@ afterEach(() => {
 function renderPanel(authToken: string, section: ConfigSection = "general", activeSection: ConfigSection | null = null) {
   const onSelectSection = vi.fn();
   const onActiveSectionChange = vi.fn();
-  const onOpenSchedule = vi.fn();
+  const onOpenPulse = vi.fn();
   const view = render(
     <ConfigPanel
       authToken={authToken}
@@ -42,10 +42,10 @@ function renderPanel(authToken: string, section: ConfigSection = "general", acti
       activeSection={activeSection}
       onSelectSection={onSelectSection}
       onActiveSectionChange={onActiveSectionChange}
-      onOpenSchedule={onOpenSchedule}
+      onOpenPulse={onOpenPulse}
     />,
   );
-  return { ...view, onSelectSection, onActiveSectionChange, onOpenSchedule };
+  return { ...view, onSelectSection, onActiveSectionChange, onOpenPulse };
 }
 
 describe("ConfigPanel", () => {
@@ -226,7 +226,7 @@ describe("ConfigPanel", () => {
   it("keeps_an_open_edit_when_the_route_moves_to_another_section", async () => {
     // Arrange
     stubConfigApi();
-    const { rerender, onSelectSection, onActiveSectionChange, onOpenSchedule } = renderPanel("t-edit");
+    const { rerender, onSelectSection, onActiveSectionChange, onOpenPulse } = renderPanel("t-edit");
     const general = await screen.findByRole("region", { name: "General" });
     fireEvent.click(within(general).getByRole("button", { name: "Edit" }));
     expect(within(general).getByLabelText("Timezone")).toBeTruthy();
@@ -239,7 +239,7 @@ describe("ConfigPanel", () => {
         activeSection={null}
         onSelectSection={onSelectSection}
         onActiveSectionChange={onActiveSectionChange}
-        onOpenSchedule={onOpenSchedule}
+        onOpenPulse={onOpenPulse}
       />,
     );
 

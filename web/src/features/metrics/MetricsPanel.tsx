@@ -13,7 +13,7 @@ import { formatRelativeTime } from "../../shared/lib/format";
 import { EmptyState } from "../../shared/ui/EmptyState";
 import { QueryState } from "../../shared/ui/QueryState";
 import { StatusDot, type StatusTone } from "../../shared/ui/StatusDot";
-import { statusLabel, statusTone } from "../schedule/runStatus";
+import { statusLabel, statusTone } from "../agent/runStatus";
 import { StackedBars, type StackSeries } from "./StackedBars";
 import {
   KIND_ORDER,
