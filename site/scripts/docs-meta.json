@@ -1,58 +1,58 @@
 {
   "api.md": {
-    "title": "EgoPulse HTTP API",
+    "title": "HTTP API",
     "description": "WebUI・外部 voice client・Webhook 送信元が利用する REST API および WebSocket の仕様。"
   },
   "architecture.md": {
-    "title": "EgoPulse アーキテクチャ",
+    "title": "Architecture",
     "description": "EgoPulse 全体のコンポーネント構成、責務境界、運用・可観測性の設計概要。"
   },
   "channels.md": {
-    "title": "EgoPulse チャネル仕様",
+    "title": "Channels",
     "description": "Web / Discord / Telegram / Voice / TUI / CLI の各チャネルと Webhook Trigger の接続方式・挙動・制約。"
   },
   "commands.md": {
-    "title": "EgoPulse コマンド仕様",
+    "title": "Commands",
     "description": "egopulse CLI サブコマンドとチャットスラッシュコマンドのリファレンス。"
   },
   "config.md": {
-    "title": "EgoPulse 設定仕様",
+    "title": "Configuration",
     "description": "全設定フィールドの型・制約・デフォルト値と、解決・反映・秘密参照のリファレンス。"
   },
   "db.md": {
-    "title": "EgoPulse DB スキーマ",
+    "title": "DB Schema",
     "description": "SQLite（WAL モード）データベースのテーブル定義・制約・マイグレーション・バックアップ仕様。"
   },
   "deploy.md": {
-    "title": "EgoPulse インストール・運用",
+    "title": "Install & Deploy",
     "description": "EgoPulse のインストール手順と、Linux サーバー上で systemd ユーザーサービスとして常駐・運用する手順。"
   },
   "directory.md": {
-    "title": "EgoPulse ディレクトリ構成",
+    "title": "Directory Layout",
     "description": "~/.egopulse/ 以下のディレクトリ・ファイル配置仕様。"
   },
   "pulse.md": {
-    "title": "EgoPulse Pulse 仕様",
+    "title": "Pulse",
     "description": "時間条件（Temporal Intention）を契機に agent の注意を短く活性化する機構の仕様。"
   },
   "security.md": {
-    "title": "EgoPulse セキュリティガード",
+    "title": "Security",
     "description": "LLM エージェントによるシークレット窃取と意図しない私有データ露出を防ぐ多層防御の仕様。"
   },
   "session-lifecycle.md": {
-    "title": "EgoPulse Session Lifecycle",
+    "title": "Session Lifecycle",
     "description": "会話セッションの識別・永続化・Turn 実行・Context Compaction・durable Turn・Tool 実行台帳・失敗回復の仕様。"
   },
   "sleep.md": {
-    "title": "EgoPulse Sleep Batch",
+    "title": "Sleep Batch",
     "description": "会話履歴を episode_events へ符号化し、長期記憶ファイルへ昇格させるバッチ処理の仕様。"
   },
   "system-prompt.md": {
-    "title": "System Prompt 構築仕様",
+    "title": "System Prompt",
     "description": "LLM に送信される system prompt、周辺注入物、および別文脈プロンプトの構築仕様。"
   },
   "tools.md": {
-    "title": "EgoPulse Tools（Built-in / MCP）",
+    "title": "Tools & MCP",
     "description": "全 built-in tools（13 種）の入力・挙動・エラーと、外部 MCP ツール接続のリファレンス。"
   }
 }

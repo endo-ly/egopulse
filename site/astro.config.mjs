@@ -8,8 +8,15 @@ export default defineConfig({
   integrations: [
     starlight({
       title: "EgoPulse",
+      logo: {
+        dark: "./src/assets/logo-dark.svg",
+        light: "./src/assets/logo-light.svg",
+        alt: "",
+      },
       components: {
         Head: "./src/components/Head.astro",
+        PageTitle: "./src/components/PageTitle.astro",
+        ThemeSelect: "./src/components/ThemeSelect.astro",
       },
       social: [
         {
@@ -22,30 +29,46 @@ export default defineConfig({
       locales: {
         root: { label: "日本語", lang: "ja" },
       },
+      expressiveCode: {
+        themes: ["github-dark-default", "github-light-default"],
+        defaultProps: {
+          frame: "code",
+        },
+        styleOverrides: {
+          borderRadius: "6px",
+          borderColor: "var(--sl-color-hairline-light)",
+          codeFontFamily: "var(--sl-font-mono)",
+          codeFontSize: "0.8125rem",
+          codeLineHeight: "1.6",
+          frames: {
+            frameBoxShadowCssValue: "none",
+          },
+        },
+      },
       customCss: ["./src/styles/custom.css"],
       sidebar: [
         {
-          label: "ガイド・リファレンス",
+          label: "Guide",
           items: [
-            { label: "インストール・運用", link: "deploy" },
-            { label: "コマンド", link: "commands" },
-            { label: "設定仕様", link: "config" },
-            { label: "ディレクトリ構成", link: "directory" },
-            { label: "チャネル仕様", link: "channels" },
-            { label: "ツール・MCP", link: "tools" },
-            { label: "セキュリティ", link: "security" },
+            { label: "Install & Deploy", link: "deploy" },
+            { label: "Commands", link: "commands" },
+            { label: "Configuration", link: "config" },
+            { label: "Directory Layout", link: "directory" },
+            { label: "Channels", link: "channels" },
+            { label: "Tools & MCP", link: "tools" },
+            { label: "Security", link: "security" },
             { label: "Pulse", link: "pulse" },
             { label: "Sleep Batch", link: "sleep" },
           ],
         },
         {
-          label: "内部設計・開発",
+          label: "Internals",
           items: [
-            { label: "全体設計", link: "architecture" },
-            { label: "セッションライフサイクル", link: "session-lifecycle" },
+            { label: "Architecture", link: "architecture" },
+            { label: "Session Lifecycle", link: "session-lifecycle" },
             { label: "System Prompt", link: "system-prompt" },
             { label: "HTTP API", link: "api" },
-            { label: "DB スキーマ", link: "db" },
+            { label: "DB Schema", link: "db" },
           ],
         },
       ],

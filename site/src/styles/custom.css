@@ -1,199 +1,432 @@
-/* ============================================================
-   EgoPulse Docs — Technical Editorial
-   紙白の地にインクの文字、アクセントは朱色 1 色のみ。
-   個性は IBM Plex の書体と罫線で組み、装飾は足さない。
-   ============================================================ */
-
 @import "@fontsource/noto-sans-jp/400.css";
 @import "@fontsource/noto-sans-jp/500.css";
+@import "@fontsource/noto-sans-jp/600.css";
 @import "@fontsource/noto-sans-jp/700.css";
 @import "@fontsource/ibm-plex-mono/400.css";
 @import "@fontsource/ibm-plex-mono/500.css";
 
-/* ---- Tokens ---- */
+/* ---- Tokens: neutral monochrome UI + restrained prose links ---- */
 
 :root {
-  --ep-font-sans:
+  --sl-font:
     "Noto Sans JP", -apple-system, BlinkMacSystemFont, "Segoe UI",
     "Hiragino Kaku Gothic ProN", Meiryo, sans-serif;
-  --ep-font-mono:
+  --sl-font-mono:
     "IBM Plex Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
     monospace;
 
-  --ep-accent: #0e7490;
-  --ep-ink: #211e1b;
-  --ep-border-header: #d6d0c6;
+  --sl-nav-height: 3.25rem;
+  --sl-sidebar-width: 15.5rem;
+  --sl-content-width: 46rem;
+  --sl-text-body: 0.9375rem;
+  --sl-line-height: 1.75;
 
-  --sl-border-radius: 6px;
-  --sl-content-width: 52rem;
+  --sl-color-white: #f4f4f5;
+  --sl-color-gray-1: #e4e4e7;
+  --sl-color-gray-2: #a1a1aa;
+  --sl-color-gray-3: #71717a;
+  --sl-color-gray-4: #52525b;
+  --sl-color-gray-5: #27272a;
+  --sl-color-gray-6: #18181b;
+  --sl-color-black: #0a0a0b;
 
-  --sl-color-bg: #faf9f7;
-  --sl-color-bg-nav: #faf9f7;
-  --sl-color-bg-sidebar: #faf9f7;
-  --sl-color-bg-inline-code: #f0efeb;
-  --sl-color-accent: #0e7490;
-  --sl-color-accent-high: #155e75;
-  --sl-color-accent-low: rgba(14, 116, 144, 0.08);
-  --sl-color-text-accent: #155e75;
-  --sl-color-text-invert: #faf9f7;
-  --sl-color-hairline: var(--ep-border-header);
-  --sl-color-hairline-light: #e6e1d8;
-  --sl-color-hairline-shade: var(--ep-border-header);
+  --sl-color-accent-low: #18181b;
+  --sl-color-accent: #e4e4e7;
+  --sl-color-accent-high: #fafafa;
 
-  --sl-color-gray-1: #33302c;
-  --sl-color-gray-2: #4f4b45;
-  --sl-color-gray-3: #67625a;
+  --sl-color-text: #d4d4d8;
+  --sl-color-text-accent: #f4f4f5;
+  --sl-color-text-invert: #0a0a0b;
+  --sl-color-bg: #0a0a0b;
+  --sl-color-bg-nav: #0a0a0b;
+  --sl-color-bg-sidebar: #0a0a0b;
+  --sl-color-bg-inline-code: #18181b;
+  --sl-color-hairline-light: #222225;
+  --sl-color-hairline: #1d1d20;
+  --sl-color-hairline-shade: #222225;
+
+  --ep-link: #78a9ff;
+  --ep-link-underline: rgba(120, 169, 255, 0.32);
 }
 
-[data-theme="dark"] {
-  --ep-accent: #00d4ff;
-  --ep-ink: #eae5df;
-  --ep-border-header: rgba(214, 205, 195, 0.32);
+:root[data-theme="light"] {
+  --sl-color-white: #111113;
+  --sl-color-gray-1: #18181b;
+  --sl-color-gray-2: #3f3f46;
+  --sl-color-gray-3: #71717a;
+  --sl-color-gray-4: #a1a1aa;
+  --sl-color-gray-5: #d4d4d8;
+  --sl-color-gray-6: #f4f4f5;
+  --sl-color-gray-7: #fafafa;
+  --sl-color-black: #ffffff;
 
-  --sl-color-bg: #161514;
-  --sl-color-bg-nav: #161514;
-  --sl-color-bg-sidebar: #161514;
-  --sl-color-bg-inline-code: #211f1d;
-  --sl-color-accent: #00d4ff;
-  --sl-color-accent-high: #67e8f6;
-  --sl-color-accent-low: rgba(0, 212, 255, 0.12);
-  --sl-color-text-accent: #22d3ee;
-  --sl-color-text-invert: #161514;
-  --sl-color-hairline: var(--ep-border-header);
-  --sl-color-hairline-light: rgba(214, 205, 195, 0.24);
-  --sl-color-hairline-shade: var(--ep-border-header);
+  --sl-color-accent-low: #f4f4f5;
+  --sl-color-accent: #18181b;
+  --sl-color-accent-high: #09090b;
 
-  --sl-color-gray-1: #d8d2ca;
-  --sl-color-gray-2: #b7b0a7;
-  --sl-color-gray-3: #968f86;
+  --sl-color-text: #27272a;
+  --sl-color-text-accent: #111113;
+  --sl-color-text-invert: #ffffff;
+  --sl-color-bg: #ffffff;
+  --sl-color-bg-nav: #ffffff;
+  --sl-color-bg-sidebar: #ffffff;
+  --sl-color-bg-inline-code: #f4f4f5;
+  --sl-color-hairline-light: #e7e7ea;
+  --sl-color-hairline: #e7e7ea;
+  --sl-color-hairline-shade: #e7e7ea;
+
+  --ep-link: #0969da;
+  --ep-link-underline: rgba(9, 105, 218, 0.28);
 }
 
-/* ---- Typography ---- */
-
-body {
-  font-family: var(--ep-font-sans);
-  color: var(--ep-ink);
-}
-
-h1,
-h2,
-h3,
-h4,
-h5,
-h6 {
-  font-weight: 700;
-  letter-spacing: -0.01em;
-}
-
-code,
-kbd,
-pre {
-  font-family: var(--ep-font-mono);
-}
-
-.sl-markdown-content {
-  font-size: 1rem;
-  line-height: 1.85;
+@media (min-width: 50em) {
+  :root {
+    --sl-text-h1: 1.75rem;
+    --sl-text-h2: 1.25rem;
+    --sl-text-h3: 1.0625rem;
+    --sl-text-h4: 0.9375rem;
+  }
 }
 
 /* ---- Header ---- */
 
-.header {
-  background-color: var(--sl-color-bg);
+header.header {
+  border-bottom: 1px solid var(--sl-color-hairline-light);
 }
-
 
 .site-title {
-  font-weight: 700;
-  color: var(--sl-color-text-1);
-}
-
-/* ---- Sidebar（罫線ベース。角丸ピル・色面は使わない）---- */
-
-
-.sidebar-content a {
-  border-radius: 0;
-}
-
-.sidebar-content a:hover,
-.sidebar-content a:focus-visible {
-  background-color: transparent;
-}
-
-.sidebar-content [aria-current="page"],
-.sidebar-content [aria-current="page"]:hover,
-.sidebar-content [aria-current="page"]:focus {
-  background-color: transparent;
-  color: var(--sl-color-text-accent);
-  font-weight: 700;
-}
-
-:focus-visible {
-  outline: 1.5px solid var(--sl-color-accent-high);
-  outline-offset: -1.5px;
-}
-
-/* ---- Tables (booktabs style) ---- */
-
-.sl-markdown-content :is(th, td):not(:where(.not-content *)) {
-  border-bottom: 1px solid var(--sl-color-hairline);
-}
-
-.sl-markdown-content thead th:not(:where(.not-content *)) {
-  border-top: 1px solid var(--sl-color-hairline);
-  border-bottom: 2px solid var(--sl-color-gray-2);
+  gap: 0.5rem;
+  font-size: 0.9375rem;
   font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--sl-color-white);
 }
 
-/* ---- Asides ---- */
-
-.starlight-aside--note,
-.starlight-aside--tip {
-  --sl-color-asides-text-accent: var(--ep-accent);
-  --sl-color-asides-border: var(--ep-accent);
+.site-title img {
+  width: 1.25rem;
+  height: 1.25rem;
 }
 
-/* ---- Code blocks ---- */
-
-.expressive-code {
-  font-size: 0.875rem;
-}
-
-/* ---- Pagination（罫線の下に前後ページ。箱は作らない）---- */
-
-.pagination-links {
-  justify-content: space-between;
-  gap: 1.5rem;
-}
-
-.pagination-links a,
-.pagination-links a:hover {
-  border: 0;
+site-search button[data-open-modal] {
+  height: 2rem;
+  border: 1px solid var(--sl-color-hairline-light);
+  border-radius: 6px;
   background-color: transparent;
-  padding-inline: 0;
+  color: var(--sl-color-gray-3);
+  font-size: 0.8125rem;
+}
+
+site-search button[data-open-modal]:hover {
+  border-color: var(--sl-color-gray-5);
+  color: var(--sl-color-white);
+  background-color: var(--sl-color-gray-6);
+}
+
+/* ---- Sidebar ---- */
+
+@media (min-width: 50em) {
+  .sidebar-pane {
+    border-inline-end: 1px solid var(--sl-color-hairline-light);
+  }
+}
+
+.sidebar-content {
+  padding-top: 1.25rem;
+}
+
+.sidebar-content .top-level > li + li {
+  margin-top: 1.25rem;
+}
+
+.sidebar-content summary {
+  padding: 0.25rem 0.5rem;
+  cursor: default;
+}
+
+.sidebar-content summary .large {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
   color: var(--sl-color-gray-3);
 }
 
-.pagination-links a > span {
-  font-size: 0.8125rem;
-  letter-spacing: 0.02em;
+.sidebar-content summary .caret {
+  display: none;
 }
 
-.pagination-links a .link-title {
-  display: block;
+.sidebar-content ul ul {
   margin-top: 0.25rem;
-  font-size: 1rem;
+  border-inline-start: 0;
+  padding-inline-start: 0;
+}
+
+.sidebar-content a {
+  padding: 0.3rem 0.5rem;
+  border-radius: 6px;
+  font-size: 0.84375rem;
+  line-height: 1.4;
+  color: var(--sl-color-gray-2);
+}
+
+.sidebar-content a:hover {
+  color: var(--sl-color-white);
+  background-color: var(--sl-color-gray-6);
+}
+
+.sidebar-content a[aria-current="page"],
+.sidebar-content a[aria-current="page"]:hover {
+  color: var(--sl-color-white);
+  background-color: var(--sl-color-gray-6);
   font-weight: 500;
-  letter-spacing: normal;
-  color: var(--sl-color-text-1);
 }
 
-.pagination-links a:hover .link-title {
-  color: var(--sl-color-text-accent);
+/* ---- Right TOC ---- */
+
+starlight-toc h2 {
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--sl-color-gray-3);
 }
 
-/* ---- Page title（タイトル直下の罫線は入れない）---- */
+starlight-toc a {
+  font-size: 0.8125rem;
+  color: var(--sl-color-gray-3);
+}
+
+starlight-toc a:hover,
+starlight-toc a[aria-current="true"] {
+  color: var(--sl-color-white);
+}
+
+/* ---- Document prose ---- */
 
 .content-panel + .content-panel {
   border-top: 0;
+  padding-top: 0.5rem;
+}
+
+h1[data-page-title],
+.sl-container > h1#_top {
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.3;
+}
+
+.sl-markdown-content :is(h1, h2, h3, h4) {
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+}
+
+.sl-markdown-content h2:not(:where(.ep-home *)) {
+  margin-top: 2.5rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--sl-color-hairline-light);
+}
+
+.sl-markdown-content h3:not(:where(.ep-home *)) {
+  margin-top: 1.75rem;
+}
+
+.sl-markdown-content a:not(:where(.not-content *, .sl-anchor-link, .ep-btn, .ep-home-index a)) {
+  color: var(--ep-link);
+  text-decoration: underline;
+  text-decoration-color: var(--ep-link-underline);
+  text-underline-offset: 3px;
+}
+
+.sl-markdown-content a:not(:where(.not-content *, .sl-anchor-link, .ep-btn, .ep-home-index a)):hover {
+  text-decoration-color: currentColor;
+}
+
+.sl-markdown-content code:not(:where(pre code)) {
+  padding: 0.12em 0.35em;
+  border: 1px solid var(--sl-color-hairline-light);
+  border-radius: 4px;
+  font-size: 0.85em;
+}
+
+.sl-markdown-content table:not(:where(.not-content *)) {
+  font-size: 0.84375rem;
+}
+
+.sl-markdown-content :is(th, td):not(:where(.not-content *)) {
+  border-bottom-color: var(--sl-color-hairline-light);
+  padding: 0.5rem 0.75rem;
+}
+
+.sl-markdown-content thead th:not(:where(.not-content *)) {
+  border-bottom-color: var(--sl-color-gray-5);
+  color: var(--sl-color-white);
+  font-weight: 600;
+}
+
+.sl-markdown-content hr {
+  border-bottom-color: var(--sl-color-hairline-light);
+}
+
+/* ---- Pagination ---- */
+
+.pagination-links a {
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--sl-color-hairline-light);
+  border-radius: 6px;
+  box-shadow: none;
+  color: var(--sl-color-gray-3);
+}
+
+.pagination-links a:hover {
+  border-color: var(--sl-color-gray-5);
+  color: var(--sl-color-white);
+}
+
+.pagination-links .link-title {
+  font-size: 0.9375rem;
+  font-weight: 500;
+  color: var(--sl-color-white);
+}
+
+/* ---- Home page ---- */
+
+main:has(.ep-home) > .content-panel:first-child {
+  display: none;
+}
+
+.ep-home {
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: 2.5rem 0 4rem;
+}
+
+.ep-home-header {
+  padding-bottom: 2rem;
+}
+
+.ep-home-header h1 {
+  margin: 0;
+  font-size: 2rem;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+  color: var(--sl-color-white);
+}
+
+.ep-home-lead {
+  margin: 0.75rem 0 0;
+  max-width: 36rem;
+  font-size: 0.9375rem;
+  line-height: 1.7;
+  color: var(--sl-color-gray-2);
+}
+
+.ep-home-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem;
+  margin-top: 1.5rem;
+}
+
+.ep-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 2.25rem;
+  padding: 0 0.95rem;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-size: 0.875rem;
+  font-weight: 500;
+  text-decoration: none;
+  transition: opacity 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+.ep-btn-primary {
+  background-color: var(--sl-color-white);
+  color: var(--sl-color-black);
+}
+
+.ep-btn-primary:hover {
+  opacity: 0.88;
+}
+
+.ep-btn-secondary {
+  border-color: var(--sl-color-hairline-light);
+  color: var(--sl-color-gray-1);
+  background-color: transparent;
+}
+
+.ep-btn-secondary:hover {
+  border-color: var(--sl-color-gray-5);
+  background-color: var(--sl-color-gray-6);
+}
+
+.ep-home-install {
+  margin-top: 0;
+  padding-bottom: 2.5rem;
+  border-bottom: 1px solid var(--sl-color-hairline-light);
+}
+
+.ep-home-eyebrow {
+  display: block;
+  margin-bottom: 0.5rem;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--sl-color-gray-3);
+}
+
+.ep-home-install .expressive-code {
+  margin-top: 0;
+}
+
+.ep-home-index {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr));
+  gap: 2.5rem;
+  margin-top: 2.25rem;
+}
+
+.ep-home-group h2 {
+  margin: 0 0 0.75rem;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--sl-color-gray-3);
+}
+
+.ep-home-group ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--sl-color-hairline-light);
+}
+
+.ep-home-group li {
+  margin: 0;
+  border-bottom: 1px solid var(--sl-color-hairline-light);
+}
+
+.ep-home-group li a {
+  display: block;
+  padding-top: 0.7rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--sl-color-white);
+  text-decoration: none;
+}
+
+.ep-home-group li a:hover {
+  color: var(--ep-link);
+}
+
+.ep-home-group li span {
+  display: block;
+  padding-bottom: 0.7rem;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  color: var(--sl-color-gray-3);
 }

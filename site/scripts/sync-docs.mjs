@@ -14,6 +14,7 @@
 // - 本文中の `](./<doc>.md[#fragment])` は Starlight のページ URL `../<doc>/[#fragment]`
 //   へ書き換える。各ページは `<base>/<doc>/index.html` に配置されるため、`.md` のままでは
 //   404 になる。リンク先の `docs/<doc>.md` が存在しなければ同期を失敗させる。
+// - GitHub 閲覧用の `## 目次` ブロックは右サイドバーの TOC と重複するため生成時に除く。
 // - `npm run build` / `npm run dev` の前に自動実行される。単体実行は `npm run sync`。
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
@@ -88,6 +89,11 @@ function rewriteDocLinks(body, page, lineOffset) {
     .join("\n");
 }
 
+/** GitHub 閲覧用の `## 目次` ブロックを除去する（サイトは右サイドバーに TOC を表示する）。 */
+function stripInlineToc(body) {
+  return body.replace(/^## 目次\n[\s\S]*?\n---\n+/m, "");
+}
+
 // 相対パスがリポジトリを指す表記（インラインリンク・参照定義）。
 const REPO_RELATIVE_TARGET = /\](?:\(|:)\s*\.\.\//;
 
@@ -118,7 +124,7 @@ for (const entry of readdirSync(REPO_DOCS, { withFileTypes: true })) {
   const sourceBody = rewriteSourceLinks(source.slice(h1.length), entry.name, lineOffset);
   assertNoRepoRelativeLinks(sourceBody, entry.name, lineOffset);
   // `../<slug>/` へ変換されるため、リポジトリ相対リンクの残存チェック後に実行する。
-  const body = rewriteDocLinks(sourceBody, entry.name, lineOffset);
+  const body = stripInlineToc(rewriteDocLinks(sourceBody, entry.name, lineOffset));
   const frontmatter = meta[entry.name] ?? {
     title: entry.name.replace(/\.md$/, ""),
     description: entry.name.replace(/\.md$/, ""),

@@ -1,0 +1,75 @@
+<starlight-theme-toggle>
+	<button
+		type="button"
+		class="theme-toggle"
+		aria-label="Toggle color theme"
+		title="Toggle color theme"
+	>
+		<svg class="icon-sun" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+			<circle cx="12" cy="12" r="4" />
+			<path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+		</svg>
+		<svg class="icon-moon" aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+			<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+		</svg>
+	</button>
+</starlight-theme-toggle>
+
+<script>
+	const storageKey = 'starlight-theme';
+
+	function currentTheme(): 'dark' | 'light' {
+		return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+	}
+
+	function applyTheme(theme: 'dark' | 'light'): void {
+		document.documentElement.dataset.theme = theme;
+		try {
+			localStorage.setItem(storageKey, theme);
+		} catch {}
+	}
+
+	class StarlightThemeToggle extends HTMLElement {
+		constructor() {
+			super();
+			this.querySelector('button')?.addEventListener('click', () => {
+				applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+			});
+		}
+	}
+
+	if (!customElements.get('starlight-theme-toggle')) {
+		customElements.define('starlight-theme-toggle', StarlightThemeToggle);
+	}
+</script>
+
+<style>
+	.theme-toggle {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 2rem;
+		height: 2rem;
+		padding: 0;
+		border: 1px solid transparent;
+		border-radius: 6px;
+		background: transparent;
+		color: var(--sl-color-gray-2);
+		cursor: pointer;
+		transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+	}
+
+	.theme-toggle:hover {
+		color: var(--sl-color-white);
+		background-color: var(--sl-color-gray-6);
+	}
+
+	:global([data-theme='dark']) .icon-moon,
+	:global(:root:not([data-theme='light'])) .icon-moon {
+		display: none;
+	}
+
+	:global([data-theme='light']) .icon-sun {
+		display: none;
+	}
+</style>

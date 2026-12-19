@@ -1,18 +1,56 @@
 ---
-title: EgoPulse
-description: セルフホストの AI エージェントランタイム
+title: Documentation
+description: Self-hosted AI agent runtime documentation
 template: splash
-hero:
-  title: EgoPulse
-  tagline: セルフホストの AI エージェントランタイム。TUI・Web・Discord・Telegram を単一バイナリで。
 ---
 
-## インストール
+<div class="ep-home not-content">
 
-Linux / macOS なら、以下のコマンドでインストールできます。OS とアーキテクチャを自動判別し、最新のバイナリを `$HOME/.local/bin` に配置します。
+<header class="ep-home-header">
+  <h1 id="_top">EgoPulse</h1>
+  <p class="ep-home-lead">
+    Self-hosted AI agent runtime. TUI, Web, Discord, and Telegram in a single binary.
+  </p>
+  <div class="ep-home-actions">
+    <a class="ep-btn ep-btn-primary" href="deploy/">Get started</a>
+    <a class="ep-btn ep-btn-secondary" href="https://github.com/endo-ly/egopulse">GitHub</a>
+  </div>
+</header>
+
+<section class="ep-home-install">
+  <span class="ep-home-eyebrow">Quick install</span>
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/endo-ly/egopulse/main/scripts/install.sh | bash
 ```
 
-[ドキュメントを読む →](deploy/)
+</section>
+
+<nav class="ep-home-index" aria-label="Documentation index">
+  <div class="ep-home-group">
+    <h2>Guide</h2>
+    <ul>
+      <li><a href="deploy/">Install &amp; Deploy</a><span>Installation, systemd daemon, diagnostics, and updates</span></li>
+      <li><a href="commands/">Commands</a><span>CLI subcommands and chat slash commands</span></li>
+      <li><a href="config/">Configuration</a><span>YAML config reference, resolution, and secret refs</span></li>
+      <li><a href="directory/">Directory Layout</a><span>File layout and path resolution under ~/.egopulse</span></li>
+      <li><a href="channels/">Channels</a><span>Web, Discord, Telegram, Voice, TUI, and CLI</span></li>
+      <li><a href="tools/">Tools &amp; MCP</a><span>13 built-in tools and external MCP server integration</span></li>
+      <li><a href="security/">Security</a><span>Command/path guards, redaction, and sandbox boundaries</span></li>
+      <li><a href="pulse/">Pulse</a><span>Scheduled autonomous activation and PULSE.yaml</span></li>
+      <li><a href="sleep/">Sleep Batch</a><span>Memory encoding, rollups, and long-term distillation</span></li>
+    </ul>
+  </div>
+  <div class="ep-home-group">
+    <h2>Internals</h2>
+    <ul>
+      <li><a href="architecture/">Architecture</a><span>System layout, boundaries, and startup/shutdown contracts</span></li>
+      <li><a href="session-lifecycle/">Session Lifecycle</a><span>Turn execution, compaction, tool ledger, and recovery</span></li>
+      <li><a href="system-prompt/">System Prompt</a><span>System prompt assembly and contextual injections</span></li>
+      <li><a href="api/">HTTP API</a><span>REST API, WebSocket, and observability endpoints</span></li>
+      <li><a href="db/">DB Schema</a><span>SQLite schema, migrations, and backup/restore</span></li>
+    </ul>
+  </div>
+</nav>
+
+</div>
