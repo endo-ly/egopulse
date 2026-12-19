@@ -45,12 +45,26 @@ function problemText(problem: Problem): string {
   return problem.status === "failed" ? "failed on its last firing" : "could not deliver its last notification";
 }
 
+/** Shared alert body when an agent's PULSE.yaml cannot be parsed. */
+export function PulseParseErrorNotice({ agentId, error }: { agentId: string; error: string }) {
+  return (
+    <div className="schedule-alert-item">
+      <p>
+        <code>agents/{agentId}/PULSE.yaml</code> could not be read, so no intention fires until it is fixed.
+      </p>
+      <pre className="row-error">{error}</pre>
+    </div>
+  );
+}
+
 /** Intentions and Sleep whose latest run went wrong, and a PULSE.yaml that does not parse. */
 export function ProblemsBanner({
+  agentId,
   pulse,
   lastSleep,
   onOpenRun,
 }: {
+  agentId: string;
   pulse: AgentPulse | undefined;
   lastSleep: SleepRun | undefined;
   onOpenRun: (run: RunRef) => void;
@@ -61,12 +75,7 @@ export function ProblemsBanner({
 
   return (
     <div className="schedule-alert" role="alert">
-      {parseError !== null && (
-        <div className="schedule-alert-item">
-          <p>PULSE.yaml could not be read, so no intention fires until it is fixed.</p>
-          <pre className="row-error">{parseError}</pre>
-        </div>
-      )}
+      {parseError !== null && <PulseParseErrorNotice agentId={agentId} error={parseError} />}
       {problems.length > 0 && (
         <ul className="schedule-alert-list">
           {problems.map((problem) => (

@@ -44,7 +44,7 @@ export function ActivitySection({
             <h1 className="panel-title">Activity</h1>
             <p className="panel-description">What this agent does on its own: what comes next, and what happened.</p>
           </header>
-          <ProblemsBanner pulse={pulse} lastSleep={lastSleep} onOpenRun={onOpenRun} />
+          <ProblemsBanner agentId={agentId} pulse={pulse} lastSleep={lastSleep} onOpenRun={onOpenRun} />
           <Timeline
             key={agentId}
             agentId={agentId}

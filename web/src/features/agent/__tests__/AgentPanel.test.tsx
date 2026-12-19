@@ -146,6 +146,7 @@ function renderPanel(section: AgentSection, overrides: Partial<Parameters<typeof
     sessions: SESSIONS,
     onChangeView: vi.fn(),
     onOpenSession: vi.fn(),
+    onOpenConfigAgents: vi.fn(),
     ...overrides,
   };
   render(<AgentPanel {...props} />);
@@ -257,12 +258,14 @@ describe("AgentPanel", () => {
     expect(stats.textContent).toContain("Last active5m");
     expect(stats.textContent).toContain("Sleep 41/65 msgs");
 
-    // Assert: model rows name the config key that set them
+    // Assert: model rows name the config key that set them and link to Config
     const model = screen.getByRole("region", { name: "Model" });
     expect(model.textContent).toContain("Other channels");
     expect(model.textContent).toContain("agents.lyre");
     expect(model.textContent).toContain("agents.lyre.profiles.voice");
     expect(model.textContent).not.toContain("←");
+    fireEvent.click(within(model).getByRole("button", { name: "Edit in Config" }));
+    expect(props.onOpenConfigAgents).toHaveBeenCalledTimes(1);
 
     // Assert: prompt makeup links to its sections
     const prompt = screen.getByRole("region", { name: "System prompt" });
@@ -353,6 +356,13 @@ describe("AgentPanel", () => {
     // Assert
     await waitFor(() => expect(screen.getByText("intimate")).toBeTruthy());
     expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+
+    // Act: hide again
+    fireEvent.click(screen.getByRole("button", { name: "Hide" }));
+
+    // Assert
+    expect(screen.queryByText("intimate")).toBeNull();
+    expect(screen.getByRole("button", { name: "Reveal" })).toBeTruthy();
   });
 
   it("distinguishes_empty_files_from_missing_layers", async () => {
@@ -432,6 +442,161 @@ describe("AgentPanel", () => {
     });
     await waitFor(() => expect(screen.getByText("new soul")).toBeTruthy());
     expect(screen.queryByLabelText("Content")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("Saved agents/lyre/SOUL.md");
+  });
+
+  it("prompt_file_editor_supports_tab_indent_trim_dirty_empty_notice_and_ctrl_s", async () => {
+    // Arrange
+    const layers: PromptFileLayer[] = [
+      {
+        scope: "agent",
+        path: "agents/lyre/SOUL.md",
+        content: "line1\nline2",
+        applied: true,
+        exists: true,
+        hash: "hash-old",
+      },
+    ];
+    const put = vi.fn().mockReturnValue({
+      status: 200,
+      body: {
+        ok: true,
+        layers: [{ ...layers[0], content: "line1\n  line2", hash: "hash-new" }],
+      },
+    });
+    stubApi({ "/api/agents/lyre/files/soul": { layers } }, put);
+    renderPanel("soul");
+    await waitFor(() => expect(screen.getByText(/line1/)).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const textarea = screen.getByLabelText("Content") as HTMLTextAreaElement;
+
+    // Act: trailing whitespace alone does not enable Save
+    fireEvent.change(textarea, { target: { value: "line1\nline2   \n" } });
+
+    // Assert
+    expect((screen.getByRole("button", { name: "Save" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Act: clearing a non-empty file warns that the layer will be disabled
+    fireEvent.change(textarea, { target: { value: "   " } });
+
+    // Assert
+    expect(screen.getByText("Saving an empty file disables this layer.")).toBeTruthy();
+
+    // Act: restore text, indent line 2 with Tab, outdent with Shift+Tab, re-indent, switch to Preview, and save with Ctrl+S
+    fireEvent.change(textarea, { target: { value: "line1\nline2" } });
+    textarea.setSelectionRange(6, 6);
+    fireEvent.keyDown(textarea, { key: "Tab" });
+    await waitFor(() => expect(textarea.value).toBe("line1\n  line2"));
+    fireEvent.keyDown(textarea, { key: "Tab", shiftKey: true });
+    await waitFor(() => expect(textarea.value).toBe("line1\nline2"));
+    textarea.setSelectionRange(6, 6);
+    fireEvent.keyDown(textarea, { key: "Tab" });
+    await waitFor(() => expect(textarea.value).toBe("line1\n  line2"));
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    fireEvent.keyDown(document.querySelector(".doc-card-editor") as HTMLElement, { key: "s", ctrlKey: true });
+
+    // Assert
+    await waitFor(() => expect(put).toHaveBeenCalledTimes(1));
+    expect(put).toHaveBeenCalledWith("/api/agents/lyre/files/soul", {
+      scope: "agent",
+      content: "line1\n  line2",
+      expected_hash: "hash-old",
+    });
+  });
+
+  it("prompt_file_editor_auto_grows_textarea_to_fit_content", async () => {
+    // Arrange
+    const layers: PromptFileLayer[] = [
+      {
+        scope: "agent",
+        path: "agents/lyre/SOUL.md",
+        content: "long\n".repeat(40).trim(),
+        applied: true,
+        exists: true,
+        hash: "hash-long",
+      },
+    ];
+    stubApi({ "/api/agents/lyre/files/soul": { layers } });
+    const scrollHeightDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "scrollHeight");
+    const offsetHeightDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "offsetHeight");
+    const clientHeightDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "clientHeight");
+    let mockScrollHeight = 960;
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
+      configurable: true,
+      get: () => mockScrollHeight,
+    });
+    Object.defineProperty(HTMLTextAreaElement.prototype, "offsetHeight", {
+      configurable: true,
+      get: () => 258,
+    });
+    Object.defineProperty(HTMLTextAreaElement.prototype, "clientHeight", {
+      configurable: true,
+      get: () => 256,
+    });
+    try {
+      renderPanel("soul");
+      await waitFor(() => expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy());
+
+      // Act: enter edit mode
+      fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      const textarea = screen.getByLabelText("Content") as HTMLTextAreaElement;
+
+      // Assert: height includes scrollHeight + border (2px)
+      expect(textarea.style.height).toBe("962px");
+
+      // Act: content grows
+      mockScrollHeight = 1200;
+      fireEvent.change(textarea, { target: { value: "longer\n".repeat(50).trim() } });
+
+      // Assert
+      expect(textarea.style.height).toBe("1202px");
+    } finally {
+      if (scrollHeightDesc) Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", scrollHeightDesc);
+      if (offsetHeightDesc) Object.defineProperty(HTMLTextAreaElement.prototype, "offsetHeight", offsetHeightDesc);
+      if (clientHeightDesc) Object.defineProperty(HTMLTextAreaElement.prototype, "clientHeight", clientHeightDesc);
+    }
+  });
+
+  it("soul_document_card_copies_raw_content", async () => {
+    // Arrange
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const descriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      writable: true,
+      value: { writeText },
+    });
+    try {
+      const layers: PromptFileLayer[] = [
+        {
+          scope: "agent",
+          path: "agents/lyre/SOUL.md",
+          content: "# Lyre\n- calm",
+          applied: true,
+          exists: true,
+          hash: "hash-lyre",
+        },
+      ];
+      stubApi({ "/api/agents/lyre/files/soul": { layers } });
+      renderPanel("soul");
+      await waitFor(() => expect(screen.getByRole("heading", { name: "Lyre" })).toBeTruthy());
+
+      // Act
+      fireEvent.click(screen.getByRole("button", { name: "Copy agents/lyre/SOUL.md" }));
+
+      // Assert
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("# Lyre\n- calm"));
+    } finally {
+      if (descriptor) {
+        Object.defineProperty(navigator, "clipboard", descriptor);
+      } else {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          writable: true,
+          value: undefined,
+        });
+      }
+    }
   });
 
   it("prompt_file_edit_keeps_the_starting_hash_when_the_layer_refetches", async () => {
@@ -699,8 +864,8 @@ describe("AgentPanel", () => {
 
     // Act
     renderPanel("memory");
-    await waitFor(() => expect(screen.getByRole("button", { name: "Show all" })).toBeTruthy());
-    fireEvent.click(screen.getByRole("button", { name: "Show all" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Show all (40 lines)" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Show all (40 lines)" }));
 
     // Assert
     expect(document.querySelector(".doc-card-content.folded")).toBeNull();

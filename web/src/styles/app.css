@@ -1045,6 +1045,8 @@
     .tool-card-chevron,
     .code-block-copy,
     .code-block-action,
+    .doc-card-action,
+    .timeline-filter,
     .message-copy-btn,
     .timeline-day-entry.search-highlight > .message-row {
       transition-duration: 0.01ms;
@@ -1673,6 +1675,14 @@
     border-bottom: 1px solid var(--color-border);
   }
 
+  .screen-header-inner {
+    display: grid;
+    gap: var(--space-xs);
+    width: 100%;
+    max-width: 1040px;
+    margin: 0 auto;
+  }
+
   .panel-title {
     margin: 0;
     font-size: var(--text-md);
@@ -1933,9 +1943,65 @@
 
   .timeline-heading-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-md);
+    gap: var(--space-sm) var(--space-md);
+  }
+
+  .timeline-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-sm) var(--space-md);
+  }
+
+  .timeline-filters {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    background: var(--color-panel);
+  }
+
+  .timeline-filter {
+    padding: 2px var(--space-sm);
+    border: none;
+    border-radius: calc(var(--radius-sm) - 2px);
+    background: transparent;
+    color: var(--color-muted);
+    font: inherit;
+    font-size: var(--text-xs);
+    cursor: pointer;
+    transition:
+      background var(--motion-fast) ease,
+      color var(--motion-fast) ease;
+  }
+
+  .timeline-filter:hover {
+    color: var(--color-text);
+  }
+
+  .timeline-filter[aria-pressed="true"] {
+    background: var(--color-row-active);
+    color: var(--color-text-strong);
+    font-weight: 500;
+  }
+
+  .timeline-paused-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-sm);
+    padding: var(--space-xs) var(--space-md);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    background: var(--color-panel);
+    color: var(--color-muted);
+    font-size: var(--text-xs);
   }
 
   .timeline-heading {
@@ -2498,6 +2564,13 @@
     overflow-y: auto;
   }
 
+  .agent-panel-inner {
+    width: 100%;
+    max-width: 1040px;
+    margin: 0 auto;
+    padding-bottom: var(--space-lg);
+  }
+
   .agent-page {
     display: grid;
     align-content: start;
@@ -2979,7 +3052,13 @@
   }
 
   .doc-card[data-tone="inactive"] {
-    opacity: 0.7;
+    border-style: dashed;
+    background: var(--color-panel-85);
+  }
+
+  .doc-card[data-tone="inactive"] .doc-card-path,
+  .doc-card[data-tone="inactive"] .doc-card-eyebrow {
+    color: var(--color-muted);
   }
 
   .doc-card-header {
@@ -3015,6 +3094,13 @@
     color: var(--color-accent);
   }
 
+  .doc-card-actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-xs);
+  }
+
   .doc-card-action {
     padding: 2px var(--space-sm);
     background: transparent;
@@ -3023,6 +3109,9 @@
     color: var(--color-muted);
     font-size: var(--text-xs);
     cursor: pointer;
+    transition:
+      color var(--motion-fast) ease,
+      border-color var(--motion-fast) ease;
   }
 
   .doc-card-action:hover,
@@ -3031,8 +3120,19 @@
     border-color: var(--color-border-strong);
   }
 
+  .doc-card-action[aria-pressed="true"] {
+    background: var(--color-row-active);
+    color: var(--color-text-strong);
+  }
+
   .doc-card-content {
     min-width: 0;
+  }
+
+  /* Keep long prose inside document cards at a comfortable reading measure while
+     letting tables, code blocks, and diagrams use the full card width. */
+  .doc-card-content .markdown-content > :is(p, ul, ol, blockquote, .markdown-callout, section.footnotes) {
+    max-width: 48em;
   }
 
   .doc-card-content.folded {
@@ -3090,17 +3190,27 @@
 
   .doc-card-editor-textarea {
     width: 100%;
-    min-height: 16rem;
+    min-height: clamp(16rem, 45vh, 30rem);
+    min-height: clamp(16rem, 45dvh, 30rem);
     box-sizing: border-box;
     padding: var(--space-md);
     border: 1px solid var(--color-border);
     border-radius: var(--radius-sm);
     background: var(--color-code-block-bg);
     color: var(--color-text);
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--font-mono);
+    font-variant-ligatures: none;
     font-size: var(--text-sm);
     line-height: 1.6;
-    resize: vertical;
+    overflow-y: hidden;
+    resize: none;
+  }
+
+  .doc-card-editor-hint {
+    margin: 0 auto 0 0;
+    align-self: center;
+    color: var(--color-muted-2);
+    font-size: var(--text-xs);
   }
 
   .doc-card-editor-textarea:focus {
@@ -3109,7 +3219,8 @@
   }
 
   .doc-card-editor-preview {
-    min-height: 4rem;
+    min-height: clamp(16rem, 45vh, 30rem);
+    min-height: clamp(16rem, 45dvh, 30rem);
     padding: var(--space-sm) var(--space-md);
     border: 1px solid var(--color-border);
     border-radius: var(--radius-sm);
@@ -3141,10 +3252,18 @@
   }
 
   .doc-card-editor-actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
     display: flex;
     flex-wrap: wrap;
     justify-content: flex-end;
     gap: var(--space-sm);
+    margin: 0 calc(-1 * var(--space-base)) calc(-1 * var(--space-md));
+    padding: var(--space-sm) var(--space-base) var(--space-md);
+    border-top: 1px solid var(--color-border);
+    border-radius: 0 0 calc(var(--radius-md) - 1px) calc(var(--radius-md) - 1px);
+    background: var(--color-panel);
   }
 
   .memory-changes {
@@ -3169,15 +3288,16 @@
 
   .memory-change-row {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-sm);
+    gap: var(--space-xs) var(--space-sm);
   }
 
   .memory-change-toggle {
     display: flex;
-    flex: 1;
+    flex: 1 1 200px;
     align-items: center;
-    gap: var(--space-md);
+    gap: var(--space-sm) var(--space-md);
     min-width: 0;
     padding: 2px 0;
     background: none;
@@ -3187,6 +3307,10 @@
     font-variant-numeric: tabular-nums;
     text-align: left;
     cursor: pointer;
+  }
+
+  .memory-change-toggle time {
+    white-space: nowrap;
   }
 
   .memory-change-chevron {
@@ -3201,9 +3325,59 @@
   }
 
   .memory-change-file {
-    min-width: 88px;
+    min-width: 72px;
     color: var(--color-text);
     font-weight: 500;
+  }
+
+  .pulse-recent-list {
+    display: grid;
+    gap: 2px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .pulse-recent-row {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: var(--space-sm);
+    width: 100%;
+    padding: 6px var(--space-sm);
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--color-text);
+    font: inherit;
+    font-size: var(--text-sm);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .pulse-recent-row:hover {
+    background: var(--color-row-hover);
+  }
+
+  .pulse-recent-row > :first-child {
+    justify-self: center;
+  }
+
+  .pulse-recent-row time {
+    color: var(--color-muted-2);
+    font-size: var(--text-xs);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pulse-recent-arrow {
+    color: var(--color-muted-2);
+    font-size: var(--text-xs);
+    opacity: 0.6;
+  }
+
+  .pulse-recent-row:hover .pulse-recent-arrow {
+    color: var(--color-text);
+    opacity: 1;
   }
 
   .skills-layout {
@@ -3454,10 +3628,32 @@
 
     .agent-activity-row {
       grid-template-columns: 16px minmax(0, 1fr) auto;
+      grid-template-areas:
+        "icon title time"
+        ". detail detail";
+      row-gap: 2px;
+    }
+
+    .agent-activity-row > :first-child {
+      grid-area: icon;
+    }
+
+    .agent-activity-title {
+      grid-area: title;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .agent-activity-row time {
+      grid-area: time;
+      white-space: nowrap;
     }
 
     .agent-activity-detail {
-      display: none;
+      grid-area: detail;
+      display: block;
     }
 
     /* Each model row becomes a stacked block: channel, model, then its keys. */
@@ -4479,6 +4675,12 @@
     cursor: pointer;
   }
 
+  @media (pointer: coarse), (max-width: 639px) {
+    .doc-card-editor-hint {
+      display: none;
+    }
+  }
+
   @media (pointer: coarse) {
     .code-block-copy,
     .code-block-action {
@@ -4487,8 +4689,16 @@
       font-size: var(--text-xs);
     }
 
-    .code-block-fold {
+    .code-block-fold,
+    .doc-card-fold,
+    .doc-card-action,
+    .timeline-filter {
       min-height: 36px;
+    }
+
+    .doc-card-action,
+    .timeline-filter {
+      padding: 4px var(--space-md);
     }
   }
 

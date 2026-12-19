@@ -11,7 +11,7 @@ import type { AgentProfile, AgentPulse, SleepOutlook } from "../../shared/api/ty
 import { LIST_ICON, PULSE_ICON } from "../../shared/ui/icons";
 import { StatusDot } from "../../shared/ui/StatusDot";
 import { useAgentQuery } from "./agentQuery";
-import { hasAttention, upcomingItems, useAgentOutlook } from "./outlook";
+import { hasAttention, isSleepScheduled, upcomingItems, useAgentOutlook } from "./outlook";
 import { formatChars, totalMemoryChars } from "./profileFormat";
 import { formatUpcomingTime } from "./scheduleFormat";
 import { latestProblems } from "./timeline";
@@ -52,7 +52,7 @@ interface NavItem {
 function memorySummary(profile: AgentProfile, outlook: SleepOutlook | undefined): string {
   const chars = totalMemoryChars(profile);
   const base = chars === 0 ? "Empty" : formatChars(chars);
-  if (outlook?.scheduler_enabled && outlook.targeted && outlook.next_check_at !== null) {
+  if (isSleepScheduled(outlook)) {
     return `${base} · Sleep ${outlook.pending_messages}/${outlook.threshold + 1}`;
   }
   return base;

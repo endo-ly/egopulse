@@ -129,7 +129,9 @@ function MemoryChangeItem({
             ›
           </span>
           <span className="memory-change-file">{change.file}</span>
-          <time dateTime={change.created_at}>{new Date(change.created_at).toLocaleString()}</time>
+          <time dateTime={change.created_at} title={new Date(change.created_at).toLocaleString()}>
+            {formatRelativeTime(change.created_at)}
+          </time>
           <span className="tab-switch-count">
             <span className="count-add">+{counts.add}</span>{" "}
             <span className="count-remove">−{counts.remove}</span>

@@ -90,6 +90,12 @@ export interface Problem {
   startedAt: string;
 }
 
+/** Whether a run failed or failed to deliver and needs attention. */
+export function isIssueRun(item: TimelineRun): boolean {
+  if (item.kind === "pulse") return item.run.status === "failed" || item.run.status === "skipped";
+  return item.run.status === "failed" || item.run.status === "partial_failure";
+}
+
 /**
  * Routines whose latest run failed or could not deliver: each enabled Pulse
  * intention's latest firing, and the latest sleep run that did work. A later

@@ -624,6 +624,7 @@ export function WebUI() {
               sessions={sessions}
               onChangeView={handleChangeAgentView}
               onOpenSession={handleSelectSession}
+              onOpenConfigAgents={() => handleSelectConfigSection("agents")}
             />
           ) : activeTab === "metrics" ? (
             <MetricsPanel

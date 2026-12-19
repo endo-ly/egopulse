@@ -38,6 +38,11 @@ export function hasAttention(pulse: AgentPulse | undefined, lastSleep: SleepRun 
   return latestProblems(pulse, lastSleep).length > 0;
 }
 
+/** Whether scheduled sleep will run on a future timer for this agent. */
+export function isSleepScheduled(outlook: SleepOutlook | undefined): outlook is SleepOutlook {
+  return Boolean(outlook?.scheduler_enabled && outlook.targeted && outlook.next_check_at !== null);
+}
+
 /** Whether a sleep check would run on the messages so far. */
 export function sleepWillRun(outlook: SleepOutlook): boolean {
   return outlook.pending_messages > outlook.threshold;

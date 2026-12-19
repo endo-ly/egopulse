@@ -18,7 +18,7 @@ import { channelLabel, formatRelativeTime } from "../../shared/lib/format";
 import { QueryState } from "../../shared/ui/QueryState";
 import { StatusDot } from "../../shared/ui/StatusDot";
 import { useAgentQuery } from "./agentQuery";
-import { sleepWillRun, upcomingItems, type UpcomingItem } from "./outlook";
+import { isSleepScheduled, sleepWillRun, upcomingItems, type UpcomingItem } from "./outlook";
 import { LaneGlyph, OutcomeLabel, ProblemsBanner } from "./parts";
 import { formatChars, llmSourceKey, totalMemoryChars } from "./profileFormat";
 import { pulseTone, statusLabel, statusTone, triggerLabel } from "./runStatus";
@@ -41,6 +41,7 @@ export interface AgentOverviewProps {
   outlook: SleepOutlook | undefined;
   lastSleep: SleepRun | undefined;
   onChangeView: (view: AgentView) => void;
+  onOpenConfigAgents?: () => void;
 }
 
 const RECENT_ACTIVITY = 5;
@@ -76,6 +77,7 @@ export function AgentOverview(props: AgentOverviewProps) {
       {(profile) => (
         <div className="agent-overview">
           <ProblemsBanner
+            agentId={agentId}
             pulse={pulse}
             lastSleep={lastSleep}
             onOpenRun={(run) => onChangeView({ section: "activity", run })}
@@ -88,7 +90,7 @@ export function AgentOverview(props: AgentOverviewProps) {
             lastMemoryChange={historyState.data?.[0]}
           />
           <div className="agent-overview-grid">
-            <ModelCard profile={profile} />
+            <ModelCard profile={profile} onOpenConfigAgents={props.onOpenConfigAgents} />
             <PromptCard profile={profile} onSelectSection={(section) => onChangeView({ section })} />
           </div>
           {pulse && outlook && (
@@ -193,12 +195,11 @@ function Stats({
   const byChannel = [...counts].sort((a, b) => b[1] - a[1]);
   const lastActive = sessions.reduce((latest, session) => Math.max(latest, session.last_message_time), 0);
   const memoryChars = totalMemoryChars(profile);
-  const sleepHint =
-    outlook?.scheduler_enabled && outlook.targeted && outlook.next_check_at !== null
-      ? `Sleep ${outlook.pending_messages}/${outlook.threshold + 1} msgs`
-      : lastMemoryChange
-        ? `${lastMemoryChange.file} updated ${formatRelativeTime(lastMemoryChange.created_at)}`
-        : "No sleep changes yet";
+  const sleepHint = isSleepScheduled(outlook)
+    ? `Sleep ${outlook.pending_messages}/${outlook.threshold + 1} msgs`
+    : lastMemoryChange
+      ? `${lastMemoryChange.file} updated ${formatRelativeTime(lastMemoryChange.created_at)}`
+      : "No sleep changes yet";
 
   return (
     <dl className="agent-stats">
@@ -230,10 +231,25 @@ function Stat({ label, value, hint }: { label: string; value: string; hint: stri
   );
 }
 
-function ModelCard({ profile }: { profile: AgentProfile }) {
+function ModelCard({
+  profile,
+  onOpenConfigAgents,
+}: {
+  profile: AgentProfile;
+  onOpenConfigAgents?: () => void;
+}) {
   const defaultLabel = profile.llm.length > 1 ? "Other channels" : "All channels";
   return (
-    <Card title="Model">
+    <Card
+      title="Model"
+      action={
+        onOpenConfigAgents ? (
+          <button type="button" className="text-link" onClick={onOpenConfigAgents}>
+            Edit in Config
+          </button>
+        ) : undefined
+      }
+    >
       <table className="agent-model-table">
         <thead>
           <tr>

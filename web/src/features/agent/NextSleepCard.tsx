@@ -1,6 +1,6 @@
 import type { SleepOutlook } from "../../shared/api/types";
 import { QueryState } from "../../shared/ui/QueryState";
-import { sleepWillRun } from "./outlook";
+import { isSleepScheduled, sleepWillRun } from "./outlook";
 import { LaneGlyph, OutcomeLabel } from "./parts";
 import { formatUpcomingTime } from "./scheduleFormat";
 
@@ -33,7 +33,7 @@ export function NextSleepCard({ outlook, onOpenActivity }: NextSleepCardProps) {
       <QueryState state={outlook}>
         {(data) => {
           const willRun = sleepWillRun(data);
-          const scheduled = data.scheduler_enabled && data.targeted && data.next_check_at !== null;
+          const scheduled = isSleepScheduled(data);
           const decision = scheduled
             ? willRun
               ? "Expected to run"

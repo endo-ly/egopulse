@@ -250,7 +250,7 @@ describe("ActivitySection and PulseSection in AgentPanel", () => {
     const runs = Array.from({ length: 45 }, (_, index) =>
       pulseRun(`run-${String(index).padStart(2, "0")}`, "morning", index + 1),
     );
-    stubApi({ pulseRuns: runs });
+    const requested = stubApi({ pulseRuns: runs });
     const { getByRole, findByRole, queryByRole } = renderPanel("t-paging");
     const history = getByRole("region", { name: "History" });
     const stamps = () =>
@@ -272,6 +272,48 @@ describe("ActivitySection and PulseSection in AgentPanel", () => {
     });
     expect(new Set(stamps()).size).toBe(45);
     expect(queryByRole("button", { name: "Load earlier" })).toBeNull();
+
+    // Assert: paused banner is visible while paged and Back to latest immediately refreshes the live head.
+    const pausedBar = await findByRole("status");
+    expect(pausedBar.textContent).toContain("Live updates paused");
+    const pulseRequestsBefore = requested.filter((url) => url.pathname === "/api/pulse/runs").length;
+    const sleepRequestsBefore = requested.filter((url) => url.pathname === "/api/sleep/runs").length;
+    fireEvent.click(within(pausedBar).getByRole("button", { name: "Back to latest" }));
+    await waitFor(() => {
+      expect(stamps()).toHaveLength(20);
+      expect(requested.filter((url) => url.pathname === "/api/pulse/runs").length).toBeGreaterThan(pulseRequestsBefore);
+      expect(requested.filter((url) => url.pathname === "/api/sleep/runs").length).toBeGreaterThan(sleepRequestsBefore);
+    });
+  });
+
+  it("filters_history_by_pulse_sleep_and_issues", async () => {
+    // Arrange
+    vi.spyOn(Date, "now").mockReturnValue(new Date(2026, 10, 1, 12, 0, 0).getTime());
+    stubApi({
+      pulseRuns: [
+        pulseRun("p-ok", "morning", 0.2),
+        pulseRun("p-fail", "morning", 0.3, { status: "failed", output_kind: null, error_message: "boom" }),
+      ],
+      sleepRuns: [sleepRun("s-ok", 0.4)],
+    });
+    const { getByRole } = renderPanel("t-history-filter");
+    const history = getByRole("region", { name: "History" });
+    await waitFor(() => expect(history.querySelectorAll(".timeline-row")).toHaveLength(3));
+    const filters = within(history).getByRole("group", { name: "History filter" });
+
+    // Act / Assert: Pulse only
+    fireEvent.click(within(filters).getByRole("button", { name: "Pulse" }));
+    expect(history.querySelectorAll(".timeline-row")).toHaveLength(2);
+
+    // Act / Assert: Sleep only
+    fireEvent.click(within(filters).getByRole("button", { name: "Sleep" }));
+    expect(history.querySelectorAll(".timeline-row")).toHaveLength(1);
+    expect(history.textContent).toContain("Sleep");
+
+    // Act / Assert: Issues only
+    fireEvent.click(within(filters).getByRole("button", { name: "Issues" }));
+    expect(history.querySelectorAll(".timeline-row")).toHaveLength(1);
+    expect(history.textContent).toContain("boom");
   });
 
   it("opens_a_run_beside_the_timeline_and_closes_it_again", async () => {
@@ -453,6 +495,27 @@ describe("ActivitySection and PulseSection in AgentPanel", () => {
     expect(detail.querySelector(".doc-card")!.textContent).toContain("Wrap up the day.");
     expect(container.textContent).not.toContain("History");
     expect(onChangeView).toHaveBeenCalledWith({ section: "pulse", intentionId: "morning" });
+
+    // Act: open a recent firing from Pulse detail
+    const recent = within(detail).getByRole("region", { name: "Recent firings" });
+    fireEvent.click(within(recent).getByRole("button", { name: /Failed/ }));
+
+    // Assert
+    expect(onChangeView).toHaveBeenCalledWith({ section: "activity", run: { kind: "pulse", id: "evening-fail" } });
+  });
+
+  it("shows_the_pulse_yaml_path_when_parsing_fails", async () => {
+    // Arrange
+    stubApi({
+      pulse: { ...PULSE, enabled: null, error: "bad yaml", default_delivery: null, intentions: [] },
+    });
+
+    // Act
+    const { findByRole } = renderPanel("t-pulse-path-error");
+
+    // Assert
+    const alert = await findByRole("alert");
+    expect(alert.textContent).toContain("agents/lyre/PULSE.yaml");
   });
 
   it("reports_a_selection_that_is_no_longer_in_the_pulse_definition", async () => {

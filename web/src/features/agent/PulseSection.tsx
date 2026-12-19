@@ -1,33 +1,49 @@
 import type { AgentPulse, PulseIntention, SessionEntry } from "../../shared/api/types";
-import { channelLabel } from "../../shared/lib/format";
+import { channelLabel, formatRelativeTime } from "../../shared/lib/format";
 import { EmptyState } from "../../shared/ui/EmptyState";
 import { PULSE_ICON } from "../../shared/ui/icons";
 import { QueryState } from "../../shared/ui/QueryState";
+import { StatusDot } from "../../shared/ui/StatusDot";
 import { DocumentCard } from "./DocumentCard";
-import { MetaLine, OutcomeLabel } from "./parts";
-import { describeDelivery, describeNextDue, describeNextDueInList, describeSchedule } from "./scheduleFormat";
+import { MetaLine, OutcomeLabel, PulseParseErrorNotice } from "./parts";
+import { pulseTone } from "./runStatus";
+import {
+  describeDelivery,
+  describeNextDue,
+  describeNextDueInList,
+  describeSchedule,
+  formatRunTime,
+  pulseOutcomeLabel,
+} from "./scheduleFormat";
 
 export interface PulseSectionProps {
+  agentId: string;
   pulse: { data: AgentPulse | undefined; loading: boolean; error: Error | null };
   sessions: readonly SessionEntry[];
   /** The selected intention; null selects the first. */
   intentionId: string | null;
   onSelectIntention: (intentionId: string) => void;
   onOpenSession: (sessionKey: string) => void;
+  onOpenRun: (runId: string) => void;
 }
 
 /** Pulse: the agent-level settings and each intention's definition. */
-export function PulseSection({ pulse, sessions, intentionId, onSelectIntention, onOpenSession }: PulseSectionProps) {
+export function PulseSection({
+  agentId,
+  pulse,
+  sessions,
+  intentionId,
+  onSelectIntention,
+  onOpenSession,
+  onOpenRun,
+}: PulseSectionProps) {
   return (
     <QueryState state={pulse}>
       {(data) => (
         <div className="agent-page">
           {data.error !== null ? (
             <div className="schedule-alert" role="alert">
-              <div className="schedule-alert-item">
-                <p>PULSE.yaml could not be read, so no intention fires until it is fixed.</p>
-                <pre className="row-error">{data.error}</pre>
-              </div>
+              <PulseParseErrorNotice agentId={agentId} error={data.error} />
             </div>
           ) : (
             <dl className="agent-kv">
@@ -57,6 +73,7 @@ export function PulseSection({ pulse, sessions, intentionId, onSelectIntention, 
             intentionId={intentionId}
             onSelectIntention={onSelectIntention}
             onOpenSession={onOpenSession}
+            onOpenRun={onOpenRun}
           />
         </div>
       )}
@@ -70,7 +87,8 @@ function Intentions({
   intentionId,
   onSelectIntention,
   onOpenSession,
-}: Omit<PulseSectionProps, "pulse"> & { pulse: AgentPulse }) {
+  onOpenRun,
+}: Omit<PulseSectionProps, "agentId" | "pulse"> & { pulse: AgentPulse }) {
   if (pulse.error !== null) return null;
   if (pulse.intentions.length === 0) {
     return (
@@ -122,6 +140,7 @@ function Intentions({
           pulse={pulse}
           sessions={sessions}
           onOpenSession={onOpenSession}
+          onOpenRun={onOpenRun}
         />
       ) : (
         <section className="skill-detail" aria-label="Intention not found">
@@ -144,11 +163,13 @@ function IntentionDetail({
   pulse,
   sessions,
   onOpenSession,
+  onOpenRun,
 }: {
   intention: PulseIntention;
   pulse: AgentPulse;
   sessions: readonly SessionEntry[];
   onOpenSession: (sessionKey: string) => void;
+  onOpenRun: (runId: string) => void;
 }) {
   const on = pulse.enabled === true && intention.enabled;
   const delivery = describeDelivery(intention, pulse.default_delivery, sessions);
@@ -203,6 +224,31 @@ function IntentionDetail({
         </div>
       </dl>
       <DocumentCard eyebrow="Attention" path={`PULSE.yaml · ${intention.id}`} content={intention.attention} />
+      <section className="run-detail-section" aria-label="Recent firings">
+        <h3 className="run-detail-section-title">Recent firings</h3>
+        {intention.recent_runs.length === 0 ? (
+          <p className="field-note">No firings recorded yet.</p>
+        ) : (
+          <ul className="pulse-recent-list">
+            {intention.recent_runs.map((run) => (
+              <li key={run.id}>
+                <button type="button" className="pulse-recent-row" onClick={() => onOpenRun(run.id)}>
+                  <StatusDot tone={pulseTone(run.status)} />
+                  <span>
+                    <OutcomeLabel tone={pulseTone(run.status)}>{pulseOutcomeLabel(run)}</OutcomeLabel>
+                  </span>
+                  <time dateTime={run.started_at} title={formatRunTime(run.started_at)}>
+                    {formatRelativeTime(run.started_at)}
+                  </time>
+                  <span className="pulse-recent-arrow" aria-hidden="true">
+                    ↗
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
     </section>
   );
 }

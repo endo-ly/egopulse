@@ -16,6 +16,7 @@ export interface AgentPanelProps {
   sessions: SessionEntry[];
   onChangeView: (view: AgentView) => void;
   onOpenSession: (sessionKey: string) => void;
+  onOpenConfigAgents?: () => void;
 }
 
 const HEADINGS = {
@@ -48,7 +49,7 @@ const HEADINGS = {
 
 /** Unified Agent screen: identity, prompt context, memory, and autonomous activity. */
 export function AgentPanel(props: AgentPanelProps) {
-  const { agentId, authToken, view, avatarUrl, sessions, onChangeView, onOpenSession } = props;
+  const { agentId, authToken, view, avatarUrl, sessions, onChangeView, onOpenSession, onOpenConfigAgents } = props;
   const { pulse, sleep, lastSleep } = useAgentOutlook(agentId, authToken, {
     poll: view.section === "activity",
   });
@@ -75,42 +76,49 @@ export function AgentPanel(props: AgentPanelProps) {
   return (
     <div className="screen-panel">
       <header className="screen-header">
-        <h1 className="panel-title">{heading.title}</h1>
-        {"description" in heading && <p className="panel-description">{heading.description}</p>}
+        <div className="screen-header-inner">
+          <h1 className="panel-title">{heading.title}</h1>
+          {"description" in heading && <p className="panel-description">{heading.description}</p>}
+        </div>
       </header>
       <div className="agent-panel-body">
-        {view.section === "overview" ? (
-          <AgentOverview
-            agentId={agentId}
-            authToken={authToken}
-            avatarUrl={avatarUrl}
-            sessions={sessions}
-            pulse={pulse.data}
-            outlook={sleep.data}
-            lastSleep={lastSleep.data}
-            onChangeView={onChangeView}
-          />
-        ) : view.section === "soul" || view.section === "rules" || view.section === "secret" ? (
-          <PromptFileView key={`${agentId}:${view.section}`} agentId={agentId} authToken={authToken} kind={view.section} />
-        ) : view.section === "memory" ? (
-          <MemorySection
-            agentId={agentId}
-            authToken={authToken}
-            sleepOutlook={sleep}
-            onOpenActivity={() => onChangeView({ section: "activity", run: null })}
-            onOpenSleepRun={(runId) => onChangeView({ section: "activity", run: { kind: "sleep", id: runId } })}
-          />
-        ) : view.section === "skills" ? (
-          <SkillsSection authToken={authToken} />
-        ) : view.section === "pulse" ? (
-          <PulseSection
-            pulse={pulse}
-            sessions={sessions}
-            intentionId={view.intentionId}
-            onSelectIntention={(intentionId) => onChangeView({ section: "pulse", intentionId })}
-            onOpenSession={onOpenSession}
-          />
-        ) : null}
+        <div className="agent-panel-inner">
+          {view.section === "overview" ? (
+            <AgentOverview
+              agentId={agentId}
+              authToken={authToken}
+              avatarUrl={avatarUrl}
+              sessions={sessions}
+              pulse={pulse.data}
+              outlook={sleep.data}
+              lastSleep={lastSleep.data}
+              onChangeView={onChangeView}
+              onOpenConfigAgents={onOpenConfigAgents}
+            />
+          ) : view.section === "soul" || view.section === "rules" || view.section === "secret" ? (
+            <PromptFileView key={`${agentId}:${view.section}`} agentId={agentId} authToken={authToken} kind={view.section} />
+          ) : view.section === "memory" ? (
+            <MemorySection
+              agentId={agentId}
+              authToken={authToken}
+              sleepOutlook={sleep}
+              onOpenActivity={() => onChangeView({ section: "activity", run: null })}
+              onOpenSleepRun={(runId) => onChangeView({ section: "activity", run: { kind: "sleep", id: runId } })}
+            />
+          ) : view.section === "skills" ? (
+            <SkillsSection authToken={authToken} />
+          ) : view.section === "pulse" ? (
+            <PulseSection
+              agentId={agentId}
+              pulse={pulse}
+              sessions={sessions}
+              intentionId={view.intentionId}
+              onSelectIntention={(intentionId) => onChangeView({ section: "pulse", intentionId })}
+              onOpenSession={onOpenSession}
+              onOpenRun={(runId) => onChangeView({ section: "activity", run: { kind: "pulse", id: runId } })}
+            />
+          ) : null}
+        </div>
       </div>
     </div>
   );

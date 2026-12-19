@@ -19,7 +19,7 @@ import {
   pulseOutcomeLabel,
   sleepTitle,
 } from "./scheduleFormat";
-import { groupTimeline, isQuiet, mergeRunPages, type TimelineEntry, type TimelineRun } from "./timeline";
+import { groupTimeline, isIssueRun, isQuiet, mergeRunPages, type TimelineEntry, type TimelineRun } from "./timeline";
 
 const PAGE_SIZE = 20;
 
@@ -164,7 +164,30 @@ function pageCursor(page: RunPage<{ id: string; started_at: string }>): string |
   return last ? `${last.started_at}|${last.id}` : null;
 }
 
+type HistoryFilter = "all" | "pulse" | "sleep" | "issues";
+
+const HISTORY_FILTERS: readonly { id: HistoryFilter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "pulse", label: "Pulse" },
+  { id: "sleep", label: "Sleep" },
+  { id: "issues", label: "Issues" },
+];
+
+function matchesHistoryFilter(item: TimelineRun, filter: HistoryFilter): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "pulse":
+      return item.kind === "pulse";
+    case "sleep":
+      return item.kind === "sleep";
+    case "issues":
+      return isIssueRun(item);
+  }
+}
+
 function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
+  const [filter, setFilter] = useState<HistoryFilter>("all");
   const [showQuiet, setShowQuiet] = useState(false);
   const [expandedQuiet, setExpandedQuiet] = useState<ReadonlySet<string>>(new Set());
   // Null while the newest page is live. Paging back freezes the list: the page
@@ -232,11 +255,14 @@ function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
     );
   } else {
     const { runs, hasMore } = mergeRunPages(paged?.pulse ?? pulseRuns.data, paged?.sleep ?? sleepRuns.data);
-    const days = groupTimeline(runs, showQuiet);
+    const filteredRuns = runs.filter((item) => matchesHistoryFilter(item, filter));
+    const days = groupTimeline(filteredRuns, showQuiet || filter === "issues");
     const expand = (key: string) => setExpandedQuiet((keys) => new Set(keys).add(key));
     body =
       days.length === 0 ? (
-        <p className="timeline-note">Nothing has run yet.</p>
+        <p className="timeline-note">
+          {runs.length === 0 ? "Nothing has run yet." : "No matching runs in the loaded history."}
+        </p>
       ) : (
         <>
           {days.map((day) => (
@@ -278,11 +304,45 @@ function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
     <section className="timeline-section" aria-label="History">
       <div className="timeline-heading-row">
         <h2 className="timeline-heading">History</h2>
-        <label className="timeline-toggle">
-          <input type="checkbox" checked={showQuiet} onChange={(event) => setShowQuiet(event.target.checked)} />
-          Show quiet runs
-        </label>
+        <div className="timeline-controls">
+          <div className="timeline-filters" role="group" aria-label="History filter">
+            {HISTORY_FILTERS.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                className="timeline-filter"
+                aria-pressed={filter === option.id}
+                onClick={() => setFilter(option.id)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+          {filter !== "issues" && (
+            <label className="timeline-toggle">
+              <input type="checkbox" checked={showQuiet} onChange={(event) => setShowQuiet(event.target.checked)} />
+              Show quiet runs
+            </label>
+          )}
+        </div>
       </div>
+      {paged !== null && (
+        <div className="timeline-paused-bar" role="status">
+          <span>Live updates paused while viewing earlier runs.</span>
+          <button
+            type="button"
+            className="text-link"
+            onClick={() => {
+              setPaged(null);
+              setOlderError(null);
+              pulseRuns.refresh();
+              sleepRuns.refresh();
+            }}
+          >
+            Back to latest
+          </button>
+        </div>
+      )}
       {body}
     </section>
   );

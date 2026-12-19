@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from "react";
 
+import { useCopyButton } from "../../shared/hooks/useCopyButton";
 import { MarkdownRenderer } from "../../shared/ui/MarkdownRenderer";
 
 type DocumentTone = "applied" | "inactive";
@@ -20,7 +21,7 @@ export interface DocumentCardProps {
   markdown?: boolean;
   /** Long content starts folded with a control to show all of it. */
   collapsible?: boolean;
-  /** Header controls rendered before the Raw toggle. */
+  /** Header controls rendered before the Copy and Raw toggles. */
   actions?: ReactNode;
   /** Replaces the default body; used by the inline editor. */
   children?: ReactNode;
@@ -39,9 +40,13 @@ export function DocumentCard({
   children,
 }: DocumentCardProps) {
   const [raw, setRaw] = useState(false);
-  const foldable = collapsible && content !== null && content.split("\n").length > FOLD_LINES;
+  const { copy, label: copyLabel } = useCopyButton();
+  const lineCount = content !== null ? content.split("\n").length : 0;
+  const foldable = collapsible && content !== null && lineCount > FOLD_LINES;
   const [expanded, setExpanded] = useState(false);
   const folded = foldable && !expanded;
+  const showBodyControls = children == null && Boolean(content);
+  const hasActions = Boolean(actions) || showBodyControls;
 
   return (
     <article className="doc-card" data-tone={tone}>
@@ -49,16 +54,30 @@ export function DocumentCard({
         {eyebrow && <span className="doc-card-eyebrow">{eyebrow}</span>}
         <code className="doc-card-path">{path}</code>
         {status && <span className="doc-card-status">{status}</span>}
-        {actions}
-        {content && markdown && (
-          <button
-            type="button"
-            className="doc-card-action"
-            aria-pressed={raw}
-            onClick={() => setRaw((value) => !value)}
-          >
-            Raw
-          </button>
+        {hasActions && (
+          <span className="doc-card-actions">
+            {actions}
+            {showBodyControls && content && (
+              <button
+                type="button"
+                className="doc-card-action"
+                onClick={() => copy(content)}
+                aria-label={copyLabel === "Copy" ? `Copy ${path}` : `${copyLabel} ${path}`}
+              >
+                {copyLabel}
+              </button>
+            )}
+            {showBodyControls && markdown && (
+              <button
+                type="button"
+                className="doc-card-action"
+                aria-pressed={raw}
+                onClick={() => setRaw((value) => !value)}
+              >
+                Raw
+              </button>
+            )}
+          </span>
         )}
       </header>
       {children != null ? (
@@ -82,7 +101,7 @@ export function DocumentCard({
               aria-expanded={expanded}
               onClick={() => setExpanded((value) => !value)}
             >
-              {expanded ? "Show less" : "Show all"}
+              {expanded ? "Show less" : `Show all (${lineCount} lines)`}
             </button>
           )}
         </>
