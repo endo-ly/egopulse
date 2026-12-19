@@ -51,6 +51,7 @@ npm run typecheck --prefix web
 npm test --prefix web
 npm run build --prefix web
 cd web && npm run dev
+npm run dev:mock --prefix web -- --host 0.0.0.0 --port 5173  # モック確認用（ヘッドレス環境では 0.0.0.0 で公開する）
 
 # === リリースビルド＆稼働中差し替え ===
 cargo build --release -p egopulse
