@@ -119,24 +119,7 @@ coderabbit --prompt-only -t committed --base main
 - GitHub Flow: ブランチ `<type>/<desc>`
 - コミット: Conventional Commits（英語）
 - ワークフロー: `ci.yml`(テスト), `release.yml`(リリース), `docs.yml`(ドキュメントサイトのビルド・Pagesデプロイ)
-- ブレインストーミングや壁打ち系など、**計画なし**で進めた実装: mainブランチで作業してよい
-- Issue, Planなど、**計画あり**で進めた実装: Git Worktreeを作成しその中で作業する（`worktree-create` skill使用）
 - PR description は日本語。該当Issueがある場合は `Close #XX` 明記
-- PR レビューはCoderabbitが自動で提供。PR作成後10分程度の時間差あり。PR作成後、`sleep 15m`をした後、レビューバック用Skill（`pr-review-back-workflow`）を実行する。
-#### Plan
-  - Planのスコープ: WT作成 -> 実装・コミット(TDD Cycle) -> 自己レビュー -> PR作成 -> PRレビュー対応
-  - 計画には必ずUTや動作確認などの検証を入れる
-
-- プラン自体のレビューは以下の方法でCodexにレビュー依頼する。最大3回。ただしあなたがGPT系モデルの場合はレビュー不要。
-
-初回:
-```bash
-codex exec -m gpt-5.5 "このプランをレビューして。致命的な点だけ指摘して: {plan_path}"
-```
-更新:
-```bash
-codex exec resume --last -m gpt-5.5 "プランを更新したからレビューして。致命的な点だけ指摘して: {plan_path}"
-```
 
 #### Review
 
