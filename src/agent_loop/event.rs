@@ -43,6 +43,8 @@ pub(crate) enum AgentEvent {
         call_id: String,
         /// Files delivered to a channel that renders them later (Web).
         attachments: Vec<AttachmentInfo>,
+        /// Ledger failure classification when `is_error` is true.
+        error_kind: Option<String>,
     },
     /// A human message accepted during the Tool phase and committed after its
     /// Tool Results. The event is emitted only after the database commit.

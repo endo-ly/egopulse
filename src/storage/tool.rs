@@ -21,7 +21,7 @@ impl Database {
         let conn = self.get_conn()?;
         let mut stmt = conn.prepare_cached(
             "SELECT id, message_id, tool_name, tool_input, tool_output, timestamp,
-                    state, error_kind, error_message
+                    started_at, finished_at, state, error_kind, error_message
              FROM tool_calls WHERE chat_id = ?1 ORDER BY timestamp",
         )?;
         let calls = stmt
@@ -33,9 +33,11 @@ impl Database {
                     tool_input: row.get(3)?,
                     tool_output: row.get(4)?,
                     timestamp: row.get(5)?,
-                    state: parse_row_enum!(row, 6, ToolState)?,
-                    error_kind: row.get(7)?,
-                    error_message: row.get(8)?,
+                    started_at: row.get(6)?,
+                    finished_at: row.get(7)?,
+                    state: parse_row_enum!(row, 8, ToolState)?,
+                    error_kind: row.get(9)?,
+                    error_message: row.get(10)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -64,7 +66,7 @@ impl Database {
             .join(",");
         let sql = format!(
             "SELECT id, message_id, tool_name, tool_input, tool_output, timestamp,
-                    state, error_kind, error_message
+                    started_at, finished_at, state, error_kind, error_message
              FROM tool_calls
              WHERE chat_id = ?1 AND message_id IN ({placeholders})
              ORDER BY timestamp"
@@ -88,9 +90,11 @@ impl Database {
                     tool_input: row.get(3)?,
                     tool_output: row.get(4)?,
                     timestamp: row.get(5)?,
-                    state: parse_row_enum!(row, 6, ToolState)?,
-                    error_kind: row.get(7)?,
-                    error_message: row.get(8)?,
+                    started_at: row.get(6)?,
+                    finished_at: row.get(7)?,
+                    state: parse_row_enum!(row, 8, ToolState)?,
+                    error_kind: row.get(9)?,
+                    error_message: row.get(10)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -150,6 +154,10 @@ pub(crate) struct ReadOnlyToolOutcome {
     /// Ledger failure kind (`ToolErrorKind::as_ledger_str`).
     pub error_kind: Option<String>,
     pub error_message: Option<String>,
+    /// RFC3339 execution start timestamp recorded before invoking the Tool.
+    pub started_at: String,
+    /// RFC3339 execution completion timestamp recorded after the Tool returned.
+    pub finished_at: String,
 }
 
 /// Outcome of [`Database::claim_tool_execution`].
@@ -377,8 +385,8 @@ impl Database {
                      (id, chat_id, message_id, tool_name, tool_input, tool_output, timestamp,
                       turn_id, state, input_hash, idempotency_class, started_at, finished_at,
                       error_kind, error_message)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'read_only', ?7, ?11,
-                         ?12, ?13)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'read_only', ?11, ?12,
+                         ?13, ?14)",
                 params![
                     &outcome.tool_call_id,
                     outcome.chat_id,
@@ -390,7 +398,8 @@ impl Database {
                     &outcome.turn_id,
                     state,
                     &outcome.input_hash,
-                    &now,
+                    &outcome.started_at,
+                    &outcome.finished_at,
                     error_kind,
                     error_message,
                 ],
@@ -721,6 +730,8 @@ mod tests {
             succeeded: true,
             error_kind: None,
             error_message: None,
+            started_at: "2024-01-01T00:00:00.000Z".to_string(),
+            finished_at: "2024-01-01T00:00:00.042Z".to_string(),
         }
     }
 
@@ -965,6 +976,8 @@ mod tests {
                 succeeded: true,
                 error_kind: None,
                 error_message: None,
+                started_at: "2024-01-01T00:00:01.000Z".to_string(),
+                finished_at: "2024-01-01T00:00:01.035Z".to_string(),
             },
             ReadOnlyToolOutcome {
                 turn_id: "turn-1".to_string(),
@@ -978,6 +991,8 @@ mod tests {
                 succeeded: false,
                 error_kind: Some("not_found".to_string()),
                 error_message: Some("File not found: x".to_string()),
+                started_at: "2024-01-01T00:00:01.000Z".to_string(),
+                finished_at: "2024-01-01T00:00:01.012Z".to_string(),
             },
         ];
 
@@ -1000,12 +1015,28 @@ mod tests {
             .expect("read row");
         assert_eq!(read_call.state, ToolState::Succeeded);
         assert_eq!(read_call.tool_output.as_deref(), Some("file-content"));
+        assert_eq!(
+            read_call.started_at.as_deref(),
+            Some("2024-01-01T00:00:01.000Z")
+        );
+        assert_eq!(
+            read_call.finished_at.as_deref(),
+            Some("2024-01-01T00:00:01.035Z")
+        );
         let grep_call = calls
             .iter()
             .find(|call| call.tool_name == "grep")
             .expect("grep row");
         assert_eq!(grep_call.state, ToolState::Failed);
         assert_eq!(grep_call.error_kind.as_deref(), Some("not_found"));
+        assert_eq!(
+            grep_call.started_at.as_deref(),
+            Some("2024-01-01T00:00:01.000Z")
+        );
+        assert_eq!(
+            grep_call.finished_at.as_deref(),
+            Some("2024-01-01T00:00:01.012Z")
+        );
         assert_eq!(
             grep_call.error_message.as_deref(),
             Some("File not found: x")

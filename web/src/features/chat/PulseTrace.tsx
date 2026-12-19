@@ -3,7 +3,9 @@ import type { ChatMessage } from "../../shared/api/types";
 import { MarkdownRenderer } from "../../shared/ui/MarkdownRenderer";
 import { AttachmentCard } from "./AttachmentCard";
 import { ToolCard } from "./ToolCard";
+import { ToolGroup } from "./ToolGroup";
 import { parseToolEvent, toolAttachments, toolCaption } from "./toolEvent";
+import { groupConsecutiveTools } from "./toolGroup";
 import type { PulseTraceData } from "./timelineEntries";
 
 export interface PulseTraceProps {
@@ -48,13 +50,17 @@ export function PulseTrace({ trace, authToken }: PulseTraceProps) {
       )}
       {expandable && expanded && (
         <div id={bodyId} className="pulse-trace-body">
-          {trace.entries.map((entry) => (
-            <PulseTraceEntry
-              key={entry.id}
-              message={entry}
-              authToken={authToken}
-            />
-          ))}
+          {groupConsecutiveTools(trace.entries, (entry) => entry).map((row) =>
+            row.kind === "tool_group" ? (
+              <ToolGroup key={`tool-group:${row.items[0].message.id}`} items={row.items} />
+            ) : (
+              <PulseTraceEntry
+                key={row.item.id}
+                message={row.item}
+                authToken={authToken}
+              />
+            ),
+          )}
         </div>
       )}
     </div>
@@ -86,7 +92,7 @@ function PulseTraceEntry({
         </>
       );
     }
-    return <ToolCard event={toolEvent} />;
+    return <ToolCard event={toolEvent} startedAt={message.timestamp} />;
   }
   if (message.pulse?.role === "input") {
     return <p className="pulse-trace-input">{message.content}</p>;

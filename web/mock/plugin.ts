@@ -413,8 +413,9 @@ const MESSAGES: MockHistoryMessage[] = [
     sender_id: "lyre",
     sender_kind: "assistant" as const,
     content: JSON.stringify({
-      tool: "shell",
+      tool: "bash",
       status: "error",
+      error_kind: "exec_error",
       result: "command not found: rake",
       input: { command: "rake assets:precompile" },
       duration_ms: 312,
@@ -423,11 +424,60 @@ const MESSAGES: MockHistoryMessage[] = [
     message_kind: "tool_call",
   },
   {
+    id: "m-tool-3",
+    sender_id: "lyre",
+    sender_kind: "assistant" as const,
+    content: JSON.stringify({
+      tool: "grep",
+      status: "success",
+      result: "web/src/features/chat/ToolCard.tsx:22: function buildSummary",
+      input: { pattern: "buildSummary", path: "web/src", glob: "*.tsx" },
+      duration_ms: 48,
+    }),
+    timestamp: "2026-07-03T09:58:40.000Z",
+    message_kind: "tool_call",
+  },
+  {
+    id: "m-tool-4",
+    sender_id: "lyre",
+    sender_kind: "assistant" as const,
+    content: JSON.stringify({
+      tool: "edit",
+      status: "success",
+      result: "Updated 1 region in web/src/styles/app.css",
+      input: {
+        path: "web/src/styles/app.css",
+        edits: [
+          {
+            oldText: ".message-body {\n  color: #ffffff;\n  overflow-wrap: anywhere;\n}",
+            newText: ".message-body {\n  color: var(--color-text);\n  overflow-wrap: break-word;\n}",
+          },
+        ],
+      },
+      duration_ms: 19,
+    }),
+    timestamp: "2026-07-03T09:58:45.000Z",
+    message_kind: "tool_call",
+  },
+  {
+    id: "m-tool-5",
+    sender_id: "lyre",
+    sender_kind: "assistant" as const,
+    content: JSON.stringify({
+      tool: "bash",
+      status: "uncertain",
+      result: "interrupted before the result was recorded",
+      input: { command: "cargo test --workspace" },
+    }),
+    timestamp: "2026-07-03T09:58:50.000Z",
+    message_kind: "tool_call",
+  },
+  {
     id: "m4",
     sender_id: "lyre",
     sender_kind: "assistant" as const,
     content:
-      "エラー状態のツールカードは自動的に展開され、赤い `error` バッジで表示されます（上の `shell` を参照）。成功時は所要時間バッジ付きで折りたたまれます。",
+      "エラー・中断・成功いずれも初期状態は折りたたまれ、クリックすると `Command` / `Diff` / `Output` / `Error` を確認できます。",
     timestamp: "2026-07-03T09:59:00.000Z",
     message_kind: "text",
   },

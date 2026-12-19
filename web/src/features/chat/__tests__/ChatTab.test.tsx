@@ -427,4 +427,50 @@ describe("ChatTab", () => {
     expect(rows[2].querySelector(".timeline-date-separator")?.textContent).toBe("2026/07/04");
     expect(rows[2].classList.contains("search-highlight")).toBe(true);
   });
+
+  it("groups_consecutive_tools_within_same_day_and_remaps_jump_index", () => {
+    // Arrange
+    const mkTool = (id: string, name: string, timestamp: string): ChatMessage => ({
+      id,
+      sender_id: "assistant",
+      sender_kind: "assistant",
+      content: JSON.stringify({ tool: name, status: "success", result: "ok", duration_ms: 10 }),
+      timestamp,
+      message_kind: "tool_call",
+    });
+    const entries = [
+      { message: mkTool("t1", "read", "2026-07-03T10:00:00.000Z") },
+      { message: mkTool("t2", "grep", "2026-07-03T10:00:01.000Z") },
+      { message: mkTool("t3", "bash", "2026-07-04T10:00:00.000Z") },
+      {
+        message: {
+          id: "after",
+          sender_id: "lyre",
+          sender_kind: "assistant" as const,
+          content: "done",
+          timestamp: "2026-07-04T10:00:05.000Z",
+          message_kind: "message",
+        },
+      },
+    ];
+
+    // Act: jumpRequest targets original entry index 3 ("after"), which maps to
+    // display row index 2 because t1 + t2 are grouped into one row.
+    const { container } = render(
+      <ChatTab
+        channel="web"
+        readOnly={false}
+        entries={entries}
+        jumpRequest={{ index: 3, seq: 1 }}
+      />,
+    );
+
+    // Assert
+    const rows = container.querySelectorAll(".timeline-messages > *");
+    expect(rows).toHaveLength(3);
+    expect(rows[0].querySelector(".tool-group")).toBeTruthy();
+    expect(rows[1].querySelector(".tool-card")).toBeTruthy();
+    expect(rows[1].querySelector(".timeline-date-separator")?.textContent).toBe("2026/07/04");
+    expect(rows[2].classList.contains("search-highlight")).toBe(true);
+  });
 });

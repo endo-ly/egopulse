@@ -889,13 +889,19 @@ impl<'a> AgentLoop<'a> {
                 });
             })),
             on_result: Some(Arc::new(move |outcome: &ExecutedToolCall| {
+                let preview =
+                    crate::agent_loop::message_format::extract_tool_result_text(&outcome.payload);
                 result_emitter.emit(AgentEvent::ToolResult {
                     call_id: outcome.tool_call.id.clone(),
                     name: outcome.tool_call.name.clone(),
                     is_error: outcome.result.is_error,
-                    preview: truncate_by_chars(&outcome.payload, MAX_TOOL_RESULT_TEXT_CHARS),
+                    preview: truncate_by_chars(&preview, MAX_TOOL_RESULT_TEXT_CHARS),
                     duration_ms: outcome.duration_ms,
                     attachments: outcome.result.attachments.clone(),
+                    error_kind: outcome
+                        .result
+                        .error_kind
+                        .map(|kind| kind.as_ledger_str().to_string()),
                 });
             })),
         };

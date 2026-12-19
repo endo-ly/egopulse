@@ -95,6 +95,22 @@ pub(crate) fn format_tool_result(
     payload.to_string()
 }
 
+/// Extracts the human-facing result text from a structured tool result payload.
+///
+/// Falls back to the raw string when the payload is not JSON or lacks a string
+/// `result` field.
+pub(crate) fn extract_tool_result_text(payload: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("result")
+                .and_then(|r| r.as_str())
+                .map(String::from)
+        })
+        .unwrap_or_else(|| payload.to_string())
+}
+
 pub(crate) fn tool_message_content(
     payload: &str,
     result: &crate::tools::ToolResult,
@@ -723,5 +739,19 @@ mod tests {
         // Assert
         assert!(input.ends_with(RECOVERY_INSTRUCTIONS));
         assert!(!input.contains("unknown"));
+    }
+
+    #[test]
+    fn extract_tool_result_text_unwraps_json_and_preserves_plain_text() {
+        // Act & Assert
+        assert_eq!(
+            extract_tool_result_text(r#"{"tool":"read","status":"success","result":"file body"}"#),
+            "file body"
+        );
+        assert_eq!(
+            extract_tool_result_text(r#"{"tool":"read","status":"success"}"#),
+            r#"{"tool":"read","status":"success"}"#
+        );
+        assert_eq!(extract_tool_result_text("plain text"), "plain text");
     }
 }

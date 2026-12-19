@@ -351,6 +351,13 @@ pub(super) async fn get_history(
 /// The card status follows the ledger `state`, not the presence of an output:
 /// failed and uncertain calls carry no output by design, so deriving `pending`
 /// from a missing output would freeze them as running forever.
+fn tool_call_duration_ms(tool_call: &ToolCall) -> Option<i64> {
+    let started = chrono::DateTime::parse_from_rfc3339(tool_call.started_at.as_deref()?).ok()?;
+    let finished = chrono::DateTime::parse_from_rfc3339(tool_call.finished_at.as_deref()?).ok()?;
+    let ms = finished.signed_duration_since(started).num_milliseconds();
+    (ms >= 0).then_some(ms)
+}
+
 fn tool_call_entry(tool_call: &ToolCall, pulse_intentions: &PulseIntentions) -> serde_json::Value {
     let input = serde_json::from_str::<serde_json::Value>(&tool_call.tool_input)
         .unwrap_or(serde_json::Value::Null);
@@ -359,16 +366,12 @@ fn tool_call_entry(tool_call: &ToolCall, pulse_intentions: &PulseIntentions) -> 
         // The ledger state is the source of truth for the card status; the
         // output only carries the result body.
         (ToolState::Succeeded, Some(output)) => {
-            let parsed = serde_json::from_str::<serde_json::Value>(output)
-                .unwrap_or(serde_json::Value::Null);
-            if let Some(value) = parsed.get("attachments").filter(|value| value.is_array()) {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(output)
+                && let Some(value) = parsed.get("attachments").filter(|value| value.is_array())
+            {
                 attachments = value.clone();
             }
-            let result = parsed
-                .get("result")
-                .and_then(|r| r.as_str())
-                .map(String::from)
-                .unwrap_or_else(|| output.to_string());
+            let result = crate::agent_loop::message_format::extract_tool_result_text(output);
             ("success".to_string(), result)
         }
         (ToolState::Succeeded, None) => ("success".to_string(), String::new()),
@@ -382,23 +385,29 @@ fn tool_call_entry(tool_call: &ToolCall, pulse_intentions: &PulseIntentions) -> 
             ("error".to_string(), result)
         }
         (ToolState::Uncertain, _) => (
-            "error".to_string(),
+            "uncertain".to_string(),
             "interrupted before the result was recorded".to_string(),
         ),
         (ToolState::Pending | ToolState::Running, _) => ("pending".to_string(), String::new()),
     };
+    let mut payload = serde_json::json!({
+        "tool": tool_call.tool_name,
+        "status": status,
+        "result": result,
+        "input": input,
+        "attachments": attachments,
+    });
+    if let Some(duration_ms) = tool_call_duration_ms(tool_call) {
+        payload["duration_ms"] = serde_json::json!(duration_ms);
+    }
+    if let Some(error_kind) = &tool_call.error_kind {
+        payload["error_kind"] = serde_json::json!(error_kind);
+    }
     serde_json::json!({
         "id": format!("tool:{}", tool_call.id),
         "sender_id": "assistant",
         "sender_kind": "assistant",
-        "content": serde_json::to_string(&serde_json::json!({
-            "tool": tool_call.tool_name,
-            "status": status,
-            "result": result,
-            "input": input,
-            "attachments": attachments,
-        }))
-        .unwrap_or_default(),
+        "content": serde_json::to_string(&payload).unwrap_or_default(),
         "timestamp": tool_call.timestamp,
         "message_kind": "tool_call",
         "pulse": pulse_entry(&tool_call.message_id, pulse_intentions),
@@ -1182,7 +1191,9 @@ mod tests {
         mark(
             "call-failed",
             "UPDATE tool_calls SET state = 'failed', error_kind = 'exec_error', \
-             error_message = 'command exited with code 1' WHERE id = ?1",
+             error_message = 'command exited with code 1', \
+             started_at = '2024-01-01T00:00:01.000Z', \
+             finished_at = '2024-01-01T00:00:01.245Z' WHERE id = ?1",
         );
         mark(
             "call-uncertain",
@@ -1212,10 +1223,13 @@ mod tests {
 
         let failed = content_for("call-failed");
         assert_eq!(failed["status"], "error");
+        assert_eq!(failed["error_kind"], "exec_error");
+        assert_eq!(failed["duration_ms"], 245);
         assert_eq!(failed["result"], "command exited with code 1");
 
         let uncertain = content_for("call-uncertain");
-        assert_eq!(uncertain["status"], "error");
+        assert_eq!(uncertain["status"], "uncertain");
+        assert!(uncertain.get("duration_ms").is_none());
         assert_eq!(
             uncertain["result"],
             "interrupted before the result was recorded"

@@ -74,6 +74,8 @@ pub(crate) struct ExecutedToolCall {
     pub(crate) payload: String,
     pub(crate) message: Message,
     pub(crate) duration_ms: u128,
+    pub(crate) started_at: String,
+    pub(crate) finished_at: String,
 }
 pub(crate) struct ToolResultPhase {
     pub(crate) tool_messages: Vec<Message>,
@@ -188,6 +190,7 @@ impl<'a> ToolExecutor<'a> {
             on_start(&tool_call);
         }
 
+        let started_at = chrono::Utc::now().to_rfc3339();
         let tool_start = std::time::Instant::now();
 
         let (result, payload, executed) = match tool_call.invalid_arguments.as_deref() {
@@ -222,6 +225,7 @@ impl<'a> ToolExecutor<'a> {
         }
 
         let duration_ms = tool_start.elapsed().as_millis();
+        let finished_at = chrono::Utc::now().to_rfc3339();
 
         if executed {
             crate::runtime::metrics::inc_tool_calls_total(
@@ -230,7 +234,14 @@ impl<'a> ToolExecutor<'a> {
             );
         }
 
-        Ok(self.finish_tool_call(tool_call, result, payload, duration_ms))
+        Ok(self.finish_tool_call(
+            tool_call,
+            result,
+            payload,
+            duration_ms,
+            started_at,
+            finished_at,
+        ))
     }
 
     /// Whether all further Tool execution must be refused for this run.
@@ -251,7 +262,8 @@ impl<'a> ToolExecutor<'a> {
             ),
         );
         let payload = format_tool_result(&tool_call, &result);
-        self.finish_tool_call(tool_call, result, payload, 0)
+        let now = chrono::Utc::now().to_rfc3339();
+        self.finish_tool_call(tool_call, result, payload, 0, now.clone(), now)
     }
 
     fn finish_tool_call(
@@ -260,6 +272,8 @@ impl<'a> ToolExecutor<'a> {
         result: ToolResult,
         payload: String,
         duration_ms: u128,
+        started_at: String,
+        finished_at: String,
     ) -> ExecutedToolCall {
         let message = Message {
             role: "tool".to_string(),
@@ -275,6 +289,8 @@ impl<'a> ToolExecutor<'a> {
             payload,
             message,
             duration_ms,
+            started_at,
+            finished_at,
         };
         if let Some(on_result) = &self.hooks.on_result {
             on_result(&outcome);
@@ -323,6 +339,8 @@ impl<'a> ToolExecutor<'a> {
                         .error_kind
                         .map(|kind| kind.as_ledger_str().to_string()),
                     error_message: is_error.then(|| outcome.result.content.clone()),
+                    started_at: outcome.started_at.clone(),
+                    finished_at: outcome.finished_at.clone(),
                 }
             })
             .collect::<Vec<_>>();
@@ -597,6 +615,8 @@ mod tests {
                 finish_reason: None,
             },
             duration_ms: 1,
+            started_at: "2024-01-01T00:00:00.000Z".to_string(),
+            finished_at: "2024-01-01T00:00:00.001Z".to_string(),
         };
         let second = ExecutedToolCall {
             tool_call: tool_call("call-2", "grep", json!({"pattern": "beta"})),
@@ -613,6 +633,8 @@ mod tests {
                 finish_reason: None,
             },
             duration_ms: 2,
+            started_at: "2024-01-01T00:00:00.000Z".to_string(),
+            finished_at: "2024-01-01T00:00:00.002Z".to_string(),
         };
 
         // Act

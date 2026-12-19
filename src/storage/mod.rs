@@ -389,6 +389,8 @@ pub(crate) struct ToolCall {
     pub tool_input: String,
     pub tool_output: Option<String>,
     pub timestamp: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
     pub state: ToolState,
     pub error_kind: Option<String>,
     pub error_message: Option<String>,

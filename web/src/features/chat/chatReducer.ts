@@ -282,6 +282,7 @@ export interface ToolResultPayload {
   preview: string;
   durationMs: number;
   attachments?: AttachmentInfo[];
+  errorKind?: string;
 }
 
 export interface UserInputPayload {
@@ -330,11 +331,12 @@ export function reduceUserInput(
 
 interface ToolContent {
   tool: string;
-  status: "pending" | "success" | "error";
+  status: "pending" | "success" | "error" | "uncertain";
   input?: unknown;
   result?: string;
   durationMs?: number;
   attachments?: AttachmentInfo[];
+  errorKind?: string;
 }
 
 function toolMessageId(callId: string): string {
@@ -349,6 +351,7 @@ function encodeToolContent(fields: ToolContent): string {
     result: fields.result,
     duration_ms: fields.durationMs,
     attachments: fields.attachments ?? [],
+    error_kind: fields.errorKind,
   });
 }
 
@@ -415,6 +418,7 @@ export function reduceToolResult(
       result: payload.preview,
       durationMs: payload.durationMs,
       attachments: payload.attachments,
+      errorKind: payload.errorKind,
     }),
     timestamp: new Date().toISOString(),
     message_kind: "tool_call",

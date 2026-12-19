@@ -470,6 +470,7 @@ mod tests {
             duration_ms,
             call_id: call_id.to_string(),
             attachments: Vec::new(),
+            error_kind: None,
         }
     }
 
@@ -670,6 +671,7 @@ mod tests {
             duration_ms: 300,
             call_id: "bash".to_string(),
             attachments: Vec::new(),
+            error_kind: Some("exec_error".to_string()),
         })
         .unwrap();
         drop(tx);

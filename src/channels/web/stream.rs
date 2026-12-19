@@ -50,6 +50,8 @@ struct ToolResultPayload {
     duration_ms: u128,
     /// Files the Web UI can render as attachments. Empty for other tools.
     attachments: Vec<AttachmentInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_kind: Option<String>,
 }
 
 /// Terminal assistant content. `message_id` is the stable id the response
@@ -412,6 +414,7 @@ pub(super) async fn publish_agent_event(run_hub: &RunHub, run_id: &str, event: A
             preview,
             duration_ms,
             attachments,
+            error_kind,
         } => {
             run_hub
                 .publish(
@@ -424,6 +427,7 @@ pub(super) async fn publish_agent_event(run_hub: &RunHub, run_id: &str, event: A
                         preview,
                         duration_ms,
                         attachments,
+                        error_kind,
                     })
                     .unwrap_or_default(),
                 )
@@ -1098,6 +1102,7 @@ mod tests {
             preview: "done".to_string(),
             duration_ms: 123,
             attachments: Vec::new(),
+            error_kind: None,
         })
         .unwrap();
         let tool_result_parsed: serde_json::Value =
@@ -1107,6 +1112,20 @@ mod tests {
         assert_eq!(tool_result_parsed["isError"], false);
         assert_eq!(tool_result_parsed["durationMs"], 123);
         assert_eq!(tool_result_parsed["preview"], "done");
+        assert!(tool_result_parsed.get("errorKind").is_none());
+
+        let tool_error_json = serde_json::to_string(&ToolResultPayload {
+            call_id: "call_2".to_string(),
+            name: "bash".to_string(),
+            is_error: true,
+            preview: "exit 1".to_string(),
+            duration_ms: 42,
+            attachments: Vec::new(),
+            error_kind: Some("exec_error".to_string()),
+        })
+        .unwrap();
+        let tool_error_parsed: serde_json::Value = serde_json::from_str(&tool_error_json).unwrap();
+        assert_eq!(tool_error_parsed["errorKind"], "exec_error");
 
         let user_input_json = serde_json::to_string(&UserInputPayload {
             message_id: "web:11111111-1111-1111-1111-111111111111".to_string(),
@@ -2151,6 +2170,7 @@ mod tests {
                     content_type: "audio/mpeg".to_string(),
                     size_bytes: 1234,
                 }],
+                error_kind: None,
             },
         )
         .await;

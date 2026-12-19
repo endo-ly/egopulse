@@ -12,16 +12,26 @@ export function parseToolEvent(message: ChatMessage): ToolEventData | null {
       result?: string;
       input?: unknown;
       duration_ms?: number;
+      error_kind?: unknown;
       attachments?: unknown;
     };
     if (typeof raw.tool !== "string") return null;
     const isError = raw.status === "error";
+    const isUncertain = raw.status === "uncertain";
     const isPending = raw.status === "pending";
+    const state: ToolEventData["state"] = isError
+      ? "error"
+      : isUncertain
+        ? "uncertain"
+        : isPending
+          ? "pending"
+          : "success";
     return {
       name: raw.tool,
-      state: isError ? "error" : isPending ? "pending" : "success",
+      state,
       output: raw.result,
       is_error: isError,
+      error_kind: typeof raw.error_kind === "string" ? raw.error_kind : undefined,
       input: raw.input,
       duration_ms: raw.duration_ms,
       attachments: parseAttachments(raw.attachments),

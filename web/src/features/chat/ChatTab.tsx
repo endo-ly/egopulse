@@ -2,11 +2,13 @@ import { Timeline } from "./Timeline";
 import { MessageBubble } from "./MessageBubble";
 import { MessageHeader } from "./MessageHeader";
 import { ToolCard } from "./ToolCard";
+import { ToolGroup } from "./ToolGroup";
 import { AttachmentCard } from "./AttachmentCard";
 import { Composer } from "./Composer";
 import { ReadOnlyBanner } from "./ReadOnlyBanner";
 import { Spinner } from "../../shared/ui/Spinner";
 import { parseToolEvent, toolAttachments, toolCaption } from "./toolEvent";
+import { groupConsecutiveTools } from "./toolGroup";
 import type { TimelineEntry } from "./timelineEntries";
 
 export interface ChatTabProps {
@@ -90,38 +92,75 @@ export function ChatTab({
   authToken = "",
 }: ChatTabProps) {
   const waitingStartsTurn = startsAssistantTurn(entries, entries.length);
+  const displayRows = groupConsecutiveTools(
+    entries,
+    (entry) => entry.message,
+    (first, next) => localDateKey(first.timestamp) === localDateKey(next.timestamp),
+  );
+  const mappedJumpRequest = (() => {
+    if (!jumpRequest) return undefined;
+    const displayIndex = displayRows.findIndex(
+      (row) => jumpRequest.index >= row.startIndex && jumpRequest.index <= row.endIndex,
+    );
+    return displayIndex >= 0
+      ? { index: displayIndex, seq: jumpRequest.seq }
+      : jumpRequest;
+  })();
 
   return (
     <div className="chat-tab">
       <div className="timeline-stage">
         <Timeline
           sessionKey={sessionKey}
-          jumpRequest={jumpRequest}
+          jumpRequest={mappedJumpRequest}
           onReachTop={onLoadOlder}
           atHistoryStart={atHistoryStart}
           prependSeq={olderLoadSeq}
         >
-          {entries.map(({ message: m, pulseTrace }, index) => {
-            const currentDateKey = localDateKey(m.timestamp);
+          {displayRows.map((row) => {
+            const firstMessage =
+              row.kind === "single" ? row.item.message : row.items[0].message;
+            const currentDateKey = localDateKey(firstMessage.timestamp);
             const prevDateKey =
-              index > 0 ? localDateKey(entries[index - 1].message.timestamp) : null;
+              row.startIndex > 0
+                ? localDateKey(entries[row.startIndex - 1].message.timestamp)
+                : null;
             const dateLabel =
               currentDateKey && currentDateKey !== prevDateKey
-                ? formatDateSeparator(m.timestamp)
+                ? formatDateSeparator(firstMessage.timestamp)
                 : null;
 
-            const wrapWithDate = (key: string, row: JSX.Element) =>
+            const wrapWithDate = (key: string, node: JSX.Element) =>
               dateLabel ? (
                 <div key={key} className="timeline-day-entry">
                   <div className="timeline-date-separator" role="separator" aria-label={dateLabel}>
                     <span>{dateLabel}</span>
                   </div>
-                  {row}
+                  {node}
                 </div>
               ) : (
-                row
+                node
               );
 
+            if (row.kind === "tool_group") {
+              const key = `tool-group:${row.items[0].message.id}`;
+              return wrapWithDate(
+                key,
+                <div key={dateLabel ? undefined : key} className="message-row bubble-tool">
+                  {agentId && startsAssistantTurn(entries, row.startIndex) && (
+                    <MessageHeader
+                      senderId={agentId}
+                      senderKind="assistant"
+                      timestamp={firstMessage.timestamp}
+                      agentAvatars={agentAvatars}
+                    />
+                  )}
+                  <ToolGroup items={row.items} />
+                </div>,
+              );
+            }
+
+            const { message: m, pulseTrace } = row.item;
             const toolEvent = parseToolEvent(m);
             if (toolEvent) {
               const attachments = toolAttachments(toolEvent);
@@ -130,7 +169,7 @@ export function ChatTab({
                 return wrapWithDate(
                   m.id,
                   <div key={dateLabel ? undefined : m.id} className="message-row bubble-tool">
-                    {agentId && startsAssistantTurn(entries, index) && (
+                    {agentId && startsAssistantTurn(entries, row.startIndex) && (
                       <MessageHeader
                         senderId={agentId}
                         senderKind="assistant"
@@ -152,7 +191,7 @@ export function ChatTab({
               return wrapWithDate(
                 m.id,
                 <div key={dateLabel ? undefined : m.id} className="message-row bubble-tool">
-                  {agentId && startsAssistantTurn(entries, index) && (
+                  {agentId && startsAssistantTurn(entries, row.startIndex) && (
                     <MessageHeader
                       senderId={agentId}
                       senderKind="assistant"
@@ -160,7 +199,7 @@ export function ChatTab({
                       agentAvatars={agentAvatars}
                     />
                   )}
-                  <ToolCard event={toolEvent} />
+                  <ToolCard event={toolEvent} startedAt={m.timestamp} />
                 </div>,
               );
             }

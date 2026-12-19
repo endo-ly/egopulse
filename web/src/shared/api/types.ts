@@ -65,10 +65,11 @@ export interface AttachmentInfo {
 
 export interface ToolEventData {
   name: string;
-  state: "pending" | "success" | "error";
+  state: "pending" | "success" | "error" | "uncertain";
   input?: unknown;
   output?: string;
   is_error?: boolean;
+  error_kind?: string;
   duration_ms?: number;
   /** Files delivered by this tool call (currently only `send_attachment`). */
   attachments?: AttachmentInfo[];
