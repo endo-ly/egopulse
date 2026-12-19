@@ -139,13 +139,3 @@ EgoPulse は単一バイナリの Rust（Tokio）製 AI エージェントラン
 
 - **`trace_id` 伝播**: Turn 開始時に UUID v4 を割り当て、ログスパンとテレメトリー履歴の両方へ付与する。
 - **インメモリ保持**: 直近のエラー概要とターン実行履歴は各 100 件をメモリ上のリングバッファで保持する。プロセス再起動で消失するため、長期保存には外部ログ収集基盤を使う。
-
-主要メトリクス（`GET /telemetry`）:
-
-| メトリクス | 型 | 説明 |
-|---|---|---|
-| `egopulse_turns_total` | counter | 処理済みターン総数（ラベル: `agent`, `channel`） |
-| `egopulse_turn_errors_total` | counter | ターンエラー総数（ラベル: `kind`, `agent`） |
-| `egopulse_llm_tokens_total` | counter | LLM トークン消費量（ラベル: `direction`, `provider`） |
-| `egopulse_tool_calls_total` | counter | ツール呼び出し総数（ラベル: `tool`, `status`） |
-| `egopulse_active_turns` | gauge | 実行中のターン数 |

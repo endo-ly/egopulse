@@ -26,8 +26,9 @@
 5. [Durable Turn State](#5-durable-turn-state)
    - [5.1 `request_key` と重複受付防止](#51-request_key-と重複受付防止)
    - [5.2 状態遷移と失敗の可視化](#52-状態遷移と失敗の可視化)
-   - [5.3 Crash Recovery と定期再投入](#53-crash-recovery-と定期再投入)
-   - [5.4 安全停止の原則](#54-安全停止の原則)
+   - [5.3 Tool 実行台帳](#53-tool-実行台帳)
+   - [5.4 Crash Recovery と定期再投入](#54-crash-recovery-と定期再投入)
+   - [5.5 安全停止の原則](#55-安全停止の原則)
 6. [失敗した実行の回復](#6-失敗した実行の回復)
    - [6.1 失敗分類と回復方針](#61-失敗分類と回復方針)
    - [6.2 回復の予約と起動（Turn / Pulse）](#62-回復の予約と起動turn--pulse)
@@ -234,7 +235,39 @@ compaction 発火時（および Sleep Batch クリア前）に、既存 checkpo
 - `failed` / `uncertain` 遷移時は、同一トランザクションで会話に `message_kind = turn_failure` と session snapshot 末尾に `<system-event kind="turn_failure">` を記録する（分けると WebUI リロード後に失敗が消え、起動時 recovery でも補完されない）。
 - 利用者向け文言と内部診断は分離し、`uncertain` では再実行でなく結果確認を促す（回復予約時は自動再開の旨と目安時間を添える）。push チャネルにも同じ文言を使う。
 
-### 5.3 Crash Recovery と定期再投入
+### 5.3 Tool 実行台帳
+
+既存 `tool_calls` テーブルを Tool 実行台帳として使い、claim・状態遷移・入力整合確認・結果再利用・`uncertain` 判定を行う。`tool_input` は JSON 構造を保ったままシークレットをサニタイズして保存し、実行と `input_hash` には元の入力を使う（`bash` の `required_env` は claim 前に解決し、入力サニタイズと子プロセス環境に同じ値を使う）。
+
+- **非 read-only の実行順序**: `claim`（実行前に台帳行作成を保証。未登録なら作成→`running`、`input_hash` や `idempotency` 分類の変更は拒否）→ 実行 → 同一トランザクションで `succeeded`（出力・完了時刻）または `failed`（`error_kind`・サニタイズ済みエラー）を保存。
+- **read-only ツール**: claim を経ず、並列ブロック完了後にブロック全体を 1 トランザクションで終端状態（`succeeded` / `failed`）として記録する。重複 `(turn_id, id)` は `input_hash` / `tool_name` / `idempotency_class = read_only` の一致時のみ既存行を維持し、不一致はブロック全体を rollback する。
+- **ガード拒否停止**: 1 Run 内で実際のポリシー拒否（`guard_denied`）が 3 回に達すると停止する。`invalid_input` / `not_found` / `upstream` / `timeout` は加算せず、未実行要求は台帳に記録しない。
+- **クラッシュリカバリ**: 起動時、`running` の Tool は `idempotency` 分類に関わらずすべて `uncertain` へ移す（`pending` はそのまま）。成功済み Tool は同一 Turn 内で再実行せず保存済み結果を再利用する。
+
+| `error_kind` | 判定元 |
+|---|---|
+| `guard_denied` | コマンド/パス検閲、workspace 外アクセス、`web_fetch` URL/コンテンツ検証 |
+| `invalid_input` | 必須引数欠落、スキーマ不一致、不正 URL、JSON 解析失敗 |
+| `timeout` | `bash` / `web_fetch` / `grep` のタイムアウト |
+| `exit_nonzero` | `bash`・`rg`・`fd` の非 0 終了 |
+| `not_found` | ファイル / パス / スキル / エージェント / ツール不在 |
+| `upstream` | DNS / HTTP エラー / MCP transport / チャネル API エラー |
+| `tool_error` | その他 |
+
+| `idempotency` 分類（既定 `non_idempotent`） | 意味 |
+|---|---|
+| `read_only` | 外部状態を変更しない |
+| `idempotent` | 同じ idempotency key で重複排除可能 |
+| `non_idempotent` | 再実行で副作用が重複し得る |
+
+| Tool 状態 | 実行規則 |
+|---|---|
+| `pending` | claim 後に実行可能 |
+| `running` | 実行中（recovery 時は `uncertain` へ移行） |
+| `succeeded` | 保存済み `tool_output` を返し再実行しない |
+| `failed` / `uncertain` | 自動再実行しない |
+
+### 5.4 Crash Recovery と定期再投入
 
 起動時 recovery は再開条件を証明できない Turn を推測で再開せず停止させる。同時に `running` の Tool はすべて `uncertain` へ移行する。
 
@@ -254,7 +287,7 @@ compaction 発火時（および Sleep Batch クリア前）に、既存 checkpo
 
 永続要求 JSON が解釈不能な場合は `error_kind = durable_payload_invalid`（固定サニタイズ文言）で終端化し、`origin_id` があれば終端理由も同一トランザクションで記録する（`accepted`/`input_committed` → `failed`、`tools_completed` → `output_published` に応じて `failed`/`uncertain`）。DB 読取失敗・容量不足は次 tick で再試行する。
 
-### 5.4 安全停止の原則
+### 5.5 安全停止の原則
 
 次のいずれかに当たる場合、同じ Turn を推測で再開せず `failed` / `uncertain` で停止する。
 

@@ -23,8 +23,7 @@ Treat references as orientation. Source code is authoritative when docs and impl
 | YAML configuration, resolution, defaults | `references/config.md` |
 | TUI / CLI / Web / Discord / Telegram channels | `references/channels.md` |
 | Chat/session lifecycle, compaction, sleep batch flow | `references/session-lifecycle.md` |
-| Built-in tool definitions and behavior | `references/tools.md` |
-| MCP server integration and dynamic tools | `references/mcp.md` |
+| Built-in tool definitions and MCP server integration | `references/tools.md` |
 | OpenAI Codex provider and auth behavior | `references/openai-codex.md` |
 | System prompt construction, skills, memory injection | `references/system-prompt.md` |
 | Security model and blocked paths/secrets | `references/security.md` |

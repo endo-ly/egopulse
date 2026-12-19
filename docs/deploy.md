@@ -1,6 +1,6 @@
-# EgoPulse Deploy
+# EgoPulse インストール・運用
 
-Linux サーバー上で EgoPulse を systemd ユーザーサービスとして常駐・運用する手順。
+EgoPulse のインストール手順と、Linux サーバー上で systemd ユーザーサービスとして常駐・運用する手順。
 
 ## 目次
 
@@ -16,15 +16,22 @@ Linux サーバー上で EgoPulse を systemd ユーザーサービスとして�
    - [4.6 Tailscale Serve（任意）](#46-tailscale-serve任意)
    - [4.7 ログ確認](#47-ログ確認)
 5. [オブザーバビリティ](#5-オブザーバビリティ)
-6. [リリースプロセス](#6-リリースプロセス)
+6. [リリースプロセス（メンテナー向け）](#6-リリースプロセスメンテナー向け)
 
 ---
 
 ## 1. 前提
 
-- Linux（systemd 搭載ディストリビューション）
+- 対応プラットフォーム: Linux（x86_64 / arm64、systemd 搭載）、macOS（Apple Silicon）
 - `curl`, `jq`
 - Tailscale 公開を行う場合: Tailscale アカウント
+- **Linux 推奨パッケージ（`bubblewrap`）**: `bash` / `grep` / `find` ツールの子プロセスを `bwrap` で隔離し、EgoPulse の私有データと秘密を見えなくする。システムのディレクトリ（`/usr/bin` 等）へ導入する。
+
+```sh
+sudo apt install bubblewrap   # Debian / Ubuntu
+```
+
+`bwrap` がない、または起動できない環境（ユーザー名前空間制限など）では隔離なしで実行される。状態は起動時ログと `/api/status` の `bash_sandbox` で確認できる。
 
 ---
 
@@ -42,7 +49,7 @@ curl -fsSL https://raw.githubusercontent.com/endo-ly/egopulse/main/scripts/insta
 
 ### 2.2 プリビルドバイナリ（手動）
 
-`<version>` はリリースのバージョン（例: `2026.8.1`）。
+[GitHub Releases](https://github.com/endo-ly/egopulse/releases/latest) から環境に合ったアーカイブを取得する。`<version>` はバージョン番号（例: `2026.8.23`）。改ざん検証用に `SHA256SUMS.txt` が添付されている。
 
 ```bash
 mkdir -p "$HOME/.local/bin"
@@ -77,7 +84,7 @@ install -m 0755 target/release/egopulse "$HOME/.local/bin/egopulse"
 
 ## 3. 設定
 
-設定ファイルは `$HOME/.egopulse/egopulse.config.yaml` に置く。`runtime/` や `workspace/` などのサブディレクトリは Runtime が自動作成する。
+対話的に初期設定する場合は `egopulse setup` を実行する。手動配置する場合の設定ファイルは `$HOME/.egopulse/egopulse.config.yaml` に置く（`runtime/` や `workspace/` などのサブディレクトリは Runtime が自動作成する）。
 
 ```bash
 mkdir -p "$HOME/.egopulse"
@@ -241,9 +248,9 @@ curl -sS -H "Authorization: Bearer <channels.web.auth_token>" \
 
 ---
 
-## 6. リリースプロセス
+## 6. リリースプロセス（メンテナー向け）
 
-リリースは `Cargo.toml` の `version` 変更で駆動される。
+リポジトリのリリース手順（セルフホスト利用者は不要）。リリースは `Cargo.toml` の `version` 変更で駆動される。
 
 1. `Cargo.toml` の `version` を更新して `main` へマージすると CI が実行される。
 2. CI 成功をトリガーに release workflow が起動し、タグ `v{version}` を最新 Release と比較する。

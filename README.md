@@ -65,17 +65,15 @@ See [config.md](./docs/config.md) for details.
 
 | Topic | Document |
 |---|---|
-| Installation | [install.md](./docs/install.md) |
+| Installation & deployment | [deploy.md](./docs/deploy.md) |
 | Architecture overview | [architecture.md](./docs/architecture.md) |
 | Command reference | [commands.md](./docs/commands.md) |
 | Configuration reference | [config.md](./docs/config.md) |
 | Channels (Web/Discord/Telegram/TUI/CLI) | [channels.md](./docs/channels.md) |
 | Session lifecycle | [session-lifecycle.md](./docs/session-lifecycle.md) |
-| Built-in Tools | [tools.md](./docs/tools.md) |
-| MCP integration | [mcp.md](./docs/mcp.md) |
+| Tools (Built-in / MCP) | [tools.md](./docs/tools.md) |
 | System Prompt construction | [system-prompt.md](./docs/system-prompt.md) |
 | Security | [security.md](./docs/security.md) |
-| Deployment | [deploy.md](./docs/deploy.md) |
 | DB schema | [db.md](./docs/db.md) |
 | WebUI API | [api.md](./docs/api.md) |
 

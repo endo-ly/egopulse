@@ -99,18 +99,16 @@ coderabbit --prompt-only -t committed --base main
 
 | トピック | ファイル |
 |---|---|
-| インストール手順 | [install.md](./docs/install.md) |
+| インストール・デプロイ手順 | [deploy.md](./docs/deploy.md) |
 | アーキテクチャ概要 | [architecture.md](./docs/architecture.md) |
 | コマンド仕様 | [commands.md](./docs/commands.md) |
 | 設定仕様 | [config.md](./docs/config.md) |
 | チャネル仕様 (Web/Discord/Telegram/TUI/CLI) | [channels.md](./docs/channels.md) |
 | セッションライフサイクル | [session-lifecycle.md](./docs/session-lifecycle.md) |
-| Built-in Tools | [tools.md](./docs/tools.md) |
-| MCP 統合 | [mcp.md](./docs/mcp.md) |
+| ツール (Built-in / MCP) | [tools.md](./docs/tools.md) |
 | OpenAI Codex Provider | [openai-codex.md](./docs/openai-codex.md) |
 | System Prompt 構築 | [system-prompt.md](./docs/system-prompt.md) |
 | セキュリティ | [security.md](./docs/security.md) |
-| デプロイ手順 | [deploy.md](./docs/deploy.md) |
 | ディレクトリ構成 | [directory.md](./docs/directory.md) |
 | DB スキーマ | [db.md](./docs/db.md) |
 | WebUI API | [api.md](./docs/api.md) |

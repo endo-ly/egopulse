@@ -574,9 +574,19 @@ Authorization: Bearer <channels.web.auth_token>
 
 | フィールド | 型 | 説明 |
 |---|---|---|
-| `metrics` | `object` | メトリクス名 → `[{labels, value}]`（`egopulse_turns_total`, `egopulse_turn_errors_total`, `egopulse_llm_tokens_total`, `egopulse_tool_calls_total`, `egopulse_active_turns`） |
+| `metrics` | `object` | メトリクス名 → `[{labels, value}]` |
 | `recent_turns` | `array` | 直近 100 件（新しい順）。要素: `trace_id`, `agent_id`, `channel`, `started_at`, `duration_secs`, `ok` |
 | `recent_errors` | `array` | 直近 100 件。要素: `at`, `trace_id`, `error_kind`, `agent_id`, `channel`, `summary` |
+
+`metrics` に含まれる主要メトリクス:
+
+| メトリクス | 型 | 説明 |
+|---|---|---|
+| `egopulse_turns_total` | counter | 処理済みターン総数（ラベル: `agent`, `channel`） |
+| `egopulse_turn_errors_total` | counter | ターンエラー総数（ラベル: `kind`, `agent`） |
+| `egopulse_llm_tokens_total` | counter | LLM トークン消費量（ラベル: `direction`, `provider`） |
+| `egopulse_tool_calls_total` | counter | ツール呼び出し総数（ラベル: `tool`, `status`） |
+| `egopulse_active_turns` | gauge | 実行中のターン数 |
 
 ### 7.4 メトリクス
 

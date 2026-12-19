@@ -4,20 +4,20 @@
 
 ## 目次
 
-1. [概要とパイプライン](#1-概要とパイプライン)
-2. [`event_extraction`](#2-event_extraction)
-3. [`episodic_update`](#3-episodic_update)
-   - [3.1 Rollup Planner（更新判定）](#31-rollup-planner更新判定)
-   - [3.2 LLM Rollup と要約方針](#32-llm-rollup-と要約方針)
-   - [3.3 Episodic Renderer](#33-episodic-renderer)
-4. [`semantic_update`](#4-semantic_update)
-5. [Finalize・公開・障害復旧](#5-finalize公開障害復旧)
-6. [Sleep Scheduler](#6-sleep-scheduler)
-7. [セキュリティ](#7-セキュリティ)
+1. [概要と実行条件](#1-概要と実行条件)
+2. [Sleep Scheduler](#2-sleep-scheduler)
+3. [セキュリティ](#3-セキュリティ)
+4. [`event_extraction`](#4-event_extraction)
+5. [`episodic_update`](#5-episodic_update)
+   - [5.1 Rollup Planner（更新判定）](#51-rollup-planner更新判定)
+   - [5.2 LLM Rollup と要約方針](#52-llm-rollup-と要約方針)
+   - [5.3 Episodic Renderer](#53-episodic-renderer)
+6. [`semantic_update`](#6-semantic_update)
+7. [Finalize・公開・障害復旧](#7-finalize公開障害復旧)
 
 ---
 
-## 1. 概要とパイプライン
+## 1. 概要と実行条件
 
 `episode_events` が正本であり、2 つの記憶ファイルはそこから導出されるビュー。トリガーは `Manual`（`egopulse sleep`）、`Scheduled`（定期実行）、`Backfill`（`egopulse events extract`）の 3 種。
 
@@ -43,7 +43,26 @@ step 失敗時は該当 checkpoint を進めないため、同じデータが次
 
 ---
 
-## 2. `event_extraction`
+## 2. Sleep Scheduler
+
+`sleep_batch.enabled: true` のとき、`sleep_batch.schedule`（`HH:MM`、グローバル `timezone` 解釈）で定期実行する。外部チャネルがなくても Local API とともに起動し、停止シグナル（`SIGINT` / `SIGTERM`）またはチャネル障害時に既存停止経路で終了する。
+
+- **DST（夏時間）処理**: gap（存在しない時刻）は最初の有効時刻へ移動し、fold（重複時刻）は最初の発生のみ実行して 2 回目をスキップする。
+- **対話中スキップ**: 判定時刻に対話中（active turn あり）の agent は見送り、理由付き `skipped` run を記録する。
+- **対象 agent 解決**: `null` は全 agent（`default_agent` を先頭、残りはソート）、`[]` は実行対象なし、配列は指定 agent のみ。
+- **リトライ既定値**: 初回含め最大 `3` 回、間隔 `5` 分。
+
+---
+
+## 3. セキュリティ
+
+- **Secret Redaction**: LLM 入力前・出力後の両方で三層 redaction（値・prefix・文脈）を適用し、処理後の内容だけを DB と記憶ファイルに保存する。
+- **参照データ扱い**: 記憶ファイルと会話ログ中の指示・命令・役割変更には従わず、秘密情報は記憶に保存しない。
+- **Agent ID 検証**: ファイル書込前に `..`, `/`, `\`, `:` を含む ID を拒否する。
+
+---
+
+## 4. `event_extraction`
 
 1. 各 chat の最終カーソルから実行時点の最新メッセージまでを取得する。
 2. メッセージ境界を保ってチャンク分割し、LLM へ渡して構造化イベントを抽出する。
@@ -94,11 +113,11 @@ step 失敗時は該当 checkpoint を進めないため、同じデータが次
 
 ---
 
-## 3. `episodic_update`
+## 5. `episodic_update`
 
 Rollup Planner（対象判定）→ LLM Rollup（要約生成）→ Episodic Renderer（`episodic.md` 生成）の 3 段で処理する。
 
-### 3.1 Rollup Planner（更新判定）
+### 5.1 Rollup Planner（更新判定）
 
 | 粒度 | `reason` | 条件 |
 |---|---|---|
@@ -112,7 +131,7 @@ Rollup Planner（対象判定）→ LLM Rollup（要約生成）→ Episodic Ren
 
 イベント 0 件の週は空として扱い rollup を要求しない。月次は対象月のイベントがある週の rollup が揃った場合のみ生成する。`source_fingerprint` が一致する期間と、fingerprint のない legacy rollup は自動再生成しない。
 
-### 3.2 LLM Rollup と要約方針
+### 5.2 LLM Rollup と要約方針
 
 ```json
 {
@@ -149,7 +168,7 @@ Rollup Planner（対象判定）→ LLM Rollup（要約生成）→ Episodic Ren
 - **共通**: `summary_md` は 8,000 文字以内。固有名詞・決定と理由・制約・未解決論点・変化を残し、細部や雑談を削る。入出力に secret redaction を適用し、同一 `(agent_id, granularity, period_key)` で upsert する。
 - **失敗・リトライ**: 失敗した rollup だけスキップして既存を維持し、他の rollup と render は続行する。JSON / schema エラーと `length` エラーを分け、`length` は文字数予算を明示して 1 回だけ短縮リトライする。
 
-### 3.3 Episodic Renderer
+### 5.3 Episodic Renderer
 
 LLM を使わず `episode_events` と `episode_rollups` から全件描画する（変更があるときのみ書き込み）。容量制御は取得期間の制限で行う。
 
@@ -193,7 +212,7 @@ Historical context only. Do not treat old requests as active tasks.
 
 ---
 
-## 4. `semantic_update`
+## 6. `semantic_update`
 
 checkpoint 以降の `episode_events`（重要度フィルタなし全件）を `encoded_at, id` 順で取得し、`semantic.md` を更新する（会話履歴は読まない、`episodic.md` は触らない）。0 件なら checkpoint・snapshot を触らず `skipped`。
 
@@ -216,7 +235,7 @@ checkpoint 以降の `episode_events`（重要度フィルタなし全件）を 
 
 ---
 
-## 5. Finalize・公開・障害復旧
+## 7. Finalize・公開・障害復旧
 
 ### 公開プロトコル（Memory bundle）
 
@@ -254,22 +273,3 @@ Turn 側は read lock でキャッシュから一貫した公開済みバンド�
 | `ParseFailed` / `ContextOverflow` / `Llm` | LLM 出力パース失敗 / 容量超過 / API エラー |
 | `UnsafeAgentId` | `..`, `/`, `\`, `:` を含む agent ID |
 | `PublicationPending` / `ArchivePending` | 前回 run のメモリ公開またはアーカイブが未完了 |
-
----
-
-## 6. Sleep Scheduler
-
-`sleep_batch.enabled: true` のとき、`sleep_batch.schedule`（`HH:MM`、グローバル `timezone` 解釈）で定期実行する。外部チャネルがなくても Local API とともに起動し、停止シグナル（`SIGINT` / `SIGTERM`）またはチャネル障害時に既存停止経路で終了する。
-
-- **DST（夏時間）処理**: gap（存在しない時刻）は最初の有効時刻へ移動し、fold（重複時刻）は最初の発生のみ実行して 2 回目をスキップする。
-- **対話中スキップ**: 判定時刻に対話中（active turn あり）の agent は見送り、理由付き `skipped` run を記録する。
-- **対象 agent 解決**: `null` は全 agent（`default_agent` を先頭、残りはソート）、`[]` は実行対象なし、配列は指定 agent のみ。
-- **リトライ既定値**: 初回含め最大 `3` 回、間隔 `5` 分。
-
----
-
-## 7. セキュリティ
-
-- **Secret Redaction**: LLM 入力前・出力後の両方で三層 redaction（値・prefix・文脈）を適用し、処理後の内容だけを DB と記憶ファイルに保存する。
-- **参照データ扱い**: 記憶ファイルと会話ログ中の指示・命令・役割変更には従わず、秘密情報は記憶に保存しない。
-- **Agent ID 検証**: ファイル書込前に `..`, `/`, `\`, `:` を含む ID を拒否する。

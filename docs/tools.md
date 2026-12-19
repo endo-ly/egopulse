@@ -1,11 +1,11 @@
-# EgoPulse Built-in Tools
+# EgoPulse Tools（Built-in / MCP）
 
-全 built-in tools（13 種）の入力・挙動・`details`・エラーのリファレンス。
+全 built-in tools（13 種）の入力・挙動・`details`・エラーと、外部 MCP ツール接続のリファレンス。
 
 ## 目次
 
 1. [前提](#1-前提)
-2. [Tool Registry と実行台帳](#2-tool-registry-と実行台帳)
+2. [Tool Registry（一覧）](#2-tool-registry一覧)
 3. [`read`](#3-read)
 4. [`write`](#4-write)
 5. [`edit`](#5-edit)
@@ -19,6 +19,12 @@
 13. [`pulse`](#13-pulse)
 14. [`memory_recall`](#14-memory_recall)
 15. [`web_fetch`](#15-web_fetch)
+16. [MCP（外部ツール）](#16-mcp外部ツール)
+    - [設定（Config）](#設定config)
+    - [Transport](#transport)
+    - [Tool の公開と実行](#tool-の公開と実行)
+    - [Agent 別の公開範囲](#agent-別の公開範囲)
+    - [障害・再接続・制限](#障害再接続制限)
 
 ---
 
@@ -31,9 +37,9 @@
 
 ---
 
-## 2. Tool Registry と実行台帳
+## 2. Tool Registry（一覧）
 
-常に登録される built-in tool は 13 個。MCP tool（`mcp_{server}_{tool}`）も同じ registry に登録され、Agent の `mcp_servers` 設定で公開範囲が絞られる（built-in は制限対象外）。
+常に登録される built-in tool は 13 個。MCP tool（`mcp_{server}_{tool}`）も同じ registry に登録され、Agent の `mcp_servers` 設定で公開範囲が絞られる（built-in は制限対象外。詳細は [§16](#16-mcp外部ツール)）。
 
 | ツール | 用途 | 節 |
 |---|---|---|
@@ -47,35 +53,7 @@
 | `memory_recall` | 長期記憶・過去会話のオンデマンド検索/展開 | §14 |
 | `web_fetch` | URL 取得・Markdown 変換 | §15 |
 
-既存 `tool_calls` テーブルを Tool 実行台帳として使い、claim・状態遷移・入力整合確認・結果再利用・`uncertain` 判定を行う。`tool_input` は JSON 構造を保ったままシークレットをサニタイズして保存し、実行と `input_hash` には元の入力を使う（`bash` の `required_env` は claim 前に解決し、入力サニタイズと子プロセス環境に同じ値を使う）。
-
-- **非 read-only の実行順序**: `claim`（実行前に台帳行作成を保証。未登録なら作成→`running`、`input_hash` や `idempotency` 分類の変更は拒否）→ 実行 → 同一トランザクションで `succeeded`（出力・完了時刻）または `failed`（`error_kind`・サニタイズ済みエラー）を保存。
-- **read-only ツール**: claim を経ず、並列ブロック完了後にブロック全体を 1 トランザクションで終端状態（`succeeded` / `failed`）として記録する。重複 `(turn_id, id)` は `input_hash` / `tool_name` / `idempotency_class = read_only` の一致時のみ既存行を維持し、不一致はブロック全体を rollback する。
-- **ガード拒否停止**: 1 Run 内で実際のポリシー拒否（`guard_denied`）が 3 回に達すると停止する。`invalid_input` / `not_found` / `upstream` / `timeout` は加算せず、未実行要求は台帳に記録しない。
-- **クラッシュリカバリ**: 起動時、`running` の Tool は `idempotency` 分類に関わらずすべて `uncertain` へ移す（`pending` はそのまま）。成功済み Tool は同一 Turn 内で再実行せず保存済み結果を再利用する。
-
-| `error_kind` | 判定元 |
-|---|---|
-| `guard_denied` | コマンド/パス検閲、workspace 外アクセス、`web_fetch` URL/コンテンツ検証 |
-| `invalid_input` | 必須引数欠落、スキーマ不一致、不正 URL、JSON 解析失敗 |
-| `timeout` | `bash` / `web_fetch` / `grep` のタイムアウト |
-| `exit_nonzero` | `bash`・`rg`・`fd` の非 0 終了 |
-| `not_found` | ファイル / パス / スキル / エージェント / ツール不在 |
-| `upstream` | DNS / HTTP エラー / MCP transport / チャネル API エラー |
-| `tool_error` | その他 |
-
-| `idempotency` 分類（既定 `non_idempotent`） | 意味 |
-|---|---|
-| `read_only` | 外部状態を変更しない |
-| `idempotent` | 同じ idempotency key で重複排除可能 |
-| `non_idempotent` | 再実行で副作用が重複し得る |
-
-| Tool 状態 | 実行規則 |
-|---|---|
-| `pending` | claim 後に実行可能 |
-| `running` | 実行中（recovery 時は `uncertain` へ移行） |
-| `succeeded` | 保存済み `tool_output` を返し再実行しない |
-| `failed` / `uncertain` | 自動再実行しない |
+Tool 実行台帳（`tool_calls` の claim・`read-only` 記録・`error_kind`・`idempotency`・クラッシュリカバリ）の契約は [session-lifecycle.md §5.3](./session-lifecycle.md#53-tool-実行台帳) を参照。
 
 ---
 
@@ -328,3 +306,98 @@ URL のコンテンツを取得し、HTML を Markdown へ変換して返す読�
 - `max_fetch_bytes` 超過時はエラーにせず取得済み部分（partial content）を返す。
 - `details`: `final_url`, `content_type`, `content_length`（未指定は `null`）, `fetched_bytes`, `response_truncated`（fetch 上限）, `output_truncated`（出力上限）, `max_fetch_bytes`, `max_output_bytes`, `extraction`（`readability-js` / `fallback-html-to-markdown` / `verbatim`）。
 - 主な失敗: `url must not be empty` / `scheme '...' is not allowed` / `host '...' is blocked` / `private/loopback IP address not allowed` / `request timed out after Ns` / `HTTP 404` 等 / `too many redirects` / `redirect without Location header` / `content blocked: ...` / `response body is not valid UTF-8`
+
+---
+
+## 16. MCP（外部ツール）
+
+MCP（Model Context Protocol）サーバーを接続し、動的に取得したツールを built-in tool と同じターンループで利用する。
+
+### 設定（Config）
+
+次の 4 箇所を順に読み込み、同名の server は後勝ちで上書きする（`.mcp.json` は採用しない）。ディレクトリ内は `*.json` をファイル名昇順で読み、壊れたファイルは警告を出してスキップする。
+
+1. `~/.egopulse/mcp.json`（global）
+2. `~/.egopulse/mcp.d/`（global）
+3. `~/.egopulse/workspace/mcp.json`（workspace）
+4. `~/.egopulse/workspace/mcp.d/`（workspace）
+
+`mcpServers` は `server_name -> server_config` のマップ。
+
+| 項目 | 型 | 説明 |
+|---|---|---|
+| `transport` | `"stdio" \| "streamable_http"` | 接続方式 |
+| `request_timeout_secs` | `number` | リクエストタイムアウト |
+| `protocol_version` | `string` | MCP プロトコルバージョン（未実装制限参照） |
+
+- `stdio`: `command`, `args`, `env`
+- `streamable_http`: `endpoint`, `headers`
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "request_timeout_secs": 120
+    },
+    "remote": {
+      "transport": "streamable_http",
+      "endpoint": "http://127.0.0.1:8080/mcp",
+      "headers": {
+        "Authorization": { "source": "env", "id": "REMOTE_MCP_AUTHORIZATION" }
+      },
+      "request_timeout_secs": 60
+    }
+  }
+}
+```
+
+`env` と `headers` の値は平文文字列または秘密参照（`source: "env"` / `source: "exec"`）で指定する。
+
+- `source: "exec"` は `command` の標準出力を値として使う。
+- `Bearer <token>` などの認証スキームは参照先の値に含める（例: `REMOTE_MCP_AUTHORIZATION=Bearer <token>`）。
+- 解決は接続・再接続のたびに行われ、`.env` の更新が反映される。解決できない server は失敗扱いとし、リテラル値へフォールバックしない。
+- 解決後の値はツール入出力の記録から `[REDACTED:mcp.<server>.<headers|env>.<key>]` として伏せられる。平文でも動作するが、`mcp.json` の閲覧で露出するため秘密参照を使う。
+
+### Transport
+
+| 方式 | 挙動 |
+|---|---|
+| `stdio` | `cwd` を workspace ルートに固定し、専用プロセスグループで起動する。停止時は stdin を閉じて最大 3 秒待ち、残存する子孫プロセスを含めてグループごと強制終了する（ランチャーが先に終了した場合や接続失敗時も同様に回収） |
+| `streamable_http` | HTTP で `endpoint` へ接続し `headers` を付与する（`Authorization` は専用処理）。サーバーセッションの期限切れ時は自動で再初期化する |
+
+### Tool の公開と実行
+
+起動時に全 server へ接続して `tools/list` を 1 回取得し、built-in tool と区別なく LLM に公開する。
+
+- **命名**: LLM へ公開する名前は `mcp_{server}_{tool}`。英数字と `_` 以外は `_` に置換し、64 文字超はハッシュで短縮する。サニタイズ後に衝突する場合はハッシュ接尾辞（例: `mcp_a_b_c_<hash>`）を付け、接続順に依存せず決定的に解決する。
+- **入力**: 引数は JSON object が必須。それ以外は `mcp_tool_call_failed`。
+- **出力整形**: `Text` はそのまま、`Image` / `Audio` は `[image|audio: <mime> (<bytes> bytes)]`、`Resource` は要約、`ResourceLink` は `[resource_link: <uri> (<name>)]`。空出力は `(no output)`。
+- **出力上限**: `100KB`（102,400 バイト）を超える場合は先頭側を切り捨てて `... (output truncated to 102400 bytes)` を付ける。
+
+### Agent 別の公開範囲
+
+接続は全 agent で共有し、`egopulse.config.yaml` の `agents.<id>.mcp_servers` で公開範囲を制御する（server 名は `mcpServers` のキーを指定）。
+
+| 設定 | 意味 |
+|---|---|
+| 省略（`null`） | 全 server |
+| `[]` | MCP tool なし |
+| `["github", "filesystem"]` | 指定 server の tool のみ |
+
+- 判定は Turn 開始時の設定スナップショットで揃え、未公開 server の tool は定義を渡さず、呼び出されても `not_found`（`unknown tool`）を返す。設定変更は次の Turn から反映される。
+- 起動時に未登録の server 名があれば警告を出すが、Runtime はそのまま起動する。
+- 本設定は LLM への公開範囲のみを絞る。接続済み server プロセスは全 server の資格情報を持つため、agent ごとに資格情報を分ける場合は server 定義自体を分離する。
+
+### 障害・再接続・制限
+
+エラー種別: `mcp_config_read_failed` / `mcp_config_parse_failed` / `mcp_connection_failed` / `mcp_tool_list_failed` / `mcp_tool_call_failed`。
+
+- 設定ファイル単位の失敗はスキップし、server 単位の接続失敗は警告を出して継続する（一部 server の失敗で Runtime 全体は停止しない）。ツール実行時の失敗は tool error として LLM に返す。
+- **自動再接続**: バックグラウンドタスクが失敗済み server への再接続を繰り返す。初回間隔は `5` 秒、失敗ごとに指数バックオフ（×2）で上限 `300` 秒（5 分）まで延長し、成功するとツールを再登録して間隔をリセットする（失敗 server がない間は `300` 秒ごとに再確認）。
+- **未実装の機能**:
+  - **定期死活監視（health probe）**: 接続済み server の障害はツール呼び出し失敗時に初めて検知する。
+  - **ツール一覧の TTL キャッシュ**: 接続時に 1 回取得した結果を再利用するため、server 側のツール追加・削除は再起動まで反映されない。
+  - **`defaultProtocolVersion` / `protocol_version`**: パースはされるが接続時には使われず、常にライブラリの既定値が使われる。
