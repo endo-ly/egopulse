@@ -2840,6 +2840,84 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn recall_sees_only_the_spoken_messages_of_a_persisted_tool_turn() {
+        // Arrange: a silent tool call, then a narrated one, then the answer.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let relative_path = format!("tests/{}/notes.txt", uuid::Uuid::new_v4());
+        let read_call = |id: &str, narration: &str| {
+            (
+                vec![narration.to_string()],
+                MessagesResponse {
+                    content: narration.to_string(),
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: id.to_string(),
+                        name: "read".to_string(),
+                        arguments: serde_json::json!({"path": relative_path}),
+                        invalid_arguments: None,
+                    }],
+                    usage: None,
+                },
+            )
+        };
+        let provider = ScriptedStreamingProvider::new(vec![
+            read_call("call-silent", ""),
+            read_call("call-narrated", "checking again"),
+            streamed_final(&["all done"]),
+        ]);
+        let state = build_state_with_provider(
+            dir.path().to_str().expect("utf8").to_string(),
+            Box::new(provider),
+        );
+        let workspace = state.config.workspace_dir().expect("workspace_dir");
+        let note_path = workspace.join(&relative_path);
+        std::fs::create_dir_all(note_path.parent().expect("parent")).expect("dir");
+        std::fs::write(&note_path, "toolonlymarker").expect("file");
+        let context = cli_context("recall-spoken");
+        process_turn_with_events(
+            &state.turn_dependencies(),
+            &context,
+            "read the note",
+            |_| {},
+        )
+        .await
+        .expect("turn");
+        let (chat_id, _, _) = chat_and_turn_ids(&state, "recall-spoken").await;
+
+        // Act
+        let window = state
+            .db
+            .get_message_context_window(&context.agent_id, chat_id, 1, 20, 20)
+            .expect("context window")
+            .expect("chat belongs to the agent");
+        let tool_output = state
+            .db
+            .search_agent_messages(&crate::storage::MessageSearchFilter {
+                agent_id: &context.agent_id,
+                tokens: &crate::storage::SearchTokens {
+                    fts: vec!["toolonlymarker".to_string()],
+                    like: Vec::new(),
+                },
+                from: None,
+                to: None,
+            })
+            .expect("search");
+
+        // Assert
+        let spoken: Vec<&str> = window.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            spoken,
+            vec![
+                "read the note",
+                "checking again [tool_call] read",
+                "all done"
+            ]
+        );
+        assert!(tool_output.is_empty(), "{tool_output:?}");
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn malformed_tool_calls_rotate_the_upstream_session_for_the_next_turn() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");

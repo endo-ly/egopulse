@@ -319,8 +319,12 @@ pub(super) async fn run_extract_events_for_chunks(
     Ok((all_events, total_input, total_output))
 }
 
-fn message_role(sender_kind: SenderKind) -> &'static str {
-    match sender_kind {
+fn message_role(msg: &StoredMessage) -> &'static str {
+    // Tool results are stored as assistant messages linked to their call.
+    if msg.parent_message_id.is_some() {
+        return "tool";
+    }
+    match msg.sender_kind {
         SenderKind::User => "user",
         SenderKind::Assistant => "assistant",
         SenderKind::System => "system",
@@ -342,7 +346,7 @@ fn message_open_tag(msg: &StoredMessage) -> String {
         "<message id=\"{}\" ts=\"{}\" role=\"{}\">",
         escape_xml_attr(&msg.id),
         escape_xml_attr(&msg.timestamp),
-        message_role(msg.sender_kind),
+        message_role(msg),
     )
 }
 
@@ -893,13 +897,20 @@ mod tests {
                 "2025-01-01T00:00:02Z",
             ),
             make_message("m4", 1, SenderKind::Tool, "short", "2025-01-01T00:00:03Z"),
+            StoredMessage::tool_result_preview(
+                1,
+                "agent".to_string(),
+                "[tool_result]: ok".to_string(),
+                "m2".to_string(),
+            ),
         ];
 
         // Act
         let lines = messages_to_extract_lines(&messages);
 
         // Assert
-        assert_eq!(lines.len(), 4);
+        assert_eq!(lines.len(), 5);
+        assert!(lines[4].contains("role=\"tool\">[tool_result]: ok<"));
         assert_eq!(
             lines[0],
             "<message id=\"m1\" ts=\"2025-01-01T00:00:00Z\" role=\"user\">hello world</message>"

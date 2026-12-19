@@ -150,7 +150,7 @@ Backfill（`egopulse events extract`）も同じチャンク生成・参照解�
 
 - 属性値と本文の XML 特殊文字はそれぞれのエスケープ規則で 1 回だけエスケープする
 - 本文は `<thinking>` 系タグを除去し、改行を `\n` に変換する
-- tool result は 200 文字（`MAX_TOOL_RESULT_TEXT_CHARS`）で切り詰める
+- tool result は `role="tool"` とし、200 文字（`MAX_TOOL_RESULT_TEXT_CHARS`）で切り詰める
 - `<session>` ラッパー・`<message>` タグ・エスケープ後の膨張を含め、各チャンクは `chunk_token_budget × 3` 文字以内に収める
 - 1 メッセージだけで上限を超える場合は本文だけを切り詰め、`</message>` と `</session>` を必ず閉じる。エスケープ済み文字列の途中では切らない
 
