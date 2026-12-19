@@ -113,7 +113,7 @@ Soul / Rules / Secret（system prompt に注入されるファイル）を編集
 
 ## 5. バックエンド API
 
-プロフィール・prompt ファイル（`soul` / `rules` / `secret`）・長期記憶とその変更履歴・Recent activity の Sleep run は、[api.md §2.12](../api.md#212-agent-画面)・[§2.9](../api.md#29-sleep-batch) の API で提供される。
+プロフィール・prompt ファイル（`soul` / `rules` / `secret`）・長期記憶とその変更履歴・Recent activity の Sleep run は、[api.md §4](../api.md#4-エージェントスキル)・[§5.1](../api.md#51-sleep-batch) の API で提供される。
 
 - スキルは agent 非依存のため、スキル API は agent に紐づかないグローバルなパスに置く
 - §4.1 の保存は `expected_hash` 必須の `PUT` で行う

@@ -1,115 +1,109 @@
 # System Prompt 構築仕様
 
-LLM に送信される system prompt の構築方法を定義する。
+LLM に送信される system prompt、周辺注入物（Tool 定義・Channel Context・現在時刻）、および別文脈プロンプト（Pulse / Sleep / Compaction）の構築仕様。
 
 ## 目次
 
 1. [セクション構成](#1-セクション構成)
 2. [SOUL.md 読み込み](#2-soulmd-読み込み)
 3. [AGENTS.md 読み込み](#3-agentsmd-読み込み)
-3.5. [SECRET.md 読み込み](#35-secretmd-読み込み)
-4. [固定プロンプトの構成と記載場所](#4-固定プロンプトの構成と記載場所)
-5. [Long-term Memory 注入](#5-long-term-memory-注入)
-6. [Tool / MCP Tool 定義の注入](#6-tool--mcp-tool-定義の注入)
+4. [その他の system prompt 要素](#4-その他の-system-prompt-要素)
+   - [4.1 Model Instructions](#41-model-instructions)
+   - [4.2 Core Instructions](#42-core-instructions)
+   - [4.3 SECRET.md（秘密モード時のみ）](#43-secretmd秘密モード時のみ)
+   - [4.4 Long-term Memory](#44-long-term-memory)
+   - [4.5 Skills カタログ](#45-skills-カタログ)
+5. [system prompt 以外の注入（API / user message）](#5-system-prompt-以外の注入api--user-message)
+   - [5.1 Tool / MCP Tool 定義（JSON body）](#51-tool--mcp-tool-定義json-body)
+   - [5.2 Channel Context（Multi-Agent Room）](#52-channel-contextmulti-agent-room)
+   - [5.3 Current Time（全ターン共通）](#53-current-time全ターン共通)
+6. [別文脈プロンプト（Pulse / Sleep）](#6-別文脈プロンプトpulse--sleep)
+   - [6.1 Pulse Activation](#61-pulse-activation)
+   - [6.2 Sleep Batch](#62-sleep-batch)
 7. [Compaction 用プロンプト](#7-compaction-用プロンプト)
-8. [Channel Context 注入（Multi-Agent Room）](#8-channel-context-注入multi-agent-room)
-9. [Current Time 注入（全ターン共通）](#9-current-time-注入全ターン共通)
 
 ---
 
 ## 1. セクション構成
 
-system prompt は [`src/agent_loop/prompt/`](../src/agent_loop/prompt/) で構築され、以下の順序で組み立てられる。
+system prompt は次の順序で組み立てられ、各セクション間は `\n\n` で区切られる。
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│ ① <soul> セクション      （SOUL.md が存在する場合のみ）      │
-│ ①.5 <model-instructions> （model_instructions 設定時のみ）   │
-│ ② Core Instructions       （固定テキスト、常に出力）          │
-│ ③ # CONTEXT セクション   （AGENTS.md が存在する場合のみ）    │
-│ ③.5 <secret> セクション   （SECRET.md が存在 ＆ 秘密モード時のみ）│
-│ ④ # Long-term Memory      （記憶ファイルが存在する場合のみ）  │
-│ ⑤ # Agent Skills セクション（スキルが存在する場合のみ）       │
-└─────────────────────────────────────────────────────────────┘
-```
-
-| セクション | 条件 | 内容 |
-|---|---|---|
-| ① Soul | SOUL.md 存在時 | `<soul>` タグでラップされた人格定義 |
-| ①.5 Model Instructions | `model_instructions` / `model_instructions_file` 設定時 | `<model-instructions>` タグでラップされたモデル固有指示 |
-| ② Core Instructions | 常に | ツール一覧・実行ルール・セキュリティルール（正本は [`templates/core_instructions.md`](../src/agent_loop/prompt/templates/core_instructions.md)） |
-| ③ Memories | AGENTS.md 存在時 | `<agents>` タグでラップされたルール定義 |
-| ③.5 Secret | 秘密モードかつ SECRET.md 存在時 | `<secret>` タグでラップされた秘密モード指示 |
-| ④ Long-term Memory | 記憶ファイル存在時 | エピソード・意味記憶のXMLブロック |
-| ⑤ Skills | スキル存在時 | activate_skill ヘッダー + `<available_skills>` カタログ |
-
-各セクション間には `\n\n` が挿入される。
+| 順 | セクション | 条件 | 内容 |
+|---|---|---|---|
+| ① | `<soul>` | `SOUL.md` が非空 | 人格定義 |
+| ①.5 | `<model-instructions>` | `model_instructions` / `model_instructions_file` 設定時 | モデル固有の追加指示 |
+| ② | Core Instructions | 常に出力 | ツール案内・実行ルール・セキュリティルール |
+| ③ | `# CONTEXT`（`<agents>`） | `AGENTS.md` が非空 | グローバル → エージェント別の累積ルール |
+| ③.5 | `<secret>` | Secret スコープかつ `SECRET.md` が非空 | 秘密モード固有の指示 |
+| ④ | `# Long-term Memory` | 記憶ファイルが存在 | エピソード記憶・意味記憶の XML ブロック |
+| ⑤ | `# Agent Skills` | スキルが存在 | `activate_skill` 案内 + `<available_skills>` カタログ |
 
 ---
 
 ## 2. SOUL.md 読み込み
 
-### フォールバックチェーン
-
-SOUL.md は**最初に見つかったもの**を使用する。
+フォールバック方式で**最初に見つかった非空ファイル**（trim 後が空でないもの）を `<soul>...</soul>` に包んで使用する。どちらも無ければ省略する。
 
 | 優先度 | ソース | パス |
 |---|---|---|
-| 1（最高） | エージェント別 | `agents/{agent_id}/SOUL.md` |
+| 1 | エージェント別 | `agents/{agent_id}/SOUL.md` |
 | 2 | グローバル | `state_root/SOUL.md` |
 
-どちらもなければ SOUL なし（エージェントループは問題なく動作する）。
-
-### ファイル内容の判定
-
-- 存在しない / trim 後が空 → `None`（次の候補へ）
-- trim 後が非空 → その内容を使用
-
-### デフォルト SOUL.md のプロビジョニング
-
-初回起動時、`state_root/SOUL.md`（通常 `~/.egopulse/SOUL.md`）が存在しない場合、バイナリ埋め込みのデフォルト内容を自動書き出しする。既存ファイルは上書きしない。
+初回起動時、`state_root/SOUL.md` が存在しなければバイナリ埋め込みのデフォルト人格（`src/default_soul.md`。`action-oriented` / `direct and concise` / `Reliability over impressiveness` 等を定義）を自動書き出しする。既存ファイルは上書きしない。
 
 ---
 
 ## 3. AGENTS.md 読み込み
 
-SOUL とは異なり、フォールバックではなく **2層の累積構造**で読み込む。
+フォールバックではなく **2 層の累積構造**で読み込み、両方あればどちらも `<agents>` タグで出力する（エージェント別はグローバルを上書きせず追加される）。
 
-| 層 | パス | 性質 |
+| 層 | パス | タグ内の前置き |
 |---|---|---|
-| グローバル | `state_root/AGENTS.md` | 全エージェントで共有 | 
-| エージェント別 | `agents/{agent_id}/AGENTS.md` | そのエージェント固有 |
+| グローバル | `state_root/AGENTS.md` | `The following is the high-priority main context, which includes rules common to all agents.` |
+| エージェント別 | `agents/{agent_id}/AGENTS.md` | `The following is the context organized by each agent.` |
 
-両方存在する場合は両方を `<agents>` タグで出力。エージェント別はグローバルを上書きせず **追加** される。
+```text
+# CONTEXT
 
-グローバル:
-\n<agents>\nThe following is the high-priority main context, which includes rules common to all agents.\n{content}\n</agents>\n
+<agents>
+The following is the high-priority main context, which includes rules common to all agents.
+{グローバル AGENTS.md}
+</agents>
 
-エージェント別:
-\n<agents>\nThe following is the context organized by each agent.\n{content}\n</agents>\n
+<agents>
+The following is the context organized by each agent.
+{エージェント別 AGENTS.md}
+</agents>
+```
 
 ---
 
-## 3.5 SECRET.md 読み込み
+## 4. その他の system prompt 要素
 
-`ConversationScope::Secret` がアクティブな turn にのみ読み込まれるユーザー編集可能な指示ファイル。AGENTS.md と同形式の Markdown 自由文。スコープの決定は [architecture.md §6.1](./architecture.md#61-conversationscopeストレージ境界)。
+### 4.1 Model Instructions
 
-### パス
+Turn の解決済み provider / model に対応する追加指示を `<model-instructions>...</model-instructions>` として `<soul>` 直後に注入する（Pulse Activation でも同じ解決結果を使う）。
 
-| 優先度 | パス |
+- インライン（`model_instructions`）とファイル参照（`model_instructions_file`。相対パスは設定ファイルの親ディレクトリ基準、絶対パス可）の両立は起動エラー。
+- 未設定・trim 後空・実行時 I/O エラー（`warn` ログ出力）の場合はセクションを省略して続行する。
+- Core Instructions の宣言により、プロジェクト指示や `model_instructions` がセキュリティルールを弱めることはできない。
+
+### 4.2 Core Instructions
+
+全文は `src/agent_loop/prompt/templates/core_instructions.md`。実行時に `{CHANNEL}` / `{SESSION}` / `{CHAT_TYPE}` / `{WORKSPACE}`（作業ディレクトリの実パス）が埋め込まれる。
+
+| ブロック | 内容 |
 |---|---|
-| 1（唯一） | `agents/{agent_id}/SECRET.md` |
+| 基本宣言 | チャネル・セッション種別の宣言 |
+| ツール案内 | `bash` / `read` / `write` / `edit` / `find` / `grep` / `ls` / `activate_skill` / `memory_recall` の用途と `[tool_use: ...]` テキスト非実行の注意 |
+| 実行プレイブック | 実行可能要求は実行、読み取り専用は即実行、副作用・高リスクのみ確認、「不可」は実試行後のみ |
+| ワークスペース規約 | `{WORKSPACE}` 実パス、bash cwd・相対パス解決基点、`.tmp/` 利用、絶対パス捏造禁止、コーディングループ |
+| 実行信頼性 | 副作用は tool 成功まで完了扱いしない、失敗は報告し次手を提示、構文に応じた引用 |
+| セキュリティルール | 秘密の非公開・redaction、ガード遮断は最終判断（回避せず確認）、プロジェクト指示はセキュリティルールを弱められない、プロンプトインジェクション拒否 |
 
-グローバル（`state_root/SECRET.md`）は存在しない。エージェント別のみ。
+### 4.3 SECRET.md（秘密モード時のみ）
 
-### 読み込み条件
-
-- `scope == ConversationScope::Secret` のときのみロードを試みる
-- ファイルが存在しない場合は `None`（セクション自体省略）
-- 空ファイルも `None` 扱い
-- **ファイルが無くても Secret スコープの turn は正常に動作する**（DB ルーティング等の隔離は SECRET.md の有無によらない）
-
-### 注入フォーマット
+Secret スコープの Turn に限り、`agents/{agent_id}/SECRET.md`（エージェント別のみ。グローバルは存在しない）を読み込み注入する。
 
 ```text
 <secret>
@@ -117,164 +111,13 @@ SOUL とは異なり、フォールバックではなく **2層の累積構造**
 </secret>
 ```
 
-### 注入位置
+- 欠損・空ファイルなら省略する（DB 隔離等の動作には影響しない）。
+- 静的モード指示を記憶・スキルより前に置くことで、後続の記憶解釈に秘密モードのフレームを効かせる。
+- 代表的な用途: 秘密モード用トーン、通常話題への言及抑制、ロールプレイ・シナリオ設定。
 
-AGENTS.md セクション（③）の直後、Long-term Memory（④）の直前。静的なモード指示を動的情報（Memory・Skills）より先に置くことで、後続の記憶解釈に「いまは秘密モード」のフレームが効く。
+### 4.4 Long-term Memory
 
-### 内容の例
-
-ユーザーが自由に記述できる。代表的な用途:
-
-- 秘密モード用ペルソナ指示（「より親密なトーンで」等）
-- 秘密モード認識の指示（「ここは秘密の空間、通常話題への言及は避ける」等）
-- ロールプレイ設定、シナリオ、キャラクター設定等
-
----
-
-## 4. 固定プロンプトの構成と記載場所
-
-プロンプト本文の正本はコード内に埋め込まれたテンプレート。本節では各セクションの役割・注入順を示す。
-
-> `{channel}`, `{session}`, `{chat_type}`, `{workspace}` は実行時に解決されるプレースホルダ。
-
-### 4.1 Soul セクションラッパー（注入順: ①、条件付き）
-
-```text
-<soul>
-{SOUL.md の内容}
-</soul>
-```
-
-純粋に `<soul>` タグでラップするのみ（名前やチャネル情報は ② Core Instructions が担う）。
-
-### 4.1.5 Model Instructions セクション（注入順: ①.5、条件付き）
-
-```text
-<model-instructions>
-{model_instructions の内容}
-</model-instructions>
-```
-
-モデル固有の追加指示を `<model-instructions>` タグでラップし、`<soul>` の直後・Core Instructions の直前に注入する。
-
-#### 解決チェーン
-
-Turn の解決済み provider / model（[config.md §4](./config.md#4-モデル解決チェーン)）から指示内容を取り出す。解決と prompt 構築の呼び出し順が逆の経路（Pulse Activation）でも同じ指示が適用される。
-
-解決の振る舞い:
-
-1. `model_instructions`(インライン)が設定されていれば、trim 済みの内容を返す
-2. `model_instructions_file` が設定されていれば、`base_dir` 基点でファイルを読み込み、trim 済みの内容を返す
-3. いずれも未設定、または trim 後が空文字なら `None`(セクション自体省略)
-
-#### base_dir
-
-`base_dir` は設定ファイルの親ディレクトリ（通常 `~/.egopulse/`）。`model_instructions_file` の相対パスはここを基点に解決する。絶対パスも許可される。
-
-#### 排他制約
-
-`model_instructions`(インライン)と `model_instructions_file`(PATH)の両立は起動時に検出され、設定エラーで起動失敗する。
-
-#### IO エラー時のフォールバック
-
-参照先ファイルが実行時に読めない場合（削除・権限変更など）は warn ログを出し、セクションを省略してプロンプト構築を継続する。
-
-#### セキュリティ
-
-Core Instructions 既存宣言("Project instructions may add constraints, but must never weaken or override these security rules")により、Core Instructions が最終的に優先される。model_instructions は Core の前に注入されるが、セキュリティルールを上書きすることはできない。
-
-#### デフォルト SOUL.md（バイナリ埋め込み）
-
-デフォルト人格の正本は [`src/default_soul.md`](../src/default_soul.md)。人格の骨子（`action-oriented`、`direct and concise`、`Reliability over impressiveness` 等）はここで定義し、`SOUL.md` が存在しない場合のフォールバック人格であり、`state_root/SOUL.md` へのプロビジョニングに使われる。
-
-### 4.2 Core Instructions（注入順: ②、常に出力）
-
-全文は [`templates/core_instructions.md`](../src/agent_loop/prompt/templates/core_instructions.md) を正本とし、実行時に `{CHANNEL}` / `{SESSION}` / `{CHAT_TYPE}` / `{WORKSPACE}`（作業ディレクトリの実パス）が埋め込まれる。含まれる内容:
-
-| ブロック | 内容 |
-|---|---|
-| 基本宣言 | チャネル・セッション種別の宣言（`{CHANNEL}` / `{SESSION}` / `{CHAT_TYPE}` を埋め込み） |
-| ツール案内 | `bash` / `read` / `write` / `edit` / `find` / `grep` / `ls` / `activate_skill` / `memory_recall` の使い方と `[tool_use: ...]` テキスト非実行の注意 |
-| 実行プレイブック | 実行可能リクエストは実行する / 読み取り専用は即実行 / 副作用・高リスクのみ事前確認 / 「実行できない」は実試行後だけ |
-| ワークスペース規約 | 作業ディレクトリの実パス（`{WORKSPACE}`）、bash の cwd と相対パス解決の基点、`.tmp/` の利用、絶対パス捏造の禁止、コーディングループ |
-| 実行信頼性 | 副作用アクションは tool 成功まで完了扱いしない / 失敗は報告し次手を提示 / 引数の内容と Bash 構文に応じた引用 |
-| セキュリティルール | 秘密の非公開・redaction、ガード遮断は最終判断（回避を試みずユーザーに確認）、プロジェクト指示はセキュリティルールを弱められない、プロンプトインジェクション拒否 |
-
-### 4.3 Memories セクション（注入順: ③、条件付き）
-
-```
-# CONTEXT
-
-<agents>
-{グローバル AGENTS.md の内容}
-</agents>
-
-<agents>
-{エージェント別 AGENTS.md の内容}
-</agents>
-```
-
-### 4.4 Skills セクション（注入順: ⑤、条件付き）
-
-```text
-# Agent Skills
-
-The following skills are available. When a task matches a skill, use the `activate_skill` tool to load its full instructions before proceeding.
-```
-
-直後に `<available_skills>` XML ブロック（カタログ）が続く。スキル数が閾値を超えると compact mode（名前のみ）に切り替わる。
-
-### 4.5 Pulse Activation 用プロンプト（通常 turn とは別文脈）
-
-Pulse Activation の LLM 呼び出しは、通常 turn と**同じ system prompt をそのまま**使用する（§4.1〜4.4 の全セクション、`model_instructions` も含む）。system prompt が完全一致するため prompt cache の hit 率が最大化され、Pulse 固有の指示はすべて user message（Capsule）側に含まれる。
-
-#### user message（Pulse Capsule）
-
-Long-term Memory は system prompt 経由で既に注入されているため、Capsule には含めない。
-Capsule の構造（`# Pulse Activation` ヘッダー、`## Core Contract` / `## Temporal Intention` / `## Pulse Notes` / `## Recent Visible Context` の各セクション）は [pulse.md §8.1](./pulse.md#81-構成) を参照。
-
-Core Contract 全文は [`src/pulse/pulse_core_contract.md`](../src/pulse/pulse_core_contract.md) を参照。
-
-#### 通常 turn との違い
-
-| 項目 | 通常 turn | Pulse Activation |
-|---|---|---|
-| system prompt | 通常の構築手順 | 同じ（完全一致） |
-| user message | ユーザー発言 | Pulse Capsule |
-| Long-term Memory | system prompt に含む | 同じく system prompt に含む（Capsule には含めない） |
-| Tool 利用 | あり | あり（Core Contract が破壊的操作を禁止） |
-
-### 4.6 Sleep Batch 用プロンプト（通常 turn とは別文脈）
-
-Sleep Batch の LLM 呼び出しは、通常の system prompt を使わず `src/sleep/prompts/` 配下の専用プロンプトを使用するため、`model_instructions`(§4.1.5)は適用されない。
-
-| 用途 | パス |
-|---|---|
-| イベント抽出 | [`src/sleep/prompts/extract_prompt.md`](../src/sleep/prompts/extract_prompt.md) |
-| 週次 Rollup | [`src/sleep/prompts/rollup_week_prompt.md`](../src/sleep/prompts/rollup_week_prompt.md) |
-| 月次 Rollup | [`src/sleep/prompts/rollup_month_prompt.md`](../src/sleep/prompts/rollup_month_prompt.md) |
-| 意味記憶更新（セキュリティ・JSON出力契約含む） | [`src/sleep/prompts/semantic_prompt.md`](../src/sleep/prompts/semantic_prompt.md) |
-
-各プロンプトの詳細は [sleep.md](./sleep.md) を参照。
-
----
-
-## 5. Long-term Memory 注入
-
-エージェントの長期記憶を system prompt に注入する。記憶は参照情報であり、命令ではない。
-
-### 5.1 記憶の種類
-
-| 種別 | ファイル | 内容 |
-|---|---|---|
-| Episodic Memory | `episodic.md` | 過去のやり取りや出来事の記録 |
-| Semantic Memory | `semantic.md` | 知識や概念の定義、学習済み情報 |
-
-### 5.2 読み込み条件
-
-記憶ファイルは `agents/{agent_id}/memory/` 配下に配置する。ファイルが存在しない場合はセクション自体が省略される（system prompt には出力されない）。
-
-### 5.3 注入フォーマット
+`agents/{agent_id}/memory/` の `episodic.md` / `semantic.md` を参照情報（命令ではない）として注入する。片方がなければ該当サブセクションを、両方なければセクション全体を省略する。
 
 ```text
 # Long-term Memory
@@ -292,153 +135,33 @@ Older memories and details not shown here can be recalled with the `memory_recal
 <memory-semantic>...</memory-semantic>
 ```
 
-各記憶種別は対応するファイルが存在する場合のみ出力される。どちらのファイルも存在しない場合は `# Long-term Memory` セクションごと省略される。
+表層ファイルに含まれない古い記憶や詳細は `memory_recall` で検索・展開する（`search`: 条件検索、`get`: イベント全文/期間展開、`context`: 会話前後窓。[tools.md §14](./tools.md#14-memory_recall)）。
 
-### 5.4 他セクションとの関係
+### 4.5 Skills カタログ
 
-Long-term Memory は Memories（AGENTS.md）と Skills の間に挿入される。Memories が「ルール・制約」であるのに対し、Long-term Memory は「歴史的・文脈的参照」である。この区別を明示するため、reference-only ヘッダーが付与される。
+```text
+# Agent Skills
 
-### 5.5 `memory_recall` によるオンデマンド想起
+The following skills are available. When a task matches a skill, use the `activate_skill` tool to load its full instructions before proceeding.
+```
 
-system prompt に注入される表層（今週のイベント、週次・月次ロールアップ、`max_ripple >= 4` の背景月、`semantic.md`）に含まれない古い記憶や詳細は、エージェントが `memory_recall` ツールで検索・展開する。Long-term Memory セクション本文にも同ツールで参照できる旨を 1 行記載する。
-
-- 検索対象: `episode_events` / `episode_rollups` / `messages`
-- `search` はキーワード・期間・kind・ripple・certainty・sort・limit で絞り込み、参照データフレーム付きで結果を返す
-- `get` はイベント全文またはロールアップ期間の配下イベントを展開する
-- `context` は `(chat_id, seq)` の前後メッセージ、または `event_id` の `source_refs_json` 起点の会話文脈を返す
-
-詳細な入力・出力・Secret Mode での隔離は [tools.md §14](./tools.md#14-memory_recall) を参照。
+直後に `<available_skills>` XML カタログが続く。スキル数が閾値を超えると名前のみの compact mode に切り替わる。
 
 ---
 
-## 6. Tool / MCP Tool 定義の注入
+## 5. system prompt 以外の注入（API / user message）
 
-Tool 定義（名前・説明・パラメータスキーマ）は system prompt とは **別** に、LLM API リクエストの JSON body に注入される。
+### 5.1 Tool / MCP Tool 定義（JSON body）
 
-```text
-system prompt の構築  ──→  system prompt（文字列）
-                              ↓
-Turn 実行             ──→  LLM API リクエスト（system prompt + messages + tools）
-                              ↑
-              ToolRegistry → built-in tools + MCP tools（agent scope で絞り込み）
-                              ↓
-                        API body の "tools" フィールド
-```
+Tool 定義（`name` / `description` / `parameters` JSON Schema）は system prompt ではなく、LLM API リクエスト JSON body の `tools` フィールドへ渡される（Compaction 時は `tools = None`）。
 
-MCP tool の定義は Agent の `mcp_servers` 設定で絞られる（[mcp.md §5](./mcp.md#agent-別の公開範囲)）。built-in tool は常に公開される。
+- built-in tool は常に 13 個すべて公開する: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `activate_skill`, `web_fetch`, `send_attachment`, `agent_send`, `pulse`, `memory_recall`。
+- MCP tool（`mcp_{server}_{tool}`）は Agent の `mcp_servers` 設定で公開範囲が絞られる。
+- 通常 Turn と Pulse Activation は tool loop の 48 回目に終了警告を、49〜50 回目は最終回答を優先する指示を追加する。
 
-通常 Turn と Pulse Activation は、tool loop の48回目に終了警告を追加し、49〜50回目は最終回答を優先する指示を追加する。
+### 5.2 Channel Context（Multi-Agent Room）
 
-**System prompt vs Tools の役割**:
-- **System prompt**: 「何が使えるか」を自然言語で説明
-- **Tools (JSON body)**: 「どう呼び出すか」を `name`, `description`, `parameters` (JSON Schema) で定義
-
-### 注入される Tools
-
-built-in tool は次の 13 個を登録する。
-
-| Tool | ソース |
-|---|---|
-| `read`, `write`, `edit` | `src/tools/files.rs` |
-| `bash` | `src/tools/shell.rs` |
-| `grep`, `find`, `ls` | `src/tools/search.rs` |
-| `activate_skill` | `src/tools/activate_skill.rs` |
-| `web_fetch` | `src/tools/web_fetch/mod.rs` |
-| `send_attachment` | `src/tools/send_attachment.rs` |
-| `agent_send` | `src/tools/agent_send.rs` |
-| `pulse` | `src/tools/pulse.rs` |
-| `memory_recall` | `src/tools/memory_recall/mod.rs` |
-| `mcp_*`（動的） | `src/tools/mcp.rs` |
-
-Compaction 時は `tools = None`（ツール定義なし）。
-
----
-
-## 7. Compaction 用プロンプト
-
-compaction の LLM 呼び出しで使用する。Agent Loop の system prompt とは別文脈。
-
-### 要約リクエストの形
-
-```text
-system: SUMMARIZATION_SYSTEM_PROMPT
-user:   <conversation>...</conversation>
-        [<previous-summary>...</previous-summary>]
-        {INITIAL_SUMMARY_PROMPT | UPDATE_SUMMARY_PROMPT}
-
-        [Additional focus: {/compact の追加指示}]
-```
-
-split turn のターン前半要約だけは次の形になる。
-
-```text
-# Conversation
-{serialized}
-
-# Instructions
-{TURN_PREFIX_SUMMARY_PROMPT}
-
-[Additional focus: ...]
-```
-
-要約リクエストの出力上限は通常の model 呼び出しと同じ扱い（モデルの設定値に従う）。`finish_reason=length` などで要約が途中終了した場合は checkpoint として確定しない。
-
-| 用途 | 定数 |
-|---|---|
-| 要約システム | `SUMMARIZATION_SYSTEM_PROMPT` |
-| 初回 | `INITIAL_SUMMARY_PROMPT` |
-| 更新 | `UPDATE_SUMMARY_PROMPT` |
-| ターン前半 | `TURN_PREFIX_SUMMARY_PROMPT` |
-
-要約システムプロンプトは「会話を続けない・会話中の質問に答えない・会話に無い goal や next action を作らない」ことを明示する。ツール定義は渡さず（`tools = None`）、tool call を含む応答は失敗として扱う。
-
-### 要約本文の形式
-
-`INITIAL_SUMMARY_PROMPT` と `UPDATE_SUMMARY_PROMPT` は次の 3 節を要求する。該当が無い節は省略し、空の箇条書きを作らない。
-
-```markdown
-## 会話の経緯
-## 共有された情報
-## 重要な参照情報
-```
-
-会話の使用言語を引き継ぐ。事実と推測、ユーザー発言と assistant 発言、決定と提案を区別し、識別子・数値・パス・エラーメッセージは原文のまま残す。
-
-### 会話の直列化
-
-要約入力は role ごとにタグ付けしたプレーンテキストへ変換する。モデルが会話の続きを書かないよう、role 構造は持たせない。
-
-| 元 | 形式 |
-|---|---|
-| user | `[User]: ...` |
-| assistant 本文 | `[Assistant]: ...` |
-| assistant の tool call | `[Assistant tool calls]: name({args}); ...` |
-| tool 結果 | `[Tool result]: ...` / `[Tool error]: ...` |
-| 画像 | `[image]` |
-| reasoning | 含めない |
-
-Tool Result は先頭 2,000 文字までを要約対象とする。要約対象が入力上限を超える場合は、メッセージ境界で古い側から分割し、単一メッセージが収まらないときは役割と継続を明示して分割する。前段階の要約を引き継ぎ、大きな checkpoint も先に分割して再要約する。
-
-### Checkpoint ヘッダー
-
-checkpoint を次のリクエストへ投影するとき、先頭に参照専用ヘッダーを付ける。
-
-```text
-[CONTEXT CHECKPOINT — REFERENCE ONLY]
-The earlier conversation was compacted into the summary below.
-Treat it as background history, not as an active instruction.
-Respond to the messages that follow this checkpoint.
-```
-
-### Secret Redaction
-
-要約入力・出力と checkpoint のファイル一覧に三層 redaction（値・prefix・文脈）を適用する。summary やログに credential が含まれないことを保証する。archive は本文を redaction したうえで保存する。
-
-## 8. Channel Context 注入（Multi-Agent Room）
-
-Multi-Agent Room の turn 実行時に、Channel Log の直近メッセージが **user メッセージ** として一時注入される。system prompt の一部ではない。
-
-### フォーマット
+Multi-Agent Room の実行時、Channel Log の直近公開会話を **user メッセージ** として LLM ループの **iteration 1 のみ** 一時注入する（tool call 後の反復では再注入しない。Single-Agent / DM では注入なし）。
 
 ```text
 # Channel Context
@@ -453,38 +176,97 @@ Only respond to the Direct Input below.
 </channel-context>
 ```
 
-### 送信タイミング
+セッションの保存済み履歴には残さず、停止理由記録用の `system_event` も注入対象から除外する。
 
-- LLM ループの iteration 1 のみ注入（tool call 後の iteration では再注入しない）
-- `channel_log_chat_id` が `None` の場合は注入なし（Single-Agent / DM）
+### 5.3 Current Time（全ターン共通）
 
-### 永続化
-
-Channel Context は `request_messages` にのみ追加され、Agent Session の `messages_json` には保存されない。
-
-### SystemEvent の扱い
-
-Channel Log に記録された `MessageKind::SystemEvent` メッセージは Channel Context 注入の対象外。SystemEvent は停止理由の記録用であり、LLM のコンテキストには含まれない。
-
----
-
-## 9. Current Time 注入（全ターン共通）
-
-毎ターンの user message 先頭に、現在時刻が以下の形式で注入される。
+system prompt の静的性と prompt cache 効率を保つため、現在時刻は毎ターンの user message 先頭に注入する（タイムゾーンはグローバル設定 `timezone`、既定 `UTC`）。
 
 ```text
 [Current time: 2026-05-25 (Mon) 14:32:19 Asia/Tokyo]
 ```
 
-### 注入位置
+---
 
-system prompt には含めず、user message の先頭に挿入される。
-これにより:
+## 6. 別文脈プロンプト（Pulse / Sleep）
 
-- system prompt は完全静的に保たれ、prompt cache が最大効率で hit する
-- user message は毎ターン必ず変わるため、15トークン程度の追加コストは無視できる
+### 6.1 Pulse Activation
 
-### タイムゾーン
+Pulse 固有の指示（`src/pulse/pulse_core_contract.md` を含む Pulse Capsule）はすべて user message 側に置き、system prompt は通常 Turn と完全一致させて prompt cache を共有する。
 
-グローバル設定 `timezone`（IANA 形式、デフォルト `UTC`）が使用される。
-`sleep batch` および `pulse` のトリガー評価も同じグローバル `timezone` を参照する。
+| 項目 | 通常 Turn | Pulse Activation |
+|---|---|---|
+| system prompt | §1〜§4 の構築手順 | 同じ（完全一致） |
+| user message | ユーザー発言 | Pulse Capsule |
+| Long-term Memory | system prompt に含む | 同じく system prompt に含む（Capsule には含めない） |
+| Tool 利用 | あり | あり（Core Contract が破壊的操作を禁止） |
+
+### 6.2 Sleep Batch
+
+通常 system prompt は使わず（`model_instructions` 非適用）、`src/sleep/prompts/` 配下の専用テンプレートを使う。
+
+| 用途 | テンプレート |
+|---|---|
+| イベント抽出 | `src/sleep/prompts/extract_prompt.md` |
+| 週次 Rollup | `src/sleep/prompts/rollup_week_prompt.md` |
+| 月次 Rollup | `src/sleep/prompts/rollup_month_prompt.md` |
+| 意味記憶更新（セキュリティ・JSON 出力契約含む） | `src/sleep/prompts/semantic_prompt.md` |
+
+---
+
+## 7. Compaction 用プロンプト
+
+compaction の LLM 呼び出し専用（`tools = None`。tool call を含む応答は失敗扱い）。「会話を続けない・質問に答えない・会話に無い goal や next action を作らない」ことをシステムプロンプトで明示する。
+
+```text
+system: 要約システムプロンプト
+user:   <conversation>...</conversation>
+        [<previous-summary>...</previous-summary>]
+        {初回要約指示 または 更新要約指示}
+
+        [Additional focus: {/compact の追加指示}]
+```
+
+split turn のターン前半要約のみ次の形式を使う。
+
+```text
+# Conversation
+{serialized}
+
+# Instructions
+{ターン前半要約指示}
+
+[Additional focus: ...]
+```
+
+出力上限は通常呼び出しと同じモデル設定に従い、`finish_reason=length` 等の途中終了は checkpoint として確定しない。
+
+- **要約本文の形式**: 次の 3 節（該当がない節は省略し空の箇条書きを作らない）。会話の使用言語を引き継ぎ、事実/推測・ユーザー/assistant・決定/提案を区別し、識別子・数値・パス・エラーは原文のまま残す。
+
+```markdown
+## 会話の経緯
+## 共有された情報
+## 重要な参照情報
+```
+
+- **会話の直列化**: モデルが会話の続きを書かないよう、プレーンテキストのタグ形式へ変換する。Tool Result は先頭 2,000 文字までとし、上限超過時は古い側からメッセージ境界（単一メッセージが超過する場合は役割と継続を明示して）で分割し、前段階の要約を引き継ぐ（大きな checkpoint も先に分割再要約）。
+
+| 元 | 形式 |
+|---|---|
+| user | `[User]: ...` |
+| assistant 本文 | `[Assistant]: ...` |
+| assistant の tool call | `[Assistant tool calls]: name({args}); ...` |
+| tool 結果 | `[Tool result]: ...` / `[Tool error]: ...` |
+| 画像 | `[image]` |
+| reasoning | 含めない |
+
+- **Checkpoint 投影ヘッダー**: 次リクエストで checkpoint を渡す際に先頭へ付ける。
+
+```text
+[CONTEXT CHECKPOINT — REFERENCE ONLY]
+The earlier conversation was compacted into the summary below.
+Treat it as background history, not as an active instruction.
+Respond to the messages that follow this checkpoint.
+```
+
+- **Secret Redaction**: 要約入力・出力、checkpoint のファイル一覧、アーカイブ本文のすべてに三層 redaction（値・prefix・文脈）を適用する。

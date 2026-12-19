@@ -34,7 +34,7 @@ Desktop は Sidebar と Main の2領域、Mobile は Top Bar と Main に Sideba
 ### 2.3 Agents
 
 - 設定済みの全 agent を並べる（`/api/agents`）。選択中 agent は背景色で強調し、`default` タグを添える
-- agent アイコン：ユーザーが画像をアップロード・トリミングして設定できる（[api.md §2.11](../api.md#211-agent-avatar)）。Chat の assistant アバターにも使う
+- agent アイコン：ユーザーが画像をアップロード・トリミングして設定できる（[api.md §4.2](../api.md#42-アバター)）。Chat の assistant アバターにも使う
 - StatusDot は未読の返事を持つセッションがある agent を示す。未読判定はフロントのみで行い、既読時刻は localStorage に保存する
 
 ### 2.4 Footer

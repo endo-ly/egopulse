@@ -118,7 +118,7 @@ Avatar は 40×40 の円形アイコン（`user` は表示しない）。
 
 ### 4.5 Pulse 通知の識別
 
-Pulse によって Home Surface へ送信されたメッセージは、通常の assistant メッセージとして保存される（[pulse.md §9](../pulse.md#9-出力保存仕様)）。Pulse 由来のメッセージには `message_kind: "pulse_notification"` が付くので、UI はこれで識別する。
+Pulse によって Home Surface へ送信されたメッセージは、通常の assistant メッセージとして保存される（[pulse.md §7](../pulse.md#7-出力保存失敗回復)）。Pulse 由来のメッセージには `message_kind: "pulse_notification"` が付くので、UI はこれで識別する。
 
 識別した Pulse メッセージは以下のように表示する：
 

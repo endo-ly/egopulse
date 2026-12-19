@@ -55,7 +55,7 @@ AGENTS
 | 要素 | 内容 |
 |---|---|
 | KPI | Tokens（前期間比）/ LLM calls / Cache hit / Per call |
-| 推移 | `24h` は UTC の時単位、それ以外は `Config.timezone` のローカル日単位の積み上げ棒（バケットの詳細は [api.md §2.14](../api.md#214-metrics)）。ラベルは `Config.timezone` で表示する。`By agent` と `By use` を切り替える。hover で内訳を表示 |
+| 推移 | `24h` は UTC の時単位、それ以外は `Config.timezone` のローカル日単位の積み上げ棒（バケットの詳細は [api.md §7.4](../api.md#74-メトリクス)）。ラベルは `Config.timezone` で表示する。`By agent` と `By use` を切り替える。hover で内訳を表示 |
 | By use | Conversation（`agent_loop`）/ Pulse / Sleep / Compaction の割合 |
 | By model | provider・model ごとの calls / tokens / cache hit |
 | Pulse intentions | intention ごとの runs / run あたりトークン / 合計 / Pulse 全体に占める割合。どの run にも入らない Pulse 利用は `Unattributed` |
@@ -101,7 +101,7 @@ KPI の定義：
 | Health | `GET /api/status` | 可視時 10 秒 |
 | Usage / Reliability / Agents | `GET /api/metrics?range=&agent=` | 可視時 60 秒 |
 
-集計の詳細は [api.md §2.14](../api.md#214-metrics)。UI が前提とする点のみ記す。
+集計の詳細は [api.md §7.4](../api.md#74-メトリクス)。UI が前提とする点のみ記す。
 
 - Sleep のトークンは `sleep_runs` から取る（Sleep は `llm_usage_logs` に記録されない）。§2.2 の Per call が Sleep を除くのはこのため
 - Pulse intention 別トークンの帰属は、同じ agent の `pulse_runs` の時間窓 `[started_at, finished_at]` が重ならないことを前提とする（Pulse は agent を逐次スキャンする）

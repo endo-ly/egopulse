@@ -1,11 +1,10 @@
 # EgoPulse チャネル仕様
 
-Web / Discord / Telegram / Voice / TUI / CLI の各チャネルの接続方式、メッセージフロー、制約を記述する。
-設定フィールドの型・デフォルト値は [config.md](./config.md) を参照。
+Web / Discord / Telegram / Voice / TUI / CLI の各チャネルと Webhook Trigger の接続方式・挙動・制約のリファレンス。
 
 ## 目次
 
-1. [共通アーキテクチャ](#1-共通アーキテクチャ)
+1. [共通仕様](#1-共通仕様)
 2. [Web](#2-web)
 3. [Discord](#3-discord)
 4. [Telegram](#4-telegram)
@@ -16,88 +15,61 @@ Web / Discord / Telegram / Voice / TUI / CLI の各チャネルの接続方式�
 
 ---
 
-## 1. 共通アーキテクチャ
+## 1. 共通仕様
 
-### ChannelAdapter trait
+全チャネルは統一されたアダプタ経由で登録され、エージェントループはチャネル実装を意識せず応答を配送する。
 
-全チャネルは `ChannelAdapter` trait を実装し、`ChannelRegistry` に登録される。
-エージェントループはチャネルを意識せず、`ChannelRegistry` を通じて応答を返送する。
+### 共通入力境界
 
-```rust
-#[async_trait]
-pub(crate) trait ChannelAdapter: Send + Sync {
-    fn name(&self) -> &str;
-    fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)>;
-    async fn send_text(&self, external_chat_id: &str, text: &str) -> Result<(), String>;
-    async fn send_attachment(&self, external_chat_id: &str, text: Option<&str>, attachment: &PreparedAttachment) -> Result<(), String>;
-}
-```
+Discord や Telegram などの受信チャネルは、プラットフォーム固有の受信判定・mention 解析・添付取得を行ったうえで正規化済み入力を Runtime の共通入力境界へ渡す。共通入力境界は次の 3 点を一貫して担う。
 
-### Channel Input Boundary
+- 会話コンテキストの構築とストレージスコープ（`Normal` / `Secret`）の反映
+- Multi-Agent Room の人間発言の Channel Log 保存
+- durable Turn の生成とスケジューラ投入
 
-Discord / Telegram などの受信チャネルは、プラットフォーム固有の受信判定、mention 解析、添付ファイル取得を行った後、runtime 側の共通入力境界へ正規化済み入力を渡す。共通入力境界は以下を担う。
+### チャネル横断の設定決まり方
 
-- `SurfaceContext` の構築と `ConversationScope` の反映
-- Multi-Agent Room の人間メッセージを Channel Log に保存
-- `ScheduledTurn` の作成と `TurnScheduler` への投入
-
-これにより、各チャネル実装は外部 API との接続とチャネル固有ルールに集中し、会話開始ユースケースは runtime 側で一貫する。
-
-### チャネル横断の設定オーバーライド
-
-| 設定項目 | 決まり方 |
+| 項目 | 決まり方 |
 |---|---|
-| エージェント選択 | チャネル設定（DM は `default_agent`、チャネル設定の `agents` リスト、Multi-Agent Room は @mention） |
-| プロバイダー / モデル | Agent 設定。チャネル単位の指定は Agent の `profiles`（[config.md §3.11](./config.md#311-エージェント定義agentsid)）だけが行う |
-| 人格 (`SOUL.md`) | Agent 設定（エージェント別 → グローバル） |
-
-モデル解決の優先順位は [config.md §4](./config.md#4-モデル解決チェーン)。
+| エージェント選択 | DM は `default_agent`、チャネルは `agents` リスト、Multi-Agent Room は @mention |
+| プロバイダー / モデル | Agent 設定。チャネル単位の上書きは Agent の `profiles` のみ |
+| 人格（`SOUL.md`） | エージェント別 → グローバルの順で解決 |
 
 ---
 
 ## 2. Web
 
-### 接続方式
+### 接続と入出力契約
 
-Axum HTTP サーバー。`channels.web.host:port` で待ち受け。
-WebSocket (`/ws`) と SSE (`/api/stream`) の 2 種類のストリーミング方式を提供。
-
-### データフロー
+Axum HTTP サーバーが `channels.web.host:port` で待ち受け、WebSocket（`/ws`）と SSE（`/api/stream`）でストリーミング配信する。
 
 | 経路 | 契約 |
 |---|---|
-| メッセージ受信 | HTTP POST `/api/send_stream` または WebSocket `chat.send`。通常メッセージは共通の Web 入力境界から durable Turn として `TurnScheduler` へ投入する |
-| ストリーミング | 接続ごとの subscriber へ publish/subscribe で配信 |
-| セッション更新通知 | durable な会話保存の完了後、WebSocket で `session_updated` を配信する。クライアントはセッション一覧と対象履歴を再取得し、取りこぼし検出時は `resync` で再同期を要求する。定期ポーリングはフォールバック |
-| 履歴のページング | `GET /api/history` は `messages.seq` をカーソルに 300 行ずつ返す。Web UI は最新ページを表示し、上端付近で古いページを追加取得する。prepend 時はスクロール位置を維持し、画面外の行は `content-visibility` で描画コストを抑える |
-| Pulse の表示 | Pulse 通知は配送先チャネルへ最終応答だけが届くのに対し、セッション履歴には Activation の経過（合成入力・途中発話・ツールカード）も保存される。履歴の `pulse`（`run_id` / `role`）が折りたたみ表示の根拠（表示の詳細は [webui/chat.md](./webui/chat.md)） |
-| 検索範囲 | コマンドパレットのメッセージ検索は読み込み済みの履歴のみが対象で、折りたたまれた Pulse の経過は含まない |
-| 再接続 | SSE は `last_event_id`、WebSocket は `run.subscribe` でイベントリプレイ（最大 512 イベント、5 分 TTL）。保持期間切れは `run_not_found` を返し、クライアントは永続化済み履歴から再構築する |
-| 応答 | `send_text` は no-op。通常の返答は SSE / WS ストリーミングで届け、Pulse 等他起点の通知はセッションへの永続化で届ける。永続化後は `session_updated` と履歴ポーリングで反映される |
-| 添付ファイル配信 | `send_attachment` は `runtime/attachments/` にスナップショットを保存し、ツール結果に `attachments` メタデータを返す。Web UI は添付カードとして描画し、再生・ダウンロードは `GET /api/attachments/{id}` を Bearer 認証で取得する。保存先は workspace 外でエージェントから変更できず、1 ファイル 50 MiB 上限・無期限保持。DB バックアップに含まれないため必要なら別途バックアップする |
-| 既存チャットの agent | `chat:{id}` を指定した再開時は `chats.agent_id` を使用する。新規 Web セッションだけが `default_agent` を使用する |
+| メッセージ受信 | `POST /api/send_stream` または WebSocket `chat.send`。いずれも共通の durable Turn 投入経路を通る |
+| 応答配送 | 通常応答は SSE / WS ストリーミングで配信する。Pulse など他起点の通知はセッション履歴への永続化で反映する |
+| セッション更新通知 | 永続化完了後に WebSocket で `session_updated` を配信する。取りこぼし時は `resync` で再同期を促し、定期ポーリングをフォールバックとする |
+| 履歴ページング | 300 行単位で `seq` カーソルにより取得する |
+| Pulse 表示 | 履歴には最終応答に加えて Activation の経過（合成入力・途中発話・ツールカード）も保存され、UI は `pulse` メタデータで折りたたむ |
+| コマンドパレット検索 | 読み込み済みの履歴だけが対象で、折りたたまれた Pulse の経過は含まない |
+| 再接続リプレイ | SSE（`last_event_id`）と WS（`run.subscribe`）は最大 512 イベント・完了後 5 分 TTL で保持する。期限切れ時は `run_not_found` を返すため履歴から再構築する |
+| 添付ファイル | `send_attachment` が `runtime/attachments/`（workspace 外）に保存し、`GET /api/attachments/{id}` を Bearer 認証で配信する。1 ファイル 50 MiB 上限・無期限保持・DB バックアップ対象外 |
+| 対象 agent | 既存の `chat:{id}` 再開時は保存済み `chats.agent_id` を使い、新規 Web セッションだけ `default_agent` を使う |
 
 ### セッション管理
 
-Web UI はセッションを人間が読める単位で整理できる。
-
-- セッションの住所は `chat_id`（`chat:{id}`）で不変。表示名は `chat_title` で、未設定・重複・後からの変更を許す
-- 新規セッション作成時に任意の名前を指定できる。未指定でも会話を開始できる。名前は初回送信がサーバーに受理され、セッションが `chat:{id}` として永続化された ACK の時点で適用する。ACK を待つ間に別セッションへ移動しても保存する。未送信の名前は保存しない
-- 名前変更・ピン留め・アーカイブ・再表示を一覧の操作メニューから行う。メニューはセッション行の右クリック、または行末の `⋯` ボタンで開く
-- 一覧は `PINNED` / `ACTIVE` / `ARCHIVED`（折りたたみ）に分かれ、各行に最終更新時刻を相対表示する。`archived` と `pinned` が同時に真の場合はアーカイブを優先し、ピン状態は保持する
-- アーカイブは一覧の見え方の制御のみで、履歴・記憶・Turn は保持され、開いて送信することもできる
-- エージェント選択時の初期セッション自動選択はアーカイブ済みを除外し、アーカイブ済みしか存在しない場合は新規会話の状態を表示する。新規会話には毎回一意な draft キーを使い、`main` などの既存セッションを再利用しない。明示的に開いたアーカイブ済みセッションはそのまま閲覧・送信できる
-- セッション ID（`chat:{id}`）は操作メニューからコピーできる。Pulse など外部からの配送先指定に使う識別子である
-- 名前変更・ピン・アーカイブは Discord / Telegram / CLI / TUI など他チャネルのセッションにも適用できる（チャネル本体の設定には影響しない）
+- セッションの識別子は `chat:{id}` で不変。表示名は任意で、重複や後からの変更を許す。
+- 新規セッション作成時に付けた名前は、初回送信がサーバーに受理されて `chat:{id}` として永続化された時点で保存する（未送信の名前は保存しない。待機中に別セッションへ移動しても保存する）。
+- アーカイブは一覧の表示制御だけで、履歴・記憶・Turn は保持され、開いて送信できる。`archived` と `pinned` が両方真のときはアーカイブを優先し、ピン状態は保持する。
+- エージェント切替時の自動選択はアーカイブ済みを除外し、該当がなければ新規会話の状態（毎回一意な draft キー）にする。
+- 名前変更・ピン・アーカイブは他チャネル（Discord / Telegram / CLI / TUI）のセッションにも適用でき、チャネル本体の設定には影響しない。セッション ID（`chat:{id}`）は Pulse 等の配送先指定に使う。
 
 ### 制約
 
-- 認証トークン未設定時は `/api/*` へのアクセスができない
-- WebSocket 最大接続数: 64。最大メッセージサイズ: 64KB
-- ordinary message は REST / WebSocket どちらの入口でも共通 `TurnScheduler` に durable 投入され、同一 session は FIFO で直列化される
-- active run と同一 session の Tool 実行中の入力は接続元に依存せず follow-up として durable staging され、Tool Result 後に同じ interaction へ引き継がれる。共有 observer interaction 内の途中 Turn の `done` / `error` は非終端として同じ stream へ流れ、最後の Turn の `terminal: true` でのみ購読を終了する
-- ACK 不明な送信の明示的な再送は、未変更の同じ draft に限り同じ durable `request_id` / `request_key` を使い、WebSocket の RPC ID は attempt ごとに変える。draft 編集や別 session の送信は新しい identity を使い、別本文での同じ request identity 再利用は `409 Conflict` で拒否する
-- slash command は durable な未完了 Turn を持つ session では `busy` となり、busy 確認から command 完了まで通常入力と同じ session 排他を保持する
+- 認証トークン未設定時は `/api/*` へアクセスできない。
+- WebSocket 最大接続数は 64、最大メッセージサイズは 64KB。
+- 同一セッションの通常入力は FIFO で直列化される。Tool 実行中の入力は既存 Turn の follow-up として永続ステージングされ、Tool 結果後に同じ interaction へ引き継がれる。
+- ACK 不明時の明示的な再送は、未変更の同じ draft に限り同じ `messageId`（`request_key`）と新しい WS RPC ID を使う。別本文での再利用は `409 Conflict` で拒否される。
+- スラッシュコマンドは未完了 Turn を持つセッションでは `busy` となり、完了まで通常入力と排他になる。
 
 ---
 
@@ -105,102 +77,60 @@ Web UI はセッションを人間が読める単位で整理できる。
 
 ### 接続方式
 
-`serenity` フレームワークで Discord Gateway WebSocket に接続。
-`channels.discord.bots` に定義されたボットごとにクライアントを起動。
-必要なインテント: `GUILD_MESSAGES`, `DIRECT_MESSAGES`, `MESSAGE_CONTENT`。
+`serenity` で Discord Gateway WebSocket に接続し、`channels.discord.bots` の Bot ごとにクライアントを起動する。必要な Gateway Intent は `GUILD_MESSAGES`、`DIRECT_MESSAGES`、`MESSAGE_CONTENT`。
 
-### データフロー
+### ルーティングと制約
 
-- **メッセージ受信**: Gateway のメッセージイベントで受信する
-- **添付ファイル**: `workspace/media/inbound/` に自動ダウンロード
-- **エージェント選択**:
+添付ファイルは `workspace/media/inbound/` にダウンロードする。
 
 | 入力 | 応答する agent |
 |---|---|
 | DM | グローバル `default_agent` |
-| Single-Agent チャネル（`multi_agent: false`） | `agents[0]` に紐づく Bot のみ受信し、その Agent が応答。`agents[1..]` の Bot は人間入力の入口にならない |
-| Multi-Agent Room（`multi_agent: true`、@mention あり） | @mention された Bot に紐づく Agent |
-| Multi-Agent Room（mention なし） | 応答なし（Channel Log のみ保存） |
+| Single-Agent チャネル（`multi_agent: false`） | `agents[0]` に紐づく Bot のみ受信し、その agent が応答 |
+| Multi-Agent Room（`multi_agent: true`、@mention あり） | @mention された Bot に紐づく agent |
+| Multi-Agent Room（@mention なし） | 応答なし（Channel Log のみ保存） |
 
-- **メッセージ振り分け**:
-  - **ヒューマンメッセージ**: `require_mention` 設定に従う。この設定はヒューマンメッセージにのみ適用される。受け入れられたヒューマンメッセージは該当チャンネル/スレッドのボットチェーン状態をリセットする
-  - **他ボットからのメッセージ**: 自ボットへの明示的な @mention がある場合のみ受け入れる（`require_mention` 設定は適用されない）。ボット間チェーン深度が上限に達している場合は拒否される
-  - **自ボットのメッセージ**: 常に無視される
-- **ボット間チェーンガード**: チャンネル/スレッドごとにボット→ボットの連鎖を追跡。チェーン深度は内部上限（5）と TTL（300 秒）で管理され、ヒューマンメッセージの受信でリセットされる
-- **応答**: 2000 文字制限に合わせて自動分割送信。本文中の明示的なユーザー mention (`<@user_id>`) だけを Discord の `allowed_mentions.users` に指定し、role / everyone mention は許可しない。429 (Rate Limit) 時は Retry-After で 3 回リトライ
-- **入力中表示**: turn の実行開始とともに有効化し、Discord では `/typing` を定期更新する。キュー待機中ではなく、実際に turn が処理されている間だけ表示される
-
-### 制約
-
-- 1 メッセージ 2000 文字（自動分割）。HTTP タイムアウト 10 秒。レート制限時は 3 回までリトライ
-- `channels` マップに含まれるチャンネルのみ応答。マップが空の場合ギルドメッセージは全拒否（DM は常に許可）
-- Single-Agent チャネルでは `agents[0].discord_bot` に紐づく Bot のみギルドメッセージを処理する。`agents[1..]` に紐づく Bot や別 Bot は、同じチャンネルに参加していても無視する
-- Slash command は `channels` に含まれるチャンネルであれば常に有効（mention やチェーンガードの対象外）
-- **既知の挙動**: 同一 Bot に複数 Agent が紐づく Multi-Agent Room では、mention だけでは Agent を一意に決定できないため、該当 Bot に紐づく候補のうち `agents` 順で最初の Agent が応答する
+- **受信判定**: 人間発言は `require_mention` に従い、受理されると該当チャンネル/スレッドのボット間チェーン状態をリセットする。他 Bot からの発言は `require_mention` に関わらず自 Bot への明示的な @mention が必須で、チェーン上限超過時は拒否する。自 Bot の発言は常に無視する。
+- **ボット間チェーンガード**: チャンネル/スレッド単位で最大深さ 5・TTL 300 秒。
+- **応答と制約**:
+  - 1 メッセージ 2000 文字で自動分割する。HTTP タイムアウトは 10 秒、429（Rate Limit）は `Retry-After` に従って最大 3 回リトライする。
+  - 本文中のユーザー mention（`<@user_id>`）だけを `allowed_mentions.users` に指定し、role / everyone mention は許可しない。
+  - 入力中表示（`/typing`）はキュー待機中ではなく、ターン実行中だけ更新する。
+  - `channels` マップに含まれるチャンネルだけに応答する（マップが空ならギルドメッセージは全拒否、DM は常に許可）。
+  - Single-Agent チャネルでは `agents[0].discord_bot` 以外の Bot は無視する。
+  - スラッシュコマンドは `channels` 登録済みチャンネルなら mention・チェーンガード対象外で常に有効。
+  - 同一 Bot に複数 agent が紐づく Multi-Agent Room では、@mention だけで一意に決まらないため `agents` 順で最初の agent が応答する。
 
 ### ツール進捗表示
 
-長時間ターン（`web_fetch` 連打・重い `bash`・多数のツール呼び出しなど）で「何をしているか」を可視化する。チャネル個別の `tool_progress: true` 設定でのみ有効（デフォルト `false`＝完全互換、ノイズゼロ）。
+チャネル個別の `tool_progress: true` 設定（既定 `false`）で有効になる。
 
-- **A3 遅延型**: ターン開始から 5 秒未満の速いターンは進捗を投稿しない。5 秒を超えてもツールが実行中の場合のみ表示を開始する
-- **B2 編集式・累積ログ**: 1 メッセージを投稿し、ツールイベントごとに `PATCH /messages/{id}` で本文を編集更新する。完了後も累積ログとして残置する
-- **ライフサイクル**:
-  - 単一の長時間ツールが 5 秒閾値を跨いだ時点で遅延タイマーが初回投稿を発火する
-  - 完了ツールは `✓ <name> (<duration>s)`、エラーは `✗ <name> (<duration>s) エラー`、実行中は `... <name>` で表示
-  - ツールコールに先行するアシスタントの発言（narration）があれば `💬 <text>` で表示し、ツール行の上に時系列で挿入する。最終応答の断片は別メッセージで送られるため進捗には含めない（重複回避）
-  - 編集は最小間隔 800ms で間引きし、429 時は Retry-After で 3 回リトライする
-  - イベントストリーム終了（EOF / 最終応答）で確実に close する
-- **本文は 2000 文字制限**に合わせて最新行を優先して打ち切る。**ツール引数・結果 preview は Discord 進捗本文に一切含めない**（公開チャネルへの情報漏洩防止）
-- 最終応答は進捗メッセージとは別に新規投稿される。進捗の編集遅延・失敗が最終応答送信を長時間ブロックしないよう、進捗 coordinator の終了待ちには短いタイムアウトを設ける
+- ターン開始から 5 秒未満で完了する場合は進捗を投稿しない。5 秒を超えてもツール実行中なら 1 件のメッセージを投稿し、以降のイベントごとに編集更新して完了後も残置する。
+- 状態表記は完了 `✓ <name> (<duration>s)`、エラー `✗ <name> (<duration>s) エラー`、実行中 `... <name>`、先行発言（narration）`💬 <text>`。最終応答は別メッセージで投稿するため進捗には含めない。
+- 編集間隔は最小 800ms で間引きし、本文が 2000 文字を超える場合は最新行を優先して切り詰める。
+- ツール引数と結果プレビューは進捗本文に含めない（公開チャネルへの漏洩防止）。
+- 最終応答送信が進捗更新の遅延で長時間ブロックされないよう、進捗終了待ちには短いタイムアウトを設ける。
 
 ### Multi-Agent Room
 
-`multi_agent: true` の Discord チャネルは、複数エージェントが同居するルームとして動作する。
-
-#### メンションベースのエージェント解決
-
-```text
-ユーザーメッセージ受信
-  ├─ mention あり → 対応するエージェントを特定
-  │   ├─ Channel Log に保存 + Agent Session に保存
-  │   └─ turn 実行（Channel Context 注入あり）
-  └─ mention なし → Channel Log にのみ保存 → 応答なし
-```
-
-#### Channel Context
-
-Agent Session の LLM 呼び出し時に、対象エージェントへの直接入力と対象エージェント自身の assistant/tool イベントを除外した Channel Log の直近 30 件を一時的に注入する。Shared Context に含めるのはユーザー発言、他エージェントの最終応答、`agent_send` だけで、system/tool の内部イベントは含めない。エージェントはルーム全体の公開会話を背景情報として認識するが、実際に応答するのは `<direct-input>` でラップされたユーザー入力に対してのみ。
-
-#### メッセージ保存ルール
+`multi_agent: true` のチャネルでは、複数エージェントが公開会話ログを共有する。
 
 | シナリオ | Channel Log | Agent Session |
 |---|---|---|
-| mention されたエージェント | 保存 | 保存（Channel Context 注入） |
-| mention なしのヒューマンメッセージ | 保存のみ | — |
-| ボット応答 | 保存 | 保存 |
-| Single-Agent チャネル | — | 保存（従来通り） |
+| @mention されたエージェント | 保存 | 保存（Channel Context 注入） |
+| @mention なしの人間発言 | 保存のみ | — |
+| Bot 応答 | 保存 | 保存 |
+| Single-Agent チャネル | — | 保存 |
 
-#### `agent_send` メッセージ表示
-
-`agent_send` ツールによるエージェント間メッセージは、チャネルに次の形式で表示される:
-
-```text
-[Lyre → Vega] この仕様、セッション設計としてどう見ますか？
-```
-
-- 送信元エージェントのラベル (`config.agents.<id>.label`) を使用、未設定時はエージェント ID をフォールバック
-- Channel Log に `MessageKind::AgentSend` で保存される
-- 宛先エージェントの応答はバックグラウンドで非同期実行され、完了後に同じチャネルに送信される
+- **Channel Context**: LLM 呼び出し時に、対象エージェントへの直接入力と自身の assistant / tool イベントを除いた直近 30 件の公開会話（ユーザー発言・他エージェントの最終応答・`agent_send`）を一時的に注入する。system / tool の内部イベントは含めない。
+- **`agent_send` 表示**: 送信元ラベル（未設定時は ID）を使い `[Lyre → Vega] 本文` の形式で表示する。宛先エージェントの応答は非同期実行され、完了後に同じチャネルへ送信される。
 
 ### Bot 作成手順
 
-1. [Discord Developer Portal](https://discord.com/developers/applications) でアプリケーション作成
-2. Bot ページでトークンを生成
-3. Privileged Gateway Intents で `MESSAGE CONTENT INTENT` を有効化
-4. OAuth2 ページを開き、URL Generator で以下を設定：
-   - **Scopes**: `bot` にチェック
-   - **Bot Permissions**: `Send Messages`, `Read Message History`, `Attach Files` にチェック
-5. 生成された URL をブラウザで開き、招待先サーバーを選択して認証
+1. [Discord Developer Portal](https://discord.com/developers/applications) でアプリケーションを作成する。
+2. Bot ページでトークンを生成し、Privileged Gateway Intents の `MESSAGE CONTENT INTENT` を有効化する。
+3. OAuth2 URL Generator で Scopes に `bot`、Permissions に `Send Messages`・`Read Message History`・`Attach Files` を選ぶ。
+4. 生成された URL でサーバーへ招待する。
 
 ---
 
@@ -208,202 +138,107 @@ Agent Session の LLM 呼び出し時に、対象エージェントへの直接�
 
 ### 接続方式
 
-`teloxide` フレームワークの Long Polling モードで接続。
-起動時に既存の Webhook を削除し、ポーリングに切り替える。
-複数 Bot が設定されている場合、各 Bot が独立した Dispatcher を持つ。
+`teloxide` の Long Polling で接続し、起動時に既存 Webhook を削除してポーリングへ切り替える。Bot ごとに独立した Dispatcher が動作する。
 
-### データフロー
+### ルーティングと制約
 
-- **メッセージ受信**: ルーティング判定後に処理する。ルーティングは Discord（§3）と同一:
+エージェント選択・ボット間チェーンガード（深さ 5・TTL 300 秒）・Turn 直列化・Multi-Agent Room の Channel Log 保存は [Discord（§3）](#3-discord) と同じ。Telegram 固有の差分は次のとおり。
 
-| 入力 | 応答する agent |
-|---|---|
-| DM | `default_agent` |
-| Single-Agent チャネル | バインドされた Agent |
-| Multi-Agent ルーム（@mention あり） | @mention された Bot の Agent |
-| Multi-Agent ルーム（非メンション） | 応答なし（Channel Log のみ記録） |
-
-- **Bot Chain State**: Bot-to-bot 連鎖をチャット単位で追跡（最大深さ 5、TTL 300秒）
-- **添付ファイル**: 写真（最大サイズのものを選択）・ドキュメント・音声を `workspace/media/inbound/` にダウンロード
-- **TurnScheduler**: Discord と同様に `ScheduledTurn` 経由でターンを実行。同チャットの同時ターンを直列化
-- **Channel Log**: Multi-Agent ルームでは人間メッセージを Channel Log に保存
-- **アクセス制御**: `channels` マップに含まれるチャットのみ応答。`require_mention: false`（デフォルト）= 即応答、`true` = @mention または `/command@botname` 必須
-- **応答**: 4096 文字制限に合わせて自動分割送信
-
-### 制約
-
-- 1 メッセージ 4096 文字（自動分割）
-- グループでは `channels` マップ外のチャットに応答しない。チャネル（Channel）メッセージは無視
-- チャネルプロバイダーが Telegram 未対応の場合あり（プロバイダー側の制限）
+- 添付ファイル（写真［最大サイズ］・ドキュメント・音声）を `workspace/media/inbound/` にダウンロードする。
+- `channels` マップに含まれるチャットだけに応答し、チャネル（Channel）メッセージは無視する。
+- `require_mention` は既定 `false`（即応答）、`true` のときは `@mention` または `/command@botname` が必須。
+- 1 メッセージ 4096 文字で自動分割する。
 
 ### ツール進捗表示
 
-長時間ターン（`web_fetch` 連打・重い `bash`・多数のツール呼び出しなど）で「何をしているか」を可視化する。チャット個別の `tool_progress: true` 設定でのみ有効（デフォルト `false`＝完全互換、ノイズゼロ）。詳細な挙動（A3 遅延型 × B2 編集式・累積ログ）は [Discord §ツール進捗表示](#3-discord) と共通。
-
-- **編集 API**: `editMessageText` で本文を更新する（`sendMessage` で初回投稿し `result.message_id` を保持）
-- **本文は 4096 文字制限**に合わせて最新行を優先して打ち切る
-- **ツール引数・結果 preview は Telegram 進捗本文に一切含めない**（公開チャットへの情報漏洩防止）
-- Telegram edit は 48 時間以内のみ対応だが、ターン中（数秒〜数十秒）のため実質無害。編集失敗時は warn ログのみで最終応答送信を妨げない
+遅延開始・編集式累積ログ・引数/結果の非表示・既定無効の基本契約は [Discord（§3）](#3-discord) と同じ。Telegram では `editMessageText` で更新し、4096 文字上限で最新行を優先して切り詰める。Telegram の 48 時間編集制限は短時間のターン中には影響せず、編集失敗時は警告ログを出して最終応答送信を継続する。
 
 ### Bot 作成手順
 
-1. [@BotFather](https://t.me/BotFather) とチャットし `/newbot` を実行
-2. 表示名とユーザー名（末尾 `bot` 必須）を設定
-3. 発行されたトークンを `bots.<bot_id>.token` に設定
-4. グループに追加する場合は Bot のプライバシーモードを無効化（`/setprivacy` → Disable）
-5. `agents.<id>.telegram_bot` でエージェントと Bot を紐付け
+1. [@BotFather](https://t.me/BotFather) で `/newbot` を実行し、表示名とユーザー名（末尾 `bot` 必須）を設定する。
+2. 発行されたトークンを `bots.<bot_id>.token` に設定する。
+3. グループで使う場合はプライバシーモードを無効化する（`/setprivacy` → Disable）。
+4. `agents.<id>.telegram_bot` でエージェントと Bot を紐付ける。
 
 ---
 
 ## 5. Voice
 
-### 接続方式
+### 接続方式と責務境界
 
-外部の voice client が、STT 済みテキストを同期 HTTP API `POST /api/voice/turn` へ送信する。Voice 専用 listener は持たず、`channels.web.host:port` の既存 Axum HTTP サーバーへ route を追加する。
+外部 voice client が STT 済みテキストを同期 HTTP API `POST /api/voice/turn` へ送る。専用 listener は持たず、`channels.web.host:port` の Axum サーバーに同居する。
 
-`channels.voice.enabled: true` の場合は、以下をすべて満たす必要がある。
-
-- `channels.web.enabled: true`
-- `channels.voice.auth_token` が設定済み
-- voice client の Bearer token が Voice token と一致
-
-Web API の `channels.web.auth_token` は Voice API では使用できない。
-
-### データフロー
-
-```text
-stackchan-bridge
-  -> POST /api/voice/turn
-  -> Voice 専用 Bearer 認証
-  -> request validation
-  -> surface + session_key を surface_thread へ正規化
-  -> turn 実行
-  -> user / assistant 履歴を voice session へ保存
-  -> HTTP response で応答テキストを返す
-```
-
-第一段のクライアントは `stackchan-bridge` であり、`surface=stackchan` を使用する。EgoPulse は音声取得方法、Wake Word、録音、STT、TTS、音声再生を扱わず、これらは voice client の責務とする。この境界により、将来マイク付き Web アプリ、WebRTC gateway、スマートフォン、デスクトップアプリも同じ API 契約で追加できる。
+- 有効化（`channels.voice.enabled: true`）には `channels.web.enabled: true` と `channels.voice.auth_token` の設定が必須。Web token では代用できない。
+- 無効時はルート自体を公開せず `404` を返す。
+- EgoPulse はテキスト turn の処理だけを担当する。音声取得・Wake Word・録音・STT・TTS・再生はクライアント（例: `stackchan-bridge`、`surface=stackchan`）の責務。
 
 ### セッション識別
 
-session identity の概念と正本は [session-lifecycle.md §1](./session-lifecycle.md#1-session-identity) を参照。Voice チャネルでは以下の値を設定する。
-
-| SurfaceContext | 値 |
+| 項目 | 値 |
 |---|---|
-| `channel` | `voice` |
-| `chat_type` | `voice` |
+| `channel` / `chat_type` | `voice` |
 | `surface_user` | request の `user_id` |
 | `surface_thread` | `{surface}:{session_key}` |
-| `agent_id` | request の `agent_id` または `default_agent` |
+| `agent_id` | request の `agent_id`（省略時 `default_agent`） |
 
-`surface` と `session_key` は trim 後に空であってはならず、区切り文字 `:` を含められない。`allowed_surfaces` が空でなければ、列挙された surface だけを受理する。
-
-### ChannelAdapter
-
-Voice はチャネルアダプタとして登録されるが、応答の正規経路は同期 HTTP response。outbound voice delivery は非対応で、呼ばれた場合は `outbound voice delivery is not supported` を返す（配送成功の no-op にはしない）。
+`surface` と `session_key` は trim 後に空文字や区切り文字 `:` を含められない。`allowed_surfaces` を指定した場合は列挙された surface だけを受理する。
 
 ### 制約
 
-- 同期テキスト turn のみ。ストリーミング、partial response、barge-in は非対応
-- EgoPulse 起点の自発発話は非対応
-- Voice route は `channels.voice.enabled: false` の場合 mount されず 404
-- LLM の user message 本文には request の `text` だけを渡す
+- 同期テキスト turn のみ対応。ストリーミング・partial response・barge-in・EgoPulse 起点の自発発話は非対応。
+- outbound 配送は非対応（呼び出すとエラーを返す）。
+- LLM の user message 本文へ渡すのは request の `text` のみ。
 
 ---
 
 ## 6. TUI
 
-### 接続方式
+### 接続方式と画面構成
 
-Ratatui + crossterm の Inline viewport で動作する。TUI は Runtime が提供する Unix socket (`<state_root>/runtime/egopulse.sock`) の Client であり、Runtime が保持する Session、Agent Turn、Slash Command、Tool follow-up を利用する。代替スクリーンは使用せず、確定済みの会話を端末本来のスクロールバックへ流し、画面下端の viewport だけを再描画する。
+Ratatui の Inline viewport で動作し、Runtime の Unix ソケット（`<state_root>/runtime/egopulse.sock`）へ接続する。代替スクリーンは使わず、確定済みの会話は端末本来のスクロールバックへ出力し、画面下端の viewport だけを再描画する。
 
-### 画面構成
+- **アクティブターン領域**: ストリーミング本文、iteration、ツールカード
+- **入力コンポーザ**: 1〜8 行、入力履歴・ブラケットペースト対応
+- **状態行**: セッション、agent、model、実行状態、終了操作
+- **セッションオーバーレイ**: `/sessions` で表示（`j/k`・上下キーで移動、`Enter` で切替、`n` で新規、`Esc` で閉じる）
 
-- **アクティブターン領域**: ストリーミング本文、iteration、ツールカードを表示
-- **入力コンポーザ**: 1〜8 行の入力ボックス。入力履歴とブラケットペーストに対応
-- **状態行**: セッション、agent、model、実行状態、終了操作を表示
-- **セッションオーバーレイ**: `/sessions` で保存済みセッションを表示し、`j/k` または上下キーで移動、`Enter` で切替、`n` で新規、`Esc` で閉じる
+### 起動・セッション・制約
 
-### データフロー
-
-- **入力**: crossterm `EventStream` から key / paste / resize を受信
-- **送信**: TUI が Local Runtime API の `ExecuteTurn` を呼び出し、Runtime が共通の durable Turn intake と `TurnScheduler` を経由して Agent Loop を実行し、Turn Event を逐次返す
-- **確定出力**: ユーザー発言、最終応答、確定ツールカード、エラーを一度だけ端末スクロールバックへ出力
-- **再描画**: dirty フラグを 16ms 間隔で coalesce し、高頻度の Delta をまとめて表示
-- **同時実行**: ターンは 1 件。Tool 実行中の ordinary prompt は durable staged follow-up として FIFO で保留し、Tool Result 後に同じ Turn の履歴へ commit する。それ以外の busy 状態では既存の pending prompt 制御を使う
-- **端末ライフサイクル**: raw mode と bracketed paste mode を TUI の生成・破棄に合わせて有効化・解除する
-- **Runtime 接続**: 起動時に Protocol version を確認し、Runtime が停止した場合は接続エラーとして終了する。TUI の終了や接続切断で Runtime は停止しない
-
-### 起動とセッション
-
-- `egopulse --session <NAME>` は指定セッションを開く
-- `--session` 省略時は最終更新セッションを開き、保存済みセッションがなければ新規コンテキストを作る
-- `--session` に未知の名前を指定した場合は、その名前の新規 TUI セッションを作る
-- 起動時の端末高さが 10 行未満の場合はエラー終了する
-- TUI の表示履歴は committed な `messages` を正本とし、`tool_calls` 台帳の入力・結果でツールカードを補完する。`sessions.messages_json` は次ターンの LLM context 用であり、表示履歴の source には使わない
-- Runtime が起動していない場合は自動起動せず、`egopulse gateway start` または `egopulse run` の案内を表示する
+- `egopulse --session <NAME>` は指定セッションを開く（未知の名前は新規セッション）。省略時は最終更新セッションか新規コンテキストを開く。
+- 起動時にプロトコルバージョンを確認する。Runtime 未起動時は自動起動せず `egopulse gateway start` / `egopulse run` を案内して終了し、端末高さ 10 行未満でもエラー終了する。
+- Runtime 停止時は接続エラーで終了する。TUI 終了や切断で Runtime は停止しない。
+- 表示履歴は確定済みメッセージとツール実行記録から構成する。
+- 同時実行ターンは 1 件。Tool 実行中の通常入力は follow-up としてステージングされ、Tool 結果後に同じ Turn へ引き継がれる。
+- **非対応**: ファイル添付、ターンの中断、画像、独自マウス処理、IME 変換中プレビュー。
 
 ### コンポーザ操作
 
-`Enter` は送信、`Alt+Enter` / `Shift+Enter` は改行、上下キーは行移動（行端では履歴移動）、`Ctrl+Left` / `Alt+B` と `Ctrl+Right` / `Alt+F` は単語移動に使う。`Ctrl+W` / `Ctrl+U` / `Ctrl+K` は削除操作、`Tab` はスラッシュコマンド候補の確定、`Esc` は候補を閉じる。空入力での `Ctrl+C` は終了し、入力中の `Ctrl+C` は入力を消去する。スラッシュ補完には共通コマンドに加えて TUI 専用の `/sessions` を表示する。
-
-### 制約
-
-- ファイル添付非対応
-- ターンの中断操作は非対応
-- 画像・マウス独自処理・IME 変換中プレビューは非対応
+| キー | 操作 |
+|---|---|
+| `Enter` | 送信 |
+| `Alt+Enter` / `Shift+Enter` | 改行 |
+| `↑` / `↓` | 行移動（行端では履歴移動） |
+| `Ctrl+Left` / `Alt+B`・`Ctrl+Right` / `Alt+F` | 単語移動 |
+| `Ctrl+W` / `Ctrl+U` / `Ctrl+K` | 削除 |
+| `Tab` / `Esc` | スラッシュコマンド補完の確定 / 候補を閉じる |
+| `Ctrl+C` | 入力中は消去、空入力なら終了 |
 
 ---
 
 ## 7. CLI
 
-### 接続方式
+`egopulse -p [PROMPT]` は標準入出力で動作する非対話モード。
 
-標準入出力。`egopulse -p [PROMPT]` は Runtime を直接構築する非対話モードで応答を stdout に出力する。引数なしの `egopulse` は起動済み Runtime の Local API に接続して TUI を起動する。`--session <name>` で永続セッションを指定でき、`--continue` で最終更新セッションを再開できる。
-
-### データフロー
-
-- **メッセージ受信**: 位置引数 `PROMPT` またはパイプされた stdin
-- **応答**: 装飾なしの応答本文を stdout に出力
-- **ログ**: stderr に出力
-
-### 制約
-
-- stdin は非 TTY の場合だけ読み取る
-- ストリーミング非対応
-- ファイル添付非対応
+- 位置引数 `PROMPT` または非 TTY の stdin を受け取る。
+- 装飾なしの応答本文を stdout、ログを stderr へ出力する。
+- ストリーミング・ファイル添付は非対応。
 
 ---
 
 ## 8. Webhook Trigger
 
-Webhook は会話チャネルではなく、外部イベントの trigger として扱う。`ChannelAdapter` を実装せず、`ChannelRegistry` にも登録されない。
+Webhook は会話チャネルではなく、外部イベントで target channel（Discord / Telegram / Web）上のエージェントターンを起動する trigger である。エンドポイントの認証・payload 整形・エラーコードは [api.md §8.2](./api.md#82-webhook) を参照。
 
-### 位置づけ
-
-受信した Webhook payload を整形し、receiver ごとに設定した target channel（Discord / Telegram / Web）上の agent turn として `TurnScheduler` へ投入する。応答は target channel の通常配送経路で送信される。
-
-### 接続方式
-
-HTTP POST `POST /api/webhooks/{receiver_id}`。認証・payload・エラーは [api.md §2.10](./api.md#210-webhook)、設定は [config.md §3.12](./config.md#312-webhook-設定)。
-
-### データフロー
-
-```mermaid
-flowchart TD
-    S["Webhook sender"] --> P["POST /api/webhooks/{receiver_id}<br/>(receiver token 認証 → payload 整形)<br/>→ SurfaceContext 生成"]
-    P --> C{"turn_runs へ accepted commit<br/>(同一トランザクションで<br/>容量・chain 終端判定)"}
-    C -- "成功" --> A["202 Accepted<br/>(turn は永続化済み。<br/>クラッシュ後は Dispatcher が再開)"]
-    C -- "commit 前に拒否" --> R["429 Too Many Requests<br/>(理由コード付き)"]
-    A --> D["agent response を<br/>target channel adapter で送信"]
-```
-
-`202` は in-memory scheduler への受付成功ではなく、`turn_runs` への accepted commit 完了を意味する。commit 後の in-memory 容量不足は拒否とは扱わず、dispatcher が deferred で再投入する。`429` の理由コードと recovery 範囲は [api.md §2.10](./api.md#210-webhook)。
-
-`SurfaceContext.channel` は `webhook` ではなく target channel を使用する。scope（Secret / Normal）は target channel の `secret` 設定から決まる（[api.md §2.10](./api.md#210-webhook) の Target validation）。
-
-### Channel Log
-
-Webhook payload は Channel Log に保存しない。通常の agent turn input として target session の履歴に保存される。
-
----
+- **受付契約**: `POST /api/webhooks/{receiver_id}` は、ターン受付の永続化完了後に `202 Accepted` を返す。永続化後のメモリ上スケジューラ容量不足は拒否せず deferred で再投入する。永続化前の拒否は `429 Too Many Requests` を返す。
+- **スコープと配送先**: `channel` と `scope`（`Normal` / `Secret`）は target channel の設定から決まり、応答は target channel の通常配送経路へ送られる。
+- **履歴**: payload は Channel Log には保存せず、target セッションの通常の入力履歴として保存する。

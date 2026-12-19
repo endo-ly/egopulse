@@ -1,13 +1,20 @@
 # EgoPulse Deploy
 
-Linux サーバー上で EgoPulse を systemd サービスとして常駐化する手順。
+Linux サーバー上で EgoPulse を systemd ユーザーサービスとして常駐・運用する手順。
 
 ## 目次
 
 1. [前提](#1-前提)
 2. [インストール](#2-インストール)
 3. [設定](#3-設定)
-4. [systemd 常駐](#4-systemd-常駐)
+4. [systemd 常駐・運用](#4-systemd-常駐運用)
+   - [4.1 サービス管理コマンド](#41-サービス管理コマンド)
+   - [4.2 手動サービス登録](#42-手動サービス登録)
+   - [4.3 起動・確認](#43-起動確認)
+   - [4.4 再起動](#44-再起動)
+   - [4.5 更新とバイナリ差し替え](#45-更新とバイナリ差し替え)
+   - [4.6 Tailscale Serve（任意）](#46-tailscale-serve任意)
+   - [4.7 ログ確認](#47-ログ確認)
 5. [オブザーバビリティ](#5-オブザーバビリティ)
 6. [リリースプロセス](#6-リリースプロセス)
 
@@ -15,73 +22,50 @@ Linux サーバー上で EgoPulse を systemd サービスとして常駐化す�
 
 ## 1. 前提
 
-- Linux (systemd 搭載ディストリビューション)
+- Linux（systemd 搭載ディストリビューション）
 - `curl`, `jq`
-- Tailscale 公開する場合: Tailscale アカウント
+- Tailscale 公開を行う場合: Tailscale アカウント
+
+---
 
 ## 2. インストール
 
-ワンライナー、プリビルドバイナリ配置、ソースビルドの 3 通りの導線がある。
+いずれかの方法で `$HOME/.local/bin/egopulse` に配置し、`egopulse --version` で確認する。`egopulse update` もこのパスを更新対象とする。
 
-### 2.1 ワンライナーインストール（推奨）
+### 2.1 ワンライナー（推奨）
 
-スクリプトが OS/アーキテクチャを自動検出し、GitHub Releases から最新バイナリをダウンロード・配置する。
+OS とアーキテクチャを自動検出し、GitHub Releases から最新バイナリを配置する。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/endo-ly/egopulse/main/scripts/install.sh | bash
 ```
 
-バイナリは `$HOME/.local/bin/egopulse` に配置する。`egopulse update` も同じパスを更新対象にする。
+### 2.2 プリビルドバイナリ（手動）
 
-確認:
-
-```bash
-egopulse --version
-```
-
-### 2.2 プリビルドバイナリ配置（手動）
-
-GitHub Releases から直接ダウンロードする。
+`<version>` はリリースのバージョン（例: `2026.8.1`）。
 
 ```bash
-# バイナリ配置先のディレクトリを作成
 mkdir -p "$HOME/.local/bin"
-
-# 最新のリリースバイナリをダウンロード（x86_64 Linux の場合）
-# <version> はリリースのバージョン（例: 2026.8.1）。完全なURLは GitHub Releases で確認してください
 curl -fsSL -o egopulse.tar.gz "https://github.com/endo-ly/egopulse/releases/latest/download/egopulse-<version>-x86_64-unknown-linux-gnu.tar.gz"
 tar -xzf egopulse.tar.gz
 install -m 0755 egopulse "$HOME/.local/bin/egopulse"
 ```
 
-確認:
-
-```bash
-egopulse --version
-```
-
 ### 2.3 ソースビルド
 
-Rust toolchain が必要。未導入の場合は [rustup](https://rustup.rs/) でインストールする。
-
-ソースビルド・開発・CI・Release は `rust-toolchain.toml` の Rust 1.95.0 を使用する。rustup はリポジトリ内で指定バージョンを選択し、必要なコンポーネントをインストールする。ツールチェーンの更新は Clippy・テストを含む品質チェックと合わせて行う。
+[rustup](https://rustup.rs/)（`rust-toolchain.toml` の Rust `1.95.0` を使用）と、WebUI 埋め込み用の Node.js（LTS）が必要。
 
 ```bash
+# Rust
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 source "$HOME/.cargo/env"
-```
 
-WebUI の埋め込みには Node.js も必要:
-
-```bash
+# Node.js
 curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | bash
 source ~/.nvm/nvm.sh
 nvm install --lts
-```
 
-ビルド:
-
-```bash
+# ビルドと配置
 git clone https://github.com/endo-ly/egopulse.git
 cd egopulse
 cargo build --release
@@ -89,26 +73,19 @@ mkdir -p "$HOME/.local/bin"
 install -m 0755 target/release/egopulse "$HOME/.local/bin/egopulse"
 ```
 
-確認:
-
-```bash
-egopulse --version
-```
-
-更新時も同じ手順で `target/release/egopulse` を `$HOME/.local/bin/egopulse` に上書きする。
+---
 
 ## 3. 設定
 
-### 3.1 設定ファイル配置
-
-設定ファイルは `$HOME/.egopulse/egopulse.config.yaml` に固定する。
+設定ファイルは `$HOME/.egopulse/egopulse.config.yaml` に置く。`runtime/` や `workspace/` などのサブディレクトリは Runtime が自動作成する。
 
 ```bash
 mkdir -p "$HOME/.egopulse"
+openssl rand -base64 32   # auth_token 用
 nano "$HOME/.egopulse/egopulse.config.yaml"
 ```
 
-最小限の設定例:
+最小構成例（全体サンプルは [`egopulse.config.example.yaml`](../egopulse.config.example.yaml)）:
 
 ```yaml
 default_provider: openai
@@ -130,74 +107,27 @@ channels:
       - "http://127.0.0.1:10961"
 ```
 
-`auth_token` は必ず自分で生成したものに書き換えること。
+---
 
-```bash
-openssl rand -base64 32
-```
+## 4. systemd 常駐・運用
 
-サンプル: [`egopulse.config.example.yaml`](../egopulse.config.example.yaml)
+### 4.1 サービス管理コマンド
 
-### 3.2 固定ディレクトリ
+| コマンド | 用途 |
+|---|---|
+| `egopulse run` | systemd を使わず前景で起動 |
+| `egopulse gateway install` | unit 生成・配置・有効化・起動（既存時は更新して再起動） |
+| `egopulse gateway start` | サービス起動 |
+| `egopulse gateway stop` | サービス停止 |
+| `egopulse gateway restart` | サービス再起動（`systemctl --user restart` を実行） |
+| `egopulse gateway status` | 稼働状態・メトリクス・エラー概要を表示 |
+| `egopulse gateway uninstall` | サービス削除 |
 
-`$HOME/.egopulse/` 配下の配置（`runtime/`、`workspace/` など）は Runtime が自動で作成する。詳細は [directory.md](./directory.md) を参照。
+unit は Config パスを持たず、常に `~/.egopulse/egopulse.config.yaml` を読む。
 
-## 4. systemd 常駐
+### 4.2 手動サービス登録
 
-systemd で常駐化し、障害時は自動復旧させる。
-
-### 4.1 前景実行とサービス登録
-
-systemd に登録せず前景実行する:
-
-```bash
-egopulse run
-```
-
-systemd unit ファイルの自動生成・配置・有効化まで一括実行する。すでにインストール済みの場合は unit を更新してサービスを再起動する。unit は Config のパスを持たない。Runtime は固定の場所（`~/.egopulse/egopulse.config.yaml`）から Config を読む。
-
-```bash
-egopulse gateway install
-```
-
-削除:
-
-```bash
-egopulse gateway uninstall
-```
-
-状態確認:
-
-```bash
-egopulse gateway status
-```
-
-起動:
-
-```bash
-egopulse gateway start
-```
-
-停止:
-
-```bash
-egopulse gateway stop
-```
-
-再起動:
-
-```bash
-egopulse gateway restart
-```
-
-### 4.2 手動サービス登録（systemd unit 直書き）
-
-systemd unit を手動で作成する。
-
-> **パスについて**: 以下の例のパスは実際の環境に合わせて書き換えてください。
-> systemd の `ExecStart` はシェル展開を行わないため、絶対パスの指定が必要です。
-
-`~/.config/systemd/user/egopulse.service`:
+`~/.config/systemd/user/egopulse.service`（`ExecStart` はシェル展開されないため絶対パスまたは `%h` を使う）:
 
 ```ini
 [Unit]
@@ -222,8 +152,7 @@ ProtectHome=false
 WantedBy=default.target
 ```
 
-> ソースビルド時も `ExecStart` は `%h/.local/bin/egopulse` のままにし、`install -m 0755 target/release/egopulse "$HOME/.local/bin/egopulse"` で配置してください。`~/.cargo/bin` への `cargo install` は配布版と競合しやすいため非推奨です。
-> `egopulse update` と `egopulse gateway restart` はユーザーサービスと `$HOME/.local/bin/egopulse` を前提に管理します。
+> ソースビルド時も `$HOME/.local/bin/egopulse` へ配置する。`~/.cargo/bin` への `cargo install` は配布版と競合しやすいため使わない。
 
 ### 4.3 起動・確認
 
@@ -236,37 +165,27 @@ systemctl --user status egopulse
 
 ### 4.4 再起動
 
-systemd で常駐中のサービスを再起動する。
-
 ```bash
 egopulse gateway restart
 ```
 
-内部で `systemctl --user restart egopulse.service` を実行する。
+### 4.5 更新とバイナリ差し替え
 
-### 4.5 更新
-
-最新リリースに更新し、サービスを再起動する。
+最新リリースへ更新して自動再起動する:
 
 ```bash
 egopulse update
 ```
 
-内部で最新リリースを検証して `$HOME/.local/bin/egopulse` に配置後、systemd ユーザーサービスを再起動する。
+`gateway install` は実行したバイナリのパスを `ExecStart` に埋め込むため、`cargo run` から実行するとデバッグバイナリが登録される点に注意する。
 
-#### バイナリ配置とインストール方法
-
-インストール方法によってバイナリの配置場所が異なる。`gateway install` は **起動中のバイナリパス（`current_exe`）** を systemd ユニットの `ExecStart` に埋め込む。
-
-| インストール方法 | バイナリパス | 備考 |
+| 配置方法 | バイナリパス | 備考 |
 |---|---|---|
-| `install-egopulse.sh` | `~/.local/bin/egopulse` | `egopulse update` の更新対象 |
-| `cargo build --release` | `{project}/target/release/egopulse` | 手動 cp するまで systemd には反映されない |
-| `cargo run` で `gateway install` | `{project}/target/debug/egopulse` | ⚠️ デバッグバイナリが登録される |
+| ワンライナー / `egopulse update` | `~/.local/bin/egopulse` | 自動更新の対象 |
+| `cargo build --release` | `{project}/target/release/egopulse` | 手動コピーまで反映されない |
+| `cargo run` で `gateway install` | `{project}/target/debug/egopulse` | デバッグバイナリが登録される |
 
-#### systemd 運用中の差し替え
-
-リリースビルドで手動差し替えする場合:
+ローカルのリリースビルドで手動差し替えする場合:
 
 ```bash
 cargo build --release -p egopulse
@@ -275,121 +194,62 @@ install -m 0755 target/release/egopulse "$HOME/.local/bin/egopulse"
 systemctl --user start egopulse
 ```
 
-リリースバイナリへ戻す場合は `egopulse update` で再ダウンロード → 自動再起動。
+### 4.6 Tailscale Serve（任意）
 
-### 4.6 Tailscale Serve（オプション）
-
-WebUI を Tailnet 内に HTTPS 公開する。
+WebUI を Tailnet 内に HTTPS 公開する（接続 URL: `https://<hostname>.<tailnet>.ts.net/`）。
 
 ```bash
 sudo tailscale serve --bg http://127.0.0.1:10961
 sudo tailscale serve status
 ```
 
-接続 URL: `https://<hostname>.<tailnet>.ts.net/`
-
 ### 4.7 ログ確認
 
 ```bash
-# 最新ログ
-journalctl --user -u egopulse.service -n 100 --no-pager
-
-# リアルタイム監視
-journalctl --user -u egopulse.service -f
-
-# エラーのみ
-journalctl --user -u egopulse.service -p err --no-pager
+journalctl --user -u egopulse.service -n 100 --no-pager   # 最新 100 行
+journalctl --user -u egopulse.service -f                  # リアルタイム
+journalctl --user -u egopulse.service -p err --no-pager   # エラーのみ
 ```
+
+---
 
 ## 5. オブザーバビリティ
 
-### 5.1 構造化ログ
+### 構造化ログ
 
-`EGOPULSE_LOG_FORMAT=json` を systemd unit の `Environment` に設定すると、JSON 形式の構造化ログが出力される。デフォルトは pretty-print 形式。
-
-```ini
-[Service]
-Environment=EGOPULSE_LOG_FORMAT=json
-```
-
-JSON ログには各エージェントターンの `trace_id` が含まれるため、特定リクエストのログを抽出できる。
+`Environment=EGOPULSE_LOG_FORMAT=json` を systemd unit に設定すると JSON 形式で出力される（既定は pretty-print）。各ターンには `trace_id` が付与される。
 
 ```bash
-# trace_id でフィルタ
 journalctl --user -u egopulse --no-pager | grep "trace_id=abc123"
-
-# JSON ログを jq で処理
 journalctl --user -u egopulse --no-pager -o json | jq 'select(.trace_id == "abc123")'
 ```
 
-### 5.2 ヘルスチェック
+### ヘルスチェックと診断 API
 
-`/health` エンドポイントは認証なしで利用できる最小 liveness probe である。正常時は `200`、DB 不良、shutdown 中、critical task failure、稼働中チャネルがない場合は `503` を返す。
+- `GET /health`（認証不要）: 正常時は `200`（`{"ok": true}`）、DB 不良・停止中・critical task failure・稼働チャネルなしは `503`（`{"ok": false}`）。systemd や外部監視に使う。
+- `GET /api/status` / `GET /telemetry`（`channels.web.auth_token` の Bearer 認証必須）: PID、チャネル・MCP 状態、直近エラー、ターン履歴を返す。
 
 ```bash
 curl -sS -w '\n%{http_code}\n' http://127.0.0.1:10961/health
-```
 
-レスポンスは `{"ok": true}` または `{"ok": false}` のみを含む。systemd の `ExecStartPre` や外部監視（Uptime Kuma 等）ではこの endpoint を使用する。
-
-### 5.3 詳細ステータスとテレメトリー
-
-詳細な runtime status と telemetry は `channels.web.auth_token` で保護される。認証済みの利用者だけが PID、channel 状態、MCP 状態、recent error、turn history などを取得できる。
-
-```bash
-curl -sS \
-  -H "Authorization: Bearer <channels.web.auth_token>" \
+curl -sS -H "Authorization: Bearer <channels.web.auth_token>" \
   http://127.0.0.1:10961/api/status | jq .
 
-curl -sS \
-  -H "Authorization: Bearer <channels.web.auth_token>" \
+curl -sS -H "Authorization: Bearer <channels.web.auth_token>" \
   http://127.0.0.1:10961/telemetry | jq .
 ```
 
+---
+
 ## 6. リリースプロセス
 
-リリースは `Cargo.toml` の `version` が駆動する。main ブランチで CI が成功した commit のうち、`Cargo.toml` の version が最新 GitHub Release のタグと異なる場合にのみ Release が作成される。つまり「version を bump して main にマージすること」がリリースアクションであり、bump を含まないマージでは何も起こらない。
+リリースは `Cargo.toml` の `version` 変更で駆動される。
 
-### 自動リリースの仕組み
+1. `Cargo.toml` の `version` を更新して `main` へマージすると CI が実行される。
+2. CI 成功をトリガーに release workflow が起動し、タグ `v{version}` を最新 Release と比較する。
+3. 未公開のバージョンであれば Web アセットと各ターゲットのリリースバイナリをビルドし、`SHA256SUMS.txt` とともに GitHub Release を作成する。同一バージョンなら何もしない。
 
-```text
-Cargo.toml の version を bump して main へマージ → CI workflow 実行
-         ↓
-CI が success で完了 → release workflow が workflow_run で起動
-         ↓
-CI run の head SHA をチェックアウトし、Cargo.toml の version を読む
-         ↓
-version からタグ v{version} を算出し、最新 Release のタグと比較
-         ├─ 同一 → 何もせず終了（skip）
-         └─ 異なる → Web asset をビルドし、Rust release binary を各 target で並列ビルド
-                  ↓
-         全 artifact ビルド成功後に GitHub Release を作成し、
-         全バイナリ + SHA256SUMS.txt を添付
-```
-
-- リリース対象 SHA は常に「CI が success で完了した commit」に固定される。CI・Web build・いずれかの target build が失敗した commit はリリースされない
-- Release workflow 単体の `workflow_dispatch` は存在しない。手動で再リリースしたい場合は main 上の該当 commit に対して CI を `workflow_dispatch` で再実行し、その成功 run から Release を起動する
-
-### タグ命名規則
-
-`v{MAJOR.MINOR.PATCH}`（CalVer）
-
-例: `v2026.8.1`
-
-- version は `Cargo.toml` の `version` と完全一致する
-- 同じ日の複数回リリースは patch を increment する（例: `2026.8.1` → `2026.8.2`）
-- 一度公開したタグ・バージョンの再発行はしない。やり直す場合は version を上げて再リリースする
-
-### 再実行・失敗時の挙動
-
-- release workflow は同時に 1 run のみ実行され、直列に処理される（concurrency 設定）
-- publish job だけが失敗した場合は Actions の re-run failed jobs で修復できる。publish job は Release が既に存在する場合でもエラーにせず asset を上書き再アップロード（`--clobber`）するため、途中まで作成された Release は再実行で完走する
-- ビルド系 job が失敗した場合は原因を修正した commit を main にマージし、version を上げて再リリースする
-
-### リリース対象ターゲット
-
-- `linux-x86_64` (x86_64-unknown-linux-gnu)
-- `linux-arm64` (aarch64-unknown-linux-gnu)
-- `macos-arm64` (aarch64-apple-darwin)
-
-各ターゲットのバイナリは `egopulse-{version}-{asset_triple}.tar.gz` として公開される。
+- **タグ規則**: CalVer `v{MAJOR.MINOR.PATCH}`（例: `v2026.8.1`）。同日再リリースは patch を上げる。一度公開したタグは再発行しない。
+- **手動再実行**: release workflow 単体の `workflow_dispatch` はなく、`main` の該当 commit で CI を再実行する。
+- **直列・冪等**: release workflow は同時 1 run に制限される。publish job のみの失敗は Actions の re-run で修復できる（既存 Release のアセットは上書き）。ビルド失敗時は修正 commit をマージし version を上げて再リリースする。
+- **対象ターゲット**: `linux-x86_64`（`x86_64-unknown-linux-gnu`）、`linux-arm64`（`aarch64-unknown-linux-gnu`）、`macos-arm64`（`aarch64-apple-darwin`）。成果物は `egopulse-{version}-{asset_triple}.tar.gz`。

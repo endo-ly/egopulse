@@ -84,7 +84,7 @@ Pulse run と Sleep run を新しい順に 1 本にまとめ、ローカル日�
 - skip された Pulse run は「通知が届かなかった」を意味するため quiet には含めない
 - 行を選ぶと右に run 詳細を開く（§5）。開いている run の行は active 表示にする
 - 最新 20 件を表示時に取得し、以降は可視時ポーリングで追従する
-- `Load earlier`：20 件ずつ遡って足していく（カーソルの仕様は [api.md §2.9](../api.md#29-sleep-batch)）。`has_more` が偽になったら履歴の先頭に到達したので、ボタンを消す
+- `Load earlier`：20 件ずつ遡って足していく（カーソルの仕様は [api.md §5.1](../api.md#51-sleep-batch)）。`has_more` が偽になったら履歴の先頭に到達したので、ボタンを消す
 - 遡り始めたら一覧は凍結し、ポーリングも止める。追従を続けると最新ページの範囲がずれ、取得済みページとの間に抜けができるため。開いている run の詳細は別途追従する
 - 一方の仕組みにまだ古い run が残っている間は、その最古の run より前を表示しない（もう一方だけが古い run を出すと、抜けがあるように見えるため）
 
@@ -178,7 +178,7 @@ Agent タブの Memory でも同じコンポーネントを使う。
 
 ## 6. Intention の編集
 
-intention の追加・変更・削除・有効化 / 無効化は、`pulse` ツールと同じ操作（`add` / `update` / `remove` / `enable` / `disable`）を API として呼び出す。PULSE.yaml を直接書き換える経路は設けない（書き込みはツール経由のみ、[pulse.md §3](../pulse.md#3-ファイル責務)）。編集は Pulse 区画の定義（§3）から行う。
+intention の追加・変更・削除・有効化 / 無効化は、`pulse` ツールと同じ操作（`add` / `update` / `remove` / `enable` / `disable`）を API として呼び出す。PULSE.yaml を直接書き換える経路は設けない（書き込みはツール経由のみ、[pulse.md §2](../pulse.md#2-ファイル責務と操作)）。編集は Pulse 区画の定義（§3）から行う。
 
 ---
 
@@ -200,14 +200,14 @@ agent を切り替えると Activity に戻る（run と intention は agent ご
 
 ### 8.1 API
 
-Pulse の定義と run、Sleep の次回判定と run は、[api.md §2.9](../api.md#29-sleep-batch)・[§2.13](../api.md#213-pulse) の API を使う。intention の編集（§6）は `POST /api/agents/:agentId/pulse/intentions/...` を呼ぶ。
+Pulse の定義と run、Sleep の次回判定と run は、[api.md §5.1](../api.md#51-sleep-batch)・[§5.2](../api.md#52-pulse) の API を使う。intention の編集（§6）は `POST /api/agents/:agentId/pulse/intentions/...` を呼ぶ。
 
 - 問題の要約（§2.1）では、Sleep の実際に処理した最新 run を `GET /api/sleep/runs?agent_id=&status=running,success,partial_failure,failed&limit=1` で取得する
 
 ### 8.2 記録されるデータ
 
 - **Sleep のスキップ**: 新しいメッセージが閾値以下でスキップした回と、agent が会話中で見送った回も、理由付きの `skipped` run として `sleep_runs` に記録する（[sleep.md](../sleep.md)）。History で毎日の結果を監査できる
-- **Pulse の attention スナップショット**: `pulse_runs.attention_snapshot` に run 開始時点の attention を保存する（[pulse.md §10](../pulse.md#10-db-仕様)）
+- **Pulse の attention スナップショット**: `pulse_runs.attention_snapshot` に run 開始時点の attention を保存する（[pulse.md §8](../pulse.md#8-pulse_runs)）
 
 ---
 

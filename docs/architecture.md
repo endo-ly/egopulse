@@ -1,381 +1,146 @@
 # EgoPulse アーキテクチャ
 
-システム全体のコンポーネント構成、データフロー、レイヤー構造を記述する。
+EgoPulse 全体のコンポーネント構成、責務境界、運用・可観測性の設計概要。
 
 ## 目次
 
 1. [全体像](#1-全体像)
-2. [レイヤー構造](#2-レイヤー構造)
-3. [コア型](#3-コア型)
-4. [リクエストフロー](#4-リクエストフロー)
-5. [起動・停止シーケンス](#5-起動停止シーケンス)
-6. [設計パターン](#6-設計パターン)
-7. [オブザーバビリティレイヤー](#7-オブザーバビリティレイヤー)
+2. [レイヤーと責務境界](#2-レイヤーと責務境界)
+3. [ターン処理](#3-ターン処理)
+4. [起動・停止](#4-起動停止)
+5. [主要な設計契約](#5-主要な設計契約)
+   - [5.1 ConversationScope（ストレージ境界）](#51-conversationscopeストレージ境界)
+6. [オブザーバビリティ](#6-オブザーバビリティ)
 
 ---
 
 ## 1. 全体像
 
-EgoPulse は単一バイナリの Rust (Tokio) 製 AI エージェントランタイム。Runtime のコアコンポーネントは単一プロセス内で動作し、TUI Client は Local API 経由で接続する。
+EgoPulse は単一バイナリの Rust（Tokio）製 AI エージェントランタイム。Runtime の各コンポーネントは単一プロセス内で動作し、TUI Client は Unix ドメインソケット（`<state_root>/runtime/egopulse.sock`）経由の Local API で接続する。
 
 ```text
 ┌──────────────────────────────┐
 │ TUI process                  │
-│ channels/tui/                │
 │   Local Runtime API Client   │
 └──────────────┬───────────────┘
                │ Unix Domain Socket
                ▼
 ┌──────────────────────────────────────────────────────────┐
-│ Runtime process                                           │
-│   AppState / InstanceGuard / DB                           │
-│   Discord task ─────┐                                    │
-│   Telegram task ────┤                                    │
-│   Web task ─────────┤                                    │
-│   Local API adapter ┘                                    │
-│                    │                                      │
-│              Runtime Turn Core                           │
-│                    │                                      │
-│              TurnScheduler                               │
-│                    │                                      │
-│                Agent Loop                                │
-└─────────────────────────┼────────────────────────────────┘
-                          │
-                 ┌────────┴────────┐
-                 │                 │
-           ┌─────▼─────┐     ┌─────▼─────┐
-           │  storage  │     │  llm/tools │
-           │  (SQLite) │     │  (Provider │
-           │           │     │   + MCP)   │
-           └───────────┘     └────────────┘
+│ Runtime process                                          │
+│   Web / Discord / Telegram / Local API                   │
+│                    │                                     │
+│         Turn Intake & Scheduler                          │
+│                    │                                     │
+│               Agent Loop                                 │
+└────────────────────┼─────────────────────────────────────┘
+           ┌─────────┴─────────┐
+     ┌─────▼─────┐       ┌─────▼─────┐
+     │  storage  │       │ llm/tools │
+     │  (SQLite) │       │  (+ MCP)  │
+     └───────────┘       └───────────┘
 ```
 
 ---
 
-## 2. レイヤー構造
+## 2. レイヤーと責務境界
 
 | レイヤー | 責務 | 主要モジュール |
-|---------|------|--------------|
-| **エントリポイント** | CLI 引数解析、サブコマンドの振り分け | `main.rs` |
-| **ランタイム** | 依存注入、チャネル起動、ライフサイクル管理 | `runtime/` |
-| **チャネル** | 外部プラットフォームとの通信、受信イベントの正規化 | `channels/` |
-| **エージェントループ** | 会話ターン処理、LLM 呼び出し、ツール実行 | `agent_loop/` |
-| **ドメインサービス** | LLM 抽象化、ツール、記憶想起、セッション管理、SOUL/AGENTS 読み込み | `llm/`, `tools/`, `recall/`, `agent_loop/session.rs`, `agent_loop/prompt/` |
-| **インフラ** | 永続化、設定、セキュリティ | `storage/`, `config/`, `tools/mcp.rs`, `skills.rs` |
+|---|---|---|
+| エントリポイント | CLI 引数解析、サブコマンド振り分け | `main.rs` |
+| ランタイム | 依存注入、チャネル起動、Turn 調停、ライフサイクル管理 | `runtime/` |
+| チャネル | 外部プラットフォームとの接続、受信イベントの正規化 | `channels/` |
+| エージェントループ | 会話ターン処理、LLM 呼び出し、ツール実行 | `agent_loop/` |
+| ドメインサービス | LLM 抽象化、ツール、記憶想起、長期記憶バッチ、Pulse | `llm/`, `tools/`, `recall/`, `sleep/`, `pulse/` |
+| インフラ | 永続化、設定、スキル、MCP 接続 | `storage/`, `config/`, `skills.rs`, `tools/mcp.rs` |
+
+各レイヤーを跨ぐ主な境界は次の 3 つ。
+
+- **共有状態と Turn 境界**: 共有ランタイム状態が DB・設定・チャネル・ツール・タスク管理を保持する。Turn 実行本体はその全体状態を参照せず、開始時に固定した設定スナップショット、DB、LLM 解決、ツール定義からなる最小の境界だけを受け取る。
+- **会話識別**: すべての入口（CLI / Web / Discord / Telegram / Voice / TUI / Webhook）は、チャネル・ユーザー・スレッド・エージェント・ストレージスコープ・トレース ID・重複防止キーを束ねた共通コンテキストへ正規化される。チャネル名はモデル解決時の profile 参照キーにも使われる。
+- **永続化順序と反復処理の分離**: durable な受付・入力確定・最終応答保存・完了遷移は Turn 実行層が所有し、Agent Loop は反復（compaction 判定、モデル呼び出し、ツール実行）だけを担当する。
 
 ---
 
-## 3. コア型
+## 3. ターン処理
 
-### AppState
+入力はチャネル（または Local API）で正規化された後、共通入力境界で必要に応じて Channel Log へ保存され、durable Turn としてスケジューラへ投入される。各 Turn は開始時に取得した設定スナップショットを完了まで固定して処理する。
 
-すべてのチャネルとエージェントループが共有する状態。
+1. 対象チャットの特定とセッション・checkpoint の読み込み
+2. 送信直前の Context Compaction 判定と checkpoint 更新
+3. system prompt の構築（`SOUL.md` → `AGENTS.md` → skills catalog）
+4. モデル呼び出しとツール実行の反復
+5. 最終応答・セッション・ツール実行記録・LLM 利用量の永続化と、宛先チャネルまたは observer への返送
 
-```rust
-pub struct AppState {
-    pub(crate) db: Arc<Database>,
-    pub(crate) secret_db: Option<Arc<Database>>,  // None = 秘密モード無効
-    pub(crate) config: Config,                     // startup-only structural settings
-    pub(crate) config_manager: Arc<ConfigManager>,  // snapshot + update boundary
-    pub(crate) config_path: Option<PathBuf>,
-    pub(crate) llm_override: Option<Arc<dyn LlmProvider>>,
-    pub(crate) channels: Arc<ChannelRegistry>,
-    pub(crate) skills: Arc<SkillManager>,
-    pub(crate) tools: Arc<ToolRegistry>,
-    pub(crate) mcp_manager: Option<Arc<RwLock<McpManager>>>,
-    pub(crate) assets: Arc<AssetStore>,
-    pub(crate) soul_agents: Arc<SoulAgentsLoader>,
-    pub(crate) memory_loader: Arc<MemoryLoader>,
-    pub(crate) llm_cache: Mutex<ProviderCache>,
-    pub(crate) active_turns: Arc<ActiveTurnTracker>,
-    pub(crate) turn_scheduler: Arc<TurnScheduler>,
-    pub(crate) turn_tracker: Arc<TurnTracker>,
-    pub(crate) runtime_status: Arc<RuntimeStatus>,  // インメモリヘルスサマリー
-    pub(crate) supervisor: Arc<RuntimeSupervisor>,  // 長寿命 task と Turn の所有
-    pub(crate) usage_calibrator: Arc<UsageCalibrator>, // token 推定補正
-    _sealed: (),
-}
+ターン処理には次の境界値と制御がある。
 
-impl AppState {
-    /// スコープに応じた DB 参照を返す
-    pub(crate) fn db_for(&self, scope: ConversationScope) -> Arc<Database> {
-        match scope {
-            ConversationScope::Normal => Arc::clone(&self.db),
-            ConversationScope::Secret => Arc::clone(
-                self.secret_db
-                    .as_ref()
-                    .expect("secret db required but not initialized"),
-            ),
-        }
-    }
-}
-```
-
-### TurnDependencies
-
-Turn 実行の中心処理は AppState を直接参照せず、`TurnDependencies` を経由する。Turn 実行に必要な依存だけを束ね、scheduler・channel dispatch・runtime observability から Agent Loop を分離する。
-
-| 依存 | 内容 |
-|---|---|
-| 設定 | 不変の Config snapshot、更新境界、変更通知（revision / fingerprint） |
-| Database | chats / messages / sessions の原子的更新（revision CAS）、turn_runs / turn_origins の作成と状態遷移、tool_calls の claim と結果再利用 |
-| llm cache | Config snapshot と会話に対応する Provider 解決 |
-| ToolRegistry | Tool 定義・Tool Policy・idempotency 分類 |
-
-Turn 開始時に Config snapshot を取得し、Turn 完了まで固定する。各 Ingress（CLI / Web / Discord / Telegram / Webhook / `agent_send`）は同じ `TurnDependencies` へ到達する。詳細は [session-lifecycle.md §10](./session-lifecycle.md#10-durable-turn-state)。
-
-### SurfaceContext
-
-メッセージの送信元を識別する型。チャネル・ユーザー・スレッドの組み合わせで一意になる。
-
-| フィールド | 意味 |
-|---|---|
-| `channel` | 送信元チャネル（`discord` / `telegram` / `web` / `tui` / `cli`）。モデル解決の profile lookup キーとしても機能し、チャネル別オーバーライドを解決する（[config.md §4](./config.md#4-モデル解決チェーン)） |
-| `surface_user` / `surface_thread` | プラットフォーム固有のユーザー ID / 会話スレッド ID |
-| `chat_type` | 永続化用チャット種別 |
-| `agent_id` | 使用するエージェント定義のキー |
-| `channel_log_chat_id` | Multi-Agent Room の Channel Log（該当時のみ） |
-| `chain_depth` | `agent_send` のチェーン深度（0 = ユーザー発信） |
-| `origin_id` | ヒューマン入力起点の UUID（暴走防止用） |
-| `trace_id` | オブザーバビリティ用トレース ID（ターン相関） |
-| `scope` | ストレージ境界。turn 全体の DB・archive ルーティングを決定（§6.1） |
-| `request_key` | 同一受付の重複防止 key。`UNIQUE(chat_id, request_key)` |
-
-### Agent Loop と durable Turn の境界
-
-通常の Turn は `TurnExecutor` が durable な処理順序を所有し、Agent Loop の内部反復は `AgentLoop` に委譲する。
-
-```text
-TurnExecutor
-  ├─ accept / resume 検証
-  ├─ Turn 準備
-  ├─ user input の永続化
-  ├─ AgentLoop
-  │    ├─ 送信直前の compaction 判定
-  │    ├─ model 呼び出し前の checkpoint 保存（CAS）
-  │    ├─ model step（retry 込み）
-  │    ├─ tool call の永続化
-  │    ├─ tool 実行
-  │    ├─ tool result の永続化
-  │    └─ 次の iteration
-  ├─ final message の永続化
-  └─ Turn 完了
-```
-
-`AgentLoop` は `AgentLoopResult` を返し、final message の保存と `completed` 遷移は `TurnExecutor` が行う。compaction の判定と checkpoint の永続化は `AgentLoop` が model 送信直前に行う。これにより、LLM の 1 step、Tool の実行、Turn の durable state、Session snapshot の保存がそれぞれの責務へ閉じる。
+- **反復上限**: 最大 50 イテレーション。48 回目に警告し、49〜50 回目は最終回答を優先する。
+- **ツール並列度**: 読み取り専用ツールは並列実行し、それ以外は逐次実行する。
+- **キュー上限**: セッション単位 32 件、Runtime 全体 512 件。超過時は受付を拒否する。
+- **暴走防止**: 発信起点（origin）ごとの turn 数と終了理由を 24 時間 TTL・上限 4096 件で追跡する。
+- **observer 配送**: live observer はメモリ上に保持する。staged follow-up で複数 Turn を昇格する場合も、各 Turn のイベントを同じ client interaction へ順序付きで配信し、全 Turn 完了後に完了通知を返す。
 
 ---
 
-## 4. リクエストフロー
-
-```text
-1. チャネルがメッセージを受信、または TUI Client が Local API へ送信
-      │
-2. チャネルまたは Local API adapter が入力を内部メタデータへ正規化
-      │  (channel, surface_user, surface_thread, agent_id)
-      │
-3. runtime/channel_input.rs が SurfaceContext を生成し、必要に応じて Channel Log へ保存
-      │
-4. ScheduledTurn を durable accept し、TurnScheduler に投入
-      │
-5. Runtime の共通 Turn 実行境界が Agent Loop へ委譲
-      │
-      ├─ 5a. chat_id を解決 (chats テーブルを upsert)
-      ├─ 5b. session snapshot をロード (sessions テーブル)
-      ├─ 5c. Context Compaction 判定 (context_tokens > context_window - reserve_tokens)
-      │
-      ├─ 5d. system prompt を構築
-      │      ├ SOUL.md (agent → global の順に解決)
-      │      ├ AGENTS.md (global + agent の累積)
-      │      └ skills catalog
-      │
-      ├─ 5e. LLM に messages + tools を送信
-      │      │
-      │      ├─ tool_call があれば:
-      │      │  ├ ツール実行 (read-only は join_all で並列、それ以外は逐次)
-      │      │  ├ 結果を messages に追加
-      │      │  └ 5e に戻る (最大 50 イテレーション、48回目に警告、49〜50回目は最終回答を優先)
-      │      │
-      │      └─ tool_call がなければ → 最終応答
-      │
-      ├─ 5f. メッセージを永続化
-      │      ├ messages テーブルに INSERT
-      │      ├ tool_calls テーブルに INSERT
-      │      ├ sessions テーブルを UPDATE (楽観ロック)
-      │      └ llm_usage_logs テーブルに INSERT
-      │
-      └─ 5g. 応答を宛先へ返送
-             ├─ channel turn → channel adapter
-             └─ Local API turn → observer → Unix socket client
-```
-
----
-
-## 5. 起動・停止シーケンス
+## 4. 起動・停止
 
 ### 起動
 
-```text
-1. CLI 引数解析 (clap)
-      │
-2. Config YAML をロード (~/.egopulse/egopulse.config.yaml)
-      │
-3. AppState の構築
-       │
-       ├─ InstanceGuard 取得 (state root の排他ロック)
-       ├─ Database 初期化 (SQLite WAL, マイグレーション)
-       ├─ secret_db 初期化（secret チャネル設定がある場合のみ）
-       ├─ SkillManager 構築
-      ├─ McpManager 初期化 (MCP server 接続)
-      ├─ ToolRegistry 構築 (built-in + MCP tools)
-      ├─ ChannelAdapter 登録
-      ├─ SOUL.md プロビジョニング
-      ├─ Durable state recovery (running tool_calls → uncertain, interrupt された turn_runs を安全停止し回復を予約)
-      ├─ Origin tracker rehydrate (turn_runs から per-chain limit を復元)
-      ├─ **Memory publication recovery** (running Sleep Run の bundle を再公開・整合)
-      └─ Turn dispatcher / Agent turn worker / MCP reconnect loop 起動 (supervisor 経由)
-      │
-4. チャネルの起動
-       │
-       ├─ Local API Unix socket bind (`<state_root>/runtime/egopulse.sock`, supervisor 経由)
-       ├─ Web server 起動 (supervisor 経由)
-       ├─ Discord bot 起動 (supervisor 経由 × bot 数)
-       ├─ Telegram bot 起動 (supervisor 経由)
-       ├─ Config source watcher 起動 (YAML + .env, 250ms poll + 500ms debounce)
-       ├─ Sleep / Pulse / Backup scheduler 起動 (supervisor 経由)
-       │
-       └─ 監視ループ (500ms 間隔で critical task 終了をチェック)
-          ├─ critical task 終了 → shutdown 開始
-          └─ SIGINT (Ctrl-C) / SIGTERM (systemctl stop) → shutdown 開始
-```
+1. 設定ファイルを読み込み、state root の排他ロックを取得する。
+2. SQLite（WAL モード）の初期化とマイグレーションを行う。`secret: true` のチャネル設定がある場合だけ `secret.db` を初期化する。
+3. スキル、MCP サーバー、ツール、チャネルアダプタを登録する。
+4. 障害復旧を行う。実行中だったツール呼び出しは `uncertain` へ遷移させ、中断された Turn は安全に停止して回復を予約し、origin 追跡状態と実行中 Sleep Run の公開整合を復元する。
+5. Local API ソケット、有効チャネル、設定監視、各スケジューラ（Sleep / Pulse / Backup）を起動する。critical task の終了または `SIGINT` / `SIGTERM` を検知すると停止処理へ移行する。
 
 ### 停止
 
-`RuntimeSupervisor` が長寿命 task と実行中 Turn task を所有し、順序立てて
-deadline 付きで停止する。
-
-```text
-1. shutdown 開始 (SIGINT / SIGTERM / critical task 終了)
-      │
-2. accepting_inputs = false / shutdown_started = true
-   ├─ 新規 Turn 受付拒否 (submit gate)
-   ├─ queue 済み Turn は次ターンを開始しない
-   └─ Local API listener / connection は新規operationを開始しない
-      │
-3. 実行中 Turn を deadline (default 30s) まで待って drain
-   ├─ Turn は安全地点で自然完了
-   └─ deadline 超過分は abort (次回起動時に recovery で failed/uncertain へ)
-      │
-4. root CancellationToken を cancel
-   ├─ MCP reconnect / agent turn worker / schedulers が graceful 停止
-   └─ Web / Discord / Telegram も root token の cancel で graceful 停止（チャネルは OS シグナルを直接待たない）
-      │
-5. 長寿命 task を deadline (default 15s) まで待って drain
-      │
-6. deadline 超過 task を abort
-      │
-7. MCP server を close（stdio server は process group ごと終了）
-      │
-8. プロセス終了
-```
+1. 新規 Turn 受付と Local API の新規操作を拒否し、キュー済み Turn の新規開始も止める。
+2. 実行中 Turn の自然完了を deadline（既定 30 秒）まで待つ。超過分は中断し、次回起動時の復旧処理へ委ねる。
+3. 全長寿命タスク（チャネル・worker・スケジューラ・MCP 再接続）へ停止シグナルを送り、deadline（既定 15 秒）まで待つ。超過分は中断する。
+4. MCP サーバーを閉じる（stdio サーバーはプロセスグループごと終了する）。
 
 ---
 
-## 6. 設計パターン
+## 5. 主要な設計契約
 
-| パターン | 適用箇所 | 目的 |
-|---------|---------|------|
-| **Channel Adapter** | `channels/adapter.rs` | 全チャネルを統一インターフェースで扱う |
-| **Channel Input Boundary** | `runtime/channel_input.rs` | チャネルが正規化した入力を `SurfaceContext`、Channel Log、`ScheduledTurn` に変換する |
-| **Turn Output Observer** | `runtime/turn/observer.rs` | Local API など transport adapter へ Turn event と interaction completion を配送する |
-| **Dependency Injection** | `runtime/` AppState | 全コンポーネントの依存を明示的に注入 |
-| **Optimistic Concurrency** | `storage/` sessions | セッション書き込みの競合を `updated_at` で解決 |
-| **Tool Registry** | `tools/mod.rs` | built-in / MCP の区別なくツールを動的登録 |
-| **Feature Flag** | `Cargo.toml` | Discord / Telegram をオプショナルに |
-| **Graceful Shutdown** | `runtime/supervisor.rs` | 長寿命 task と Turn を所有し、deadline 付きで順序停止 |
-| **LLM Provider Cache** | `runtime/` AppState | 同一 ResolvedLlmConfig の LLM クライアントを再利用 |
-| **Codex Auth Cache** | `llm/codex_auth.rs` | 5 分 TTL で codex auth 解決結果をキャッシュ |
-| **Read-only Parallel** | `agent_loop/tool_execution.rs` | 読み取り専用のツールは並列実行する |
-| **Sleep Batch** | `sleep/orchestrator.rs` | 手動 sleep batch の排他実行と長期記憶昇格 |
-| **Sleep Scheduler** | `sleep/scheduler.rs` | 自動 scheduler による定期 sleep batch 実行 |
-| **Active Turn Tracker** | `runtime/turn/scheduler.rs` | agent ごとのアクティブ turn 追跡（scheduler defer 用） |
-| **Turn Scheduler** | `runtime/turn/scheduler.rs` | per-session busy flag + 有界 input queue（セッション 32 / Runtime 全体 512）による同時実行制御。超過時は `Rejected` で受付拒否 |
-| **Stop Condition Evaluator** | `runtime/turn/scheduler.rs` | chain depth / turn count / agent 存在確認による暴走防止 |
-| **Turn Tracker** | `runtime/turn/scheduler.rs` | origin_id 単位の turn 数と terminal reason を 24h TTL・4096 上限で追跡する |
-| **Conversation Scope Routing** | `runtime/` / `agent_loop/turn/dependencies.rs` | `ConversationScope`（`Normal` \| `Secret`）で DB・archive のストレージ境界を決定する（§6.1） |
-| **Tool Progress Coordinator** | `runtime/turn/progress.rs` | `AgentEvent` ストリームを購読し、チャネル進捗表示の状態機械を一元管理する |
-| **Failure Recovery** | `error.rs`（分類）/ `storage/recovery.rs`（台帳・方針・失敗エントリ）/ `runtime/turn/dispatch.rs`（Turn の起動）/ `pulse/scheduler.rs`（Pulse の起動） | 失敗の記録と同じ transaction で回復を予約し、その種類の実行の受け付けを持つ部品が、同じ会話に新しい回復実行を起動する（[session-lifecycle.md §11](./session-lifecycle.md#11-失敗した実行の回復)） |
+| 契約 | 内容 |
+|---|---|
+| 統一チャネル抽象化 | 全チャネルは共通アダプタとして登録され、エージェントループはチャネル実装を意識せず応答を配送する |
+| 共通入力境界 | 各チャネルが正規化した入力から、会話コンテキスト生成・Channel Log 保存・durable Turn 投入を一貫して行う |
+| 楽観的同時実行制御 | セッションや設定の更新は競合検出（バージョン・fingerprint）で上書きを防ぐ |
+| ツール進捗表示の分離 | 遅延タイマーと編集間引きは coordinator が一元管理し、チャネル側（Discord / Telegram）は投稿・編集・残置だけを担う |
+| 失敗回復の予約 | 失敗の記録と同じトランザクションで回復を予約し、受付を持つ側が同じ会話に新しい回復実行を起動する |
+| ストレージスコープ隔離 | `Normal` / `Secret` の 2 スコープで DB とアーカイブ保存先を物理隔離する（[§5.1](#51-conversationscopeストレージ境界)） |
 
-Observer の配送ポリシー: live observer はメモリに保持し、durable Turn には Client-owned という配送ポリシーだけを保存する。terminal な Turn から複数の staged follow-up を昇格する場合も、各 Turn の入力・成功・失敗イベントを同じ client interaction へ順序付きで流し、全 Turn の完了後に completion を返す。
+### 5.1 ConversationScope（ストレージ境界）
 
-進捗表示の sink（Discord / Telegram）は投稿・編集・残置のみを担い、遅延タイマー・編集間引きは coordinator が一元管理する（[channels.md §3](./channels.md#3-discord)）。
+`ConversationScope` は Turn 全体のストレージ境界を決定する。YAML 設定の `secret: true` が内部で `ConversationScope::Secret` に変換される。
 
----
-
-### 6.1 ConversationScope（ストレージ境界）
-
-`ConversationScope` は、turn 全体のストレージ境界を決定する内部抽象である。YAML 設定の `secret: true` はユーザー向け API であり、内部では `ConversationScope::Secret` に変換される。
-
-#### スコープの種類
-
-| スコープ | YAML 設定 | DB ファイル | Archive ディレクトリ | 用途 |
+| スコープ | YAML 設定 | DB ファイル | アーカイブディレクトリ | 用途 |
 |---|---|---|---|---|
-| `Normal` | `secret: false`（デフォルト） | `egopulse.db` | `runtime/groups/` | 通常の会話永続化 |
+| `Normal` | `secret: false`（既定） | `egopulse.db` | `runtime/groups/` | 通常の会話 |
 | `Secret` | `secret: true` | `secret.db` | `runtime/secret_groups/` | 秘匿会話の物理隔離 |
 
-#### ライフサイクル
-
-1. **コンテキスト構築**: チャネルアダプタが YAML 設定の `secret: true` を読み取り、`SurfaceContext.scope = ConversationScope::Secret` を設定
-2. **ストレージルーティング**: `AppState::db_for(scope)` で DB を、`TurnDependencies::storage_for(scope)` で DB + archive root を一意に解決
-3. **Turn 全体への伝播**: `SurfaceContext.scope` が `ToolExecutionContext.scope` 経由で turn 全体に伝播し、session 読込・message 保存・compaction・LLM usage log のすべてが同じスコープの DB にルーティングされる
-
-#### 構造的保証
-
-- Sleep Batch・PULSE は `ConversationScope::Normal` の DB（`egopulse.db`）のみ参照し、`secret.db` には接続しない
-- スコープはコンテキスト構築時に決定され、turn 中に変更されることはない
-
-詳細は [security.md §5](./security.md#5-secret-mode-隔離戦略)、[db.md §4](./db.md#4-secretdb秘匿会話用データベース) を参照。
+- スコープはチャネル入力のコンテキスト構築時に確定し、Turn 中は変更されない。
+- セッション読込・メッセージ保存・compaction・ツール実行台帳・LLM 利用量・アーカイブ出力は、すべて同じスコープの保存先へルーティングされる。
+- Sleep Batch と Pulse は `Normal`（`egopulse.db`）だけを参照し、`secret.db` には接続しない。
 
 ---
 
-## 7. オブザーバビリティレイヤー
+## 6. オブザーバビリティ
 
-運用時の可観測性を提供する。
+運用時の監視・障害追跡は次の 4 経路で提供する。
 
-### 7.1 経路
-
-| 層 | 形式 | 用途 |
+| 層 | 形式 / パス | 用途 |
 |---|---|---|
-| **構造化ログ** | `tracing` スパン + `trace_id` | リクエスト単位のログ追跡、`journalctl` / Loki での検索 |
-| **公開 liveness API** | `/health` | 認証なしの最小ヘルスプローブ |
-| **詳細 status API** | `/api/status` | Bearer 認証付きの runtime 状態・オペレーション確認 |
-| **テレメトリー API** | `/telemetry` | Bearer 認証付きの JSON メトリクス・ターン履歴・エラー詳細 |
+| 構造化ログ | `tracing` + `trace_id` | Turn 単位のログ追跡（`journalctl` 等で `trace_id=<value>` を抽出） |
+| 公開 liveness | `GET /health` | 認証なしの最小生存確認 |
+| 詳細ステータス | `GET /api/status` | Bearer 認証付きのチャネル・MCP・DB・Turn 状態確認 |
+| テレメトリー | `GET /telemetry` | Bearer 認証付きの JSON メトリクス・直近ターン・エラー概要 |
 
-### 7.2 RuntimeStatus
+- **`trace_id` 伝播**: Turn 開始時に UUID v4 を割り当て、ログスパンとテレメトリー履歴の両方へ付与する。
+- **インメモリ保持**: 直近のエラー概要とターン実行履歴は各 100 件をメモリ上のリングバッファで保持する。プロセス再起動で消失するため、長期保存には外部ログ収集基盤を使う。
 
-`AppState` 上に保持されるインメモリのヘルスサマリー。各チャネル・MCP・DB の状態を集約し、公開 `/health` の liveness 判定と認証済み `/api/status` の詳細応答に使用される。プロセス起動時に初期化され、チャネルの起動・停止・MCP 接続状態の変化に応じてリアルタイムに更新される。
-
-### 7.3 trace_id 伝播
-
-エージェントターンのライフサイクル全体で `trace_id` が伝播する。
-
-1. Turn 実行時に UUID v4 を生成し `SurfaceContext.trace_id` に設定する（空の場合は runtime 側で自動補完）
-2. `tracing::info_span!` に `trace_id` フィールドとして注入する
-3. `journalctl` などで `trace_id=<value>` を grep することで、特定ターンの全ログを抽出できる
-
-### 7.4 エラーリングバッファ
-
-直近のエラーをインメモリのリングバッファ（容量 100 件）に保持する。認証済み `/telemetry` エンドポイントの `recent_errors` フィールドから `trace_id` 付きで参照可能。プロセス再起動で消失するため、永続的なエラー追跡には外部ログ収集基盤（Loki 等）と組み合わせる必要がある。
-
-### 7.5 ターン履歴リングバッファ
-
-直近のターン実行結果をインメモリのリングバッファ（容量 100 件）に保持する。認証済み `/telemetry` エンドポイントの `recent_turns` フィールドから参照可能。各レコードには `trace_id`、`agent_id`、`channel`、`started_at`、`duration_secs`、`ok` が含まれる。
-
-### 7.6 メトリクス
-
-認証済み `/telemetry` エンドポイントは JSON 形式でメトリクスを出力する。`egopulse_` プレフィックスのカウンター・ゲージをラベル付きで返す。
-
-主要メトリクス:
+主要メトリクス（`GET /telemetry`）:
 
 | メトリクス | 型 | 説明 |
 |---|---|---|
@@ -383,4 +148,4 @@ Observer の配送ポリシー: live observer はメモリに保持し、durable
 | `egopulse_turn_errors_total` | counter | ターンエラー総数（ラベル: `kind`, `agent`） |
 | `egopulse_llm_tokens_total` | counter | LLM トークン消費量（ラベル: `direction`, `provider`） |
 | `egopulse_tool_calls_total` | counter | ツール呼び出し総数（ラベル: `tool`, `status`） |
-| `egopulse_active_turns` | gauge | 実行中のエージェントターン数 |
+| `egopulse_active_turns` | gauge | 実行中のターン数 |

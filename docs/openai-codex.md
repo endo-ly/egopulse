@@ -1,115 +1,71 @@
 # OpenAI Codex Provider
 
-`openai-codex` provider は OpenAI 公式 `/v1/responses` ではなく、
-`https://chatgpt.com/backend-api/codex/responses` を OAuth token で呼び出す。
-Responses API に似ているが完全互換ではないため、通常の OpenAI provider と同じ扱いにしない。
+`openai-codex` provider は OpenAI 公式 `/v1/responses` ではなく、`https://chatgpt.com/backend-api/codex/responses` を OAuth token で呼び出す。Responses API と完全互換ではないため、以下の差異を吸収する。
 
 ## 注意点と対策
 
 | 注意点 | 対策 |
 |---|---|
-| Codex backend は streaming 必須 | Codex provider では常に `stream: true` を付ける |
-| Codex backend は保存前提の Responses API ではない | Codex provider では常に `store: false` を付ける |
-| 公式 `/v1/responses` の全パラメータは使えない | `max_output_tokens` は送らない。送ると `Unsupported parameter: max_output_tokens` |
-| 最終 event が `response.done` ではなく `response.completed` のことがある | `response.done` と `response.completed` の両方を終端 event として扱う |
-| `response.completed.response.output` が空でも本文が生成されていることがある | 中間 SSE event の `response.output_text.delta` / `response.output_text.done` / `response.output_item.done` から本文や item を復元する |
-| text-only message を parts 配列にすると挙動差が出やすい | text-only は `content: "..."`、画像などがある場合だけ parts 配列にする |
-| tools 指定時の選択挙動を backend 任せにすると不安定になり得る | tools がある場合は `tool_choice: "auto"` を明示する |
-| `function_call_output` は同じ input 内の `function_call` と対応している必要がある | 孤立 tool output は `function_call_output` にせず履歴 context message として渡す。compaction は assistant tool call と直後の tool outputs を分断しない |
-| 空応答の原因が見えにくい | `status`, `output_items`, `input_tokens`, `output_tokens`, `reasoning_tokens`, `incomplete_reason` をエラー文に含める |
+| streaming 必須 | 常に `stream: true` を付ける |
+| 保存前提ではない | 常に `store: false` を付ける |
+| `max_output_tokens` 非対応 | 送信しない（送ると `Unsupported parameter: max_output_tokens`） |
+| 終端イベント名の揺れ | `response.done` と `response.completed` の両方を終端として扱う |
+| 最終 `output` が空の場合がある | 中間 SSE イベントから本文やツール呼び出し item を復元する |
+| text-only を parts 配列にすると挙動差が出やすい | text-only は `content: "..."`、画像等の添付がある場合のみ parts 配列を使う |
+| tools 指定時の選択が不安定になり得る | tools がある場合は `tool_choice: "auto"` を明示する |
+| `function_call_output` と `function_call` の対応必須 | 孤立した tool output は履歴 context message として渡す。compaction では呼び出しと直後の結果を分断しない |
+| 空応答の原因が見えにくい | `status`, `output_items`, `input_tokens`, `output_tokens`, `reasoning_tokens`, `incomplete_reason` をエラーに含める |
 
 ## Request Shape
-
-Codex provider の基本形:
 
 ```json
 {
   "model": "gpt-5.3-codex",
   "instructions": "...",
   "input": [
-    {
-      "type": "message",
-      "role": "user",
-      "content": "hello"
-    }
+    { "type": "message", "role": "user", "content": "hello" }
   ],
-  "reasoning": {
-    "effort": "high"
-  },
+  "reasoning": { "effort": "high" },
   "stream": true,
   "store": false
 }
 ```
 
-Agent に `reasoning_effort` を設定すると、Codex Responses request の `reasoning.effort` に反映される。設定を省略した場合は `reasoning` を送信せず、Codex backend の既定動作を利用する。
-
-tools がある場合:
-
-```json
-{
-  "tools": [
-    {
-      "type": "function",
-      "name": "read",
-      "description": "...",
-      "parameters": { "type": "object" }
-    }
-  ],
-  "tool_choice": "auto"
-}
-```
-
-画像などの multimodal content がある場合だけ parts 配列を使う。
-
-```json
-{
-  "type": "message",
-  "role": "user",
-  "content": [
-    { "type": "input_text", "text": "describe" },
-    { "type": "input_image", "image_url": "data:image/png;base64,...", "detail": "auto" }
-  ]
-}
-```
+- `reasoning_effort` を設定すると `reasoning.effort` として送信する（省略時は `reasoning` を送らず既定動作を使う）。
+- tools がある場合は `tools` と `"tool_choice": "auto"` を追加する。
+- 画像などの multimodal content がある場合のみ `content` を `[{"type": "input_text", ...}, {"type": "input_image", ...}]` の配列にする。
 
 ## SSE Parsing
 
-最終 `response.completed` だけを本文ソースにしない。SSE 全体を走査して以下を保持する。
+SSE 全体を走査し、最終応答の `output` が空のときだけ中間イベントで拾った内容で補完する。
 
 | Event | 扱い |
 |---|---|
-| `response.output_text.delta` | text 差分として連結しつつ `on_delta` で即時転送（ツール進捗の narration 表示用） |
-| `response.output_text.done` | 完成 text として採用 |
-| `response.output_item.done` | `item` を `ResponsesOutputItem` として parse |
-| `response.completed` / `response.done` | final response として保持 |
+| `response.output_text.delta` | テキスト差分として連結しつつ逐次配信する |
+| `response.output_text.done` | 完成テキストとして採用する |
+| `response.output_item.done` | 出力 item として保持する |
+| `response.completed` / `response.done` | 最終応答として保持する |
 
-final response の `output` が空の場合のみ、中間 event で拾った text / item から `output` を補完する。
-
-## Empty Response Diagnosis
-
-空応答時は以下のような診断を出す。
+## 空応答の診断
 
 ```text
 llm_invalid_response: assistant content was empty
 (status=completed, output_items=0, input_tokens=5827, output_tokens=20, reasoning_tokens=0, incomplete_reason=none)
 ```
 
-見方:
-
 | フィールド | 意味 |
 |---|---|
 | `status=completed` | API 呼び出し自体は成功 |
-| `output_items=0` | final response に message / function_call がない |
+| `output_items=0` | 最終応答に message / function_call がない |
 | `output_tokens>0` | backend 側では何らかの出力処理が発生 |
 | `reasoning_tokens=0` | 非表示 reasoning に消えたわけではない |
 | `incomplete_reason=none` | token 上限や中断ではない |
 
-`output_tokens>0` かつ `reasoning_tokens=0` かつ `output_items=0` の場合は、
-中間 SSE event の取り逃がしを最優先で疑う。
+`output_tokens>0` かつ `reasoning_tokens=0` かつ `output_items=0` の場合は、中間 SSE イベントの取り逃がしを最優先で疑う。
 
-## Verification
+## 検証コマンド
 
-Codex provider 周辺を変更したら最低限これを実行する（サービス反映は [deploy.md §4.5](./deploy.md#45-更新)）。
+Codex provider 周辺を変更したら以下を実行する。
 
 ```bash
 cargo fmt --check

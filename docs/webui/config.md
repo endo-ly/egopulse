@@ -79,7 +79,7 @@
 | `400` | サーバーのメッセージをフォーム上部に表示する |
 | 未保存の変更がある | 画面・agent の切替、ブラウザの戻る / 進む、ページ離脱で確認ダイアログ |
 
-- 更新はすべてランタイムの設定変更インターフェース（[config.md §10](../config.md#10-設定の変更インターフェース)）を通る。YAML 全体を書き込む経路は設けない
+- 更新はすべてランタイムの設定変更インターフェース（[config.md §8](../config.md#8-設定の反映再起動要否秘匿フィールド)）を通る。YAML 全体を書き込む経路は設けない
 - API key の新しい値は `.env` に保存され、YAML には SecretRef として記録される
 - API key がプロセス環境変数から解決されている場合、その値は読み取り専用。変更するにはプロセス環境変数を変更する
 - API key が必須の provider では Remove を無効化する。キーを変更する場合は Replace を使う
@@ -98,7 +98,7 @@
 | MCP の接続状態 | `GET /api/status` | 10 秒 |
 | 更新 | `PATCH /api/config/{general,sleep,pulse}`、`PATCH /api/config/agents/{id}`、`PATCH /api/config/providers/{id}` | — |
 
-詳細は [api.md §2.4](../api.md#24-設定)。
+詳細は [api.md §6](../api.md#6-設定)。
 
 ---
 

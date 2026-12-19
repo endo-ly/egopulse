@@ -1,83 +1,536 @@
 # EgoPulse HTTP API
 
-WebUI と外部 voice client が使用する REST API、および WebSocket の仕様。
+WebUI・外部 voice client・Webhook 送信元が利用する REST API および WebSocket の仕様。
 
 ## 目次
 
 1. [認証](#1-認証)
-2. [REST API](#2-rest-api)
-    - [ヘルスチェック](#21-ヘルスチェック)
-    - [詳細ステータス](#22-詳細ステータス)
-    - [テレメトリー](#23-テレメトリー)
-    - [設定](#24-設定)
-    - [セッション一覧](#25-セッション一覧)
-    - [メッセージ履歴](#26-メッセージ履歴)
-    - [ストリーミングチャット](#27-ストリーミングチャット)
-    - [Voice turn](#28-voice-turn)
-    - [Sleep Batch](#29-sleep-batch)
-    - [Webhook](#210-webhook)
-    - [Agent Avatar](#211-agent-avatar)
-    - [Agent 画面](#212-agent-画面)
-    - [Pulse](#213-pulse)
-    - [Metrics](#214-metrics)
+2. [会話・チャット](#2-会話チャット)
+   - [2.1 セッション](#21-セッション)
+   - [2.2 メッセージ履歴](#22-メッセージ履歴)
+   - [2.3 ストリーミングチャット](#23-ストリーミングチャット)
 3. [WebSocket](#3-websocket)
-4. [エラーレスポンス](#4-エラーレスポンス)
-5. [静的アセット](#5-静的アセット)
+4. [エージェント・スキル](#4-エージェントスキル)
+   - [4.1 一覧・プロフィール](#41-一覧プロフィール)
+   - [4.2 アバター](#42-アバター)
+   - [4.3 prompt ファイル](#43-prompt-ファイル)
+   - [4.4 長期記憶](#44-長期記憶)
+   - [4.5 スキル](#45-スキル)
+5. [自律実行（Sleep / Pulse）](#5-自律実行sleep--pulse)
+   - [5.1 Sleep Batch](#51-sleep-batch)
+   - [5.2 Pulse](#52-pulse)
+6. [設定](#6-設定)
+   - [6.1 取得](#61-取得)
+   - [6.2 更新](#62-更新)
+7. [運用・観測](#7-運用観測)
+   - [7.1 ヘルスチェック](#71-ヘルスチェック)
+   - [7.2 詳細ステータス](#72-詳細ステータス)
+   - [7.3 テレメトリー](#73-テレメトリー)
+   - [7.4 メトリクス](#74-メトリクス)
+8. [外部連携](#8-外部連携)
+   - [8.1 Voice turn](#81-voice-turn)
+   - [8.2 Webhook](#82-webhook)
+9. [エラーレスポンス](#9-エラーレスポンス)
+10. [静的アセット](#10-静的アセット)
 
 ---
 
 ## 1. 認証
 
-保護された `/api/*` エンドポイントは Bearer トークン認証が必要。
+保護されたエンドポイントは Bearer トークン認証が必要。
 
 ```text
 Authorization: Bearer <token>
 ```
 
-### Web API 認証
-
-`/api/config*`、`/api/metrics`、`/api/status`、`/api/sessions`、`/api/history`、`/api/attachments/*`、`/api/send_stream`、`/api/stream`、`/api/agents`、`/api/sleep/*`、`/telemetry` は `channels.web.auth_token` で認証する。
-
-### Voice API 認証
-
-`POST /api/voice/turn` は `channels.voice.auth_token` で認証する。Web token と Voice token は別 credential であり、相互に代用できない。
-
-`channels.voice.enabled: false` の場合、Voice route は公開されず 404 となる。
-
-### Webhook API 認証
-
-`POST /api/webhooks/{receiver_id}` は receiver ごとの Bearer token で認証する。`webhooks.receivers.<id>.token` で設定し、Web API token・Voice token とは独立に運用する。Webhook route は Web API auth middleware の管轄外であり、receiver token のみで処理される。
+| 対象 | トークン設定 | 備考 |
+|---|---|---|
+| Web API（Voice / Webhook を除く全 `/api/*` と `/telemetry`） | `channels.web.auth_token` | `GET /health` は認証不要 |
+| Voice API（`POST /api/voice/turn`） | `channels.voice.auth_token` | Web token とは独立し相互に代用不可。`channels.voice.enabled: false` 時は route 非公開（`404`） |
+| Webhook API（`POST /api/webhooks/{receiver_id}`） | `webhooks.receivers.<id>.token` | receiver ごとの独立した token。Web / Voice の認証とは別扱い |
 
 ---
 
-## 2. REST API
+## 2. 会話・チャット
 
-### 2.1 ヘルスチェック
+### 2.1 セッション
 
-**認証不要**
+#### 一覧
 
-認証なしで利用できる最小限の liveness probe。内部診断情報は返さない。
+```text
+GET /api/sessions
+```
+
+並び順は `pinned` 降順 → `last_message_time` 降順 → `chat_id` 降順。
+
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `session_key` | `string` | 全チャネル共通の `chat:{chat_id}` 形式 |
+| `name` | `string \| null` | ユーザー設定の表示名 |
+| `chat_id` | `number` | チャット ID |
+| `archived` | `boolean` | アーカイブ状態 |
+| `pinned` | `boolean` | ピン状態 |
+| `channel` | `string` | チャネル種別（`web`, `discord`, `telegram` 等） |
+| `agent_id` | `string` | 所有 agent ID |
+| `last_message_time` | `string` | 最新メッセージ時刻（なければ作成時刻、RFC 3339） |
+| `last_message_preview` | `string \| null` | 最終メッセージの先頭プレビュー |
+
+#### 更新
+
+```text
+PATCH /api/sessions/{chat_id}
+```
+
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `name` | `string \| null` | 表示名（trim 後 1〜200 文字、`null` で解除、省略時は不変） |
+| `archived` | `boolean` | アーカイブ状態（省略時は不変） |
+| `pinned` | `boolean` | ピン状態（省略時は不変） |
+
+1 つ以上のフィールド指定が必須。成功時は `{"ok": true}` を返し、`session_updated` を配信する。存在しない `chat_id` は `404`、空文字・文字数超過・フィールドなしは `400`。
+
+### 2.2 メッセージ履歴
+
+```text
+GET /api/history?session_key=main&limit=300&before_seq=6524
+```
+
+| クエリ | 必須 | 既定 | 最大 | 説明 |
+|---|:---:|---|---|---|
+| `session_key` | 任意 | `"main"` | — | セッション識別キー（未永続セッションは空配列を返す） |
+| `limit` | 任意 | `300` | `500` | 取得する committed message の行数（最小 `1`） |
+| `before_seq` | 任意 | なし | — | この `seq` より古い行を取得（exclusive）。省略時は最新ページ |
+
+`limit` は DB の `messages` 行数であり、ツールプレビュー除外・ツールカード挿入により表示件数とは一致しない。
+
+```json
+{
+  "ok": true,
+  "session_key": "chat:1",
+  "messages": [
+    {
+      "id": "tool:call_1",
+      "sender_id": "assistant",
+      "sender_kind": "assistant",
+      "content": "{\"tool\":\"read\",\"status\":\"success\",\"result\":\"...\",\"input\":{\"path\":\"a.txt\"}}",
+      "timestamp": "2026-04-12T14:00:06Z",
+      "message_kind": "tool_call",
+      "finish_reason": null,
+      "pulse": null
+    }
+  ],
+  "next_before_seq": 6225,
+  "newest_seq": 6524
+}
+```
+
+`next_before_seq` は次の古いページ取得にそのまま渡す（先頭到達・空ページ時は `null`）。`seq` は欠番になり得るため、exclusive 比較で扱う。
+
+| フィールド | 値と契約 |
+|---|---|
+| `sender_kind` | `user` / `assistant` / `system` |
+| `message_kind` | `message` / `agent_send` / `system_event` / `tool_call` / `turn_failure` |
+| `finish_reason` | 出力上限停止時 `"max_output_tokens"`、それ以外 `null` |
+| `message_kind: "tool_call"` | `content` に `{tool, status, result, input, attachments}` の JSON |
+| `attachments` | `send_attachment` 配信物 `{id, filename, content_type, size_bytes}` |
+| `pulse` | Pulse Activation の `{run_id, role, intention_id}`（`role`: `input` / `step` / `output`。Activation 外は `null`） |
+
+`tool_calls.state` からツールカードの `status` への対応は `succeeded` → `success`、`failed` → `error`（サニタイズ済みメッセージ）、`uncertain` → `error`（結果未記録）、`pending` / `running` → `pending`。
+
+エントリは `messages` を `timestamp` 昇順に並べ、各メッセージの直後に紐づくツール呼び出しを `timestamp` 昇順で挿入する。重複するツール結果・発言なしツール呼び出しプレビューは除外し、発言付き呼び出しは発言部分だけを返す（判定は本文の接頭辞ではなく構造で行うため、同じ接頭辞で始まる通常回答は除外されない）。
+
+### 2.3 ストリーミングチャット
+
+#### 送信
+
+```text
+POST /api/send_stream
+```
+
+- リクエスト: `session_key`、`message`、`messageId`（`web:<uuid>` 形式）。未永続の新規 Web セッションでは `agent_id` も必須。既存の `chat:{id}` は保存済み `chats.agent_id` を使う。
+- レスポンス: `ok: true`、`run_id`（Turn UUID）、`session_key`（永続化後に `chat:{id}` へ切り替わる場合あり）。
+
+| ケース | 動作 |
+|---|---|
+| 同一 session の入力 | FIFO で直列化。Tool 実行中の入力は既存 Turn の follow-up としてステージング |
+| 同一 `messageId` + 同一本文の再送 | 同じ `run_id` を返す（重複生成しない）。完了済み Turn なら保存済み結果を replay |
+| `messageId` を別本文で再利用 | `409 Conflict` |
+| slash command | 通常入力と排他で実行。未完了 Turn がある場合は `429` |
+
+#### SSE イベント受信
+
+```text
+GET /api/stream?run_id=<uuid>&last_event_id=0
+```
+
+`Content-Type: text/event-stream`。`run_id` は必須、`last_event_id` は再接続時に指定する（保持上限 512 イベント・5 分 TTL）。
+
+| イベント | 説明 |
+|---|---|
+| `replay_meta` | 再接続時の truncated / complete 情報 |
+| `status` | 実行状態（`started` / `completed` / `error`） |
+| `iteration` | エージェントループのイテレーション番号 |
+| `tool_start` | ツール開始（名前と入力パラメータ） |
+| `tool_result` | ツール完了（出力・成否・添付メタデータ） |
+| `delta` | ストリーミングテキスト差分（安定 `messageId` 付き） |
+| `user_input` | staged follow-up の確定（元の `messageId` 付き） |
+| `assistant_discarded` | retry で置換された応答の破棄（`messageId` 付き） |
+| `done` | 最終応答（安定 `messageId` 付き。出力上限停止時は `finishReason: "max_output_tokens"`） |
+| `error` | エラー発生 |
+
+```text
+event: delta
+data: {"messageId": "turn:<turn-id>:assistant:1", "delta": "今日の東京の天気は"}
+
+event: done
+data: {"response": "今日の東京の天気は晴れです。", "messageId": "turn:<turn-id>:assistant:1", "finishReason": "max_output_tokens"}
+```
+
+#### 添付ファイル配信
+
+```text
+GET /api/attachments/{id}
+Authorization: Bearer <channels.web.auth_token>
+```
+
+| 項目 | 契約 |
+|---|---|
+| `id` | `{uuid}.{ext}`。許可拡張子: `mp3` / `wav` / `ogg` / `oga` / `opus` / `m4a` / `aac` / `flac` / `webm` / `bin` |
+| 成功応答 | `200`（ファイル全体。Range 非対応） |
+| 音声 | `Content-Type: audio/*`、`Content-Disposition: inline` |
+| その他 | `Content-Type: application/octet-stream`、`Content-Disposition: attachment` |
+| キャッシュ | `Cache-Control: private, no-store` |
+| 不正・不存在 | `404`（`attachment_not_found`）。`state_root/runtime/attachments/` 外は読み取り不可 |
+
+---
+
+## 3. WebSocket
+
+`WS /ws`。最大接続数 `64`、最大メッセージサイズ `64KB`、Origin 検証あり。JSON-RPC 風の双方向メッセージングを行う。
+
+### ハンドシェイクと認証
+
+接続時にサーバーが `connect.challenge` を送り、クライアントは `connect` で認証する。`agentId` は未永続の新規 Web セッションで必須、既存の `chat:{id}` では保存済み agent が優先される。
+
+```json
+{ "type": "event", "event": "connect.challenge", "payload": { "protocol": 2, "connId": "uuid" } }
+```
+
+```json
+{
+  "type": "req",
+  "id": "1",
+  "method": "connect",
+  "params": { "minProtocol": 2, "maxProtocol": 2, "auth_token": "<web_auth_token>" }
+}
+```
+
+成功時は `protocol`、`server`（`version`, `connId`）、`features`（利用可能 `methods`: `connect`, `chat.send`, `run.subscribe` / `events`: `connect.challenge`, `chat`, `session_updated`, `tool_start`, `tool_result`, `user_input`, `assistant_discarded`）を返す。
+
+### `chat.send`
+
+```json
+{
+  "type": "req",
+  "id": "2",
+  "method": "chat.send",
+  "params": {
+    "sessionKey": "main",
+    "agentId": "default",
+    "message": "こんにちは",
+    "messageId": "web:550e8400-e29b-41d4-a716-446655440000"
+  }
+}
+```
+
+成功応答: `{"type":"res","id":"2","ok":true,"payload":{"runId":"uuid","sessionKey":"main","status":"accepted"}}`
+
+- **`messageId` と `req.id`**: `messageId`（`web:<uuid>`）は冪等キーとして永続化後のメッセージ ID と一致する。ACK 不明時の再送では未変更の同一 draft に限り「同じ `messageId` × 新しい `req.id`」を使う。別本文での再利用は `409 Conflict`。
+- **直列化と follow-up**: 同一 `sessionKey` は FIFO で処理する。Tool 実行中の入力は永続ステージングされ、親 Turn の `runId` で `queued` ACK を返した後、Tool 結果後に `user_input` event（`messageId`, `senderId`, `text`, `timestamp`）を同じ stream へ送る。
+- **複数 Turn interaction**: 途中の `done` / `error` は `terminal: false`、最後の Turn だけが `terminal: true`。
+- **slash command**: 未完了 Turn があるセッションでは `busy` を返す。別セッションでは実行できる。
+
+### イベント受信
+
+すべての実行イベントは `runId` と `sessionKey`（canonical な `chat:{id}`）を持つ。
+
+| イベント | 契約 |
+|---|---|
+| `chat`（`state: "delta"`） | テキスト差分。安定 ID `turn:{turnId}:assistant:{iteration}` を持ち、同 ID へ追記する |
+| `chat`（`state: "done"`） | 1 Turn の確定応答（出力上限停止時は `message.finish_reason: "max_output_tokens"`）。`terminal: true` で interaction 完了。永続 final のない通知は `turn:{turnId}:notice` |
+| `chat`（`state: "error"`） | エラー（`errorMessage`）。`terminal: false` なら stream を閉じない。partial 出力はそのまま残る |
+| `user_input` | staged follow-up の確定通知（元の `messageId` のまま upsert） |
+| `tool_start` | ツール開始（`callId`, `name`, `input`） |
+| `tool_result` | ツール完了（`callId`, `name`, `isError`, `preview`［最大 200 文字］, `durationMs`, `attachments`） |
+| `assistant_discarded` | retry で破棄された応答（`messageId`）。該当 ID の表示を削除する |
+| `session_updated` | 永続化完了通知（`chatId`, `sessionKey`）。取りこぼし時は `resync: true` のみを送り、クライアントは一覧・履歴キャッシュを破棄して再取得する |
+
+`chat` イベントの `seq` は run 内で単調増加する（欠番あり得る）。クライアントは受信した最大 `seq` を再購読時の `lastSeq` に使う。
+
+### `run.subscribe`（再購読）
+
+```json
+{ "type": "req", "id": "3", "method": "run.subscribe", "params": { "runId": "uuid", "lastSeq": 12 } }
+```
+
+成功応答は `{ "runId", "replayed", "replayTruncated", "done" }`。バッファは最大 512 イベント・完了後 5 分 TTL。
+
+- 同一接続で既に配信中の run は二重転送を避けるため `replayed: 0`。
+- `replayTruncated: true`（バッファ退避による欠落あり）のときは、該当 run の live 表示を破棄して履歴から再構築しつつ live 購読を継続する。
+- 期限切れや再起動で run が見つからない場合は `run_not_found` を返す。クライアントは `GET /api/history` から再構築する。
+
+---
+
+## 4. エージェント・スキル
+
+`/api/agents/{agent_id}/*` は未知 agent に `404`（`agent_not_found`）を返し、パスはすべて state root（`~/.egopulse/`）からの相対パスで返す。
+
+### 4.1 一覧・プロフィール
+
+```text
+GET /api/agents
+GET /api/agents/{agent_id}/profile
+```
+
+- **一覧**: `{ "ok": true, "agents": [{ "id", "label", "is_default", "avatar_url" }] }`。`avatar_url` は未設定時 `null`、設定済みは `?v=` 付き URL。
+- **プロフィール**: 実効 LLM 設定・bot 紐づけ・system prompt ソースを返す。
+
+| フィールド | 説明 |
+|---|---|
+| `profile.id` / `label` / `is_default` / `reasoning_effort` | 基本設定 |
+| `profile.llm[]` | 実効 provider / model（先頭は profile なし `channel: null`、続いて profile を持つチャネルごと）と解決元（`profile` / `agent` / `global_default` / `provider_default`） |
+| `profile.bindings` | `discord_bot` / `telegram_bot`（未設定は `null`） |
+| `profile.mcp_servers` | 公開 MCP server（`all: true` は全 server、`servers` に制限値） |
+| `profile.prompt_sources` | `soul`（`scope` / `path` / `chars`）、`rules[]`（注入順）、`secret`（`path` / `exists` のみ。本文・文字数は含めない）、`memory`（2 ファイル文字数）、`skills`（利用可能数） |
+
+### 4.2 アバター
+
+agent アイコン画像の保存・配信・削除。クライアントが 256×256 にリサイズして送信する（サーバー側の画像処理はない）。
+
+| 操作 | エンドポイント | 契約 |
+|---|---|---|
+| アップロード | `PUT /api/agents/{agent_id}/avatar` | `image/png` / `image/jpeg` / `image/webp`、上限 1 MiB（超過 `413`、未対応形式 `415`、空 body `400`、未知 agent `404`）。`avatar_url`（`?v=<updated_at>`）を返す。上書き可 |
+| 取得 | `GET /api/agents/{agent_id}/avatar` | `Content-Type` / `ETag` / `Cache-Control: private, max-age=3600` 付き。未設定・未知 agent は `404` |
+| 削除 | `DELETE /api/agents/{agent_id}/avatar` | `{"ok": true}`（未設定でも成功する冪等操作） |
+
+### 4.3 prompt ファイル
+
+```text
+GET /api/agents/{agent_id}/files/{kind}
+PUT /api/agents/{agent_id}/files/{kind}
+```
+
+`kind` は `soul` / `rules` / `secret`。
+
+| kind | `layers` の順 | `applied` の規則 |
+|---|---|---|
+| `soul` | `agent` → `global` | 内容のある最初の層のみ（フォールバック） |
+| `rules` | `global` → `agent` | 内容のある層すべて（累積） |
+| `secret` | `agent` のみ | 内容があれば `true`（Secret スコープの turn でのみ注入） |
+
+- GET は各層に `{scope, path, content, applied, exists, hash}` を返す。`content` は trim 済み本文（欠損・空は `null`）、`hash` は trim 済み本文の SHA-256（欠損・空は空文字のハッシュ）。
+- PUT 本文は `{scope, content, expected_hash}`。trim して保存し、非空時は末尾に改行を付ける。`expected_hash` が一致しないと `409` で変更しない。成功時は GET と同じ `layers` を返す。
+- 空の `content` は空ファイルとして保存する（`content: null` / `exists: true` / `applied: false`）。シンボリックリンク経由や読み取り不能ファイルは上書きしない。
+
+| ステータス | コード | 条件 |
+|---|---|---|
+| `400` | `invalid_prompt_file_kind` | 未知の `kind` |
+| `400` | `invalid_prompt_file_scope` | 未知の `scope` または該当 kind にない層 |
+| `400` | `invalid_expected_hash` | `expected_hash` が空 |
+| `400` | `prompt_file_not_writable` | 保存先または親ディレクトリがシンボリックリンク |
+| `404` | `agent_not_found` | 未知の agent |
+| `409` | `prompt_file_conflict` | `expected_hash` 不一致 |
+| `413` | `prompt_file_too_large` | 256 KiB 超 |
+| `500` | `internal_error` | I/O エラー |
+
+### 4.4 長期記憶
+
+```text
+GET /api/agents/{agent_id}/memory
+GET /api/agents/{agent_id}/memory/history?limit=20
+```
+
+- **現在値**: 公開済み長期記憶 `memory.episodic` / `memory.semantic`（未作成・空は空文字）を返す。不正な `agent_id` は `400`。
+- **変更履歴**: `limit` は既定 `20`、最大 `100`。`episodic` / `semantic` をまたぎ、公開済み Sleep run（`success` / `partial_failure`）で内容が変化した snapshot を新しい順に `{run_id, file, created_at, content_before, content_after}` で返す。
+
+### 4.5 スキル
+
+```text
+GET /api/skills
+GET /api/skills/{name}
+GET /api/skills/{name}/files/{path}
+```
+
+- **一覧**: `skills[]`（`name`, `description`, `source`: `builtin` / `workspace`）。
+- **単体**: 一覧項目に加え `path`（相対）、`platforms` / `deps` / `required_env`、`instructions`（frontmatter 除く本文）、`files[]`（同梱ファイル、隠しファイル・ビルド成果物・シンボリックリンク除外、最大 200 件）。未知は `404`（`skill_not_found`）。
+- **同梱ファイル**: `{ "ok": true, "content": "..." }`。一覧と同じ除外規則を適用する。エラーは `404`（`skill_file_not_found`）、256 KiB 超 `413`（`skill_file_too_large`）、非 UTF-8 `415`（`skill_file_not_text`）。
+
+---
+
+## 5. 自律実行（Sleep / Pulse）
+
+Run 一覧（`GET /api/sleep/runs` / `GET /api/pulse/runs`）は共通のカーソルページングを使う。
+
+| クエリ | 必須 | 既定 | 契約 |
+|---|:---:|---|---|
+| `agent_id` | 必須 | — | エージェント ID |
+| `status` | 任意 | すべて | カンマ区切り。未知値は `400`（`invalid_status`） |
+| `before` | 任意 | — | 前ページ末尾の `{started_at}\|{id}`。同時刻の run を取りこぼさずに遡れる。パース不可は `400`（`invalid_before`） |
+| `limit` | 任意 | `20` | 最大 `200` |
+
+`runs` は `started_at` 降順・`id` 降順、`has_more` は古いページの有無を示す。
+
+### 5.1 Sleep Batch
+
+#### Run 一覧・詳細
+
+```text
+GET /api/sleep/runs?agent_id={agent_id}&status={status}&before={before}&limit={limit}
+GET /api/sleep/runs/{run_id}
+```
+
+| フィールド | 説明 |
+|---|---|
+| `status` | `running` / `success` / `partial_failure` / `failed` / `skipped` |
+| `trigger` | `manual` / `scheduled` / `backfill` |
+| `error_message` | `failed` はエラー、`skipped` は理由 |
+| `session_count` | 対象セッション数 |
+| `changed_memory` | 変化のあった記憶（`episodic` → `semantic` 順）。`success` / `partial_failure` のみ |
+
+詳細は `run`（一覧と同項目）、`snapshots`（確定済みは `episodic` / `semantic` の 2 件フルセット）、`steps`（パイプライン順。`step`: `event_extraction` / `episodic_update` / `semantic_update`、`status`: `pending` / `running` / `success` / `failed` / `skipped`、時刻・トークン・`error_message`）を返す。`skipped` run はステップとスナップショットを持たない。
+
+#### 次回の Sleep 判定
+
+```text
+GET /api/agents/{agent_id}/sleep/next
+```
+
+未知 agent は `404`。`outlook` に `scheduler_enabled`、`targeted`、`next_check_at`（RFC 3339、無効・対象外は `null`）、`pending_messages`、`threshold`（超過で実行、以下でスキップ）を返す。
+
+### 5.2 Pulse
+
+#### 定義と次回発火
+
+```text
+GET /api/agents/{agent_id}/pulse
+```
+
+未知 agent は `404`。`pulse` に `enabled`（パース不能時 `null`）、`error`（パースエラー）、`timezone`、`default_delivery`、`intentions[]`（`id`, `enabled`, `attention`, `schedule`, `delivery`, `target`, `next`, `recent_runs`［直近 10 件］）を返す。`target` が解決できない場合 `null`（発火時 `skipped`）。
+
+| `next.state` | 意味 |
+|---|---|
+| `scheduled` | `at` に発火する |
+| `due_now` | 時刻経過済み、次のスキャンで発火する |
+| `attempted_this_period` | 今期間は実行済み（`interval` は翌日の再試行予定があれば `scheduled`） |
+| `attempted_once` | `once` が実行済み（自動リトライなし） |
+| `no_upcoming` | 今後の発火がない |
+
+#### Run 一覧・詳細
+
+```text
+GET /api/pulse/runs?agent_id={agent_id}&status={status}&before={before}&limit={limit}
+GET /api/pulse/runs/{run_id}
+```
+
+`status` は `running` / `success` / `failed` / `skipped`。各 run は `id`, `agent_id`, `intention_id`, `status`, `started_at`, `finished_at`, `output_kind`（`notify` / `silent`）, `output_text`, `error_message` を含む。詳細はさらに `attention_snapshot` と `delivery`（`{channel, external_chat_id, session_key}`）を返す（未知 run は `404`）。
+
+---
+
+## 6. 設定
+
+### 6.1 取得
+
+#### 実効スナップショット
+
+```text
+GET /api/config
+```
+
+環境変数オーバーライド適用後の実効値スナップショットを返す。
+
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `revision` | `number` | 設定世代。更新が成功するたびに増加 |
+| `fingerprint` | `string` | 設定 YAML と `.env` を連結した SHA-256。更新時の楽観的同時実行制御に使用 |
+| `config_path` | `string` | 設定ファイルパス |
+| `env_overrides` | `object` | 環境変数で上書き中のフィールドパス → 変数名 |
+| `general` | `object` | 既定 agent / provider / model、timezone、履歴・compaction、`log_level`、`state_root`、`defaults` |
+| `agents` | `array` | `id`, `label`, `is_default`, `provider`, `model`, `reasoning_effort`, `discord_bot`, `telegram_bot`, `effective`, `profiles` |
+| `providers` | `array` | `id`, `label`, `base_url`, `default_model`, `models`, `api_key`（秘密の状態）, `api_key_optional`, `header_names`, `used_by` |
+| `channels` | `object` | `web` / `discord` / `telegram` / `voice`（Bot と許可チャネルの各設定。token は秘密の状態） |
+| `sleep` | `object` | `sleep_batch` の各値と `effective`（解決後の provider / model） |
+| `pulse` | `object` | `tick_interval`, `default_tick_interval`（Duration 文字列） |
+| `webhooks` | `array` | `id`, `token`（秘密の状態）, `channel`, `thread`, `agent` |
+| `backup` / `web_fetch` | `object` | 各設定値 |
+
+秘密の状態は `{ "kind": "env" | "exec" | "literal" | null, "ref": string | null, "origin": "process" | "dotenv" | null, "configured": boolean }`。`ref` は `env` の変数名、`origin` は取得元（プロセス環境変数 / `.env`）を示す。秘密値・`exec` のコマンド・provider の追加ヘッダ値は返さない。
+
+#### MCP 定義
+
+```text
+GET /api/config/mcp
+```
+
+| フィールド | 説明 |
+|---|---|
+| `files` | 探索順の定義ファイル / ディレクトリ（後のものが同名サーバーを上書き） |
+| `servers` | `name`, `transport`, `command`（プログラム名のみ）, `endpoint`（`scheme://host[:port]` のみ）, `env_keys`, `header_keys`, `request_timeout_secs` |
+| `error` | 定義を読めなかった理由 |
+
+args、env / header の値、endpoint のパス・query・認証情報は返さない。接続状態は `GET /api/status` の `mcp` を参照する。
+
+#### YAML
+
+```text
+GET /api/config/yaml
+```
+
+`{ "path", "revision", "fingerprint", "content" }` を返す。`content` は正規化して再シリアライズした YAML で、`api_key` / `auth_token` / `token` のリテラル値、SecretRef の `command`、provider `headers` の文字列値を `********` に置換する。値を持たないヘッダ（会話単位で自動付与）は `null`、`env` SecretRef の `id` はそのまま残す。
+
+### 6.2 更新
+
+| API | 本文のフィールド |
+|---|---|
+| `PATCH /api/config/general` | `default_agent`, `default_provider`, `default_model`, `timezone`, `max_history_messages`, `compaction_enabled`, `compaction_reserve_tokens`, `compaction_keep_recent_tokens`, `compaction_model_overrides` |
+| `PATCH /api/config/agents/{agent_id}` | `label`, `provider`, `model`, `reasoning_effort`, `discord_bot`, `telegram_bot` |
+| `PATCH /api/config/providers/{provider_id}` | `label`, `base_url`, `default_model`, `models`（モデル ID 配列。既存メタデータ維持）, `api_key`（`{"action": "replace", "value": "..."}` または `{"action": "remove"}`） |
+| `PATCH /api/config/sleep` | `enabled`, `schedule`, `agents`（`null` は全 agent）, `provider`, `model`, `reasoning_effort`, `retry_max_attempts`（初回含む、1 以上）, `retry_interval_minutes` |
+| `PATCH /api/config/pulse` | `tick_interval`（Duration 文字列） |
+
+- 本文には必須の `expected_fingerprint` と変更するフィールドだけを含める（省略フィールドは不変、`null` 許容フィールドは `null` で未設定に戻す）。
+- provider 更新では `default_model` をモデル一覧に必ず含める（なければ追加する）。
+- API key の更新値は `.env` に保存し、YAML には SecretRef 参照名を記録する。新規参照名は `{PROVIDER_ID}_API_KEY`、プロセス環境変数で上書き済みなら `EGOPULSE_{PROVIDER_ID}_API_KEY` を使う。複数秘密が同じ参照を共有している場合、Replace はその provider 専用の参照名へ切り替える。
+- プロセス環境変数から解決されている API key の Replace / Remove は `400 api_key_managed_by_process_env`。保存先候補の両方がプロセス環境変数または他秘密と競合する場合は `400 api_key_env_override_conflict`。
+- Remove は `.env` の該当キーも削除する（同じ変数を参照する他 SecretRef が残る場合は保持）。必須 provider での Remove は `400 invalid_config`（`missing_provider_api_key`）。
+- 同一 env 変数に異なる値を持つ SecretRef が残る保存は `400 invalid_config`（`config_secret_conflict`）で拒否する（値はエラーメッセージに含めない）。
+
+| ステータス | 内容 |
+|---|---|
+| `200` | `GET /api/config` と同一形式 |
+| `400` | `invalid_config` / `config_reload_forbidden` / `invalid_tick_interval` / `empty_api_key` / `api_key_managed_by_process_env` / `api_key_env_override_conflict` |
+| `404` | `agent_not_found` / `provider_not_found` |
+| `409` | `config_conflict`（`expected_fingerprint` 不一致。最新を GET して再送する） |
+
+---
+
+## 7. 運用・観測
+
+### 7.1 ヘルスチェック
+
+認証不要の最小 liveness probe。内部診断情報は返さない。
 
 ```text
 GET /health
 ```
 
-正常時は `200 OK`（`{"ok": true}`）、DB 不良、shutdown 中、critical task failure、稼働中チャネルがない場合は `503 Service Unavailable` を返す。いずれの場合もレスポンスは `ok` フィールドだけを含む。
+正常時は `200 OK`（`{"ok": true}`）、DB 不良・shutdown 中・critical task failure・稼働中チャネルなしの場合は `503 Service Unavailable`（`{"ok": false}`）を返す。
 
----
-
-### 2.2 詳細ステータス
-
-**認証必須**
-
-runtime の詳細な診断情報を返す。`channels.web.auth_token` の Bearer token が必要。
+### 7.2 詳細ステータス
 
 ```text
 GET /api/status
 Authorization: Bearer <channels.web.auth_token>
 ```
-
-#### レスポンス (200)
 
 ```json
 {
@@ -108,15 +561,11 @@ Authorization: Bearer <channels.web.auth_token>
 }
 ```
 
-`version`、`uptime_secs`、`pid`、DB / channel / task / active turn の状態、MCP の接続済み・失敗サーバー、recent error 件数、critical task failure を返す。接続済みサーバーには transport と利用可能な tool 名を、失敗サーバーにはエラー概要を含める。`instance_lock` は lock の保有状態だけを返し、lock file の絶対パスは含めない。`bash_sandbox` は bash と検索ツールの子プロセスの隔離が有効かを返し、無効な場合は `reason` に理由を含める（[security.md §7](./security.md#7-bash-と検索ツールの隔離)）。
+`instance_lock` は保有状態だけを返し、ロックファイルの絶対パスは含めない。`bash_sandbox` は無効な場合に `reason` を含む。
 
----
+### 7.3 テレメトリー
 
-### 2.3 テレメトリー
-
-**認証必須**
-
-JSON 形式でメトリクス・直近ターン履歴・サニタイズ済みのエラー概要を返す。raw payload・prompt・token は返さない。`channels.web.auth_token` の Bearer token が必要。
+JSON 形式でメトリクス・直近ターン履歴・サニタイズ済みエラー概要を返す。raw payload・prompt・token は含めない。
 
 ```text
 GET /telemetry
@@ -124,301 +573,47 @@ Authorization: Bearer <channels.web.auth_token>
 ```
 
 | フィールド | 型 | 説明 |
-|-----------|-----|------|
-| `metrics` | `object` | メトリクス名 → `[{labels, value}]` のマップ（`egopulse_turns_total`, `egopulse_turn_errors_total`, `egopulse_llm_tokens_total`, `egopulse_tool_calls_total`, `egopulse_active_turns`） |
-| `recent_turns` | `array` | 直近 100 件のターン履歴（新しい順）。各要素: `trace_id`, `agent_id`, `channel`, `started_at`, `duration_secs`, `ok` |
-| `recent_errors` | `array` | 直近 100 件のサニタイズ済みエラー概要。各要素: `at`, `trace_id`, `error_kind`, `agent_id`, `channel`, `summary` |
+|---|---|---|
+| `metrics` | `object` | メトリクス名 → `[{labels, value}]`（`egopulse_turns_total`, `egopulse_turn_errors_total`, `egopulse_llm_tokens_total`, `egopulse_tool_calls_total`, `egopulse_active_turns`） |
+| `recent_turns` | `array` | 直近 100 件（新しい順）。要素: `trace_id`, `agent_id`, `channel`, `started_at`, `duration_secs`, `ok` |
+| `recent_errors` | `array` | 直近 100 件。要素: `at`, `trace_id`, `error_kind`, `agent_id`, `channel`, `summary` |
 
----
-
-### 2.4 設定
-
-#### 取得
+### 7.4 メトリクス
 
 ```text
-GET /api/config
+GET /api/metrics?range={24h|7d|30d}&agent={agent_id}
 ```
 
-WebUI の Config 画面のセクション構成に合わせた設定の snapshot。値は環境変数オーバーライド適用後の実効値。
+通常スコープのみを集計する。未知 `range` は `400 invalid_range`、未知 `agent` は `404 agent_not_found`。
 
-| フィールド | 型 | 説明 |
-|-----------|-----|------|
-| `revision` | `number` | 現在の設定世代。設定交換が成功するたびに増加 |
-| `fingerprint` | `string` | 設定 YAML と `.env` を連結したソースの SHA-256。更新時の楽観的同時実行制御に使用 |
-| `config_path` | `string` | 設定ファイルパス |
-| `env_overrides` | `object` | 環境変数で上書きされているフィールドのパス → 変数名（例: `{"channels.web.host": "WEB_HOST"}`） |
-| `general` | `object` | 既定 agent / provider / model、timezone、履歴・compaction の値、`log_level`、`state_root`、`defaults`（既定値） |
-| `agents` | `array` | `id`, `label`, `is_default`, `provider`, `model`, `reasoning_effort`, `discord_bot`, `telegram_bot`, `effective`（解決後の `provider` / `model` と `provider_source` / `model_source`）, `profiles` |
-| `providers` | `array` | `id`, `label`, `base_url`, `default_model`, `models`（`name`, `context_window_tokens`, `has_instructions`）, `api_key`（秘密の状態）, `api_key_optional`, `header_names`, `used_by` |
-| `channels` | `object` | `web` / `discord` / `telegram` / `voice`。Bot は `id`, `token`（秘密の状態）, `agents`（紐づく agent）。許可チャネルは `id`, `agents`, `require_mention`, `multi_agent`, `secret`, `tool_progress` |
-| `sleep` | `object` | `sleep_batch` の各値と `effective`（解決後の provider / model） |
-| `pulse` | `object` | `tick_interval`, `default_tick_interval`（Duration 文字列） |
-| `webhooks` | `array` | `id`, `token`（秘密の状態）, `channel`, `thread`, `agent` |
-| `backup` / `web_fetch` | `object` | 各設定値 |
-
-秘密の状態は `{ "kind": "env" | "exec" | "literal" | null, "ref": string | null, "origin": "process" | "dotenv" | null, "configured": boolean }`。`ref` は `env` の変数名、`origin` はその値の取得元（プロセス環境変数または `.env`）。値、`exec` のコマンド、provider の追加ヘッダ値は返さない。
-
-#### MCP 定義
-
-```text
-GET /api/config/mcp
-```
-
-`mcp.json` / `mcp.d/` のサーバー定義。ファイルを読むため、ポーリングされる `GET /api/config` とは分けている。
+| パラメータ | 契約 |
+|---|---|
+| `range` | 任意、既定 `7d`。`24h` は UTC の時単位（DST フォールバックでも別バケット）、`7d` / `30d` は `Config.timezone` のローカル日単位。表示ラベルは `Config.timezone` |
+| `agent` | 任意。`usage` と `reliability` を対象 agent に絞る（`agents` は常に全 agent） |
 
 | フィールド | 説明 |
 |---|---|
-| `files` | 探索順の定義ファイル / ディレクトリ。後のものが同名サーバーを上書きする |
-| `servers` | `name`, `transport`, `command`（プログラム名のみ）, `endpoint`（`scheme://host[:port]` のみ）, `env_keys`, `header_keys`, `request_timeout_secs` |
-| `error` | 定義を読めなかった場合の理由 |
-
-args、env と header の値、endpoint のパス・query・認証情報は返さない（hosted MCP はパスにアクセスキーを含むことがある）。接続状態は `GET /api/status` の `mcp`。
-
-#### YAML
-
-```text
-GET /api/config/yaml
-```
-
-`{ "path", "revision", "fingerprint", "content" }`。`content` はディスク上の YAML を正規化して再シリアライズしたもので、`api_key` / `auth_token` / `token` のリテラル値、SecretRef の `command`、provider `headers` の文字列値を `********` に置換する。値を持たないヘッダ（会話単位で自動付与されるもの）は `null` のまま返す。`env` SecretRef の `id` は残す。
-
-#### 更新
-
-| API | 本文のフィールド |
-|-----|------|
-| `PATCH /api/config/general` | `default_agent`, `default_provider`, `default_model`, `timezone`, `max_history_messages`, `compaction_enabled`, `compaction_reserve_tokens`, `compaction_keep_recent_tokens`, `compaction_model_overrides` |
-| `PATCH /api/config/agents/{agent_id}` | `label`, `provider`, `model`, `reasoning_effort`, `discord_bot`, `telegram_bot` |
-| `PATCH /api/config/providers/{provider_id}` | `label`, `base_url`, `default_model`, `models`（モデル ID の配列。既存モデルのメタデータは維持）, `api_key`（`{"action": "replace", "value": "..."}` または `{"action": "remove"}`） |
-| `PATCH /api/config/sleep` | `enabled`, `schedule`, `agents`（`null` は全 agent）, `provider`, `model`, `reasoning_effort`, `retry_max_attempts`（初回を含む最大試行回数、1 以上）, `retry_interval_minutes` |
-| `PATCH /api/config/pulse` | `tick_interval`（Duration 文字列） |
-
-- 本文には `expected_fingerprint`（必須）と、変更するフィールドだけを含める。含めないフィールドは変更しない。null を取るフィールドは `null` で未設定に戻す
-- provider 更新では `default_model` をモデル一覧に必ず含める（なければ加える）
-- API key の新しい値は `.env` に保存し、YAML には既存の SecretRef の参照名を記録する。新規の場合は `{PROVIDER_ID}_API_KEY` を使い、その名前がプロセス環境変数で上書きされている場合は `EGOPULSE_{PROVIDER_ID}_API_KEY` を使う
-- API key がプロセス環境変数から解決されている場合、Replace / Remove は `400 api_key_managed_by_process_env`。その値はプロセス環境変数側で変更する。新規保存先の候補（`{PROVIDER_ID}_API_KEY` と `EGOPULSE_{PROVIDER_ID}_API_KEY`）がどちらもプロセス環境変数で上書きされているか、他の秘密情報が参照している場合は `400 api_key_env_override_conflict`
-- 複数の秘密情報が同じ SecretRef を参照している場合、Replace はその provider 専用の参照名に切り替える。他の参照や `.env` の値は変更しない
-- API key の Remove は `.env` の該当キーも削除する。同じ変数を参照する他の SecretRef が残る場合は削除しない
-- API key が必須の provider で Remove すると `400 invalid_config`（`missing_provider_api_key`）。Config 画面は Remove を無効化する
-- 同じ env 変数に異なる値を持つ SecretRef が残る保存は `400 invalid_config`（`config_secret_conflict`）で拒否する。値はエラーメッセージに含めない
-- 更新は設定の更新境界（検証・永続化・snapshot 交換）を通る
-
-##### レスポンス
-
-| ステータス | 内容 |
-|---|---|
-| 200 | `GET /api/config` と同一形式 |
-| 400 | `invalid_config`（`message` に検証エラー）、`config_reload_forbidden`、`invalid_tick_interval`、`empty_api_key`、`api_key_managed_by_process_env`、`api_key_env_override_conflict` |
-| 404 | `agent_not_found` / `provider_not_found` |
-| 409 | `config_conflict`。`expected_fingerprint` が現在の設定と一致しない。GET で最新を取得してから送り直す |
+| `range` | `key`, `start`（UTC）, `end`, `bucket`（`hour` / `day`）, `timezone` |
+| `usage.totals` | `tokens`, `input_tokens`, `output_tokens`, `cached_input_tokens`, `cache_reported_input_tokens`（cache hit 率の分母）, `llm_calls`。`input_tokens` / `tokens` は Sleep を含むが `llm_calls` は含まない |
+| `usage.previous_tokens` | 直前の同長期間の合計トークン |
+| `usage.series` | バケットごとの `start`, `by_agent`, `by_kind` |
+| `usage.by_kind` | `kind`（`agent_loop` / `pulse` / `sleep` / `compaction`）, `tokens`, `llm_calls`（Sleep は run 数） |
+| `usage.by_model` | `provider`, `model`, `llm_calls`, `input_tokens`, `output_tokens`, `cached_input_tokens`, `cache_reported_input_tokens`（Sleep を除く） |
+| `usage.pulse_intentions` / `pulse_unattributed` | 同 agent の `[started_at, finished_at]` に入る run へ帰属させた利用量と未帰属分 |
+| `reliability.turns` | `total`, `previous_total`, `completed`, `failed`, `cancelled`, `uncertain`, `running`, `duration_p50_ms`, `duration_p95_ms` |
+| `reliability.turn_failure_kinds` / `tool_failure_kinds` | `kind`, `count` |
+| `reliability.tools` | `tool`, `calls`, `failed`（終端した呼び出しのみ） |
+| `reliability.runs` | `pulse`（`total`, `failed`）, `sleep`（`total`, `failed`, `partial_failure`。`skipped` を除く） |
+| `reliability.recent_failures` | 新しい順に最大 20 件（`at`, `source`, `agent_id`, `kind`, `summary`, `session_key`, `run_id`） |
+| `agents` | 全 agent の `agent_id`, `label`, `turns`, `failed_turns`, `tokens`, `last_active_at`, `pulse_runs`, `pulse_failed`, `last_sleep_status` |
 
 ---
 
-### 2.5 セッション一覧
+## 8. 外部連携
 
-```text
-GET /api/sessions
-```
+### 8.1 Voice turn
 
-| フィールド | 型 | 説明 |
-|-----------|-----|------|
-| `session_key` | `string` | セッション識別キー。全チャネルで `chat:{chat_id}` 形式に統一されており、`GET /api/history` や WebSocket `chat.send` でそのまま指定できる |
-| `name` | `string \| null` | ユーザーが付けた表示名。未設定は `null` |
-| `chat_id` | `number` | 内部チャット ID |
-| `archived` | `boolean` | アーカイブ済みかどうか |
-| `pinned` | `boolean` | 一覧先頭に固定されているかどうか |
-| `channel` | `string` | チャネル種別（`web`, `discord`, `telegram` 等） |
-| `agent_id` | `string` | セッションを所有する agent ID |
-| `last_message_time` | `string` | 当該チャットの最新メッセージのタイムスタンプ (RFC 3339)。メッセージが無い場合はチャット作成時刻。レスポンスは `pinned` 降順 → この値の降順 → `chat_id` 降順でソートされる |
-| `last_message_preview` | `string \| null` | 最終メッセージの先頭プレビュー |
-
-### 2.5.1 セッションの更新
-
-```text
-PATCH /api/sessions/{chat_id}
-```
-
-| フィールド | 型 | 必須 | 説明 |
-|-----------|-----|:---:|------|
-| `name` | `string \| null` | 任意 | 表示名。trim 後 1〜200 文字。`null` で解除。省略時は変更しない |
-| `archived` | `boolean` | 任意 | アーカイブ状態。省略時は変更しない |
-| `pinned` | `boolean` | 任意 | ピン状態。省略時は変更しない |
-
-`name` / `archived` / `pinned` のいずれか 1 つ以上が必要。成功時は `{"ok": true}` を返し、`session_updated` を購読中のクライアントへ配信する。存在しない `chat_id` は `404`、空文字の名前や長すぎる名前、フィールドなしの要求は `400`。
-
----
-
-### 2.6 メッセージ履歴
-
-```text
-GET /api/history?session_key=main&limit=300&before_seq=6524
-```
-
-#### クエリパラメータ
-
-| パラメータ | 必須 | デフォルト | 最大 | 説明 |
-|-----------|:---:|----------|------|------|
-| `session_key` | 任意 | `"main"` | | セッション識別キー |
-| `limit` | 任意 | `300` | `500` | 取得する committed message の行数（最小 1） |
-| `before_seq` | 任意 | なし | | この `seq` より古い行を取得する（exclusive）。省略時は最新ページ |
-
-`limit` は DB の `messages` 行数であり、レスポンスの表示エントリ数ではない。ツールプレビューは応答から除外され、ツールカードは親メッセージの後ろに追加されるため、表示件数は行数と一致しない。
-
-#### レスポンス (200)
-
-```json
-{
-  "ok": true,
-  "session_key": "chat:1",
-  "messages": [
-    {
-      "id": "tool:call_1",
-      "sender_id": "assistant",
-      "sender_kind": "assistant",
-      "content": "{\"tool\":\"read\",\"status\":\"success\",\"result\":\"...\",\"input\":{\"path\":\"a.txt\"}}",
-      "timestamp": "2026-04-12T14:00:06Z",
-      "message_kind": "tool_call",
-      "finish_reason": null,
-      "pulse": null
-    }
-  ],
-  "next_before_seq": 6225,
-  "newest_seq": 6524
-}
-```
-
-`next_before_seq` はページ内の最も古い `seq` で、次の古いページを取得する際の `before_seq` にそのまま渡す。先頭メッセージまで到達している場合、またはページが空の場合は `null`。`newest_seq` はページ内の最も新しい `seq` で、ページが空の場合は `null`。`seq` は chat 内の因果順序（`docs/db.md` の `messages.seq`）であり、削除などで欠番になり得るため、カーソルは「1 を引く」のではなく exclusive 比較で扱う。
-
-`session_key` は `chat:{id}` を指定するとそのままチャットを特定できる。新規セッション（未永続）の `session_key` を指定した場合はメッセージなし（空配列）で返る。
-
-各エントリの解釈:
-
-| フィールド | 値と意味 |
-|---|---|
-| `sender_kind` | `user` / `assistant` / `system` |
-| `message_kind` | `message` / `agent_send` / `system_event` / `tool_call` / `turn_failure`（定義は [db.md §messages](./db.md#messages)） |
-| `finish_reason` | 出力上限で停止した回答は `"max_output_tokens"`、それ以外は `null`。WebUI はこの値で途中終了の注記を表示 |
-| `message_kind: "tool_call"` | `content` に `{tool, status, result, input, attachments}` の JSON。WebUI はツールカードとして描画 |
-| `attachments` | `send_attachment` の配信物 `{id, filename, content_type, size_bytes}`。ある場合はツールカードの代わりに添付カード（音声プレイヤー / ダウンロード）を描画 |
-| `pulse` | Pulse 通知の Activation を示す `{run_id, role, intention_id}`（Activation 外は `null`）。`role` は `input`（合成入力）/ `step`（途中発話・ツール結果要約）/ `output`（最終応答）。WebUI は `input` / `step` を同じ `run_id` の `output` の下に折りたたむ |
-
-ツールカードの `status` は `tool_calls.state` から導出する。
-
-| `tool_calls.state` | `status` |
-|---|---|
-| `succeeded` | `success` |
-| `failed` | `error`（`result` にサニタイズ済みエラーメッセージ） |
-| `uncertain` | `error`（結果は記録されなかったことを示す文言） |
-| `pending` / `running` | `pending` |
-
-エントリの並び順は次の 2 層で決まる:
-
-1. `messages` を `timestamp` 昇順にソートする
-2. 各メッセージの直後に、それを親（`tool_calls.message_id`）とするツール呼び出しを `timestamp` 昇順で挿入する
-
-これにより、`tool_calls` と発行元メッセージ間の timestamp ズレによらずツールカードは親メッセージの直後に固定される。`messages` 同士の順序は timestamp に依存するため、一括永続化パス（Pulse など）では永続化の都度新鮮な timestamp を採番し、保存順と時系列順が一致するよう保証している。いずれの履歴も LLM コンテキストには含まれない。
-
-テキストベースチャネル（TUI / Discord など）向けに `messages` テーブルには tool プレビューも保存されるが、WebUI は `tool_calls` テーブルから構造化ツールカードを描画するため、この API は重複するプレビューを除外する。
-
-| プレビュー | 返却 |
-|---|---|
-| ツール結果（`[tool_result]: ...` / `[tool_error]: ...`） | 除外（`tool_calls` テーブルと完全重複） |
-| 発言を含まないツール呼び出し（`[tool_call] {name}`） | 除外（ツールカードと完全重複） |
-| 発言付き（`{text} [tool_call] {name}`） | 発言部分 `{text}` のみ（live の narration と同一内容で、同一メッセージ ID で merge 収束） |
-
-プレビュー判定は本文の接頭辞ではなく構造で行う（bare 呼び出しはそのメッセージ自身への `tool_calls` 紐付き、結果・エラーは `parent_message_id` の有無）。そのため marker で始まる通常回答が誤って隠れることはない。
-
----
-
-### 2.7 ストリーミングチャット
-
-#### リクエスト送信
-
-```text
-POST /api/send_stream
-```
-
-- リクエスト: `session_key`（識別キー）と `message`（送信テキスト）と `messageId`（`web:<uuid>` 形式のcanonicalメッセージID）。未永続の新規Webセッションでは `agent_id`（作成対象agent）も必須。既存の `chat:{id}` は保存済み `chats.agent_id` を使用する
-- レスポンス: `ok: true`, `run_id`（durable Turn の UUID）, `session_key`（永続化後は `chat:{id}` に切り替わる場合あり）
-
-通常メッセージは WebSocket と同じ Web 共通入力を通り、`TurnScheduler` に durable 投入される。
-
-| ケース | 動作 |
-|---|---|
-| 同一 session の入力 | FIFO で直列化。Tool 実行中の入力は既存 Turn へ durable staging |
-| `messageId` + 本文が同一の再送 | 同じ `run_id` を返す（Turn を重複生成しない） |
-| 完了済み Turn の再送 | 保存済みの最終応答またはエラーを同じ `run_id` の stream へ replay |
-| `messageId` を別本文で再利用 | `409 Conflict` |
-| slash command | LLM Turn として投入せず、busy 確認から実行完了まで通常入力と直列化。未完了 Turn がある場合は `429` |
-
-#### SSE イベント受信
-
-```text
-GET /api/stream?run_id=550e8400-e29b-41d4-a716-446655440000&last_event_id=0
-```
-
-`Content-Type: text/event-stream`
-
-##### クエリパラメータ
-
-| パラメータ | 必須 | 説明 |
-|-----------|:---:|------|
-| `run_id` | 必須 | `POST /api/send_stream` で返却された UUID |
-| `last_event_id` | 任意 | 再接続時に指定。指定した ID 以降のイベントを再送する |
-
-##### SSE イベント一覧
-
-| イベント | 説明 |
-|---------|------|
-| `replay_meta` | 再接続時の truncated / complete 情報 |
-| `status` | 実行状態の変化（`started`, `completed`, `error`） |
-| `iteration` | エージェントループのイテレーション番号 |
-| `tool_start` | ツール実行開始。ツール名と入力パラメータを含む |
-| `tool_result` | ツール実行完了。出力と成否、配信した添付ファイルのメタデータを含む |
-| `delta` | LLM からのストリーミングテキスト差分（安定メッセージIDつき） |
-| `user_input` | staged follow-up のcommit（canonicalメッセージIDつき） |
-| `assistant_discarded` | retryで置換されたstream済み応答の破棄（メッセージIDつき） |
-| `done` | 最終応答。完全なアシスタントメッセージ（安定メッセージIDつき）。出力上限で停止した場合は `finishReason: "max_output_tokens"` を付ける |
-| `error` | エラー発生時 |
-
-##### イベント例
-
-```text
-event: delta
-data: {"messageId": "turn:<turn-id>:assistant:1", "delta": "今日の東京の天気は"}
-
-event: done
-data: {"response": "今日の東京の天気は晴れです。...", "messageId": "turn:<turn-id>:assistant:1", "finishReason": "max_output_tokens"}
-```
-
-##### 再接続
-
-切断時に `last_event_id` を指定して再接続すると、途中から再開できる。
-run のイベントは最大 512 イベント・5 分 TTL で保持する。
-
-#### 添付ファイル配信
-
-```text
-GET /api/attachments/{id}
-```
-
-`send_attachment` が Web セッションへ配信したファイルを返す。`id` はツール結果の `attachments[].id`（`{uuid}.{ext}`）。
-
-| 項目 | 内容 |
-|---|---|
-| 認証 | `Authorization: Bearer <web token>` |
-| 成功 | `200`。ボディはファイルバイト列 |
-| 音声 | `Content-Type: audio/*`、`Content-Disposition: inline`。WebUI は `<audio>` で再生する |
-| その他 | `Content-Type: application/octet-stream`、`Content-Disposition: attachment` |
-| キャッシュ | `Cache-Control: private, no-store`（私的な会話内容のためブラウザに永続キャッシュさせない） |
-| 不正・不存在 | `404` (`attachment_not_found`) |
-
-ID は canonical な UUID と許可された拡張子（`mp3` / `wav` / `ogg` / `oga` / `opus` / `m4a` / `aac` / `flac` / `webm` / `bin`）だけを受け付ける。ファイルは `state_root/runtime/attachments/` 直下からのみ返し、任意のパスを読むことはできない。Range リクエストには対応せず、常にファイル全体を返す。
-
----
-
-### 2.8 Voice turn
-
-STT 済みテキストを通常の agent turn として処理し、応答テキストを同期的に返す。
+STT 済みテキストを同期的に処理し、応答テキストを返す。エラーコードは [§9](#9-エラーレスポンス)。
 
 ```text
 POST /api/voice/turn
@@ -426,16 +621,14 @@ Authorization: Bearer <channels.voice.auth_token>
 Content-Type: application/json
 ```
 
-| フィールド | 必須 | デフォルト | 説明 |
+| フィールド | 必須 | 既定 | 契約 |
 |---|:---:|---|---|
-| `text` | 必須 | なし | STT 結果。trim 後の空文字は拒否 |
-| `surface` | 任意 | `channels.voice.default_surface` | Voice surface。空文字と `:` を拒否 |
-| `session_key` | 任意 | `channels.voice.default_session` | surface 内のセッション。空文字と `:` を拒否 |
-| `user_id` | 任意 | `voice-user` | `surface_user` に使用する安定した発話者名 |
-| `source` | 任意 | `unknown` | Wake 等の発生源。session identity や認可には使用しない |
-| `agent_id` | 任意 | `default_agent` | turn を処理する agent |
-
-#### レスポンス (200)
+| `text` | 必須 | — | trim 後の空文字は拒否 |
+| `surface` | 任意 | `channels.voice.default_surface` | 空文字と `:` を拒否 |
+| `session_key` | 任意 | `channels.voice.default_session` | 空文字と `:` を拒否 |
+| `user_id` | 任意 | `voice-user` | `surface_user` に使用 |
+| `source` | 任意 | `unknown` | 発生源（session 識別・認可には使わない） |
+| `agent_id` | 任意 | `default_agent` | 処理する agent |
 
 ```json
 {
@@ -449,114 +642,11 @@ Content-Type: application/json
 }
 ```
 
-履歴は `channel=voice`、`surface_thread={surface}:{session_key}` の通常 user / assistant message として保存される。LLM の user message 本文へ渡すのは `text` のみ。エラーコードは [§4](#4-エラーレスポンス) を参照。
+履歴は `channel=voice`、`surface_thread={surface}:{session_key}` として保存する。LLM の user message 本文には `text` のみを渡す。
 
----
+### 8.2 Webhook
 
-### 2.9 Sleep Batch
-
-Sleep Batch の実行履歴・ステップ結果・メモリ変更差分・現在の長期記憶を確認するためのエンドポイント。
-
-#### Agent 一覧
-
-```text
-GET /api/agents
-```
-
-設定上の全 agent を返す（`ok: true`, `agents: [{id, label, is_default, avatar_url}, ...]`）。`avatar_url` はアイコン未設定時は `null`、設定済みなら `?v=` 付きのキャッシュバスティング URL。
-
----
-
-#### Sleep Run 一覧
-
-```text
-GET /api/sleep/runs?agent_id={agent_id}&status={status}&before={before}&limit={limit}
-```
-
-##### クエリパラメータ
-
-| パラメータ | 必須 | デフォルト | 説明 |
-|-----------|:---:|----------|------|
-| `agent_id` | 必須 | — | エージェント ID |
-| `status` | 任意 | — | カンマ区切りの status。省略時はすべて。未知の値は `400`（`invalid_status`） |
-| `before` | 任意 | — | 前のページの最古の run を `{started_at}\|{id}` の形で渡すと、その run より古いものを返す。`id` で決着するので、同じ時刻の run がページ境界で欠けない。パースできない値は `400`（`invalid_before`） |
-| `limit` | 任意 | `20` | 1 ページの最大取得件数（上限 `200`） |
-
-レスポンスの `runs` 配列は `started_at` 降順。各要素のフィールド: `id`, `agent_id`, `status`, `trigger`, `started_at`, `finished_at`, `source_chats_json`, `source_digest_md`, `input_tokens`, `output_tokens`, `total_tokens`, `error_message`, `session_count`, `changed_memory`。
-
-| フィールド | 型 | 説明 |
-|-----------|-----|------|
-| `status` | `string` | `running`, `success`, `partial_failure`, `failed`, `skipped` |
-| `trigger` | `string` | `manual`, `scheduled`, `backfill` |
-| `error_message` | `string \| null` | `failed` ではエラー、`skipped` ではスキップ理由 |
-| `session_count` | `number` | `source_chats_json` から算出した対象セッション数 |
-| `changed_memory` | `string[]` | 内容が変わった記憶ファイル（`episodic` → `semantic` の順）。公開済みの run（`success` / `partial_failure`）だけが持ち、それ以外は空 |
-
-`has_more` は、返したページより古い run が残っているかを示す。`before` と併用して履歴の末尾まで遡れる。並び順は `started_at` 降順・`id` 降順で、`before` はその順序で比較する。
-
-`skipped` は実行しないと判定した Sleep の記録で、ステップとスナップショットを持たない（[sleep.md](./sleep.md)）。
-
----
-
-#### 次回の Sleep 判定
-
-```text
-GET /api/agents/{agent_id}/sleep/next
-```
-
-スケジューラによる次回の判定時刻と、その判定が見る条件を返す。未知 agent は `404`。
-
-| フィールド | 型 | 説明 |
-|-----------|-----|------|
-| `outlook.scheduler_enabled` | `boolean` | Sleep スケジューラが有効で判定時刻が決まるか |
-| `outlook.targeted` | `boolean` | agent がスケジューラの対象（`sleep_batch.agents`）に含まれるか |
-| `outlook.next_check_at` | `string \| null` | 次回の判定時刻（RFC 3339）。スケジューラ無効・対象外は `null` |
-| `outlook.pending_messages` | `number` | 未処理メッセージ数 |
-| `outlook.threshold` | `number` | 実行閾値。`pending_messages` がこれを超えると実行し、以下ならスキップする |
-
----
-
-#### Sleep Run 詳細
-
-```text
-GET /api/sleep/runs/{run_id}
-```
-
-| フィールド | 型 | 説明 |
-|-----------|-----|------|
-| `run` | `object` | sleep_runs テーブルの内容（一覧の各要素と同じ項目） |
-| `snapshots` | `array` | この run の memory_snapshots。確定済み run は `episodic`, `semantic` の2件フルセット（変更のないファイルは `content_before` = `content_after` で含まれる） |
-| `steps` | `array` | この run のステップ実行結果。パイプライン順にソート済み |
-
-`steps` の各要素: `step`, `status`, `started_at`, `finished_at`, `input_tokens`, `output_tokens`, `error_message`。
-
-| フィールド | 型 | 説明 |
-|-----------|-----|------|
-| `step` | `string` | `event_extraction`, `episodic_update`, `semantic_update` |
-| `status` | `string` | `pending`, `running`, `success`, `failed`, `skipped` |
-
----
-
-#### Agent 長期記憶
-
-```text
-GET /api/agents/{agent_id}/memory
-```
-
-agent の現在の公開済み長期記憶2ファイルの内容を返す。
-
-| フィールド | 型 | 説明 |
-|-----------|-----|------|
-| `memory.episodic` | `string` | `episodic.md` の内容（未作成・空は空文字） |
-| `memory.semantic` | `string` | `semantic.md` の内容 |
-
-`agent_id` が不正な場合（パストラバーサル等）は `400` を返す。
-
----
-
-### 2.10 Webhook
-
-外部イベントを trigger として受け取り、receiver ごとに設定した target channel 上で agent turn を enqueue する。Webhook は会話チャネルではなく、応答は target channel の通常配送経路で送信される。
+外部イベントを受け取り、target channel 上のエージェントターンを enqueue する。応答は target channel の通常配送経路で送られる。
 
 ```text
 POST /api/webhooks/{receiver_id}
@@ -564,611 +654,32 @@ Authorization: Bearer <webhooks.receivers.<id>.token>
 Content-Type: application/json
 ```
 
-`receiver_id` は設定済み receiver 名。未設定の場合は `404 webhook_receiver_not_found`。
-
-成功時は turn 完了を待たず `202 Accepted` を返す。`202` は `turn_runs` への accepted commit が完了した後に返る。commit 後に in-memory scheduler の同時実行上限に達しても拒否とは扱わず、dispatcher への deferred（容量が空き次第の再投入）として同じ `202` を返す。再起動後に `TurnDispatcher` が再実行するのは `accepted`（受付から再開）と `input_committed`（model loop から resume）の2状態のみで、モデル反復開始後（`model_pending` 以降）は再実行対象外となる。
-
-受付拒否時は理由コード違いで `429` を返す。拒否はすべて accepted commit と同一トランザクション内で判定され、`429` を返した turn は `turn_runs` に書き込まれない（`session_queue_full` / `global_queue_full` / `tracker_full` / `chain_terminated` / `shutdown`）。同一 `request_key` へ異なる本文を再受付した場合は `409 Conflict`（`request_conflict`）となる。エラーコード一覧は [§4](#4-エラーレスポンス) を参照。
+- 成功時は永続化完了後に `202 Accepted` を返す。永続化後のスケジューラ容量不足は拒否せず deferred で再投入する。
+- 再起動後の自動再開は受付済み・入力確定済みの状態に限り、モデル反復開始後は再実行しない。
+- 永続化前の拒否は `429`、同一 `request_key` の別本文再送は `409`（`request_conflict`）、未設定 `receiver_id` は `404`（`webhook_receiver_not_found`）。コード一覧は [§9](#9-エラーレスポンス)。
 
 #### Target 解決
 
-receiver の `target.channel / target.thread / target.agent` から `SurfaceContext` を構築し、`TurnScheduler` へ投入する。
-
-| フィールド | 値 |
+| 項目 | 値 |
 |---|---|
-| `channel` | `target.channel` |
+| `channel` / `chat_type` | `target.channel` |
 | `surface_user` | `webhook:{receiver_id}` |
-| `surface_thread` | `target.thread`（Web target は `web:` prefix 剥離・空値 `main` 正規化） |
-| `chat_type` | `target.channel` |
+| `surface_thread` | `target.thread`（Web target は `web:` prefix 剥離・空値は `main`） |
 | `agent_id` | `target.agent`（省略時 `default_agent`） |
-| `origin_id` | webhook event ごとの UUID |
-| `scope` | Discord / Telegram target は `target.thread` が対応する channel map に解決できた場合、その channel の `secret` 値から決定（`secret: true` なら `Secret`、そうでなければ `Normal`）。Web target は常に `Normal`。解決できない場合は受付を拒否する（下記 Validation / Webhook エラー参照） |
+| `origin_id` | イベントごとの UUID |
+| `scope` | Discord / Telegram は対象チャネルの `secret` 値で決定、Web は常に `Normal` |
 
-#### Payload 整形
+#### Payload 整形と検証
 
-payload format は設定項目化しない。JSON payload を受け、既知 payload は整形し、未知 payload は generic JSON として扱う。
-
-- **EgoGraph Pipelines**: `source == "urn:egograph:pipelines"` または `type == "egograph.pipelines.workflow_failed"` の場合、`type / workflow_id / run_id / error_message / custom_message` を抽出して agent 向け入力文に整形する。
-- **Generic JSON**: 上記以外は receiver id と pretty JSON を含む入力文に整形する。
-
-#### Validation
-
-受信時に以下を検証する。いずれかを満たさない場合は turn を投入せずエラーを返す。
-
-- `receiver_id` が定義済み
-- receiver token が一致
-- payload size が 64KB 以下
-- `target.channel` が `ChannelRegistry` に登録済みで `voice` ではない
-- 解決後 agent が `config.agents` に存在
-- 非 Web target の `target.thread` が空でない
-- Discord / Telegram target の `target.thread` が `channels.<channel>` の登録エントリに解決できること（数値として parse 可能・未登録 thread・channel map 欠落は拒否。`Normal` への降格なし）
+- **EgoGraph Pipelines**: `source == "urn:egograph:pipelines"` または `type == "egograph.pipelines.workflow_failed"` のときは `type / workflow_id / run_id / error_message / custom_message` を抽出して整形する。
+- **Generic JSON**: 上記以外は receiver id と整形済み JSON をそのまま渡す。
+- **検証条件**: 定義済み `receiver_id`、token 一致、payload 64KB 以下、`target.channel` が登録済みかつ `voice` 以外、解決後 agent が存在、非 Web target の `target.thread` が空でない、Discord / Telegram の `target.thread` が `channels.<channel>` の登録エントリに解決できること（未解決は拒否）。
 
 ---
 
-### 2.11 Agent Avatar
+## 9. エラーレスポンス
 
-WebUI で表示する agent アイコン画像のアップロード・取得・削除。画像は `agent_avatars` テーブルに BLOB として保存される（[db.md](./db.md)）。表示箇所は Sidebar の Agents セクションとチャットの assistant アバター。
-
-クライアントは画像を 256×256 にリサイズしてから送信する。サーバー側の画像処理は行わない。
-
-#### アップロード
-
-```text
-PUT /api/agents/{agent_id}/avatar
-Authorization: Bearer <channels.web.auth_token>
-Content-Type: image/png | image/jpeg | image/webp
-<binary image bytes>
-```
-
-- 上限 1 MiB。超過は `413`、未対応 Content-Type は `415`、空 body は `400`、未知 agent は `404`
-- レスポンス: `{ "ok": true, "avatar_url": "/api/agents/{agent_id}/avatar?v=<updated_at>" }`
-- 上書きアップロード可。`updated_at` が行バージョンを兼ねる
-
-#### 取得
-
-```text
-GET /api/agents/{agent_id}/avatar
-```
-
-- 画像バイト列を `Content-Type` / `ETag`（updated_at）/ `Cache-Control: private, max-age=3600` 付きで返す
-- 未設定・未知 agent は `404`。UI は頭文字アバターへフォールバックする
-- `avatar_url` が `?v=` を持つため、URL を変えずにキャッシュを無効化できる
-
-#### 削除
-
-```text
-DELETE /api/agents/{agent_id}/avatar
-```
-
-- `{ "ok": true }` を返す。未設定でも成功する（冪等）
-- 削除後は `avatar_url: null` となり、UI は頭文字アバターへ戻る
-
-### 2.12 Agent 画面
-
-**認証必須**
-
-WebUI の Agent 画面が使う閲覧用 API。agent 配下のパスは、未知 agent に `404`（`agent_not_found`）を返す。パスはすべて state root（`~/.egopulse/`）からの相対で返す。
-
-#### プロフィール
-
-```text
-GET /api/agents/{agent_id}/profile
-```
-
-agent の実効 LLM 設定・bot 紐づけ・system prompt に注入されるソースを返す。
-
-| フィールド | 説明 |
-|---|---|
-| `profile.id` / `label` / `is_default` | agent の識別情報 |
-| `profile.reasoning_effort` | `agents.<id>.reasoning_effort`（未設定は `null`） |
-| `profile.llm[]` | 実効 provider / model。先頭は profile のないチャネル（`channel: null`）、続いて profile を持つチャネルごとに1件 |
-| `profile.llm[].provider_source` / `model_source` | 解決元。`profile` / `agent` / `global_default` / `provider_default` |
-| `profile.bindings` | `discord_bot` / `telegram_bot`（未設定は `null`） |
-| `profile.mcp_servers` | この agent に公開される MCP server。`all` が `true` なら全 server、`servers` に `agents.<id>.mcp_servers` の値が入る |
-| `profile.prompt_sources.soul` | 注入される SOUL（`scope` / `path` / `chars`）。なければ `null` |
-| `profile.prompt_sources.rules[]` | 注入される AGENTS.md（注入順） |
-| `profile.prompt_sources.secret` | SECRET.md のパス（`path`）と有無（`exists`）。本文と文字数は含めない |
-| `profile.prompt_sources.memory` | 長期記憶2ファイルの文字数 |
-| `profile.prompt_sources.skills` | 利用可能なスキル数 |
-
-#### prompt ファイル
-
-```text
-GET /api/agents/{agent_id}/files/{kind}
-```
-
-`kind` は `soul` / `rules` / `secret`。それ以外は `400`（`invalid_prompt_file_kind`）。
-
-```json
-{
-  "ok": true,
-  "layers": [
-    {
-      "scope": "agent",
-      "path": "agents/lyre/SOUL.md",
-      "content": null,
-      "applied": false,
-      "exists": false,
-      "hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    },
-    {
-      "scope": "global",
-      "path": "SOUL.md",
-      "content": "…",
-      "applied": true,
-      "exists": true,
-      "hash": "…"
-    }
-  ]
-}
-```
-
-| kind | layers | `applied` |
-|---|---|---|
-| `soul` | agent → global | 内容のある最初の層のみ（フォールバック） |
-| `rules` | global → agent（注入順） | 内容のある層すべて（累積） |
-| `secret` | agent のみ | 内容があれば `true`（Secret スコープの turn でのみ注入） |
-
-`content` は trim 済みの本文で、ファイルがない・空の場合は `null`。`exists` はファイルの有無で、空ファイルと未作成を区別する。`hash` は trim 済み本文の SHA-256（欠損・空は空文字のハッシュ）で、更新時の `expected_hash` に使う。
-
-#### prompt ファイルの更新
-
-```text
-PUT /api/agents/{agent_id}/files/{kind}
-```
-
-```json
-{
-  "scope": "agent",
-  "content": "# Soul\n\n本文",
-  "expected_hash": "…"
-}
-```
-
-`kind` は `soul` / `rules` / `secret`、`scope` は `global` / `agent`。`secret` に `global` は存在しない。
-
-- 内容は trim して保存し、本文が空でない場合は末尾に改行を付ける
-- `expected_hash` は取得時の `hash` と一致する必要がある。一致しない場合は `409` で、ファイルを変更しない
-- 保存後は GET と同じ形の `layers` を返す。SOUL のフォールバックや AGENTS の累積で他の層の `applied` が変わるため
-- 空の `content` は空ファイルとして保存する（`content: null` / `exists: true` / `applied: false`）
-- 既存ファイルまたはその親ディレクトリ（state root 配下）がシンボリックリンク、または既存ファイルが読み取り不能な場合は上書きしない
-
-| ステータス | エラーコード | 条件 |
-|---|---|---|
-| `400` | `invalid_prompt_file_kind` | 未知の `kind` |
-| `400` | `invalid_prompt_file_scope` | 未知の `scope`、またはその kind に存在しない層 |
-| `400` | `invalid_expected_hash` | `expected_hash` が空 |
-| `400` | `prompt_file_not_writable` | 保存先またはその親ディレクトリがシンボリックリンク |
-| `404` | `agent_not_found` | 未知の agent |
-| `409` | `prompt_file_conflict` | `expected_hash` が現在内容と不一致 |
-| `413` | `prompt_file_too_large` | 256 KiB 超 |
-| `500` | `internal_error` | 読み取り・書き込みの I/O エラー |
-
-#### 記憶の変更履歴
-
-```text
-GET /api/agents/{agent_id}/memory/history?limit=20
-```
-
-`limit` は既定 20、最大 100。
-
-2 種（episodic / semantic）をまたいだ公開済みの変更（所属 Sleep run が `success` / `partial_failure` で、内容が変わった snapshot）を新しい順に返す。
-
-```json
-{
-  "ok": true,
-  "changes": [
-    {
-      "run_id": "…",
-      "file": "semantic",
-      "created_at": "2026-10-30T03:05:00+00:00",
-      "content_before": "…",
-      "content_after": "…"
-    }
-  ]
-}
-```
-
-#### スキル
-
-```text
-GET /api/skills
-GET /api/skills/{name}
-GET /api/skills/{name}/files/{path}
-```
-
-- 一覧: `{ "ok": true, "skills": [{ "name", "description", "source" }] }`。`source` は `builtin`（`skills/`）/ `workspace`（`workspace/` 配下）
-- 単体: 一覧の項目に以下を加えて `skill` で返す。利用できないスキルは `404`（`skill_not_found`）
-
-  | フィールド | 説明 |
-  |---|---|
-  | `path` | スキルディレクトリ（state root からの相対） |
-  | `platforms` / `deps` / `required_env` | SKILL.md frontmatter の値 |
-  | `instructions` | SKILL.md の本文（frontmatter を除く） |
-  | `files[]` | SKILL.md 以外の同梱ファイル（`path`: スキルディレクトリからの相対、`bytes`）。隠しファイル・ビルド成果物ディレクトリ・シンボリックリンクは除外し、最大 200 件 |
-
-- 同梱ファイル: `{ "ok": true, "content": "…" }`。読み取りは一覧と同じ規則に従う（隠しファイル・ビルド成果物ディレクトリ・スキルディレクトリ外・存在しないファイルは `404`）。`404` は `skill_file_not_found`、256 KiB 超は `413`（`skill_file_too_large`）、UTF-8 テキストでないものは `415`（`skill_file_not_text`）
-
----
-
-### 2.13 Pulse
-
-**認証必須**
-
-Pulse の intention と実行履歴を確認するためのエンドポイント。
-
-#### Agent の Pulse 定義
-
-```text
-GET /api/agents/{agent_id}/pulse
-```
-
-`agents/{agent_id}/PULSE.yaml` の内容と、各 intention の次回発火・配送先の会話・直近の run を返す。未知 agent は `404`。
-
-| フィールド | 型 | 説明 |
-|-----------|-----|------|
-| `pulse.enabled` | `boolean \| null` | agent 単位の有効状態。PULSE.yaml がパースできない場合は `null` |
-| `pulse.error` | `string \| null` | パースエラー。このとき `intentions` は空 |
-| `pulse.timezone` | `string` | schedule の時刻を解釈する timezone（トップレベルの `timezone`） |
-| `pulse.default_delivery` | `object \| null` | `{channel, external_chat_id}` |
-| `pulse.intentions[]` | `array` | 定義順の intention |
-
-`intentions` の各要素:
-
-| フィールド | 型 | 説明 |
-|-----------|-----|------|
-| `id` / `enabled` / `attention` | — | PULSE.yaml の値 |
-| `schedule` | `object` | `{kind: "daily", at}` / `{kind: "weekly", day, at}` / `{kind: "interval", interval_days, at}` / `{kind: "once", date, at}` |
-| `delivery` | `object \| null` | intention 固有の配送先。`null` は `default_delivery`（それもなければ直近の会話先）を使う |
-| `target` | `object \| null` | いま発火した場合に通知が届く会話 `{channel, session_key}`。scheduler と同じ解決（`delivery` → `default_delivery` → 直近の Discord / Telegram / Web 会話）で決まる。解決できなければ `null` で、その発火は `skipped` になる |
-| `next` | `object \| null` | 次回発火 `{state, at}`。agent または intention が無効なら `null` |
-| `recent_runs` | `array` | 直近 10 件の run `{id, status, output_kind, started_at}`（新しい順） |
-
-`next.state` は `pulse` ツールの `list` と同じ判定（[pulse.md §3.3](./pulse.md#33-agent-による-pulse-操作pulse-ツール)）で決まる。
-
-| `state` | 意味 |
-|---|---|
-| `scheduled` | `at` に発火する |
-| `due_now` | 時刻を過ぎ、次のスキャンで発火する |
-| `attempted_this_period` | 今の期間は実行済み（`interval` は翌日に再試行できるので、その場合は `scheduled` で翌日の時刻を返す） |
-| `attempted_once` | `once` が実行済み（自動リトライなし） |
-| `no_upcoming` | 今後の発火がない |
-
----
-
-#### Pulse Run 一覧
-
-```text
-GET /api/pulse/runs?agent_id={agent_id}&status={status}&before={before}&limit={limit}
-```
-
-| パラメータ | 必須 | デフォルト | 説明 |
-|-----------|:---:|----------|------|
-| `agent_id` | 必須 | — | エージェント ID |
-| `status` | 任意 | — | カンマ区切りの status（`running`, `success`, `failed`, `skipped`）。未知の値は `400` |
-| `before` | 任意 | — | 前のページの最古の run を `{started_at}\|{id}` の形で渡すと、その run より古いものを返す。`id` で決着するので、同じ時刻の run がページ境界で欠けない。パースできない値は `400`（`invalid_before`） |
-| `limit` | 任意 | `20` | 1 ページの最大取得件数（上限 `200`） |
-
-`runs` は `started_at` 降順。各要素: `id`, `agent_id`, `intention_id`, `status`, `started_at`, `finished_at`, `output_kind`（`notify` / `silent`、成功時のみ）, `output_text`（`notify` は配送した本文、`silent` は `PULSE_OK`）, `error_message`（`failed` はエラー、`skipped` は理由）。
-
-`has_more` は、返したページより古い run が残っているかを示す。`before` と併用して履歴の末尾まで遡れる。並び順は `started_at` 降順・`id` 降順で、`before` はその順序で比較する。
-
----
-
-#### Pulse Run 詳細
-
-```text
-GET /api/pulse/runs/{run_id}
-```
-
-`run` に一覧と同じ項目と以下を加えて返す。存在しない run は `404`。
-
-| フィールド | 型 | 説明 |
-|-----------|-----|------|
-| `attention_snapshot` | `string \| null` | run 開始時点の attention。記録以前の run は `null` |
-| `delivery` | `object \| null` | 通知を保存した会話 `{channel, external_chat_id, session_key}`。`session_key` は `GET /api/history` に渡せる |
-
----
-
-### 2.14 Metrics
-
-```text
-GET /api/metrics?range={24h|7d|30d}&agent={agent_id}
-```
-
-WebUI の Metrics 画面の集計。既存テーブル（`llm_usage_logs` / `sleep_runs` / `pulse_runs` / `turn_runs` / `tool_calls` / `chats`）を読むだけで、通常スコープのみを対象にする。
-
-| クエリ | 説明 |
-|---|---|
-| `range` | 任意、既定 `7d`。`24h` は直近 24 時間を UTC の時単位で区切り、表示ラベルだけ `Config.timezone` に変換する。`7d` / `30d` は当日を含む日数を `Config.timezone` のローカル日単位で集計する |
-| `agent` | 任意。Usage と Reliability をその agent に絞る。`agents` は常に全 agent |
-
-| フィールド | 説明 |
-|---|---|
-| `range` | `key`, `start`, `end`, `bucket`（`hour` / `day`）, `timezone`。`start` は UTC。`24h` は UTC の時境界で、DST のフォールバックで同じローカル時刻が2回現れても別バケットになる |
-| `usage.totals` | `tokens`, `input_tokens`, `output_tokens`, `cached_input_tokens`, `cache_reported_input_tokens`（cached tokens を報告した呼び出しの入力合計。cache hit 率の分母）, `llm_calls`。`input_tokens` / `tokens` は Sleep を含むが、`llm_calls` は Sleep を含まない |
-| `usage.previous_tokens` | 直前の同じ長さの期間の合計トークン |
-| `usage.series` | バケットごとの `start`, `by_agent`, `by_kind` |
-| `usage.by_kind` | `kind`（`agent_loop` / `pulse` / `sleep` / `compaction`）, `tokens`, `llm_calls`（Sleep は run 数） |
-| `usage.by_model` | `provider`, `model`, `llm_calls`, `input_tokens`, `output_tokens`, `cached_input_tokens`, `cache_reported_input_tokens`。Sleep は含まない（Sleep の利用は `by_kind` と `totals` に含まれる） |
-| `usage.pulse_intentions` | `agent_id`, `intention_id`, `runs`, `failed_runs`, `input_tokens`, `output_tokens`。Pulse の利用は、同じ agent の run のうち `[started_at, finished_at]` に入る run へ帰属させる |
-| `usage.pulse_unattributed` | どの run にも入らない Pulse 利用 |
-| `reliability.turns` | `total`, `previous_total`, `completed`, `failed`, `cancelled`, `uncertain`, `running`, `duration_p50_ms`, `duration_p95_ms`（完了 turn の受付から完了まで） |
-| `reliability.turn_failure_kinds` / `tool_failure_kinds` | `kind`, `count` |
-| `reliability.tools` | `tool`, `calls`, `failed`（終端した呼び出しのみ） |
-| `reliability.runs` | `pulse`（`total`, `failed`）, `sleep`（`total`, `failed`, `partial_failure`。`skipped` を除く） |
-| `reliability.recent_failures` | 新しい順に最大 20 件。`at`, `source`（`turn` / `pulse` / `sleep`）, `agent_id`, `kind`（turn の `error_kind`、Pulse の intention、Sleep の status）, `summary`, `session_key`（turn）, `run_id`（run） |
-| `agents` | 全 agent の `agent_id`, `label`, `turns`, `failed_turns`, `tokens`, `last_active_at`, `pulse_runs`, `pulse_failed`, `last_sleep_status` |
-
-未知の `range` は `400 invalid_range`、未知の agent は `404 agent_not_found`。
-
----
-
-## 3. WebSocket
-
-### 接続
-
-```text
-WS /ws
-```
-
-- 最大接続数: 64
-- 最大メッセージサイズ: 64KB
-- Origin 検証あり
-
-### プロトコル
-
-JSON-RPC 風の双方向メッセージング。
-
-#### ハンドシェイク
-
-サーバーが接続時に `connect.challenge` を送信：
-
-```json
-{
-  "type": "event",
-  "event": "connect.challenge",
-  "payload": {
-    "protocol": 2,
-    "connId": "uuid"
-  }
-}
-```
-
-#### 認証
-
-クライアントは `connect` メソッドで認証：
-
-```json
-{
-  "type": "req",
-  "id": "1",
-  "method": "connect",
-  "params": {
-    "minProtocol": 2,
-    "maxProtocol": 2,
-    "auth_token": "<web_auth_token>"
-  }
-}
-```
-
-`agentId` は未永続の新規Webセッションで必須。`sessionKey` が既存の `chat:{id}` の場合は、保存済みセッションのagentが優先される。
-
-##### 成功レスポンス
-
-```json
-{
-  "type": "res",
-  "id": "1",
-  "ok": true,
-  "payload": {
-    "protocol": 2,
-    "server": { "version": "0.1.0", "connId": "uuid" },
-    "features": {
-      "methods": ["connect", "chat.send", "run.subscribe"],
-      "events": ["connect.challenge", "chat", "session_updated", "tool_start", "tool_result", "user_input", "assistant_discarded"]
-    }
-  }
-}
-```
-
-#### チャット送信
-
-```json
-{
-  "type": "req",
-  "id": "2",
-  "method": "chat.send",
-  "params": {
-    "sessionKey": "main",
-    "agentId": "default",
-    "message": "こんにちは",
-    "messageId": "web:550e8400-e29b-41d4-a716-446655440000"
-  }
-}
-```
-
-##### 成功レスポンス
-
-```json
-{
-  "type": "res",
-  "id": "2",
-  "ok": true,
-  "payload": {
-    "runId": "uuid",
-    "sessionKey": "main",
-    "status": "accepted"
-  }
-}
-```
-
-WebSocket の ordinary message は `messageId`（`web:<uuid>` 形式の canonical メッセージ ID）をそのまま Turn の `request_key` として、REST と同じ Web 共通入力から共通 `TurnScheduler` へ durable 投入する。
-
-| ケース | 動作 |
-|---|---|
-| 同一メッセージの retry | 同じ `messageId` を再利用。別の送信は別の `messageId` |
-| `req.id` | WebSocket の 1 回の RPC attempt と response 照合だけに使用。ACK 不明後の retry では「新しい `req.id` × 同じ `messageId`」の組み合わせ |
-| 同一 `sessionKey` | FIFO で実行。現在の Turn が Tool 実行中なら durable staging（staged 行の ID もこの `messageId`） |
-| Tool 実行中の follow-up | 受付 COMMIT 後、親 Turn の `runId` を使った `queued` ACK を返し、Tool Result の後に `user_input` event を同じ stream へ送る |
-| scheduler queue に入った message | 個別の durable Turn ID を `runId` とする `queued` ACK を持ち、前の Turn の完了後にその stream へイベントを送る |
-| `runId` / `sessionKey` | ACK と `chat` / `tool_start` / `tool_result` / `user_input` / `assistant_discarded` event に必ず含まれる。クライアントは同じ接続上の別 session のイベントを混在させずに処理できる |
-| 複数 Turn の interaction | 個別の `done` / `error` が `terminal: false` で流れ、最後の Turn だけ `terminal: true`。別 session は独立して受け付ける |
-| slash command | 対象 session の busy 確認から実行完了まで通常入力と直列化。未完了 Turn がある場合は `busy`。別 session では実行できる |
-
-`user_input` event の payload は `messageId`（送信時から canonical なメッセージ ID。楽観表示と同一）、`senderId`, `text`, `timestamp` を持つ。client は message ID で upsert する（楽観行と同一 ID のため重複しない）。Tool Result の後に user message を表示する。昇格した子 Turn の開始時に送られる初期 `user_input` も元の `messageId` のまま。
-
-#### チャットイベント受信
-
-サーバーからは `chat` イベントでストリーミング結果が送られる：
-
-```json
-{
-  "type": "event",
-  "event": "chat",
-  "payload": {
-    "runId": "uuid",
-    "sessionKey": "main",
-    "seq": 1,
-    "state": "delta",
-    "terminal": false,
-    "message": {
-      "id": "turn:<turn-id>:assistant:1",
-      "role": "assistant",
-      "content": [{"type": "text", "text": "こんにちは！"}]
-    }
-  }
-}
-```
-
-Message identity は end-to-end で安定している。
-
-| メッセージ | 安定 ID |
-|---|---|
-| ユーザーメッセージ | 送信時から canonical ID（`chat.send` の `messageId`）。Turn の `request_key`・永続化後の `messages.id` と同一 |
-| assistant メッセージ | モデル呼び出し前に確定する `turn:{turnId}:assistant:{iteration}` を最初の delta から持ち、Tool narration・Tool preview・final 行で共有 |
-
-Frontend は message ID で追加・更新・削除するだけで、runId や content から対応を推測しない。
-
-| state | 説明 |
-|-------|------|
-| `delta` | テキストの差分。`message`（安定IDつき）を含む。同じIDへ追記する |
-| `done` | 1 Turnの完了。`message.id` は応答がstreamした安定IDで、`message` に確定内容を含む（authoritative置換）。出力上限で停止した回答は `message.finish_reason: "max_output_tokens"` を持つ。`terminal: false` なら同じinteractionの後続Turnが続き、`terminal: true` でinteraction全体が完了する。新規セッションの場合は `sessionKey` が永続化された `chat:{id}` に切り替わる。永続finalを持たない通知（重複受付など）はイベント生成側で確定した `turn:{turnId}:notice` という安定IDで届く |
-| `error` | エラー。`errorMessage` を含む。`terminal: false` の場合は staged follow-up が同じ interaction で続くため、クライアントは stream を閉じない。`terminal: true` の場合だけ run 全体が終了する。partial出力はstreamしたIDのまま残し、ID解決は行わない |
-
-クライアントは live 表示を message ID で管理し、履歴とは ID 一致で照合する（履歴優先）。Tool Card は `call_id` で照合する。staged follow-up で run が複数 Turn に跨る場合、各 `done` はその Turn 自身の final ID を運ぶ。
-
-宣言的応答などのretryでstream済み応答を破棄する場合、サーバーは `assistant_discarded` event（`messageId`）を送る。クライアントは該当IDのメッセージを削除するだけで、retryは新しいIDでstreamする。stream後にLLM errorになったpartial出力はlive表示に残してよい。
-
-`chat.send` のACKがタイムアウトまたは接続断で不明になった場合、送信が拒否されたとは限らない。クライアントは未変更の同じdraftを明示的に再送するときだけ、同じ `messageId` と新しいWebSocket `req.id` を使ってdurable Turnのidempotencyを維持する。draftを編集した送信や別sessionの送信は新しい `messageId` を使う。本文を変更した同じ `messageId` の再利用は `409 Conflict` になる。
-
-`chat` イベントの `seq` は run 内で単調増加するイベント ID である（転送がスキップしたイベントで歯抜けになることがある）。クライアントは受信した最大の `seq` をrunごとに記録し、再購読時の `lastSeq` として使う。
-
-#### 実行中runの再購読
-
-接続が切れた際も実行中のrunは処理を続ける。再接続後、クライアントは未完了のrunに対して `run.subscribe` を送り、途中からイベントを再開できる：
-
-```json
-{
-  "type": "req",
-  "id": "3",
-  "method": "run.subscribe",
-  "params": {
-    "runId": "uuid",
-    "lastSeq": 12
-  }
-}
-```
-
-##### 成功レスポンス
-
-```json
-{
-  "type": "res",
-  "id": "3",
-  "ok": true,
-  "payload": {
-    "runId": "uuid",
-    "replayed": 3,
-    "replayTruncated": false,
-    "done": false
-  }
-}
-```
-
-`lastSeq` より後の保持済みイベントがリプレイされ、以降はliveイベントへ追従する。最大 512 イベント、完了後 5 分TTL。
-
-- 転送されるイベントの `sessionKey` は、run 作成時にサーバーへ登録した canonical キー（`chat:{id}`）。通常のエージェントTurnとスラッシュコマンドのどちらのrunも同じ契約で再購読でき、クライアントが送信時に使った一時キーが転送に持ち込まれることはない
-- `replayed`: この要求でリプレイされたイベント数。同一接続ですでに転送中のrun（`chat.send` 起点）を指定した場合は二重転送を避けるため `0` になる
-- `replayTruncated`: リプレイバッファが `lastSeq` 以降の全イベントを保持できていない（512件のTTL退避で欠落がある）場合に `true`。リプレイだけでは途切れのないトランスクリプトを復元できないため、クライアントはそのrun由来のlive entries（run ownershipで特定）を破棄し、永続化済み履歴から再構築する（live購読は継続する）
-- `done`: 購読時点でrunが完了済みかどうか
-- run が保持期間切れ・プロセス再起動などで見つからない場合は `run_not_found` エラーを返す。クライアントは永続化済み履歴 (`GET /api/history`) から再構築する
-
-#### セッション更新通知
-
-会話の永続化が完了すると、接続中のクライアントへ `session_updated` が送信される。通知は識別子のみで、メッセージ本文は含まない。クライアントは `GET /api/sessions` と、必要に応じて `GET /api/history` を再取得する。
-
-```json
-{
-  "type": "event",
-  "event": "session_updated",
-  "payload": {
-    "chatId": 42,
-    "sessionKey": "chat:42"
-  }
-}
-```
-
-購読側のバッファ超過などでイベントを取りこぼした場合、サーバーは `chatId` / `sessionKey` を含めず `resync: true` のみを送る。クライアントはセッション一覧とすべての履歴キャッシュを無効化する。
-
-#### ツールイベント受信
-
-エージェントがツールを実行すると、専用のイベントで通知される。WebUI はこれらを受信して折りたたみ可能なツールカードを描画する。
-
-```json
-{
-  "type": "event",
-  "event": "tool_start",
-  "payload": {
-    "runId": "uuid",
-    "sessionKey": "main",
-    "callId": "call_1",
-    "name": "read",
-    "input": {"path": "a.txt"}
-  }
-}
-```
-
-```json
-{
-  "type": "event",
-  "event": "tool_result",
-  "payload": {
-    "runId": "uuid",
-    "sessionKey": "main",
-    "callId": "call_1",
-    "name": "read",
-    "isError": false,
-    "preview": "ファイル内容の先頭...",
-    "durationMs": 87,
-    "attachments": []
-  }
-}
-```
-
-| イベント | 説明 |
-|---------|------|
-| `tool_start` | ツール実行開始。`callId`, `name`, `input` を含む。narrationはstreamした安定IDのまま残り、名前変更は行わない |
-| `tool_result` | ツール実行完了。`callId`, `name`, `isError`, `preview`, `durationMs`, `attachments` を含む。同じ `callId` の `tool_start` を更新する。`attachments` は `send_attachment` が Web へ配信したファイルのメタデータで、通常は空配列 |
-| `assistant_discarded` | stream済み応答の破棄（retryによる置換）。`messageId` のメッセージを削除する |
-
-`preview` はツール出力の先頭（最大 200 文字）。完全な出力は履歴取得時に `tool_calls` テーブルから復元される。
-
----
-
-## 4. エラーレスポンス
-
-全エンドポイント共通のエラーフォーマット：
+共通形式:
 
 ```json
 {
@@ -1178,39 +689,36 @@ Frontend は message ID で追加・更新・削除するだけで、runId や c
 }
 ```
 
-### 主なエラーコード
-
-| コード | HTTP ステータス | 説明 |
-|-------|:---:|------|
-| `unauthorized` | 401 | 認証トークンが無効または未設定 |
-| `web_auth_not_configured` | 500 | サーバーに `auth_token` が設定されていない |
-| `invalid_params` | 400 | リクエストパラメータが不正 |
-| `surface_not_allowed` | 403 | Voice surface が allowlist 外 |
-| `turn_failed` | 500 | Voice agent turn の処理失敗 |
-| `config_conflict` | 409 | `expected_fingerprint` が現在の設定と不一致（PATCH /api/config/*） |
-| `config_reload_forbidden` | 400 | 再起動必須フィールドの実行中変更（PATCH /api/config/*） |
-| `webhook_receiver_not_found` | 404 | receiver が未定義 |
-| `payload_too_large` | 413 | payload が 64KB を超過 |
-| `invalid_target` | 400 | Webhook target channel 未登録・voice・agent 不在・thread 空 |
-| `invalid_target_scope` | 400 | Webhook の Discord / Telegram target thread が channel map に解決できない |
-| `session_queue_full` | 429 | 対象セッションの durable pending（`accepted`/`input_committed`）が上限（32）に達し、INSERT と同一トランザクションで受付を拒否した |
-| `global_queue_full` | 429 | Runtime 全体の durable pending が上限（512）に達し、INSERT と同一トランザクションで受付を拒否した |
-| `tracker_full` | 429 | origin の turn tracker が追跡上限（同時追跡可能な origin 数）に達し、新規 origin の受付を拒否した |
-| `chain_terminated` | 429 | 同一 origin の turn chain が既に終了（terminal reason 記録済み）しており、受付を拒否した |
-| `shutdown` | 429 | Runtime が shutdown 中であり、新規 Turn の受付を拒否した |
-| `request_conflict` | 409 | 同一 `messageId` / `request_key` が別本文で再利用された |
-| `internal` | 500 | 受付処理の内部エラー |
-| `internal_error` | 500 | サーバー内部エラー |
+| コード | HTTP | 説明 |
+|---|:---:|---|
+| `unauthorized` | `401` | 認証トークンが無効または未設定 |
+| `web_auth_not_configured` | `500` | サーバーに `auth_token` が未設定 |
+| `invalid_params` | `400` | リクエストパラメータが不正 |
+| `surface_not_allowed` | `403` | Voice surface が allowlist 外 |
+| `turn_failed` | `500` | Voice turn の処理失敗 |
+| `config_conflict` | `409` | `expected_fingerprint` 不一致 |
+| `config_reload_forbidden` | `400` | 再起動必須フィールドの実行中変更 |
+| `webhook_receiver_not_found` | `404` | receiver が未定義 |
+| `payload_too_large` | `413` | payload が 64KB を超過 |
+| `invalid_target` | `400` | Webhook target channel 未登録・`voice`・agent 不在・thread 空 |
+| `invalid_target_scope` | `400` | Webhook の Discord / Telegram target thread が channel map に解決できない |
+| `session_queue_full` | `429` | 対象セッションの未完了 Turn が上限（32）に達した（拒否時は永続化されない） |
+| `global_queue_full` | `429` | Runtime 全体の未完了 Turn が上限（512）に達した（拒否時は永続化されない） |
+| `tracker_full` | `429` | origin 追跡が上限に達し新規 origin を拒否した |
+| `chain_terminated` | `429` | 同一 origin の chain が既に終了している |
+| `shutdown` | `429` | Runtime が shutdown 中 |
+| `request_conflict` | `409` | 同一 `messageId` / `request_key` が別本文で再利用された |
+| `internal` / `internal_error` | `500` | サーバー内部エラー |
 
 ---
 
-## 5. 静的アセット
+## 10. 静的アセット
 
 | パス | 内容 |
-|------|------|
-| `GET /` | `index.html` (WebUI のエントリポイント) |
+|---|---|
+| `GET /` | `index.html`（WebUI エントリポイント） |
 | `GET /favicon.ico` | ファビコン |
 | `GET /icon.png` | アプリアイコン |
-| `GET /assets/*` | JavaScript, CSS, 画像等の静的ファイル |
+| `GET /assets/*` | JS / CSS / 画像等の静的ファイル |
 
-その他のパスはすべて `index.html` にフォールバック（SPA ルーティング）。
+その他のパスはすべて `index.html` にフォールバックする（SPA ルーティング）。

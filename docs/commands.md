@@ -1,35 +1,42 @@
 # EgoPulse コマンド仕様
 
-CLI サブコマンドとチャットスラッシュコマンドの完全仕様。
+`egopulse` CLI サブコマンドとチャットスラッシュコマンドのリファレンス。
 
 ## 目次
 
 1. [CLI サブコマンド](#1-cli-サブコマンド)
+   - [1.1 コマンド一覧](#11-コマンド一覧)
+   - [1.2 グローバルオプション](#12-グローバルオプション)
+   - [1.3 `egopulse gateway`](#13-egopulse-gateway)
+   - [1.4 `egopulse sleep`](#14-egopulse-sleep)
+   - [1.5 `egopulse events extract`](#15-egopulse-events-extract)
 2. [チャットスラッシュコマンド](#2-チャットスラッシュコマンド)
-3. [コマンド共通ルール](#3-コマンド共通ルール)
+   - [2.1 共通ルール](#21-共通ルール)
+   - [2.2 コマンド一覧](#22-コマンド一覧)
+   - [2.3 主なコマンドの動作](#23-主なコマンドの動作)
 
 ---
 
 ## 1. CLI サブコマンド
 
-ターミナルから `egopulse` コマンドとして実行する。プロセスの起動・設定・管理を担当する。
+ターミナルから `egopulse` として実行し、プロセスの起動・設定・運用を扱う。
 
 ### 1.1 コマンド一覧
 
-| コマンド | 引数 | 説明 | 設定必須 |
+| コマンド | 引数 | 説明 | 設定ファイル |
 |---|---|---|:---:|
-| `egopulse` | `[--session <SESSION>]` | 起動済み Runtime に接続するローカル Inline TUI | 必須 |
-| `egopulse setup` | なし | 対話型設定ウィザード（非シークレット入力は表示、API key / Bot Token は hidden） | 不要 |
-| `egopulse -p [PROMPT]` | `[--session <SESSION>]` / `[--continue]` | 非対話プロンプト、応答だけを stdout に出力 | 必須 |
-| `egopulse run` | なし | Local API と有効チャネルを一括起動（前景実行） | 必須 |
-| `egopulse gateway <ACTION>` | 下記参照 | systemd サービス管理 | 必須 |
-| `egopulse sleep` | `[--agent <AGENT>]` | 手動 sleep batch を実行（長期記憶の処理） | 必須 |
-| `egopulse events extract` | `[--agent] [--from] [--to]` | 過去セッションからエピソードイベントを再抽出（バックフィル） | 必須 |
-| `egopulse update` | なし | 最新リリースに更新 | 不要 |
+| `egopulse` | `[--session <SESSION>]` | 起動済み Runtime に接続する Inline TUI | 必須 |
+| `egopulse setup` | なし | 対話型設定ウィザード（秘密入力は非表示） | 不要 |
+| `egopulse -p [PROMPT]` | `[--session <SESSION>]` `[--continue]` | 非対話実行。応答本文だけを stdout に出力 | 必須 |
+| `egopulse run` | なし | Local API と有効チャネルを前景で起動 | 必須 |
+| `egopulse gateway <ACTION>` | [§1.3](#13-egopulse-gateway) | systemd ユーザーサービスの管理 | 必須 |
+| `egopulse sleep` | `[--agent <AGENT>]` | 手動 Sleep Batch を実行 | 必須 |
+| `egopulse events extract` | `[--agent]` `[--from]` `[--to]` | 過去セッションからエピソードイベントを再抽出 | 必須 |
+| `egopulse update` | なし | 最新リリースへ更新 | 不要 |
 
-- `-p` / `--print` は非対話モードを起動する。`PROMPT` を省略した場合は TTY でない stdin から読み込み、両方ある場合は空行 2 つで連結する。成功時は応答本文だけを stdout、ログとエラーは stderr に出力する。終了コード: プロンプトなし `2`、その他のエラー `1`、Ctrl-C `0`
-- `--session` は指定セッションを、`--continue` は最終更新セッションを再開する。`--session` の照合は保存済みセッションの `surface_thread`（`external_chat_id` から `{channel}:` 接頭辞と `:agent:{agent_id}` 接尾辞を除いた値）で行い、一致しない場合はその名前の新規セッションとして扱う。表示名（`chat_title`）を変更しても `surface_thread` は変わらないため、リネームの影響を受けない
-- 引数なしの `egopulse` は起動済み Runtime の Local API に接続し、`--session` があればそのセッションを、省略時は最終更新セッションまたは新規コンテキストを Inline TUI で開く。Runtime が起動していない場合は自動起動せず、`egopulse gateway start` または `egopulse run` を案内する
+- **引数なし `egopulse`**: `--session` 省略時は最終更新セッションを開き、保存済みセッションがなければ新規コンテキストを作る。Runtime が未起動のときは自動起動せず、`egopulse gateway start` または `egopulse run` の案内を表示して終了する。
+- **`-p` / `--print`**: `PROMPT` 省略時は非 TTY の stdin を読み込み、両方指定時は空行 2 つで連結する。ログとエラーは stderr に出力する。終了コードはプロンプトなしが `2`、その他のエラーが `1`、Ctrl-C が `0`。
+- **セッション指定**: `--session` は保存時の生のセッション識別子で照合するため、表示名を変更しても影響を受けない。一致するセッションがなければその名前の新規セッションとして扱う。`--continue` は最終更新セッションを再開する。
 
 ### 1.2 グローバルオプション
 
@@ -38,7 +45,7 @@ CLI サブコマンドとチャットスラッシュコマンドの完全仕様�
 | `--version` | バージョン表示 |
 | `--help` | ヘルプ表示 |
 
-### 1.3 `egopulse gateway` アクション
+### 1.3 `egopulse gateway`
 
 | アクション | 説明 |
 |---|---|
@@ -47,60 +54,59 @@ CLI サブコマンドとチャットスラッシュコマンドの完全仕様�
 | `stop` | サービスを停止 |
 | `restart` | サービスを再起動 |
 | `uninstall` | サービスの無効化・停止・削除 |
-| `status` | サービスの稼働状態・メトリクス・ターン履歴・エラー詳細を表示（`--json` で JSON 出力） |
+| `status [--json]` | 稼働状態・メトリクス・ターン履歴・エラー概要を表示 |
+
+`status` は実行中のサービスに対して `/health`（認証なし）と `/api/status`・`/telemetry`（Bearer 認証付き）から情報を取得する。認証失敗・タイムアウト・JSON パース失敗時は `systemctl --user status` の出力へフォールバックする。
+
+```bash
+egopulse gateway status
+egopulse gateway status --json
+```
 
 ### 1.4 `egopulse sleep`
 
-指定したエージェントに対して手動 sleep batch を実行する。sleep batch は長期記憶の処理（入力収集 → 監査記録 → 成功/失敗）を一括で行う。
+指定エージェントの会話履歴から長期記憶を更新する。
 
-| 項目 | 内容 |
+| 項目 | 契約 |
 |---|---|
-| `--agent <AGENT>` | 対象エージェント ID。省略時は `config.default_agent` を使用 |
-| 必須設定 | `egopulse.config.yaml` が存在し、有効な provider 設定があること |
-| 終了コード | 成功時 `0`、AlreadyRunning 時 `1`（stderr にメッセージ出力） |
-| 動作 | 新規メッセージ数が閾値（≤ 64）以下の場合はスキップして終了 |
+| `--agent <AGENT>` | 対象エージェント ID。省略時は `config.default_agent` |
+| 必須設定 | `egopulse.config.yaml` に有効な provider 設定があること |
+| 実行条件 | 新規メッセージ数が閾値（`64`）以下の場合はスキップして終了 |
+| 終了コード | 成功時 `0`、すでに実行中（AlreadyRunning）のとき `1` |
 
 ### 1.5 `egopulse events extract`
 
-過去セッションの会話履歴からエピソードイベントを抽出する。イベントテーブルが不完全な場合のバックフィルに使用する。
+過去セッションの会話履歴からエピソードイベントを再抽出する（バックフィル）。
 
 ```bash
 egopulse events extract [--agent <AGENT>] [--from <DATE>] [--to <DATE>]
 ```
 
-| オプション | 説明 |
+| オプション | 契約 |
 |---|---|
-| `--agent` | 対象エージェント ID。省略時は `config.default_agent` を使用 |
-| `--from` | 抽出開始日（RFC3339 または `YYYY-MM-DD`）。省略時は制限なし |
-| `--to` | 抽出終了日（RFC3339 または `YYYY-MM-DD`）。省略時は制限なし |
+| `--agent` | 対象エージェント ID。省略時は `config.default_agent` |
+| `--from` | 開始日時（RFC3339 または `YYYY-MM-DD`）。省略時は制限なし |
+| `--to` | 終了日時（RFC3339 または `YYYY-MM-DD`）。省略時は制限なし。`YYYY-MM-DD` 指定時は当日を含む（翌日 00:00 exclusive） |
 
-`--to YYYY-MM-DD` はその日を含む（境界 = 翌日 00:00 exclusive）。同一期間の再実行は、以前の backfill 由来イベントを同一トランザクション内で置換する。通常の sleep 由来イベントは保持される。
+同一期間を再実行すると、以前のバックフィル由来イベントを原子的に置換し、通常の Sleep 由来イベントは保持する。
 
 ```bash
 egopulse events extract --from 2025-01-01 --to 2025-06-01
 egopulse events extract --agent lyre --from 2025-03-01
 ```
 
-### 1.6 `egopulse gateway status`
-
-サービスの稼働状態を表示する。サービスが実行中の場合は認証なしの `/health` で liveness を確認し、Bearer 認証付きの `/api/status` と `/telemetry` から詳細情報を取得して表示する。認証失敗、timeout、JSON parse error の場合は `systemctl --user status` の出力にフォールバックする。`--json` フラグで JSON 形式の出力が得られる。
-
-```bash
-egopulse gateway status        # 人間可読形式
-egopulse gateway status --json # JSON 形式
-```
-
 ---
 
 ## 2. チャットスラッシュコマンド
 
-Telegram / Discord / TUI / Web チャット のいずれかで `/` から始まるメッセージとして送信する。セッション管理・モデル切替・システム操作を担当する。
+Telegram / Discord / TUI / Web チャットで `/` から始まるメッセージとして送信する。
 
-### 2.1 設計原則
+### 2.1 共通ルール
 
-- **非エージェントループ**: スラッシュコマンドはエージェントループに入らず、即座に処理されて応答を返す
-- **チャネル非依存**: 同じコマンドセットが全チャネルで動作する
-- **YAML 永続化**: provider/model の変更は即座に YAML 設定ファイルに永続化される
+- **即時処理**: `/` で始まる入力はエージェントループを通らずに処理され、セッション履歴にも残らない。未定義のコマンドは `"Unknown command."` を返す。
+- **メンション前置**: Telegram / Discord のグループでは `@botname /model` の形式でも認識する。
+- **設定の永続化**: `/provider`・`/model` の変更は即座に YAML 設定ファイルへ反映する。
+- **秘匿情報**: 応答に API キーや Bot トークンの値を含めない。
 
 ### 2.2 コマンド一覧
 
@@ -108,103 +114,52 @@ Telegram / Discord / TUI / Web チャット のいずれかで `/` から始ま�
 
 | コマンド | 引数 | 説明 |
 |---|---|---|
-| `/new` | なし | 新規セッションを開始。現在のセッション snapshot とメッセージ履歴をクリア |
-| `/compact` | `[instructions]` | 手動 Context Compaction をトリガー。閾値と `compaction.enabled` に関わらず実行し、追加指示を要約の焦点として渡す |
-| `/sessions` | なし | TUI で保存済みセッションの切替オーバーレイを開く（TUI 専用） |
+| `/new` | なし | 新規セッションを開始（会話コンテキストを空にする） |
+| `/compact` | `[instructions]` | 手動で Context Compaction を実行 |
+| `/sessions` | なし | 保存済みセッションの切替オーバーレイを開く（TUI 専用） |
 
 #### プロバイダー・モデル操作
 
-`/provider` と `/model` は `--scope` オプションで操作対象を指定できる。省略時は現在のエージェントに適用される。スコープの値は `global` | `agent:<id>`。
+`--scope` は `global` または `agent:<id>` を指定できる（省略時は現在のエージェント）。
 
 | コマンド | 引数 | 説明 |
 |---|---|---|
-| `/providers` | なし | 全プロバイダー一覧を表示（アクティブマーク付き） |
-| `/provider` | なし | 現在のスコープのプロバイダー/モデルを表示 |
-| `/provider <name>` | `[--scope <SCOPE>]` | プロバイダーを切り替え。モデルは新しいプロバイダーのデフォルトにリセット |
-| `/provider reset` | `[--scope <SCOPE>]` | プロバイダー設定をデフォルトにリセット |
+| `/providers` | なし | 全プロバイダー一覧を表示（アクティブ印付き） |
+| `/provider` | なし | 現在のスコープのプロバイダーとモデルを表示 |
+| `/provider <name>` | `[--scope <SCOPE>]` | プロバイダーを切替（モデルは新プロバイダーの既定値へリセット） |
+| `/provider reset` | `[--scope <SCOPE>]` | プロバイダー設定を既定値へリセット |
 | `/models` | `[--scope <SCOPE>]` | 現在のプロバイダーで利用可能なモデル一覧を表示 |
-| `/model` | なし | 現在のスコープのプロバイダー/モデルを表示 |
-| `/model <name>` | `[--scope <SCOPE>]` | モデルを切り替え |
-| `/model reset` | `[--scope <SCOPE>]` | モデル設定をプロバイダーデフォルトにリセット |
+| `/model` | なし | 現在のスコープのプロバイダーとモデルを表示 |
+| `/model <name>` | `[--scope <SCOPE>]` | モデルを切替 |
+| `/model reset` | `[--scope <SCOPE>]` | モデル設定をプロバイダーの既定値へリセット |
 
-**スコープと設定の対応:**
-
-| スコープ | `/provider <name>` の更新先 | `/model <name>` の更新先 |
+| スコープ | `/provider` の更新先 | `/model` の更新先 |
 |---|---|---|
 | `global` | `config.default_provider` | `config.default_model` |
-| `agent:<id>`（または省略時） | `agents.<id>.provider` | `agents.<id>.model` |
+| `agent:<id>`（省略時を含む） | `agents.<id>.provider` | `agents.<id>.model` |
 
-#### スキル
-
-| コマンド | 引数 | 説明 |
-|---|---|---|
-| `/skills` | なし | ロード済みスキル一覧を表示 |
-
-#### システム操作
+#### スキル・システム操作
 
 | コマンド | 引数 | 説明 |
 |---|---|---|
-| `/status` | なし | 現在のセッション・チャネル状態を表示（provider/model/session/skills） |
-| `/restart` | なし | プロセスを再起動（未実装。`Not implemented yet.` を返す） |
+| `/skills` | なし | `skills_dir` から読み込まれたスキル名と説明を一覧表示 |
+| `/status` | なし | 現在のセッション・チャネル状態を表示（provider / model / session / skills） |
+| `/restart` | なし | プロセス再起動（未実装。`"Not implemented yet."` を返す） |
 
-### 2.3 各コマンドの動作詳細
+### 2.3 主なコマンドの動作
 
-#### `/new`
+- **`/new`**: 現在のセッションの会話コンテキストをリセットし、`"Session cleared."` を返す。過去のメッセージ履歴とツール実行記録は削除されない。
+- **`/compact [instructions]`**: 閾値チェックと `compaction.enabled` に関わらず Context Compaction を実行し、保持境界より前を要約して checkpoint を更新する。`instructions` は要約の焦点として渡され、アーカイブ Markdown は `<state_root>/runtime/groups/<channel>/<chat_id>/conversations/` に出力される。応答は次のいずれか。
+  - `"Compacted N messages to M."`
+  - `"Nothing to compact in this session."`（要約対象がない）
+  - `"Session changed while compacting; nothing was saved. Run /compact again."`（同時更新との競合）
+  - `"Compaction failed: ..."`
+- **`/status`**: 現在のセッション内の情報（チャネル・プロバイダー・モデル・セッション状態）を表示する。稼働中のプロセス診断には `egopulse gateway status`（[§1.3](#13-egopulse-gateway)）を使う。
 
-1. 現在のセッションの `messages_json` を `[]` にリセット（楽観排他）
-2. メッセージ履歴は保持（`messages` / `tool_calls` レコードは削除しない）
-3. 確認メッセージを返信: `"Session cleared."`
-4. 次のメッセージから新しいセッションとして扱われる（同じ `SurfaceContext` で snapshot が空の状態から再構築）
-
-#### `/compact [instructions]`
-
-1. 現在のセッションの context（checkpoint + 保持メッセージ）を読み込む
-2. 閾値チェックと `compaction.enabled` をバイパスして圧縮する
-3. 保持境界より前を要約し、checkpoint を更新する（保持メッセージはそのまま。詳細は [session-lifecycle.md §5](./session-lifecycle.md#5-context-compaction) 参照）
-4. 追加指示があれば要約プロンプトの focus として渡す
-5. アーカイブファイル（Markdown）を `<state_root>/runtime/groups/<channel>/<chat_id>/conversations/` に出力
-6. `chats.revision` の CAS で snapshot を保存する
-7. 結果を返信する
-   - `"Compacted N messages to M."`
-   - `"Nothing to compact in this session."`（要約対象が無い。要約失敗は含まない）
-   - `"Session changed while compacting; nothing was saved. Run /compact again."`（CAS 競合）
-   - `"Compaction failed: ..."`
-
-#### `/status`
-
-セッション・チャネル状態を表示する。ライブランタイム情報の `egopulse gateway status`（§1.6）と異なり、セッションコンテキスト内の情報を扱う。
-
-```
+```text
 Status
 Channel: telegram
 Provider: openrouter
 Model: gpt-5
 Session: active (12 messages)
 ```
-
-#### `/skills`
-
-`skills_dir` から読み込まれたスキルの一覧を表示。各スキルの name と description をリスト形式で返す。
-
-```
-Available skills:
-- pdf (PDF document processing)
-- docx (Word document processing)
-- weather (Weather lookup via wttr.in)
-```
-
-### 2.4 コマンドハンドリングルール
-
-- `/` で始まる入力はすべてスラッシュコマンドとして処理される。Telegram / Discord のグループではメンションを前置しても（`@botname /model`）コマンドとして認識される
-- スラッシュコマンドはエージェントループに入らず、セッション履歴にも記録されない
-- 未定義のコマンドは `"Unknown command."` を返す
-
----
-
-## 3. コマンド共通ルール
-
-### 3.1 秘匿情報の取り扱い
-
-スラッシュコマンドの応答では、API キーや Bot トークンの値を表示しない。
-
----
