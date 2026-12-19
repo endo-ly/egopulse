@@ -12,16 +12,24 @@ use super::{
 
 use super::chat::row_to_stored_message;
 
-fn parse_experienced_at(value: &str) -> Option<DateTime<FixedOffset>> {
+pub(super) const EPISODE_EVENT_COLUMNS: &str = "id, agent_id, experienced_at, encoded_at, kind, title, body_md, \
+     ripple_strength, certainty, sleep_run_id, source_refs_json, created_at, updated_at, \
+     recall_count, last_recalled_at";
+
+pub(super) const EPISODE_ROLLUP_COLUMNS: &str = "id, agent_id, granularity, period_key, \
+     period_start, period_end_exclusive, summary_md, max_ripple, event_count, \
+     generated_run_id, created_at, updated_at, source_fingerprint";
+
+pub(super) fn parse_experienced_at(value: &str) -> Option<DateTime<FixedOffset>> {
     DateTime::parse_from_rfc3339(value).ok()
 }
 
 /// SQLite's `julianday()` is limited to millisecond precision. Query a small
 /// superset around the boundaries, then filter and sort with chrono so the
 /// event set matches the planner exactly.
-const RANGE_MARGIN_DAYS: f64 = 1.0 / 86_400.0;
+pub(super) const RANGE_MARGIN_DAYS: f64 = 1.0 / 86_400.0;
 
-fn row_to_episode_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeEvent> {
+pub(super) fn row_to_episode_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeEvent> {
     let kind = parse_row_enum!(row, 4, EpisodeEventKind)?;
     let certainty = parse_row_enum!(row, 8, EpisodeEventCertainty)?;
     Ok(EpisodeEvent {
@@ -38,10 +46,12 @@ fn row_to_episode_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeEven
         source_refs_json: row.get(10)?,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+        recall_count: row.get(13)?,
+        last_recalled_at: row.get(14)?,
     })
 }
 
-fn row_to_episode_rollup(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeRollup> {
+pub(super) fn row_to_episode_rollup(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeRollup> {
     let granularity = parse_row_enum!(row, 2, RollupGranularity)?;
     Ok(EpisodeRollup {
         id: row.get(0)?,
@@ -74,14 +84,13 @@ impl Database {
         sleep_run_id: &str,
     ) -> Result<Vec<EpisodeEvent>, StorageError> {
         let conn = self.get_conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, agent_id, experienced_at, encoded_at, kind, title, body_md,
-                    ripple_strength, certainty, sleep_run_id, source_refs_json,
-                    created_at, updated_at
+        let sql = format!(
+            "SELECT {EPISODE_EVENT_COLUMNS}
              FROM episode_events
              WHERE sleep_run_id = ?1
-             ORDER BY julianday(experienced_at) DESC, id DESC",
-        )?;
+             ORDER BY julianday(experienced_at) DESC, id DESC"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
         stmt.query_map(params![sleep_run_id], row_to_episode_event)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(Into::into)
@@ -103,15 +112,14 @@ impl Database {
         })?;
 
         let conn = self.get_conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, agent_id, experienced_at, encoded_at, kind, title, body_md,
-                    ripple_strength, certainty, sleep_run_id, source_refs_json,
-                    created_at, updated_at
+        let sql = format!(
+            "SELECT {EPISODE_EVENT_COLUMNS}
              FROM episode_events
              WHERE agent_id = ?1
                AND julianday(experienced_at) >= julianday(?2) - ?4
-               AND julianday(experienced_at) < julianday(?3) + ?4",
-        )?;
+               AND julianday(experienced_at) < julianday(?3) + ?4"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
         let rows = stmt
             .query_map(
                 params![agent_id, start, end_exclusive, RANGE_MARGIN_DAYS],
@@ -204,16 +212,15 @@ impl Database {
     ) -> Result<Vec<EpisodeEvent>, StorageError> {
         let conn = self.get_conn()?;
         let (cursor_at, cursor_id) = cursor.unzip();
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, agent_id, experienced_at, encoded_at, kind, title, body_md,
-                    ripple_strength, certainty, sleep_run_id, source_refs_json,
-                    created_at, updated_at
+        let sql = format!(
+            "SELECT {EPISODE_EVENT_COLUMNS}
              FROM episode_events
              WHERE agent_id = ?1
                AND (?2 IS NULL OR (encoded_at, id) > (?2, ?3))
                AND (encoded_at, id) <= (?4, ?5)
-             ORDER BY encoded_at ASC, id ASC",
-        )?;
+             ORDER BY encoded_at ASC, id ASC"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
         stmt.query_map(
             params![agent_id, cursor_at, cursor_id, upper_bound.0, upper_bound.1],
             row_to_episode_event,
@@ -383,8 +390,8 @@ impl Database {
                 "INSERT INTO episode_events
                      (id, agent_id, experienced_at, encoded_at, kind, title, body_md,
                       ripple_strength, certainty, sleep_run_id, source_refs_json,
-                      created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                      created_at, updated_at, recall_count, last_recalled_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     event.id,
                     event.agent_id,
@@ -399,6 +406,8 @@ impl Database {
                     event.source_refs_json,
                     event.created_at,
                     event.updated_at,
+                    event.recall_count,
+                    event.last_recalled_at,
                 ],
             )?;
         }
@@ -450,15 +459,14 @@ impl Database {
         limit: i64,
     ) -> Result<Vec<EpisodeRollup>, StorageError> {
         let conn = self.get_conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, agent_id, granularity, period_key, period_start, period_end_exclusive,
-                    summary_md, max_ripple, event_count, generated_run_id, created_at, updated_at,
-                    source_fingerprint
+        let sql = format!(
+            "SELECT {EPISODE_ROLLUP_COLUMNS}
              FROM episode_rollups
              WHERE agent_id = ?1 AND granularity = ?2
              ORDER BY period_start DESC
-             LIMIT ?3",
-        )?;
+             LIMIT ?3"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
         stmt.query_map(
             params![agent_id, granularity.to_string(), limit],
             row_to_episode_rollup,
@@ -474,14 +482,13 @@ impl Database {
         before_period_start: &str,
     ) -> Result<Vec<EpisodeRollup>, StorageError> {
         let conn = self.get_conn()?;
-        let mut stmt = conn.prepare_cached(
-            "SELECT id, agent_id, granularity, period_key, period_start, period_end_exclusive,
-                    summary_md, max_ripple, event_count, generated_run_id, created_at, updated_at,
-                    source_fingerprint
+        let sql = format!(
+            "SELECT {EPISODE_ROLLUP_COLUMNS}
              FROM episode_rollups
              WHERE agent_id = ?1 AND granularity = 'month' AND max_ripple >= ?2 AND period_start < ?3
-             ORDER BY period_start DESC",
-        )?;
+             ORDER BY period_start DESC"
+        );
+        let mut stmt = conn.prepare_cached(&sql)?;
         stmt.query_map(
             params![agent_id, min_ripple, before_period_start],
             row_to_episode_rollup,
@@ -734,6 +741,8 @@ mod tests {
             source_refs_json: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
+            recall_count: 0,
+            last_recalled_at: None,
         }
     }
 

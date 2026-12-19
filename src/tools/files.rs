@@ -1,6 +1,7 @@
 //! ファイル操作ツール群 — read / write / edit。
 
 use std::cmp::min;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -9,7 +10,8 @@ use serde_json::json;
 
 use crate::llm::{MessageContent, MessageContentPart, ToolDefinition};
 
-use super::path_guard;
+use super::checked_path::CheckedPath;
+use super::path_guard::{PathAccessMode, RuntimePathPolicy};
 use super::search::resolve_workspace_path;
 use super::text::{
     EditSpec, apply_edits_to_normalized_content, detect_line_ending, first_changed_line,
@@ -53,14 +55,34 @@ pub(crate) fn detect_supported_image_mime_type(bytes: &[u8], path: &Path) -> Opt
     }
 }
 
+async fn read_bytes(path: CheckedPath) -> io::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        path.open()?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+async fn write_bytes(path: CheckedPath, bytes: Vec<u8>) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || path.create()?.write_all(&bytes))
+        .await
+        .map_err(io::Error::other)?
+}
+
 /// Reads text files and images from the workspace, with line/byte truncation.
 pub(crate) struct ReadTool {
     pub(super) workspace_dir: PathBuf,
+    policy: RuntimePathPolicy,
 }
 
 impl ReadTool {
-    pub(crate) fn new(workspace_dir: PathBuf) -> Self {
-        Self { workspace_dir }
+    pub(crate) fn new(workspace_dir: PathBuf, policy: RuntimePathPolicy) -> Self {
+        Self {
+            workspace_dir,
+            policy,
+        }
     }
 }
 
@@ -101,7 +123,7 @@ impl Tool for ReadTool {
     async fn execute(
         &self,
         input: serde_json::Value,
-        _context: &ToolExecutionContext,
+        context: &ToolExecutionContext,
     ) -> ToolResult {
         #[derive(serde::Deserialize)]
         struct Params {
@@ -121,11 +143,12 @@ impl Tool for ReadTool {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = path_guard::check_path(path) {
-            return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
-        }
+        let checked = match self.policy.check(&resolved, context, PathAccessMode::Read) {
+            Ok(checked) => checked,
+            Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
+        };
 
-        let bytes = match tokio::fs::read(&resolved).await {
+        let bytes = match read_bytes(checked).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return ToolResult::error_with_kind(
@@ -182,11 +205,15 @@ impl Tool for ReadTool {
 /// Writes content to a file, creating parent directories as needed.
 pub(crate) struct WriteTool {
     pub(super) workspace_dir: PathBuf,
+    policy: RuntimePathPolicy,
 }
 
 impl WriteTool {
-    pub(crate) fn new(workspace_dir: PathBuf) -> Self {
-        Self { workspace_dir }
+    pub(crate) fn new(workspace_dir: PathBuf, policy: RuntimePathPolicy) -> Self {
+        Self {
+            workspace_dir,
+            policy,
+        }
     }
 }
 
@@ -219,7 +246,7 @@ impl Tool for WriteTool {
     async fn execute(
         &self,
         input: serde_json::Value,
-        _context: &ToolExecutionContext,
+        context: &ToolExecutionContext,
     ) -> ToolResult {
         #[derive(serde::Deserialize)]
         struct Params {
@@ -227,30 +254,23 @@ impl Tool for WriteTool {
             content: String,
         }
 
-        let params: Params = match super::parse_params(input) {
+        let Params { path, content } = match super::parse_params(input) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let path = &params.path;
-        let content = &params.content;
-        let resolved = match resolve_workspace_path(&self.workspace_dir, path) {
+        let resolved = match resolve_workspace_path(&self.workspace_dir, &path) {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = path_guard::check_path(path) {
-            return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
-        }
-        if let Some(parent) = resolved.parent()
-            && let Err(error) = tokio::fs::create_dir_all(parent).await
-        {
-            return ToolResult::error(format!("Failed to create directories: {error}"));
-        }
-        match tokio::fs::write(&resolved, content).await {
-            Ok(()) => ToolResult::success(format!(
-                "Successfully wrote {} bytes to {}",
-                content.len(),
-                path
-            )),
+        let checked = match self.policy.check(&resolved, context, PathAccessMode::Write) {
+            Ok(checked) => checked,
+            Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
+        };
+        let byte_count = content.len();
+        match write_bytes(checked, content.into_bytes()).await {
+            Ok(()) => {
+                ToolResult::success(format!("Successfully wrote {byte_count} bytes to {path}"))
+            }
             Err(error) => ToolResult::error(format!("Failed to write file: {error}")),
         }
     }
@@ -259,11 +279,15 @@ impl Tool for WriteTool {
 /// Applies exact-match text replacements with fuzzy Unicode normalization and overlap detection.
 pub(crate) struct EditTool {
     pub(super) workspace_dir: PathBuf,
+    policy: RuntimePathPolicy,
 }
 
 impl EditTool {
-    pub(crate) fn new(workspace_dir: PathBuf) -> Self {
-        Self { workspace_dir }
+    pub(crate) fn new(workspace_dir: PathBuf, policy: RuntimePathPolicy) -> Self {
+        Self {
+            workspace_dir,
+            policy,
+        }
     }
 }
 
@@ -310,7 +334,7 @@ impl Tool for EditTool {
     async fn execute(
         &self,
         input: serde_json::Value,
-        _context: &ToolExecutionContext,
+        context: &ToolExecutionContext,
     ) -> ToolResult {
         let Some(path) = input.get("path").and_then(|value| value.as_str()) else {
             return ToolResult::error_with_kind(
@@ -326,11 +350,15 @@ impl Tool for EditTool {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = path_guard::check_path(path) {
-            return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
-        }
+        let checked = match self.policy.check(&resolved, context, PathAccessMode::Write) {
+            Ok(checked) => checked,
+            Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
+        };
 
-        let raw_content = match tokio::fs::read_to_string(&resolved).await {
+        let raw_content = match read_bytes(checked.clone()).await.and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+        }) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return ToolResult::error_with_kind(
@@ -353,7 +381,7 @@ impl Tool for EditTool {
             "{bom}{}",
             restore_line_endings(&applied.new_content, original_ending)
         );
-        match tokio::fs::write(&resolved, final_content).await {
+        match write_bytes(checked, final_content.into_bytes()).await {
             Ok(()) => {
                 let diff = generate_diff_string(path, &applied.base_content, &applied.new_content);
                 let first_changed_line =
@@ -507,6 +535,8 @@ fn parse_edit_spec(edit: &serde_json::Value) -> Result<EditSpec, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conversation::ConversationScope;
+    use crate::test_util::test_policy;
     use serde_json::json;
 
     #[test]
@@ -538,5 +568,328 @@ mod tests {
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].old_text, "before");
         assert_eq!(edits[0].new_text, "after");
+    }
+
+    #[tokio::test]
+    async fn read_write_edit_reject_runtime_paths_relative_and_absolute() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let (policy, workspace) = test_policy(root);
+        std::fs::create_dir_all(root.join("runtime")).expect("runtime");
+        let runtime_file = root.join("runtime/egopulse.db");
+        std::fs::write(&runtime_file, "secret-runtime-content").expect("runtime file");
+        let context = crate::test_util::test_tool_context();
+        let read = ReadTool::new(workspace.clone(), policy.clone());
+        let write = WriteTool::new(workspace.clone(), policy.clone());
+        let edit = EditTool::new(workspace, policy);
+        let targets = [
+            PathBuf::from("../runtime/egopulse.db"),
+            runtime_file.clone(),
+        ];
+
+        for target in targets {
+            let target = target.to_string_lossy().into_owned();
+
+            // Act
+            let read_result = read.execute(json!({"path": target}), &context).await;
+            let write_result = write
+                .execute(json!({"path": target, "content": "changed"}), &context)
+                .await;
+            let edit_result = edit
+                .execute(
+                    json!({
+                        "path": target,
+                        "edits": [{"oldText": "secret", "newText": "changed"}]
+                    }),
+                    &context,
+                )
+                .await;
+
+            // Assert
+            assert_eq!(
+                read_result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "read {target}"
+            );
+            assert!(!read_result.content.contains("secret-runtime-content"));
+            assert_eq!(
+                write_result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "write {target}"
+            );
+            assert_eq!(
+                edit_result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "edit {target}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&runtime_file).expect("runtime file"),
+                "secret-runtime-content"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn write_and_edit_reject_agent_memory_and_pulse_updates() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let (policy, workspace) = test_policy(root);
+        let memory_file = root.join("agents/default/memory/episodic.md");
+        let pulse_file = root.join("agents/default/PULSE.yaml");
+        std::fs::create_dir_all(memory_file.parent().expect("memory parent")).expect("memory dir");
+        std::fs::create_dir_all(pulse_file.parent().expect("pulse parent")).expect("pulse dir");
+        std::fs::write(&memory_file, "original-memory").expect("memory file");
+        std::fs::write(&pulse_file, "original-pulse").expect("pulse file");
+        let context = crate::test_util::test_tool_context();
+        let write = WriteTool::new(workspace.clone(), policy.clone());
+        let edit = EditTool::new(workspace, policy);
+        let targets = [memory_file.clone(), pulse_file.clone()];
+
+        for target in targets {
+            let target = target.to_string_lossy().into_owned();
+
+            // Act
+            let write_result = write
+                .execute(json!({"path": target, "content": "changed"}), &context)
+                .await;
+            let edit_result = edit
+                .execute(
+                    json!({
+                        "path": target,
+                        "edits": [{"oldText": "original", "newText": "changed"}]
+                    }),
+                    &context,
+                )
+                .await;
+
+            // Assert
+            assert_eq!(
+                write_result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "write {target}"
+            );
+            assert_eq!(
+                edit_result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "edit {target}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&memory_file).expect("memory file"),
+            "original-memory"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&pulse_file).expect("pulse file"),
+            "original-pulse"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_write_and_edit_reject_other_agent_files() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let (policy, workspace) = test_policy(root);
+        let other_soul = root.join("agents/other/SOUL.md");
+        let other_memory = root.join("agents/other/memory/episodic.md");
+        std::fs::create_dir_all(other_memory.parent().expect("memory parent")).expect("memory dir");
+        std::fs::create_dir_all(other_soul.parent().expect("soul parent")).expect("agent dir");
+        std::fs::write(&other_soul, "other-soul").expect("other soul");
+        std::fs::write(&other_memory, "other-memory").expect("other memory");
+        let context = crate::test_util::test_tool_context();
+        let read = ReadTool::new(workspace.clone(), policy.clone());
+        let write = WriteTool::new(workspace.clone(), policy.clone());
+        let edit = EditTool::new(workspace, policy);
+
+        for target in [&other_soul, &other_memory] {
+            let target = target.to_string_lossy().into_owned();
+
+            // Act
+            let read_result = read.execute(json!({"path": target}), &context).await;
+            let write_result = write
+                .execute(json!({"path": target, "content": "changed"}), &context)
+                .await;
+            let edit_result = edit
+                .execute(
+                    json!({
+                        "path": target,
+                        "edits": [{"oldText": "other", "newText": "changed"}]
+                    }),
+                    &context,
+                )
+                .await;
+
+            // Assert
+            assert_eq!(
+                read_result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "read {target}"
+            );
+            assert_eq!(
+                write_result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "write {target}"
+            );
+            assert_eq!(
+                edit_result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "edit {target}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&other_soul).expect("other soul"),
+            "other-soul"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&other_memory).expect("other memory"),
+            "other-memory"
+        );
+    }
+
+    #[tokio::test]
+    async fn normal_scope_rejects_secret_md_and_secret_scope_allows_read() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let (policy, workspace) = test_policy(root);
+        let secret_file = root.join("agents/default/SECRET.md");
+        std::fs::create_dir_all(secret_file.parent().expect("secret parent")).expect("agent dir");
+        std::fs::write(&secret_file, "secret-content").expect("secret file");
+        let target = secret_file.to_string_lossy().into_owned();
+        let read = ReadTool::new(workspace.clone(), policy.clone());
+        let write = WriteTool::new(workspace, policy);
+        let normal_context = crate::test_util::test_tool_context();
+        let mut secret_context = crate::test_util::test_tool_context();
+        secret_context.scope = ConversationScope::Secret;
+
+        // Act
+        let normal_read = read.execute(json!({"path": target}), &normal_context).await;
+        let normal_write = write
+            .execute(
+                json!({"path": target, "content": "changed"}),
+                &normal_context,
+            )
+            .await;
+        let secret_read = read.execute(json!({"path": target}), &secret_context).await;
+
+        // Assert
+        assert_eq!(normal_read.error_kind, Some(ToolErrorKind::GuardDenied));
+        assert!(!normal_read.content.contains("secret-content"));
+        assert_eq!(normal_write.error_kind, Some(ToolErrorKind::GuardDenied));
+        assert!(!secret_read.is_error, "{}", secret_read.content);
+        assert!(secret_read.content.contains("secret-content"));
+        assert_eq!(
+            std::fs::read_to_string(&secret_file).expect("secret file"),
+            "secret-content"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_rejects_symlink_targets_behind_nonexistent_traversal() {
+        use std::os::unix::fs::symlink;
+
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let (policy, workspace) = test_policy(root);
+        std::fs::create_dir_all(root.join("runtime")).expect("runtime");
+        std::fs::create_dir_all(root.join("agents/other")).expect("other agent");
+        symlink(root.join("runtime"), workspace.join("runtime-link")).expect("runtime link");
+        symlink(root.join("agents/other"), workspace.join("other-link")).expect("other link");
+        symlink(
+            root.join("runtime/broken-target.db"),
+            workspace.join("broken-link"),
+        )
+        .expect("broken link");
+        let context = crate::test_util::test_tool_context();
+        let write = WriteTool::new(workspace.clone(), policy);
+        let cases = [
+            ("nope/../runtime-link/new.db", root.join("runtime/new.db")),
+            (
+                "nope/../other-link/new.db",
+                root.join("agents/other/new.db"),
+            ),
+            ("nope/../broken-link", root.join("runtime/broken-target.db")),
+        ];
+
+        // Act
+        let mut results = Vec::new();
+        for (path, protected_target) in &cases {
+            let result = write
+                .execute(json!({"path": path, "content": "changed"}), &context)
+                .await;
+            results.push((path, result, protected_target));
+        }
+
+        // Assert
+        for (path, result, protected_target) in results {
+            assert_eq!(
+                result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "write {path}"
+            );
+            assert!(
+                !protected_target.exists(),
+                "{path} created a protected file"
+            );
+        }
+        assert!(!workspace.join("nope").exists());
+    }
+
+    #[tokio::test]
+    async fn workspace_with_symlinked_parent_allows_reads_and_blocks_protected_write() {
+        use std::os::unix::fs::symlink;
+
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_root = dir.path().join("real");
+        std::fs::create_dir_all(real_root.join("workspace")).expect("workspace");
+        std::fs::create_dir_all(real_root.join("runtime")).expect("runtime");
+        std::fs::create_dir_all(real_root.join("agents")).expect("agents");
+        std::fs::write(real_root.join("workspace/notes.txt"), "symlink-ok").expect("note");
+        let link_root = dir.path().join("link");
+        symlink(&real_root, &link_root).expect("symlink");
+        let workspace = link_root.join("workspace");
+        let policy = RuntimePathPolicy::new(
+            link_root.join("runtime"),
+            link_root.join("agents"),
+            workspace.clone(),
+        );
+        let context = crate::test_util::test_tool_context();
+        let read = ReadTool::new(workspace.clone(), policy.clone());
+        let write = WriteTool::new(workspace, policy);
+        symlink(
+            real_root.join("runtime/broken-target.db"),
+            real_root.join("workspace/broken-link"),
+        )
+        .expect("broken symlink");
+
+        // Act
+        let read_result = read.execute(json!({"path": "notes.txt"}), &context).await;
+        let write_result = write
+            .execute(
+                json!({"path": "../runtime/new.db", "content": "changed"}),
+                &context,
+            )
+            .await;
+        let broken_link_write = write
+            .execute(
+                json!({"path": "broken-link", "content": "changed"}),
+                &context,
+            )
+            .await;
+
+        // Assert
+        assert!(!read_result.is_error, "{}", read_result.content);
+        assert!(read_result.content.contains("symlink-ok"));
+        assert_eq!(write_result.error_kind, Some(ToolErrorKind::GuardDenied));
+        assert!(!real_root.join("runtime/new.db").exists());
+        assert_eq!(
+            broken_link_write.error_kind,
+            Some(ToolErrorKind::GuardDenied)
+        );
+        assert!(!real_root.join("runtime/broken-target.db").exists());
     }
 }

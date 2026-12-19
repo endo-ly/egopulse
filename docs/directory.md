@@ -194,6 +194,6 @@ SkillManager は両方をスキャンし、同名スキルがある場合はユ�
 
 ## 4. パス解決ルール
 
-エージェントのファイルアクセスは jail なし。相対パスは `workspace/` 基準、絶対パスはそのまま通る。
+エージェントのファイルアクセスは jail なし。相対パスは `workspace/` 基準、絶対パスはそのまま通る。解決済みパスは `path_guard` が正規化と symlink 検査のうえ `RuntimePathPolicy` で検査し、read / write / edit / grep / find / ls に適用する。
 
-機密パス（`.ssh`, `.aws`, `.gnupg`, `.env`, `/proc/self/*` 等）は `path_guard` がブロックする。このチェックは read / write / edit / grep / find / bash の全ツールで適用される。
+`<state_root>/runtime/` 配下、他エージェントの `agents/{other_id}/` 配下、自エージェントの保護ファイル（`memory/` への書き込み・`PULSE.yaml` への書き込み・Normal スコープでの `SECRET.md`）は隔離される。検索ルートが保護ディレクトリの祖先にある場合も、`grep` / `find` は保護ディレクトリを結果に含めない。拒否ルールの詳細と機密パス検査は [security.md §2](./security.md#2-事前検査) を参照。

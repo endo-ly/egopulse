@@ -23,9 +23,9 @@ use crate::storage::{
 
 use super::SleepBatchError;
 use super::episodic_renderer;
-use super::event_extraction::{self, ExtractedEvent};
+use super::event_extraction;
 use super::event_rollup;
-use super::prompt::chunk_token_budget;
+use super::prompt::chunk_char_budget;
 use super::semantic_update;
 
 /// Threshold (≤ 64) at which sleep is skipped due to too few new messages.
@@ -292,32 +292,42 @@ pub async fn run_events_extract(
                 &resolved.model,
             )
             .context_window;
-        let chunk_session_tokens = chunk_token_budget(context_tokens);
+        let max_chars = chunk_char_budget(context_tokens);
 
         let agent_for_chats = resolved_agent.clone();
         let from_for_chats = from_owned.clone();
         let to_for_chats = to_owned.clone();
-        let chats: Vec<(i64, String, String)> = call_blocking(Arc::clone(&db), move |db| {
-            db.get_agent_chats_with_messages_between(
+        let (chats, sessions) = call_blocking(Arc::clone(&db), move |db| {
+            let chats = db.get_agent_chats_with_messages_between(
                 &agent_for_chats,
                 from_for_chats.as_deref(),
                 to_for_chats.as_deref(),
-            )
+            )?;
+            let mut sessions = Vec::with_capacity(chats.len());
+            for (chat_id, channel, external_chat_id) in &chats {
+                let messages = db.get_messages_between(
+                    *chat_id,
+                    from_for_chats.as_deref(),
+                    to_for_chats.as_deref(),
+                )?;
+                if messages.is_empty() {
+                    continue;
+                }
+                sessions.push(event_extraction::ExtractSession {
+                    channel: channel.clone(),
+                    external_chat_id: external_chat_id.clone(),
+                    messages,
+                });
+            }
+            Ok::<_, crate::error::StorageError>((chats, sessions))
         })
         .await?;
 
-        let sources: Vec<(i64, &str, &str)> = chats
-            .iter()
-            .map(|(chat_id, channel, ext_id)| (*chat_id, channel.as_str(), ext_id.as_str()))
-            .collect();
+        let source_chats_json = serde_json::to_string(&chats).map_err(|error| {
+            SleepBatchError::Internal(format!("serialize source_chats_json: {error}"))
+        })?;
 
-        let chunks = event_extraction::build_extract_chunks(
-            &db,
-            &sources,
-            from_owned.as_deref(),
-            to_owned.as_deref(),
-            chunk_session_tokens,
-        )?;
+        let chunks = event_extraction::build_extract_chunks(&sessions, max_chars)?;
 
         let total_chunks = chunks.len();
         let (extracted_events, input_tokens, output_tokens) =
@@ -330,7 +340,7 @@ pub async fn run_events_extract(
             .await?;
 
         let episode_events =
-            event_extraction::to_episode_events(extracted_events, &resolved_agent, &run_id);
+            event_extraction::to_episode_events(extracted_events, &resolved_agent, &run_id)?;
         let event_count = episode_events.len();
 
         let agent_for_replace = resolved_agent.clone();
@@ -351,8 +361,6 @@ pub async fn run_events_extract(
         info!(count = event_count, "backfilled episode events");
 
         let run_id_owned = run_id.clone();
-        let source_chats_json =
-            serde_json::to_string(&sources).unwrap_or_else(|_| "[]".to_string());
         call_blocking(Arc::clone(&db), move |db| {
             db.update_sleep_run_success(
                 &run_id_owned,
@@ -640,7 +648,7 @@ struct BatchContext {
 }
 
 struct ExtractionInput {
-    chunks: Vec<String>,
+    chunks: Vec<event_extraction::ExtractChunk>,
     checkpoints: Vec<SleepStepCheckpoint>,
 }
 
@@ -649,10 +657,8 @@ fn load_extraction_input(
     db: &Database,
     agent_id: &str,
 ) -> Result<ExtractionInput, SleepBatchError> {
-    let max_tokens = chunk_token_budget(ctx.context_tokens);
-    let max_chars = max_tokens.saturating_mul(3);
-    let mut chunks = Vec::new();
-    let mut current = String::new();
+    let max_chars = chunk_char_budget(ctx.context_tokens);
+    let mut sessions = Vec::new();
     let mut checkpoints = Vec::new();
 
     for session in &ctx.sessions {
@@ -688,15 +694,14 @@ fn load_extraction_input(
             updated_at: chrono::Utc::now().to_rfc3339(),
         });
 
-        let text = event_extraction::messages_to_extract_text(&messages);
-        for block in event_extraction::session_blocks(session, &text, max_chars) {
-            event_extraction::append_chunk_block(&mut chunks, &mut current, block, max_chars);
-        }
+        sessions.push(event_extraction::ExtractSession {
+            channel: session.channel.clone(),
+            external_chat_id: session.external_chat_id.clone(),
+            messages,
+        });
     }
 
-    if !current.is_empty() {
-        chunks.push(current);
-    }
+    let chunks = event_extraction::build_extract_chunks(&sessions, max_chars)?;
 
     Ok(ExtractionInput {
         chunks,
@@ -862,22 +867,35 @@ async fn run_event_extraction_step(
     let extract_chunks = input.chunks;
     let total_chunks = extract_chunks.len();
 
-    let extract_result: Result<(Vec<ExtractedEvent>, i64, i64), SleepBatchError> = async {
-        event_extraction::run_extract_events_for_chunks(
-            &ctx.provider,
-            agent_id,
-            extract_chunks,
-            total_chunks,
-        )
-        .await
-    }
+    let extract_result = event_extraction::run_extract_events_for_chunks(
+        &ctx.provider,
+        agent_id,
+        extract_chunks,
+        total_chunks,
+    )
     .await;
 
     let run_id = ctx.run_id.clone();
     match extract_result {
         Ok((extracted_events, inp, out)) => {
-            let episode_events =
-                event_extraction::to_episode_events(extracted_events, agent_id, &ctx.run_id);
+            let episode_events = match event_extraction::to_episode_events(
+                extracted_events,
+                agent_id,
+                &ctx.run_id,
+            ) {
+                Ok(events) => events,
+                Err(error) => {
+                    warn!(error = %error, "failed to encode extracted episode events");
+                    finish_step_failed(
+                        db,
+                        &ctx.run_id,
+                        SleepStepName::EventExtraction,
+                        error.to_string(),
+                    )
+                    .await;
+                    return Ok(());
+                }
+            };
             let event_count = episode_events.len();
             let checkpoints = input.checkpoints;
             let rid = run_id.clone();
@@ -1462,7 +1480,7 @@ async fn run_semantic_update_step(
         return Ok(());
     }
 
-    let max_chars = chunk_token_budget(ctx.context_tokens).saturating_mul(3);
+    let max_chars = chunk_char_budget(ctx.context_tokens);
     let batches = semantic_update::build_event_batches(&events, max_chars);
     let total_batches = batches.len();
     let mut working = ctx.candidate_memory.semantic.clone();
@@ -2243,7 +2261,7 @@ mod tests {
             .expect("create chat")
     }
 
-    fn seed_messages_for_proceed(db: &Database, agent_id: &str) {
+    fn seed_messages_for_proceed(db: &Database, agent_id: &str) -> i64 {
         let chat_id = create_chat(db, agent_id, "");
         for i in 1..=(SKIP_THRESHOLD + 1) {
             store_msg(
@@ -2259,6 +2277,7 @@ mod tests {
             &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
         )
         .expect("save session");
+        chat_id
     }
 
     fn seed_sessions_above_threshold(db: &Database, agent_id: &str, n_chats: usize) {
@@ -3516,6 +3535,104 @@ mod tests {
         let kinds: Vec<EpisodeEventKind> = events.iter().map(|e| e.kind).collect();
         assert!(kinds.contains(&EpisodeEventKind::Insight));
         assert!(kinds.contains(&EpisodeEventKind::Anomaly));
+    }
+
+    #[tokio::test]
+    async fn run_sleep_batch_persists_source_refs_json() {
+        // Arrange
+        let (db, dir) = test_db();
+        let chat_id = seed_messages_for_proceed(&db, "test-agent");
+        let events_response = serde_json::json!({
+            "events": [{
+                "experienced_at": "2025-01-01T00:00:02Z",
+                "kind": "decision",
+                "title": "event with refs",
+                "body_md": "body",
+                "ripple_strength": 3,
+                "certainty": "stated",
+                "source_message_ids": ["m-2", "m-1", "m-2", "ghost-message"]
+            }]
+        })
+        .to_string();
+        let provider = Arc::new(ScenarioProvider::new(
+            events_response,
+            vec![semantic_response("# Semantic")],
+        ));
+        let state = build_test_state_with_llm(db, dir.path(), provider);
+
+        // Act
+        run_sleep_batch(&state, Some("test-agent"), SleepRunTrigger::Manual)
+            .await
+            .expect("batch");
+
+        // Assert
+        let runs = state
+            .db
+            .list_sleep_runs("test-agent", &[], None, 10)
+            .expect("list");
+        let events = state
+            .db
+            .list_episode_events_by_run(&runs[0].id)
+            .expect("events");
+        assert_eq!(events.len(), 1);
+        let expected = serde_json::json!([
+            {"chat_id": chat_id, "message_id": "m-2"},
+            {"chat_id": chat_id, "message_id": "m-1"}
+        ])
+        .to_string();
+        assert_eq!(
+            events[0].source_refs_json.as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn run_events_extract_persists_source_refs_json() {
+        // Arrange
+        let (db, dir) = test_db();
+        let chat_id = create_chat(&db, "test-agent", "-backfill");
+        store_msg(&db, "m-1", chat_id, "first", "2025-01-01T00:00:00Z");
+        store_msg(&db, "m-2", chat_id, "second", "2025-01-01T00:00:01Z");
+        let events_response = serde_json::json!({
+            "events": [{
+                "experienced_at": "2025-01-01T00:00:00Z",
+                "kind": "insight",
+                "title": "backfill event",
+                "body_md": "body",
+                "ripple_strength": 4,
+                "certainty": "stated",
+                "source_message_ids": ["m-1", "ghost-message"]
+            }]
+        })
+        .to_string();
+        let provider = Arc::new(ScenarioProvider::new(events_response, vec![]));
+        let state = build_test_state_with_llm(db, dir.path(), provider);
+
+        // Act
+        run_events_extract(&state, Some("test-agent"), None, None)
+            .await
+            .expect("backfill");
+
+        // Assert
+        let runs = state
+            .db
+            .list_sleep_runs("test-agent", &[], None, 10)
+            .expect("list");
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].trigger, SleepRunTrigger::Backfill);
+        let events = state
+            .db
+            .list_episode_events_by_run(&runs[0].id)
+            .expect("events");
+        assert_eq!(events.len(), 1);
+        let expected = serde_json::json!([
+            {"chat_id": chat_id, "message_id": "m-1"}
+        ])
+        .to_string();
+        assert_eq!(
+            events[0].source_refs_json.as_deref(),
+            Some(expected.as_str())
+        );
     }
 
     #[tokio::test]

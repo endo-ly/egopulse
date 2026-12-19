@@ -10,7 +10,7 @@ LLM エージェントによるシークレット窃取を防ぐ多層防御。
 4. [制約事項](#4-制約事項)
 5. [Secret Mode 隔離戦略](#5-secret-mode-隔離戦略)
 6. [Local API の trust boundary](#6-local-api-の-trust-boundary)
-7. [Bash の隔離](#7-bash-の隔離)
+7. [Bash と検索ツールの隔離](#7-bash-と検索ツールの隔離)
 
 ---
 
@@ -26,7 +26,7 @@ LLM エージェントによるシークレット窃取を防ぐ多層防御。
 │  └ パス検閲     (全ツール)       │
 ├─────────────────────────────────┤
 │  ツール実行                      │
-│  └ bash の隔離  (bash のみ, §7)  │
+│  └ bash・検索の隔離 (§7)         │
 ├─────────────────────────────────┤
 │  事後処理                        │
 │  └ 出力リダクション (全ツール)    │
@@ -99,10 +99,29 @@ LLM エージェントによるシークレット窃取を防ぐ多層防御。
 
 ※ `/proc/cpuinfo`, `/proc/meminfo` 等の数値以外のエントリはシステム情報のため許可。
 
+#### ランタイム隔離境界
+
+`RuntimePathPolicy` は `state_root` から導出した `runtime_dir` / `agents_dir` / `workspace_dir` を正規化して保持し、ファイルツールが解決済みパスに対して `RuntimePathPolicy::check()` で検査する。
+
+| 対象 | モード | 拒否 |
+|---|---|---|
+| `runtime_dir`（`<state_root>/runtime/`）配下 | Read / Write | 常に拒否 |
+| `agents_dir` 自体 | Read / Write | 常に拒否（他エージェント一覧・横断検索の防止） |
+| `agents/{other_id}/` 配下 | Read / Write | 常に拒否 |
+| `agents/{self_id}/memory/` 配下 | Write | 拒否（読み取りは許可） |
+| `agents/{self_id}/PULSE.yaml` | Write | 拒否（`pulse` ツール経由を強制） |
+| `agents/{self_id}/SECRET.md` | Normal スコープの Read / Write | 拒否（Secret スコープでは許可） |
+
+- `grep` / `find` は検索ルートが `runtime_dir` または `agents_dir` の祖先である場合、正規化した検索ルートからの相対パスを glob 特殊文字ごとエスケープした除外パターン（`/runtime` 形式）にして、`rg --glob !/{rel}` / `fd --exclude /{rel}` に渡す。さらに出力パスを `RuntimePathPolicy::check()` でフィルタし、`.gitignore` 探索は `runtime_dir` / `agents_dir` と一致するディレクトリへ立ち入らない。Normal スコープで自エージェント領域を検索する場合は `SECRET.md` も除外対象に加え、件数上限や early-exit が除外対象の行に消費されないようにする
+- `ls` は一覧エントリを同じ境界でフィルタする
+
 #### 検証機能
 
 - **パス正規化**: `..` によるトラバーサルを正規化してから検査
-- **symlink 検証**: 各パスコンポーネントのメタデータを確認し、シンボリックリンクを検出したらブロック（`/tmp`, `/var` は例外）
+- **境界の正規化比較**: 最長の既存祖先を canonicalize し、未存在の末尾を論理正規化してから比較する
+- **symlink 検証**: 入力パスと、最長の既存祖先を canonicalize して `..` を解決した正規化後パスの両方について各パスコンポーネントのメタデータを確認し、シンボリックリンクを検出したらブロック（`/tmp`, `/var` は例外）。正規化後パスに残る symlink は必ず拒否する。`workspace_dir` に入るまでは canonicalize した現在位置が workspace の祖先または一致する間だけ検査を省略し、workspace に入った後の要素は全て検査する
+- **検査とファイル操作の一致**: 検査に合格したパスは正規化済みの `CheckedPath` として返し、`read` / `write` / `edit` / `ls` / `send_attachment` はこの型を通してだけファイルを開く。ルートから 1 要素ずつ symlink をたどらずに開くため、検査後にパスの要素が symlink へ差し替えられた場合はエラーになり、保護範囲の外へ到達しない（**実装**: [checked_path.rs](../src/tools/checked_path.rs)）
+- **検索プロセスの隔離**: `grep` / `find` は別プロセス（`rg` / `fd`）がファイルを開くため、`bash` と同じ隔離（§7）の中で起動する
 - **`/proc/` 包括チェック**: `/proc/self/` または `/proc/<数値>/` をコマンド経由・ファイルツール経由を問わずブロック
 - **シェル文字列検査**: Bash の完全な構文解析は行わず、コメントを含むコマンド文字列全体をパス検査する。コメント中の機密語が誤検知される場合がある。エスケープ引用符やコマンド置換を含む文字列を、コメント扱いで検査対象から除外しない。
 
@@ -115,9 +134,11 @@ Bash は `--noprofile --norc -c` で起動し、ログイン設定や起動フ�
 | ツール | チェック関数 |
 |---|---|
 | `bash` | `check_command_paths()` — コマンド文字列内のパスを検査（機密ファイルに加えて機密ディレクトリ/サブパスも検出） |
-| `read` / `write` / `edit` | `check_path()` — ファイルパスを検査 |
-| `grep` | `check_path()` + `rg --glob` 除外 — 検索ルート検査に加えて機密配下（`.ssh` / `.env` / `.config/gcloud` 等）の再帰検索を除外 |
-| `find` / `ls` | `check_path()` — 検索パスを検査 |
+| `read` / `write` / `edit` | `RuntimePathPolicy::check()` — `resolve_workspace_path()` 後の解決済みパスを Read / Write モードで検査 |
+| `grep` | `RuntimePathPolicy::check()` + `rg --glob !/{rel}` — 検索ルートを検査し、機密配下と保護ディレクトリを除外する `--glob` を渡す。出力パスも再検査する |
+| `find` | `RuntimePathPolicy::check()` + `fd --exclude /{rel}` — 検索ルートと出力パスを検査し、保護ディレクトリを除外する。`.gitignore` 探索は保護ディレクトリへ立ち入らない |
+| `ls` | `RuntimePathPolicy::check()` — 検索パスと一覧エントリを検査 |
+| `send_attachment` | `check_path()` — workspace 内に正規化したパスを静的ブラックリスト検査 |
 
 ---
 
@@ -195,7 +216,7 @@ prefix を持たない値や Config に登録されていない値も、周囲�
 
 - Shell ツール（`bash` / `write` / `edit`）によるプロセス外への秘密書き出しは、本リダクションでは防げない。出力をマスクする役割であり、プロセスの隔離は §7 が担う。
 - LLM への Prompt Injection により Agent が秘密値を加工・断片化して出力する経路を完全に封止する保証はない。値ベース・prefix ベース・文脈ベースのリダクションは可能な限り広く覆うが、完全な exfiltration 防止を主張しない。
-- ツール実行そのものを禁止・隔離する境界は事前検査（§2）と bash の隔離（§7）で担う。
+- ツール実行そのものを禁止・隔離する境界は事前検査（§2）と bash・検索ツールの隔離（§7）で担う。
 
 ---
 
@@ -239,6 +260,7 @@ Sleep Batch・PULSE は `ConversationScope::Normal` の DB（`egopulse.db`）の
 - Secret スコープのチャットメッセージは `episodic.md` 等に昇格しない
 - PULSE は Secret スコープのチャットで発火・投稿しない
 - `pulse` ツールは Secret 会話からの呼び出しを拒否する（Pulse の実行・配送は通常スコープで行われるため、秘匿内容の取り込みを構造的に防ぐ）
+- `memory_recall` は Secret スコープでも、エピソード・ロールアップ・`event_id` 起点の文脈を `egopulse.db` から read-only で参照し、`messages` 検索と `(chat_id, seq)` の会話文脈だけを `secret.db` から参照する。Secret スコープでは想起実績（`recall_count` / `last_recalled_at`）を更新せず、Normal スコープから `secret.db` の内容は見えない。`secret.db` が未設定の場合、メッセージ系の操作だけがエラーになり、通常記憶の参照は継続できる
 
 ### 5.3 ログ Redaction
 
@@ -279,12 +301,12 @@ Local API の Turn は Session の Channel identity を維持するが、TUI Cli
 
 ---
 
-## 7. Bash の隔離
+## 7. Bash と検索ツールの隔離
 
-**対象**: `bash`（Linux）  
+**対象**: `bash` / `grep` / `find`（Linux）  
 **実装**: [bash_sandbox.rs](../src/tools/bash_sandbox.rs)
 
-字句検査（§2）はスクリプトの作成や動的なパス組み立てで迂回できる。bash の子プロセスは bubblewrap (`bwrap`) の中で起動し、EgoPulse の私有データと秘密を OS レベルで見えなくする。
+字句検査（§2）はスクリプトの作成や動的なパス組み立てで迂回できる。また、検索中のパスの差し替えは呼び出し側の検査では防げない。`bash` と検索ツール（`rg` / `fd`）の子プロセスは bubblewrap (`bwrap`) の中で起動し、EgoPulse の私有データと秘密を OS レベルで見えなくする。
 
 ### 守る範囲
 
@@ -307,17 +329,19 @@ Local API の Turn は Session の Channel identity を維持するが、TUI Cli
 |---|---|
 | ファイルシステム | ホストのものをそのまま見せる。PID・ネットワーク・`/run` も分離しないため、`systemctl`・`journalctl`・tmux（呼び出しをまたいで残るセッションを含む）は通常どおり使える |
 | Capability | Docker が root のコンテナに既定で与える組から `CAP_MKNOD` を除いたものに絞る。パッケージ管理等の通常の root 作業は動く。一方で `CAP_SYS_ADMIN`（マウント）・`CAP_SYS_PTRACE`（他プロセスの検査）・`CAP_DAC_READ_SEARCH`（ファイルハンドル経由の読み取り）を持たないため、隠したマウントの解除、`/proc/<pid>/root` / `/proc/<pid>/fd` 経由の読み取り、より多くの Capability を持つプロセス（root で動く通常のサービス等）の環境変数の読み取りは拒否される |
+| 作業ディレクトリ | `--chdir` で明示する。起動の途中で移動・削除されていた場合は、別の場所で実行せずに失敗する |
 | `bwrap` の場所 | システムのディレクトリ（`/usr/bin`、`/usr/local/bin`、`/bin`）からだけ探し、`PATH` 上の偽の実行ファイルを掴まない |
 
 ### 隔離できない場合
 
-起動時に、Linux であること、`bwrap` が見つかること、隠すパスのマウントを含む本番と同じ構成で実際に起動できることを確かめる。満たさない場合は bash を隔離せずに実行し、次の方法で知らせる。
+起動時に、Linux であること、`bwrap` が見つかること、隠すパスのマウントを含む本番と同じ構成で実際に起動できることを確かめる。満たさない場合は `bash` と検索ツールを隔離せずに実行し、次の方法で知らせる。
 
 - 起動時の `warn` ログ（理由付き）
 - `/api/status` の `bash_sandbox`（`{"enabled": false, "reason": "..."}`）と `egopulse gateway status` の表示
 
 ### 残るリスク
 
+- 検索中に他エージェント領域や `SECRET.md` への symlink に差し替えられた場合の `grep` / `find` の読み取り。隔離が隠すのは `runtime/` と `.env` だけであり、これらは `bash` からも読める
 - `systemd-run` や `docker` など、隔離の外でプロセスを起動する手段を使った迂回
 - ディスク装置を直接読む経路
 - 設定を保存すると `.env` が置き換えられ、それ以前から動き続けているプロセス（tmux のセッションなど）からは新しい `.env` が見える

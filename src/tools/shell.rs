@@ -32,7 +32,7 @@ pub(crate) struct BashTool {
     skill_manager: Arc<SkillManager>,
     /// Secrets file used for fallback resolution.
     dotenv: DotenvFile,
-    sandbox: BashSandbox,
+    sandbox: Arc<BashSandbox>,
 }
 
 impl BashTool {
@@ -40,7 +40,7 @@ impl BashTool {
         workspace_dir: PathBuf,
         skill_manager: Arc<SkillManager>,
         dotenv: DotenvFile,
-        sandbox: BashSandbox,
+        sandbox: Arc<BashSandbox>,
     ) -> Self {
         Self {
             workspace_dir,
@@ -173,9 +173,8 @@ impl BashTool {
         let stderr = output
             .try_clone()
             .map_err(|error| format!("Failed to prepare bash output file: {error}"))?;
-        let mut cmd = self.sandbox.bash_command(command);
-        cmd.current_dir(&self.workspace_dir)
-            .stdout(Stdio::from(output))
+        let mut cmd = self.sandbox.bash_command(command, &self.workspace_dir);
+        cmd.stdout(Stdio::from(output))
             .stderr(Stdio::from(stderr))
             .process_group(0)
             .kill_on_drop(true)
@@ -454,7 +453,7 @@ mod tests {
             workspace,
             skills,
             DotenvFile::for_config(Some(&dir.path().join("egopulse.config.yaml"))),
-            crate::test_util::unisolated_bash(),
+            Arc::new(crate::test_util::unisolated_bash()),
         );
         let context = crate::test_util::test_tool_context();
 
@@ -495,7 +494,7 @@ mod tests {
             workspace,
             skills,
             DotenvFile::default(),
-            crate::test_util::unisolated_bash(),
+            Arc::new(crate::test_util::unisolated_bash()),
         );
 
         // Act
@@ -561,7 +560,7 @@ mod tests {
             workspace.clone(),
             skills,
             DotenvFile::default(),
-            crate::test_util::unisolated_bash(),
+            Arc::new(crate::test_util::unisolated_bash()),
         );
         let output_path = dir.path().join("bash-output.txt");
         let command = concat!(
@@ -612,7 +611,7 @@ mod tests {
             workspace,
             skills,
             DotenvFile::default(),
-            crate::test_util::unisolated_bash(),
+            Arc::new(crate::test_util::unisolated_bash()),
         );
         let marker = dir.path().join("orphan-process-ran");
         let command = format!("( sleep 2; touch '{}' ) & wait", marker.display());

@@ -8,7 +8,7 @@ use crate::error::StorageError;
 ///
 /// スキーマを変更する際はこの値をインクリメントし、
 /// `run_migrations` に対応する `if version < N` ブロックを追加する。
-pub(super) const SCHEMA_VERSION: i64 = 27;
+pub(super) const SCHEMA_VERSION: i64 = 28;
 
 /// `db_meta` に格納されたスキーマバージョンを読み取る。
 ///
@@ -151,6 +151,118 @@ const RECOVERIES_DDL: &str = "
         ON recoveries(due_at) WHERE state = 'pending';
     CREATE INDEX IF NOT EXISTS idx_recoveries_chain
         ON recoveries(chain_id);
+";
+
+/// External-content FTS5 index and sync triggers for the memory tables.
+const EPISODE_FTS_DDL: &str = "
+    CREATE VIRTUAL TABLE IF NOT EXISTS episode_events_fts USING fts5(
+        title,
+        body_md,
+        content='episode_events',
+        content_rowid='rowid',
+        tokenize='trigram'
+    );
+
+    CREATE TRIGGER IF NOT EXISTS episode_events_ai AFTER INSERT ON episode_events BEGIN
+        INSERT INTO episode_events_fts(rowid, title, body_md)
+        VALUES (new.rowid, new.title, new.body_md);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS episode_events_ad AFTER DELETE ON episode_events BEGIN
+        INSERT INTO episode_events_fts(episode_events_fts, rowid, title, body_md)
+        VALUES ('delete', old.rowid, old.title, old.body_md);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS episode_events_au
+    AFTER UPDATE OF title, body_md ON episode_events BEGIN
+        INSERT INTO episode_events_fts(episode_events_fts, rowid, title, body_md)
+        VALUES ('delete', old.rowid, old.title, old.body_md);
+        INSERT INTO episode_events_fts(rowid, title, body_md)
+        VALUES (new.rowid, new.title, new.body_md);
+    END;
+
+    INSERT INTO episode_events_fts(episode_events_fts) VALUES('rebuild');
+
+    CREATE VIRTUAL TABLE IF NOT EXISTS episode_rollups_fts USING fts5(
+        summary_md,
+        content='episode_rollups',
+        content_rowid='rowid',
+        tokenize='trigram'
+    );
+
+    CREATE TRIGGER IF NOT EXISTS episode_rollups_ai AFTER INSERT ON episode_rollups BEGIN
+        INSERT INTO episode_rollups_fts(rowid, summary_md)
+        VALUES (new.rowid, new.summary_md);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS episode_rollups_ad AFTER DELETE ON episode_rollups BEGIN
+        INSERT INTO episode_rollups_fts(episode_rollups_fts, rowid, summary_md)
+        VALUES ('delete', old.rowid, old.summary_md);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS episode_rollups_au
+    AFTER UPDATE OF summary_md ON episode_rollups BEGIN
+        INSERT INTO episode_rollups_fts(episode_rollups_fts, rowid, summary_md)
+        VALUES ('delete', old.rowid, old.summary_md);
+        INSERT INTO episode_rollups_fts(rowid, summary_md)
+        VALUES (new.rowid, new.summary_md);
+    END;
+
+    INSERT INTO episode_rollups_fts(episode_rollups_fts) VALUES('rebuild');
+";
+
+/// External-content FTS5 index and sync triggers for conversation messages.
+///
+/// Shared by both databases. Only conversational rows are indexed; system
+/// events, tool payloads, and agent-to-agent traffic stay out of the index.
+/// Tool results are stored as assistant messages and are told apart only by
+/// their `parent_message_id`.
+/// Updates use one trigger because SQLite does not define the firing order of
+/// separate triggers, and the old entry must be removed before the new one is
+/// added.
+const MESSAGES_FTS_DDL: &str = "
+    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        content,
+        content='messages',
+        content_rowid='rowid',
+        tokenize='trigram'
+    );
+
+    CREATE TRIGGER IF NOT EXISTS messages_ai
+    AFTER INSERT ON messages
+    WHEN new.message_kind = 'message' AND new.sender_kind IN ('user', 'assistant')
+        AND new.parent_message_id IS NULL
+    BEGIN
+        INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS messages_ad
+    AFTER DELETE ON messages
+    WHEN old.message_kind = 'message' AND old.sender_kind IN ('user', 'assistant')
+        AND old.parent_message_id IS NULL
+    BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, content)
+        VALUES ('delete', old.rowid, old.content);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS messages_au
+    AFTER UPDATE OF content, message_kind, sender_kind, parent_message_id ON messages
+    BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, content)
+        SELECT 'delete', old.rowid, old.content
+        WHERE old.message_kind = 'message' AND old.sender_kind IN ('user', 'assistant')
+          AND old.parent_message_id IS NULL;
+        INSERT INTO messages_fts(rowid, content)
+        SELECT new.rowid, new.content
+        WHERE new.message_kind = 'message' AND new.sender_kind IN ('user', 'assistant')
+          AND new.parent_message_id IS NULL;
+    END;
+
+    INSERT INTO messages_fts(messages_fts) VALUES('delete-all');
+    INSERT INTO messages_fts(rowid, content)
+    SELECT rowid, content FROM messages
+    WHERE message_kind = 'message' AND sender_kind IN ('user', 'assistant')
+      AND parent_message_id IS NULL;
 ";
 
 /// 未適用のマイグレーションを逐次実行する。
@@ -1286,6 +1398,26 @@ pub(super) fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         version = 27;
     }
 
+    if version < 28 {
+        let tx = conn.unchecked_transaction()?;
+        add_column_if_missing(
+            &tx,
+            "episode_events",
+            "recall_count",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column_if_missing(&tx, "episode_events", "last_recalled_at", "TEXT")?;
+        tx.execute_batch(EPISODE_FTS_DDL)?;
+        tx.execute_batch(MESSAGES_FTS_DDL)?;
+        set_schema_version_in_tx(
+            &tx,
+            28,
+            "add recall tracking and FTS5 indexes for events, rollups, and messages",
+        )?;
+        tx.commit()?;
+        version = 28;
+    }
+
     debug_assert_eq!(version, SCHEMA_VERSION, "all migrations applied");
     Ok(())
 }
@@ -1341,7 +1473,7 @@ fn migrate_session_snapshots_to_envelope(
 /// Secret DB のスキーマバージョン。
 ///
 /// `egopulse.db` とは独立して管理する。
-pub(super) const SECRET_SCHEMA_VERSION: i64 = 12;
+pub(super) const SECRET_SCHEMA_VERSION: i64 = 13;
 
 /// Secret DB のマイグレーションを実行する。
 ///
@@ -1724,6 +1856,14 @@ pub(super) fn run_secret_migrations(conn: &Connection) -> Result<(), StorageErro
         set_schema_version_in_tx(&tx, 12, "add recoveries ledger (secret db)")?;
         tx.commit()?;
         version = 12;
+    }
+
+    if version < 13 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(MESSAGES_FTS_DDL)?;
+        set_schema_version_in_tx(&tx, 13, "add messages FTS5 index (secret db)")?;
+        tx.commit()?;
+        version = 13;
     }
 
     debug_assert_eq!(version, SECRET_SCHEMA_VERSION);
@@ -3716,5 +3856,481 @@ mod tests {
             )
             .expect("existing run survives");
         assert_eq!(snapshot, None);
+    }
+
+    fn rollback_to_v27(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS episode_events_ai;
+             DROP TRIGGER IF EXISTS episode_events_ad;
+             DROP TRIGGER IF EXISTS episode_events_au;
+             DROP TRIGGER IF EXISTS episode_rollups_ai;
+             DROP TRIGGER IF EXISTS episode_rollups_ad;
+             DROP TRIGGER IF EXISTS episode_rollups_au;
+             DROP TRIGGER IF EXISTS messages_ai;
+             DROP TRIGGER IF EXISTS messages_ad;
+             DROP TRIGGER IF EXISTS messages_au;
+             DROP TABLE IF EXISTS episode_events_fts;
+             DROP TABLE IF EXISTS episode_rollups_fts;
+             DROP TABLE IF EXISTS messages_fts;
+             ALTER TABLE episode_events DROP COLUMN recall_count;
+             ALTER TABLE episode_events DROP COLUMN last_recalled_at;
+             UPDATE db_meta SET value = '27' WHERE key = 'schema_version';",
+        )
+        .expect("reset schema to v27");
+    }
+
+    fn rollback_secret_to_v12(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS messages_ai;
+             DROP TRIGGER IF EXISTS messages_ad;
+             DROP TRIGGER IF EXISTS messages_au;
+             DROP TABLE IF EXISTS messages_fts;
+             UPDATE db_meta SET value = '12' WHERE key = 'schema_version';",
+        )
+        .expect("reset secret schema to v12");
+    }
+
+    fn fts_event_ids(conn: &rusqlite::Connection, query: &str) -> Vec<String> {
+        conn.prepare(
+            "SELECT e.id
+             FROM episode_events_fts
+             JOIN episode_events e ON e.rowid = episode_events_fts.rowid
+             WHERE episode_events_fts MATCH ?1
+             ORDER BY e.id",
+        )
+        .expect("prepare event fts query")
+        .query_map([query], |row| row.get(0))
+        .expect("query event fts")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect event fts")
+    }
+
+    fn fts_rollup_ids(conn: &rusqlite::Connection, query: &str) -> Vec<String> {
+        conn.prepare(
+            "SELECT r.id
+             FROM episode_rollups_fts
+             JOIN episode_rollups r ON r.rowid = episode_rollups_fts.rowid
+             WHERE episode_rollups_fts MATCH ?1
+             ORDER BY r.id",
+        )
+        .expect("prepare rollup fts query")
+        .query_map([query], |row| row.get(0))
+        .expect("query rollup fts")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect rollup fts")
+    }
+
+    fn fts_message_ids(conn: &rusqlite::Connection, query: &str) -> Vec<String> {
+        conn.prepare(
+            "SELECT m.id
+             FROM messages_fts
+             JOIN messages m ON m.rowid = messages_fts.rowid
+             WHERE messages_fts MATCH ?1
+             ORDER BY m.id",
+        )
+        .expect("prepare message fts query")
+        .query_map([query], |row| row.get(0))
+        .expect("query message fts")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("collect message fts")
+    }
+
+    /// Rank 1 also compares the index with the content table. `messages_fts`
+    /// indexes a subset of `messages`, so only its internal structure is checked.
+    fn assert_all_fts_integrity(conn: &rusqlite::Connection) {
+        conn.execute_batch(
+            "INSERT INTO episode_events_fts(episode_events_fts, rank) VALUES('integrity-check', 1);
+             INSERT INTO episode_rollups_fts(episode_rollups_fts, rank) VALUES('integrity-check', 1);
+             INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');",
+        )
+        .expect("fts integrity check");
+    }
+
+    #[test]
+    fn migration_v27_to_v28_builds_fts_indexes_and_adds_recall_columns() {
+        // Arrange: v27 database holding one event, one rollup, and messages
+        // spanning every indexed and excluded shape.
+        let conn = rusqlite::Connection::open_in_memory().expect("conn");
+        super::run_migrations(&conn).expect("fresh migrations");
+        rollback_to_v27(&conn);
+        conn.execute(
+            "INSERT INTO episode_events
+                (id, agent_id, experienced_at, encoded_at, kind, title, body_md,
+                 ripple_strength, certainty, sleep_run_id, source_refs_json,
+                 created_at, updated_at)
+             VALUES ('evt-v27', 'agent-a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                     'insight', 'eventv27marker title', 'eventv27marker body',
+                     3, 'stated', 'run-1', NULL,
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert v27 event");
+        conn.execute(
+            "INSERT INTO episode_rollups
+                (id, agent_id, granularity, period_key, period_start, period_end_exclusive,
+                 summary_md, max_ripple, event_count, generated_run_id, created_at, updated_at)
+             VALUES ('rollup-v27', 'agent-a', 'week', '2026-W01',
+                     '2025-12-29T00:00:00Z', '2026-01-05T00:00:00Z',
+                     'rollupv27marker summary', 3, 1, 'run-1',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert v27 rollup");
+        for (id, content, sender_kind, message_kind) in [
+            ("msg-user", "v27marker usermsg", "user", "message"),
+            (
+                "msg-assistant",
+                "v27marker assistantmsg",
+                "assistant",
+                "message",
+            ),
+            (
+                "msg-tool",
+                "toolcallnoise payload",
+                "assistant",
+                "tool_call",
+            ),
+            (
+                "msg-system",
+                "systemeventnoise payload",
+                "system",
+                "message",
+            ),
+            (
+                "msg-agent-send",
+                "agentsendnoise payload",
+                "tool",
+                "agent_send",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO messages
+                    (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind)
+                 VALUES (?1, 1, 'sender', ?2, ?3, '2026-01-01T00:00:00Z', ?4)",
+                rusqlite::params![id, content, sender_kind, message_kind],
+            )
+            .expect("insert v27 message");
+        }
+        conn.execute(
+            "INSERT INTO messages
+                (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind,
+                 parent_message_id)
+             VALUES ('msg-tool-result', 1, 'sender', 'toolresultnoise payload', 'assistant',
+                     '2026-01-01T00:00:00Z', 'message', 'msg-assistant')",
+            [],
+        )
+        .expect("insert v27 tool result");
+
+        // Act
+        super::run_migrations(&conn).expect("migrate v27 to v28");
+
+        // Assert: existing events keep defaults for the new recall columns.
+        assert_eq!(schema_version(&conn), 28);
+        let (recall_count, last_recalled_at): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT recall_count, last_recalled_at FROM episode_events WHERE id = 'evt-v27'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("recall columns on existing event");
+        assert_eq!(recall_count, 0);
+        assert_eq!(last_recalled_at, None);
+
+        // Assert: all three tables are searchable through FTS and join back by rowid.
+        assert_eq!(fts_event_ids(&conn, "eventv27marker"), vec!["evt-v27"]);
+        assert_eq!(fts_rollup_ids(&conn, "rollupv27marker"), vec!["rollup-v27"]);
+        assert_eq!(
+            fts_message_ids(&conn, "v27marker"),
+            vec!["msg-assistant", "msg-user"]
+        );
+
+        // Assert: excluded message rows are absent from messages_fts.
+        for excluded in [
+            "toolcallnoise",
+            "toolresultnoise",
+            "systemeventnoise",
+            "agentsendnoise",
+        ] {
+            assert!(
+                fts_message_ids(&conn, excluded).is_empty(),
+                "{excluded} must not be indexed"
+            );
+        }
+        assert_all_fts_integrity(&conn);
+    }
+
+    #[test]
+    fn secret_migration_v12_to_v13_indexes_messages_without_episode_tables() {
+        // Arrange: v12 secret database with one eligible and two excluded messages.
+        let conn = rusqlite::Connection::open_in_memory().expect("conn");
+        super::run_secret_migrations(&conn).expect("fresh secret migrations");
+        rollback_secret_to_v12(&conn);
+        for (id, content, sender_kind, message_kind) in [
+            ("s-user", "secretv12marker usermsg", "user", "message"),
+            (
+                "s-tool",
+                "secrettoolnoise payload",
+                "assistant",
+                "tool_call",
+            ),
+            ("s-system", "secretsystemnoise payload", "system", "message"),
+        ] {
+            conn.execute(
+                "INSERT INTO messages
+                    (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind)
+                 VALUES (?1, 1, 'sender', ?2, ?3, '2026-01-01T00:00:00Z', ?4)",
+                rusqlite::params![id, content, sender_kind, message_kind],
+            )
+            .expect("insert secret message");
+        }
+        conn.execute(
+            "INSERT INTO messages
+                (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind,
+                 parent_message_id)
+             VALUES ('s-tool-result', 1, 'sender', 'secretresultnoise payload', 'assistant',
+                     '2026-01-01T00:00:00Z', 'message', 's-user')",
+            [],
+        )
+        .expect("insert secret tool result");
+
+        // Act
+        super::run_secret_migrations(&conn).expect("migrate secret v12 to v13");
+
+        // Assert: existing eligible rows are searchable; exclusions stay out.
+        assert_eq!(schema_version(&conn), 13);
+        assert_eq!(fts_message_ids(&conn, "secretv12marker"), vec!["s-user"]);
+        assert!(fts_message_ids(&conn, "secrettoolnoise").is_empty());
+        assert!(fts_message_ids(&conn, "secretsystemnoise").is_empty());
+        assert!(fts_message_ids(&conn, "secretresultnoise").is_empty());
+        conn.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');")
+            .expect("secret messages fts integrity check");
+
+        // Assert: the secret DB never grows episode tables or indexes.
+        let episode_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'episode_%'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("episode table count");
+        assert_eq!(episode_tables, 0);
+    }
+
+    #[test]
+    fn episode_event_fts_stays_in_sync_and_ignores_recall_metadata_updates() {
+        // Arrange
+        let conn = rusqlite::Connection::open_in_memory().expect("conn");
+        super::run_migrations(&conn).expect("fresh migrations");
+        conn.execute(
+            "INSERT INTO episode_events
+                (id, agent_id, experienced_at, encoded_at, kind, title, body_md,
+                 ripple_strength, certainty, sleep_run_id, source_refs_json,
+                 created_at, updated_at)
+             VALUES ('evt-sync', 'agent-a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
+                     'insight', 'alphaevent title', 'alphaevent body',
+                     3, 'stated', 'run-1', NULL,
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert event");
+        assert_eq!(fts_event_ids(&conn, "alphaevent"), vec!["evt-sync"]);
+
+        // Act: update title/body, then update only recall metadata.
+        conn.execute(
+            "UPDATE episode_events
+             SET title = 'betaevent title', body_md = 'betaevent body'
+             WHERE id = 'evt-sync'",
+            [],
+        )
+        .expect("update event text");
+        assert!(fts_event_ids(&conn, "alphaevent").is_empty());
+        assert_eq!(fts_event_ids(&conn, "betaevent"), vec!["evt-sync"]);
+
+        conn.execute(
+            "UPDATE episode_events
+             SET recall_count = recall_count + 1,
+                 last_recalled_at = '2026-02-01T00:00:00Z'
+             WHERE id = 'evt-sync'",
+            [],
+        )
+        .expect("update recall metadata");
+
+        // Assert: recall metadata update leaves the FTS index intact.
+        assert_eq!(fts_event_ids(&conn, "betaevent"), vec!["evt-sync"]);
+        assert!(fts_event_ids(&conn, "alphaevent").is_empty());
+        let (recall_count, last_recalled_at): (i64, Option<String>) = conn
+            .query_row(
+                "SELECT recall_count, last_recalled_at FROM episode_events WHERE id = 'evt-sync'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("recall metadata persisted");
+        assert_eq!(recall_count, 1);
+        assert_eq!(last_recalled_at.as_deref(), Some("2026-02-01T00:00:00Z"));
+        assert_all_fts_integrity(&conn);
+
+        // Act: delete the event.
+        conn.execute("DELETE FROM episode_events WHERE id = 'evt-sync'", [])
+            .expect("delete event");
+
+        // Assert: the deleted event is no longer searchable.
+        assert!(fts_event_ids(&conn, "betaevent").is_empty());
+        assert_all_fts_integrity(&conn);
+    }
+
+    #[test]
+    fn episode_rollup_fts_syncs_through_upsert_update_and_delete() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("runtime").join("egopulse.db");
+        let db = super::super::Database::new(&db_path).expect("db");
+        let mut rollup = crate::storage::EpisodeRollup {
+            id: "rollup-sync".to_string(),
+            agent_id: "agent-a".to_string(),
+            granularity: crate::storage::RollupGranularity::Week,
+            period_key: "2026-W01".to_string(),
+            period_start: "2025-12-29T00:00:00Z".to_string(),
+            period_end_exclusive: "2026-01-05T00:00:00Z".to_string(),
+            summary_md: "alpharollup summary".to_string(),
+            max_ripple: 3,
+            event_count: 1,
+            source_fingerprint: None,
+            generated_run_id: "run-1".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        db.upsert_episode_rollup(&rollup).expect("insert rollup");
+        {
+            let conn = db.get_conn().expect("conn");
+            assert_eq!(fts_rollup_ids(&conn, "alpharollup"), vec!["rollup-sync"]);
+        }
+
+        // Act: upsert the same period with a new summary (ON CONFLICT DO UPDATE).
+        rollup.summary_md = "betarollup summary".to_string();
+        db.upsert_episode_rollup(&rollup).expect("upsert rollup");
+
+        // Assert: old term is gone and new term hits the same row.
+        {
+            let conn = db.get_conn().expect("conn");
+            assert!(fts_rollup_ids(&conn, "alpharollup").is_empty());
+            assert_eq!(fts_rollup_ids(&conn, "betarollup"), vec!["rollup-sync"]);
+
+            // Act: delete the rollup.
+            conn.execute("DELETE FROM episode_rollups WHERE id = 'rollup-sync'", [])
+                .expect("delete rollup");
+
+            // Assert
+            assert!(fts_rollup_ids(&conn, "betarollup").is_empty());
+            assert_all_fts_integrity(&conn);
+        }
+    }
+
+    #[test]
+    fn messages_fts_tracks_content_and_index_membership_updates() {
+        // Arrange
+        let conn = rusqlite::Connection::open_in_memory().expect("conn");
+        super::run_migrations(&conn).expect("fresh migrations");
+        conn.execute(
+            "INSERT INTO messages
+                (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind)
+             VALUES ('m-user', 1, 'alice', 'alphamsg payload', 'user',
+                     '2026-01-01T00:00:00Z', 'message')",
+            [],
+        )
+        .expect("insert eligible message");
+        conn.execute(
+            "INSERT INTO messages
+                (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind)
+             VALUES ('m-excluded', 1, 'sys', 'epsilonmsg payload', 'system',
+                     '2026-01-01T00:00:00Z', 'message')",
+            [],
+        )
+        .expect("insert excluded message");
+        assert_eq!(fts_message_ids(&conn, "alphamsg"), vec!["m-user"]);
+        assert!(fts_message_ids(&conn, "epsilonmsg").is_empty());
+
+        // Act / Assert: content update reindexes the row.
+        conn.execute(
+            "UPDATE messages SET content = 'betamsg payload' WHERE id = 'm-user'",
+            [],
+        )
+        .expect("update content");
+        assert!(fts_message_ids(&conn, "alphamsg").is_empty());
+        assert_eq!(fts_message_ids(&conn, "betamsg"), vec!["m-user"]);
+
+        // Act / Assert: sender_kind change removes and restores index membership.
+        conn.execute(
+            "UPDATE messages SET sender_kind = 'system' WHERE id = 'm-user'",
+            [],
+        )
+        .expect("exclude by sender_kind");
+        assert!(fts_message_ids(&conn, "betamsg").is_empty());
+        conn.execute(
+            "UPDATE messages SET sender_kind = 'assistant' WHERE id = 'm-user'",
+            [],
+        )
+        .expect("re-include by sender_kind");
+        assert_eq!(fts_message_ids(&conn, "betamsg"), vec!["m-user"]);
+
+        // Act / Assert: message_kind change removes and restores index membership.
+        conn.execute(
+            "UPDATE messages SET message_kind = 'tool_call' WHERE id = 'm-user'",
+            [],
+        )
+        .expect("exclude by message_kind");
+        assert!(fts_message_ids(&conn, "betamsg").is_empty());
+        conn.execute(
+            "UPDATE messages SET message_kind = 'message' WHERE id = 'm-user'",
+            [],
+        )
+        .expect("re-include by message_kind");
+        assert_eq!(fts_message_ids(&conn, "betamsg"), vec!["m-user"]);
+
+        // Act / Assert: linking to a parent marks a tool result and removes it.
+        conn.execute(
+            "UPDATE messages SET parent_message_id = 'm-parent' WHERE id = 'm-user'",
+            [],
+        )
+        .expect("exclude by parent_message_id");
+        assert!(fts_message_ids(&conn, "betamsg").is_empty());
+        conn.execute(
+            "UPDATE messages SET parent_message_id = NULL WHERE id = 'm-user'",
+            [],
+        )
+        .expect("re-include by parent_message_id");
+        assert_eq!(fts_message_ids(&conn, "betamsg"), vec!["m-user"]);
+
+        // Act / Assert: editing while excluded does not index, and re-inclusion
+        // indexes the latest content.
+        conn.execute(
+            "UPDATE messages
+             SET message_kind = 'system_event', content = 'gammamsg payload'
+             WHERE id = 'm-user'",
+            [],
+        )
+        .expect("edit while excluded");
+        assert!(fts_message_ids(&conn, "betamsg").is_empty());
+        assert!(fts_message_ids(&conn, "gammamsg").is_empty());
+        conn.execute(
+            "UPDATE messages SET message_kind = 'message' WHERE id = 'm-user'",
+            [],
+        )
+        .expect("re-include after edit");
+        assert!(fts_message_ids(&conn, "betamsg").is_empty());
+        assert_eq!(fts_message_ids(&conn, "gammamsg"), vec!["m-user"]);
+
+        // Act / Assert: a previously excluded row enters the index when it becomes eligible.
+        conn.execute(
+            "UPDATE messages SET sender_kind = 'user' WHERE id = 'm-excluded'",
+            [],
+        )
+        .expect("include excluded message");
+        assert_eq!(fts_message_ids(&conn, "epsilonmsg"), vec!["m-excluded"]);
+
+        // Act / Assert: delete removes the row from the index.
+        conn.execute("DELETE FROM messages WHERE id = 'm-user'", [])
+            .expect("delete message");
+        assert!(fts_message_ids(&conn, "gammamsg").is_empty());
+        assert_all_fts_integrity(&conn);
     }
 }

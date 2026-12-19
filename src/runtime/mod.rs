@@ -418,6 +418,12 @@ async fn build_runtime_tooling(
         Arc::clone(&deps.db),
     )));
 
+    tools.register_tool(Box::new(crate::tools::MemoryRecallTool::new(
+        Arc::clone(config_manager),
+        Arc::clone(&deps.db),
+        deps.secret_db.clone(),
+    )));
+
     Ok(RuntimeTooling {
         tools: Arc::new(tools),
         mcp_manager,
@@ -674,9 +680,7 @@ fn build_app_state_dependencies(
             tracing::warn!("failed to provision default SOUL.md: {error}");
         }
     }
-    let memory_loader = Arc::new(MemoryLoader::new(
-        PathBuf::from(&config.state_root).join("agents"),
-    ));
+    let memory_loader = Arc::new(MemoryLoader::new(config.agents_dir()));
 
     Ok(AppStateDependencies {
         db,

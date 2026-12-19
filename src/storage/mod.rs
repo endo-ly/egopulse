@@ -38,12 +38,18 @@ macro_rules! define_enum {
     (
         $(#[$outer:meta])*
         $vis:vis enum $name:ident {
-            $($variant:ident => $str:expr),+ $(,)?
+            $(
+                $(#[$variant_attr:meta])*
+                $variant:ident => $str:expr
+            ),+ $(,)?
         }
     ) => {
         $(#[$outer])*
         $vis enum $name {
-            $($variant,)+
+            $(
+                $(#[$variant_attr])*
+                $variant,
+            )+
         }
 
         impl fmt::Display for $name {
@@ -94,6 +100,7 @@ mod meta;
 mod metrics;
 mod migration;
 mod pulse;
+mod recall;
 mod recovery;
 mod sleep;
 mod tool;
@@ -103,6 +110,9 @@ pub(crate) use backup::BackupSettings;
 pub(crate) use metrics::{
     AgentActivity, FailureRecord, FailureSource, PulseIntentionUsage, SleepRunCount,
     SleepUsageMinute, ToolCallCount, TurnFact, UsageMinute,
+};
+pub(crate) use recall::{
+    EpisodeSearchFilter, MessageSearchFilter, RecalledMessage, RollupSearchFilter, SearchTokens,
 };
 pub(crate) use recovery::{FailureEntry, Recovery, RecoveryPlan};
 pub(crate) use tool::{
@@ -647,8 +657,10 @@ define_enum! {
 }
 
 define_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
     pub(crate) enum EpisodeEventKind {
+        #[serde(rename = "self")]
         Self_ => "self",
         Relationship => "relationship",
         World => "world",
@@ -661,7 +673,8 @@ define_enum! {
 }
 
 define_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+    #[serde(rename_all = "lowercase")]
     pub(crate) enum EpisodeEventCertainty {
         Stated => "stated",
         Derived => "derived",
@@ -776,6 +789,15 @@ pub(crate) struct PulseRun {
     pub attention_snapshot: Option<String>,
 }
 
+/// Reference to a conversation message that an episode event was extracted from.
+///
+/// Persisted as elements of the `episode_events.source_refs_json` array.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EpisodeSourceRef {
+    pub chat_id: i64,
+    pub message_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EpisodeEvent {
     pub id: String,
@@ -791,6 +813,8 @@ pub(crate) struct EpisodeEvent {
     pub source_refs_json: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub recall_count: i64,
+    pub last_recalled_at: Option<String>,
 }
 
 /// A derived summary rollup over a week or month of episode events.

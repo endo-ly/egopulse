@@ -130,16 +130,42 @@ step 名は DB の `step_name` 値を正式名称とする。
 
 1. `sleep_step_checkpoints` から各 chat の最終カーソルを読み取る
 2. カーソル以降のメッセージを `messages` テーブルから取得（upper bound は実行時点の最新メッセージ）
-3. メッセージをテキスト化（tool result は 200 文字で truncate、`<thinking>` タグ除去）
-4. トークン制限でチャンク分割
-5. 各チャンクを LLM に渡し、イベントを抽出
-6. 抽出されたイベントを `episode_events` テーブルに保存 + chat ごとの checkpoint 更新
+3. メッセージを `<session>` / `<message>` XML に整形する
+4. 文字数上限でメッセージ境界を保ったままチャンク分割する
+5. 各チャンクを LLM に渡し、イベントを抽出する
+6. チャンク内のメッセージ参照だけで `source_message_ids` を解決し、`source_refs_json` 付きで `episode_events` に保存 + chat ごとの checkpoint 更新
+
+Backfill（`egopulse events extract`）も同じチャンク生成・参照解決経路を使用する。
+
+### 入力形式
+
+各チャンクは `<sessions>` 内に埋め込まれる `<session>` ブロック列で、各メッセージは次の形式を持つ。
+
+```xml
+<session channel="discord" chat="123456789">
+<message id="msg-001" ts="2026-05-20T14:30:00Z" role="user">hello</message>
+<message id="msg-002" ts="2026-05-20T14:30:05Z" role="assistant">hi</message>
+</session>
+```
+
+- 属性値と本文の XML 特殊文字はそれぞれのエスケープ規則で 1 回だけエスケープする
+- 本文は `<thinking>` 系タグを除去し、改行を `\n` に変換する
+- tool result は `role="tool"` とし、200 文字（`MAX_TOOL_RESULT_TEXT_CHARS`）で切り詰める
+- `<session>` ラッパー・`<message>` タグ・エスケープ後の膨張を含め、各チャンクは `chunk_token_budget × 3` 文字以内に収める
+- 1 メッセージだけで上限を超える場合は本文だけを切り詰め、`</message>` と `</session>` を必ず閉じる。エスケープ済み文字列の途中では切らない
+
+### 参照解決と保存
+
+- LLM は各イベントに `source_message_ids`（`<message id="...">` の `id` 値の配列）を出力する。キー省略時は空配列として扱い、配列でない場合や要素が文字列でない場合はパース失敗として 1 回リトライする
+- 参照解決は、そのイベントを抽出したチャンクの `message_refs` のみを対象にする。チャンクに存在しない ID は除外し、件数を `tracing::warn!` に記録する（ID や本文はログに含めない）
+- 同一 `message_id` が同じチャンク内の複数チャットに存在する場合は、`experienced_at` に最も近いメッセージの `(chat_id, timestamp)` を選ぶ
+- 解決結果は出現順で重複排除し、`[{"chat_id": 1, "message_id": "msg-001"}, ...]` の JSON 配列として `source_refs_json` に保存する。解決結果が空の場合は `NULL`
 
 ### 入力
 
 | パラメータ | 説明 |
 |---|---|
-| セッションテキスト | `messages` テーブルから取得した生メッセージ履歴 |
+| セッションテキスト | `messages` テーブルから取得したメッセージ履歴を `<session>` / `<message>` XML 化したもの |
 | agent_id | エージェント識別子 |
 | チャンク番号 | 現在のチャンク番号 / 総チャンク数 |
 
@@ -154,7 +180,8 @@ step 名は DB の `step_name` 値を正式名称とする。
       "title": "Sleep Batch の記憶構成を再設計",
       "body_md": "episode_events を正本とし、episodic / semantic の2ファイルを導出する構成にした",
       "ripple_strength": 4,
-      "certainty": "stated"
+      "certainty": "stated",
+      "source_message_ids": ["msg-001"]
     }
   ]
 }

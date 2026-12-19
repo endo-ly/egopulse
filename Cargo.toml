@@ -30,6 +30,7 @@ htmd = "0.5"
 libc = "0.2"
 include_dir = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "multipart"] }
+rustix = { version = "1.1.6", features = ["fs"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 pulldown-cmark = "0.13"

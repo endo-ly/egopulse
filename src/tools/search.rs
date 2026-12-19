@@ -1,19 +1,20 @@
 //! 検索ツール群 — grep / find / ls。
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
+use std::{fs, io};
 
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::llm::ToolDefinition;
 
-use super::path_guard;
+use super::bash_sandbox::BashSandbox;
+use super::path_guard::{self, PathAccessMode, RuntimePathPolicy};
 use super::text::{format_size, truncate_head};
 use super::{
     DEFAULT_FIND_LIMIT, DEFAULT_GREP_LIMIT, DEFAULT_GREP_TIMEOUT_SECS, DEFAULT_LS_LIMIT,
@@ -23,7 +24,7 @@ use super::{
 
 /// 相対パスを working_dir 基準に解決し、絶対パスはそのまま通す。
 ///
-/// 機密パスのブロックは `path_guard::check_path` で別途行う。
+/// 機密パスと隔離境界の検査は `RuntimePathPolicy::check` で別途行う。
 pub(crate) fn resolve_workspace_path(
     workspace_dir: &Path,
     requested_path: &str,
@@ -93,11 +94,21 @@ async fn kill_on_timeout(child: &mut tokio::process::Child) {
 /// Searches file contents via ripgrep with regex/literal and context line support.
 pub(crate) struct GrepTool {
     pub(super) workspace_dir: PathBuf,
+    policy: RuntimePathPolicy,
+    sandbox: Arc<BashSandbox>,
 }
 
 impl GrepTool {
-    pub(crate) fn new(workspace_dir: PathBuf) -> Self {
-        Self { workspace_dir }
+    pub(crate) fn new(
+        workspace_dir: PathBuf,
+        policy: RuntimePathPolicy,
+        sandbox: Arc<BashSandbox>,
+    ) -> Self {
+        Self {
+            workspace_dir,
+            policy,
+            sandbox,
+        }
     }
 }
 
@@ -154,7 +165,7 @@ impl Tool for GrepTool {
     async fn execute(
         &self,
         input: serde_json::Value,
-        _context: &ToolExecutionContext,
+        context: &ToolExecutionContext,
     ) -> ToolResult {
         #[derive(serde::Deserialize)]
         struct Params {
@@ -187,7 +198,7 @@ impl Tool for GrepTool {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = check_resolved_path(&resolved) {
+        if let Err(reason) = self.policy.check(&resolved, context, PathAccessMode::Read) {
             return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
         }
 
@@ -200,10 +211,13 @@ impl Tool for GrepTool {
         let file_glob = params.glob.as_deref();
 
         let (cwd, target) = command_scope_for_path(&resolved);
-        let mut command = Command::new("rg");
+        let show_path = resolved.is_dir();
+        let mut command = self.sandbox.command("rg", cwd);
         command.process_group(0).kill_on_drop(true);
         command
             .arg("--line-number")
+            .arg("--with-filename")
+            .arg("--null")
             .arg("--color=never")
             .arg("--hidden");
         if ignore_case {
@@ -221,12 +235,14 @@ impl Tool for GrepTool {
         for blocked_glob in path_guard::blocked_ripgrep_exclude_globs() {
             command.arg("--glob").arg(blocked_glob);
         }
+        for pattern in self.policy.search_exclude_patterns(cwd, context) {
+            command.arg("--glob").arg(format!("!{pattern}"));
+        }
         command
             .arg("-e")
             .arg(pattern)
             .arg("--")
             .arg(target)
-            .current_dir(cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -291,13 +307,15 @@ impl Tool for GrepTool {
                 if stdout_exceeded {
                     let _ = child.start_kill();
                 }
-                let stdout = String::from_utf8_lossy(&stdout_bytes).replace("\r\n", "\n");
+                let stdout = String::from_utf8_lossy(&stdout_bytes);
                 let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
-                if stdout.trim().is_empty() && status.code() == Some(1) {
+                // rg reports "no match" as a silent exit code 1; a sandbox that
+                // fails to start rg exits with 1 and explains itself on stderr.
+                if status.code() == Some(1) && stderr.is_empty() {
                     return ToolResult::success("No matches found".to_string());
                 }
-                if !status.success() && status.code() != Some(1) {
+                if !status.success() {
                     return ToolResult::error_with_kind(
                         ToolErrorKind::ExitNonZero,
                         if stderr.is_empty() {
@@ -309,11 +327,17 @@ impl Tool for GrepTool {
                 }
 
                 let mut lines_truncated = false;
-                let lines = stdout
-                    .lines()
-                    .filter(|line| !line.is_empty())
-                    .map(|line| {
-                        let (truncated, was_truncated) = truncate_grep_line(line);
+                let lines = parse_grep_records(&stdout, cwd, show_path)
+                    .into_iter()
+                    .filter(|record| {
+                        record.path.as_deref().is_none_or(|path| {
+                            self.policy
+                                .check(path, context, PathAccessMode::Read)
+                                .is_ok()
+                        })
+                    })
+                    .map(|record| {
+                        let (truncated, was_truncated) = truncate_grep_line(&record.display);
                         lines_truncated |= was_truncated;
                         truncated
                     })
@@ -378,11 +402,21 @@ impl Tool for GrepTool {
 /// Finds files by glob pattern via fd, respecting .gitignore.
 pub(crate) struct FindTool {
     pub(super) workspace_dir: PathBuf,
+    policy: RuntimePathPolicy,
+    sandbox: Arc<BashSandbox>,
 }
 
 impl FindTool {
-    pub(crate) fn new(workspace_dir: PathBuf) -> Self {
-        Self { workspace_dir }
+    pub(crate) fn new(
+        workspace_dir: PathBuf,
+        policy: RuntimePathPolicy,
+        sandbox: Arc<BashSandbox>,
+    ) -> Self {
+        Self {
+            workspace_dir,
+            policy,
+            sandbox,
+        }
     }
 }
 
@@ -423,7 +457,7 @@ impl Tool for FindTool {
     async fn execute(
         &self,
         input: serde_json::Value,
-        _context: &ToolExecutionContext,
+        context: &ToolExecutionContext,
     ) -> ToolResult {
         #[derive(serde::Deserialize)]
         struct Params {
@@ -443,7 +477,7 @@ impl Tool for FindTool {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = check_resolved_path(&resolved) {
+        if let Err(reason) = self.policy.check(&resolved, context, PathAccessMode::Read) {
             return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
         }
 
@@ -460,7 +494,7 @@ impl Tool for FindTool {
                 .to_path_buf()
         };
 
-        let mut command = Command::new("fd");
+        let mut command = self.sandbox.command("fd", &self.workspace_dir);
         command
             .arg("--glob")
             .arg("--color=never")
@@ -471,7 +505,8 @@ impl Tool for FindTool {
             .arg((limit + 1).to_string());
         let ignore_files = tokio::task::spawn_blocking({
             let search_dir = search_dir.clone();
-            move || collect_gitignore_files(&search_dir)
+            let policy = self.policy.clone();
+            move || collect_gitignore_files(&search_dir, &policy)
         })
         .await
         .unwrap_or_default();
@@ -479,6 +514,9 @@ impl Tool for FindTool {
             command.arg("--ignore-file").arg(ignore_file);
         }
         for excluded in path_guard::blocked_fd_exclude_patterns() {
+            command.arg("--exclude").arg(excluded);
+        }
+        for excluded in self.policy.search_exclude_patterns(&search_dir, context) {
             command.arg("--exclude").arg(excluded);
         }
         command
@@ -528,7 +566,11 @@ impl Tool for FindTool {
                 } else {
                     search_dir.join(path)
                 };
-                if check_resolved_path(&resolved_path).is_err() {
+                if self
+                    .policy
+                    .check(&resolved_path, context, PathAccessMode::Read)
+                    .is_err()
+                {
                     return None;
                 }
                 let relative = path
@@ -574,9 +616,10 @@ impl Tool for FindTool {
     }
 }
 
-fn collect_gitignore_files(root: &Path) -> Vec<PathBuf> {
+fn collect_gitignore_files(root: &Path, policy: &RuntimePathPolicy) -> Vec<PathBuf> {
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut results = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
+    let mut stack = vec![root];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -587,7 +630,7 @@ fn collect_gitignore_files(root: &Path) -> Vec<PathBuf> {
                 continue;
             };
             if file_type.is_dir() {
-                if should_skip_gitignore_dir(&path) {
+                if should_skip_gitignore_dir(&path) || policy.is_protected_search_dir(&path) {
                     continue;
                 }
                 stack.push(path);
@@ -612,11 +655,15 @@ fn should_skip_gitignore_dir(path: &Path) -> bool {
 /// Lists directory entries alphabetically with `/` suffix for subdirectories.
 pub(crate) struct LsTool {
     pub(super) workspace_dir: PathBuf,
+    policy: RuntimePathPolicy,
 }
 
 impl LsTool {
-    pub(crate) fn new(workspace_dir: PathBuf) -> Self {
-        Self { workspace_dir }
+    pub(crate) fn new(workspace_dir: PathBuf, policy: RuntimePathPolicy) -> Self {
+        Self {
+            workspace_dir,
+            policy,
+        }
     }
 }
 
@@ -653,7 +700,7 @@ impl Tool for LsTool {
     async fn execute(
         &self,
         input: serde_json::Value,
-        _context: &ToolExecutionContext,
+        context: &ToolExecutionContext,
     ) -> ToolResult {
         #[derive(serde::Deserialize)]
         struct Params {
@@ -672,43 +719,42 @@ impl Tool for LsTool {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = check_resolved_path(&resolved) {
-            return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
-        }
-        if !resolved.exists() {
-            return ToolResult::error_with_kind(
-                ToolErrorKind::NotFound,
-                format!("Path not found: {}", resolved.display()),
-            );
-        }
-        if !resolved.is_dir() {
-            return ToolResult::error_with_kind(
-                ToolErrorKind::InvalidInput,
-                format!("Not a directory: {}", resolved.display()),
-            );
-        }
+        let checked = match self.policy.check(&resolved, context, PathAccessMode::Read) {
+            Ok(checked) => checked,
+            Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
+        };
         let limit = params
             .limit
             .map(|value| value.max(1) as usize)
             .unwrap_or(DEFAULT_LS_LIMIT);
 
-        let mut entries = match tokio::fs::read_dir(&resolved).await {
-            Ok(mut dir) => {
-                let mut names = Vec::new();
-                while let Some(entry) = dir.next_entry().await.ok().flatten() {
-                    let entry_path = entry.path();
-                    if check_resolved_path(&entry_path).is_err() {
-                        continue;
-                    }
-                    let mut name = entry.file_name().to_string_lossy().to_string();
-                    if let Ok(file_type) = entry.file_type().await {
-                        if file_type.is_dir() {
-                            name.push('/');
-                        }
-                    }
-                    names.push(name);
-                }
-                names
+        let listed = tokio::task::spawn_blocking(move || checked.read_dir())
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)));
+        let mut entries = match listed {
+            Ok(entries) => entries
+                .into_iter()
+                .filter(|(name, _)| {
+                    self.policy
+                        .check(&resolved.join(name), context, PathAccessMode::Read)
+                        .is_ok()
+                })
+                .map(|(name, is_dir)| {
+                    let suffix = if is_dir { "/" } else { "" };
+                    format!("{}{suffix}", name.to_string_lossy())
+                })
+                .collect::<Vec<_>>(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return ToolResult::error_with_kind(
+                    ToolErrorKind::NotFound,
+                    format!("Path not found: {}", resolved.display()),
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                return ToolResult::error_with_kind(
+                    ToolErrorKind::InvalidInput,
+                    format!("Not a directory: {}", resolved.display()),
+                );
             }
             Err(error) => return ToolResult::error(format!("Cannot read directory: {error}")),
         };
@@ -804,6 +850,479 @@ pub(crate) fn command_scope_for_path(path: &Path) -> (&Path, &str) {
     }
 }
 
-fn check_resolved_path(path: &Path) -> Result<(), String> {
-    path_guard::check_path(path.to_string_lossy().as_ref())
+struct GrepRecord {
+    path: Option<PathBuf>,
+    display: String,
+}
+
+/// Splits `rg --null` output into records. Lines without a NUL (context
+/// separators and binary-file notices) carry no path.
+fn parse_grep_records(stdout: &str, cwd: &Path, show_path: bool) -> Vec<GrepRecord> {
+    stdout
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let Some((path, rest)) = line.split_once('\0') else {
+                return GrepRecord {
+                    path: None,
+                    display: line.to_string(),
+                };
+            };
+            let display = if show_path {
+                format!("{path}{}{rest}", grep_line_separator(rest))
+            } else {
+                rest.to_string()
+            };
+            GrepRecord {
+                path: Some(cwd.join(path)),
+                display,
+            }
+        })
+        .collect()
+}
+
+/// Returns the separator rg uses for this line: `:` for a match, `-` for context.
+fn grep_line_separator(numbered_line: &str) -> char {
+    let after_number = numbered_line.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if after_number.starts_with('-') {
+        '-'
+    } else {
+        ':'
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conversation::ConversationScope;
+    use crate::test_util::test_policy;
+    use serde_json::json;
+
+    fn unsandboxed() -> Arc<BashSandbox> {
+        Arc::new(crate::test_util::unisolated_bash())
+    }
+
+    #[tokio::test]
+    async fn grep_find_ls_reject_runtime_and_other_agent_paths() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let (policy, workspace) = test_policy(root);
+        std::fs::create_dir_all(root.join("runtime")).expect("runtime");
+        std::fs::write(root.join("runtime/egopulse.db"), "secret-runtime-content")
+            .expect("runtime file");
+        let other_agent = root.join("agents/other");
+        std::fs::create_dir_all(other_agent.join("memory")).expect("other agent");
+        std::fs::write(other_agent.join("SOUL.md"), "other-soul").expect("other soul");
+        let context = crate::test_util::test_tool_context();
+        let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let find = FindTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let ls = LsTool::new(workspace, policy);
+        let targets = [
+            "../runtime".to_string(),
+            root.join("runtime").to_string_lossy().into_owned(),
+        ];
+
+        // Act
+        let mut results = Vec::new();
+        for target in targets {
+            let grep_result = grep
+                .execute(json!({"pattern": "secret", "path": target}), &context)
+                .await;
+            let find_result = find
+                .execute(json!({"pattern": "*", "path": target}), &context)
+                .await;
+            let ls_result = ls.execute(json!({"path": target}), &context).await;
+            results.push((target, grep_result, find_result, ls_result));
+        }
+        let other_agent = other_agent.to_string_lossy().into_owned();
+        let other_grep = grep
+            .execute(json!({"pattern": "other", "path": other_agent}), &context)
+            .await;
+        let other_find = find
+            .execute(json!({"pattern": "*", "path": other_agent}), &context)
+            .await;
+        let other_ls = ls.execute(json!({"path": other_agent}), &context).await;
+
+        // Assert
+        for (target, grep_result, find_result, ls_result) in results {
+            assert_eq!(
+                grep_result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "grep {target}"
+            );
+            assert!(!grep_result.content.contains("secret-runtime-content"));
+            assert_eq!(
+                find_result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "find {target}"
+            );
+            assert_eq!(
+                ls_result.error_kind,
+                Some(ToolErrorKind::GuardDenied),
+                "ls {target}"
+            );
+        }
+        assert_eq!(other_grep.error_kind, Some(ToolErrorKind::GuardDenied));
+        assert_eq!(other_find.error_kind, Some(ToolErrorKind::GuardDenied));
+        assert_eq!(other_ls.error_kind, Some(ToolErrorKind::GuardDenied));
+    }
+
+    #[tokio::test]
+    async fn search_tools_exclude_protected_dirs_but_keep_workspace_runtime_directories() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let (policy, workspace) = test_policy(root);
+        std::fs::create_dir_all(root.join("runtime")).expect("runtime");
+        std::fs::create_dir_all(root.join("agents/default")).expect("agents");
+        std::fs::create_dir_all(workspace.join("my-app/runtime")).expect("workspace runtime");
+        std::fs::write(root.join("runtime/secret.txt"), "hidden-runtime-marker").expect("secret");
+        std::fs::write(
+            workspace.join("my-app/runtime/app.txt"),
+            "visible-runtime-marker",
+        )
+        .expect("visible");
+        let context = crate::test_util::test_tool_context();
+        let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let find = FindTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let ls = LsTool::new(workspace, policy);
+        let search_root = root.to_string_lossy().into_owned();
+
+        // Act
+        let grep_result = grep
+            .execute(
+                json!({"pattern": "runtime-marker", "path": search_root}),
+                &context,
+            )
+            .await;
+        let find_result = find
+            .execute(json!({"pattern": "*.txt", "path": search_root}), &context)
+            .await;
+        let ls_result = ls.execute(json!({"path": search_root}), &context).await;
+
+        // Assert
+        assert!(!grep_result.is_error, "{}", grep_result.content);
+        assert!(grep_result.content.contains("visible-runtime-marker"));
+        assert!(!grep_result.content.contains("hidden-runtime-marker"));
+        assert!(!find_result.is_error, "{}", find_result.content);
+        assert!(
+            find_result
+                .content
+                .contains("workspace/my-app/runtime/app.txt"),
+            "{}",
+            find_result.content
+        );
+        assert!(!find_result.content.contains("runtime/secret.txt"));
+        assert!(!ls_result.is_error, "{}", ls_result.content);
+        assert!(ls_result.content.contains("workspace/"));
+        assert!(!ls_result.content.contains("runtime/"));
+        assert!(!ls_result.content.contains("agents/"));
+    }
+
+    #[tokio::test]
+    async fn normal_scope_hides_secret_md_for_search_tools_and_secret_scope_allows_it() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let (policy, workspace) = test_policy(root);
+        let agent_dir = root.join("agents/default");
+        std::fs::create_dir_all(&agent_dir).expect("agent dir");
+        std::fs::write(agent_dir.join("notes.md"), "public-marker\n").expect("notes");
+        let secret_lines = std::iter::repeat_n("secret-leak-token", 200)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(agent_dir.join("SECRET.md"), format!("{secret_lines}\n")).expect("secret");
+        let agent_path = agent_dir.to_string_lossy().into_owned();
+        let normal_context = crate::test_util::test_tool_context();
+        let mut secret_context = crate::test_util::test_tool_context();
+        secret_context.scope = ConversationScope::Secret;
+        let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let find = FindTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let ls = LsTool::new(workspace, policy);
+
+        // Act
+        let normal_grep = grep
+            .execute(
+                json!({
+                    "pattern": "secret-leak-token|public-marker",
+                    "path": agent_path,
+                    "limit": 1
+                }),
+                &normal_context,
+            )
+            .await;
+        let normal_find = find
+            .execute(json!({"pattern": "*", "path": agent_path}), &normal_context)
+            .await;
+        let normal_ls = ls
+            .execute(json!({"path": agent_path}), &normal_context)
+            .await;
+        let secret_grep = grep
+            .execute(
+                json!({
+                    "pattern": "secret-leak-token",
+                    "path": agent_path,
+                    "limit": 1
+                }),
+                &secret_context,
+            )
+            .await;
+        let secret_find = find
+            .execute(json!({"pattern": "*", "path": agent_path}), &secret_context)
+            .await;
+        let secret_ls = ls
+            .execute(json!({"path": agent_path}), &secret_context)
+            .await;
+
+        // Assert
+        assert!(!normal_grep.is_error, "{}", normal_grep.content);
+        assert!(normal_grep.content.contains("public-marker"));
+        assert!(!normal_grep.content.contains("secret-leak-token"));
+        assert!(!normal_grep.content.contains("SECRET.md"));
+        assert!(!normal_find.is_error, "{}", normal_find.content);
+        assert!(normal_find.content.contains("notes.md"));
+        assert!(!normal_find.content.contains("SECRET.md"));
+        assert!(!normal_ls.is_error, "{}", normal_ls.content);
+        assert!(normal_ls.content.contains("notes.md"));
+        assert!(!normal_ls.content.contains("SECRET.md"));
+        assert!(!secret_grep.is_error, "{}", secret_grep.content);
+        assert!(secret_grep.content.contains("SECRET.md"));
+        assert!(secret_grep.content.contains("secret-leak-token"));
+        assert!(!secret_find.is_error, "{}", secret_find.content);
+        assert!(secret_find.content.contains("SECRET.md"));
+        assert!(!secret_ls.is_error, "{}", secret_ls.content);
+        assert!(secret_ls.content.contains("SECRET.md"));
+    }
+
+    #[tokio::test]
+    async fn search_tools_escape_glob_special_characters_in_protected_directories() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("state[1]");
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(root.join("runtime")).expect("runtime");
+        std::fs::write(root.join("runtime/secret.txt"), "secret-glob-marker").expect("secret");
+        std::fs::write(workspace.join("public.txt"), "public-glob-marker").expect("public");
+        let policy =
+            RuntimePathPolicy::new(root.join("runtime"), root.join("agents"), workspace.clone());
+        let context = crate::test_util::test_tool_context();
+        let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let find = FindTool::new(workspace.clone(), policy, unsandboxed());
+        let search_root = dir.path().to_string_lossy().into_owned();
+
+        // Act
+        let grep_result = grep
+            .execute(
+                json!({"pattern": "glob-marker", "path": search_root}),
+                &context,
+            )
+            .await;
+        let find_result = find
+            .execute(json!({"pattern": "*.txt", "path": search_root}), &context)
+            .await;
+
+        // Assert
+        assert!(!grep_result.is_error, "{}", grep_result.content);
+        assert!(grep_result.content.contains("public-glob-marker"));
+        assert!(!grep_result.content.contains("secret-glob-marker"));
+        assert!(!find_result.is_error, "{}", find_result.content);
+        assert!(
+            find_result.content.contains("public.txt"),
+            "{}",
+            find_result.content
+        );
+        assert!(!find_result.content.contains("secret.txt"));
+    }
+
+    #[tokio::test]
+    async fn search_tools_exclude_protected_dirs_when_root_is_symlink() {
+        use std::os::unix::fs::symlink;
+
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_root = dir.path().join("real");
+        let real_workspace = real_root.join("workspace");
+        std::fs::create_dir_all(&real_workspace).expect("workspace");
+        std::fs::create_dir_all(real_root.join("runtime")).expect("runtime");
+        std::fs::create_dir_all(real_root.join("agents")).expect("agents");
+        std::fs::write(
+            real_root.join("runtime/secret.txt"),
+            "secret-symlink-marker",
+        )
+        .expect("secret");
+        std::fs::write(real_workspace.join("public.txt"), "public-symlink-marker").expect("public");
+        let link_root = dir.path().join("link");
+        symlink(&real_root, &link_root).expect("symlink");
+        let workspace = link_root.join("workspace");
+        let policy = RuntimePathPolicy::new(
+            link_root.join("runtime"),
+            link_root.join("agents"),
+            workspace.clone(),
+        );
+        let context = crate::test_util::test_tool_context();
+        let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let find = FindTool::new(workspace.clone(), policy, unsandboxed());
+        let search_root = link_root.to_string_lossy().into_owned();
+
+        // Act
+        let grep_result = grep
+            .execute(
+                json!({"pattern": "symlink-marker", "path": search_root}),
+                &context,
+            )
+            .await;
+        let find_result = find
+            .execute(json!({"pattern": "*.txt", "path": search_root}), &context)
+            .await;
+
+        // Assert
+        assert!(!grep_result.is_error, "{}", grep_result.content);
+        assert!(grep_result.content.contains("public-symlink-marker"));
+        assert!(!grep_result.content.contains("secret-symlink-marker"));
+        assert!(!find_result.is_error, "{}", find_result.content);
+        assert!(
+            find_result.content.contains("public.txt"),
+            "{}",
+            find_result.content
+        );
+        assert!(!find_result.content.contains("secret.txt"));
+    }
+
+    #[test]
+    fn collect_gitignore_files_prunes_protected_directories() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let workspace = root.join("workspace");
+        let workspace_ignore = workspace.join(".gitignore");
+        let nested_runtime_ignore = workspace.join("my-app/runtime/.gitignore");
+        let runtime_ignore = root.join("runtime/.gitignore");
+        let agents_ignore = root.join("agents/default/.gitignore");
+        for (path, content) in [
+            (&workspace_ignore, "target\n"),
+            (&nested_runtime_ignore, "*.log\n"),
+            (&runtime_ignore, "*\n"),
+            (&agents_ignore, "*\n"),
+        ] {
+            std::fs::create_dir_all(path.parent().expect("ignore parent")).expect("ignore dir");
+            std::fs::write(path, content).expect("ignore file");
+        }
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let policy =
+            RuntimePathPolicy::new(root.join("runtime"), root.join("agents"), workspace.clone());
+
+        // Act
+        let ignore_files = collect_gitignore_files(root, &policy);
+
+        // Assert
+        assert!(ignore_files.contains(&workspace_ignore), "{ignore_files:?}");
+        assert!(
+            ignore_files.contains(&nested_runtime_ignore),
+            "{ignore_files:?}"
+        );
+        assert!(
+            !ignore_files
+                .iter()
+                .any(|path| path.starts_with(root.join("runtime"))),
+            "{ignore_files:?}"
+        );
+        assert!(
+            !ignore_files
+                .iter()
+                .any(|path| path.starts_with(root.join("agents"))),
+            "{ignore_files:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_preserves_output_format_for_colon_paths_context_and_single_file() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let (policy, workspace) = test_policy(root);
+        let target_dir = workspace.join("dir:with-colon");
+        std::fs::create_dir_all(&target_dir).expect("target dir");
+        std::fs::write(
+            target_dir.join("a-b.txt"),
+            "before1\nneedle-one\nafter1\ngap-one\ngap-two\ngap-three\nbefore2\nneedle-two\nafter2\n",
+        )
+        .expect("target file");
+        let context = crate::test_util::test_tool_context();
+        let grep = GrepTool::new(workspace, policy, unsandboxed());
+
+        // Act
+        let directory_result = grep
+            .execute(
+                json!({
+                    "pattern": "needle",
+                    "path": ".",
+                    "context": 1
+                }),
+                &context,
+            )
+            .await;
+        let single_result = grep
+            .execute(
+                json!({
+                    "pattern": "needle",
+                    "path": "dir:with-colon/a-b.txt",
+                    "context": 1
+                }),
+                &context,
+            )
+            .await;
+
+        // Assert
+        assert!(!directory_result.is_error, "{}", directory_result.content);
+        assert_eq!(
+            directory_result.content.lines().collect::<Vec<_>>(),
+            vec![
+                "./dir:with-colon/a-b.txt-1-before1",
+                "./dir:with-colon/a-b.txt:2:needle-one",
+                "./dir:with-colon/a-b.txt-3-after1",
+                "--",
+                "./dir:with-colon/a-b.txt-7-before2",
+                "./dir:with-colon/a-b.txt:8:needle-two",
+                "./dir:with-colon/a-b.txt-9-after2",
+            ]
+        );
+        assert!(!single_result.is_error, "{}", single_result.content);
+        assert_eq!(
+            single_result.content.lines().collect::<Vec<_>>(),
+            vec![
+                "1-before1",
+                "2:needle-one",
+                "3-after1",
+                "--",
+                "7-before2",
+                "8:needle-two",
+                "9-after2",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_grep_records_keeps_binary_notice_and_following_hit() {
+        // Arrange
+        let cwd = Path::new("/workspace");
+        let stdout = "binary.bin: binary file matches (found \"\\0\" byte around offset 6)\nnormal.txt\x001:needle\r\n";
+
+        // Act
+        let records = parse_grep_records(stdout, cwd, true);
+
+        // Assert
+        assert_eq!(records.len(), 2);
+        assert!(records[0].path.is_none());
+        assert_eq!(
+            records[0].display,
+            "binary.bin: binary file matches (found \"\\0\" byte around offset 6)"
+        );
+        assert_eq!(
+            records[1].path.as_deref(),
+            Some(Path::new("/workspace/normal.txt"))
+        );
+        assert_eq!(records[1].display, "normal.txt:1:needle");
+    }
 }

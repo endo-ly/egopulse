@@ -33,24 +33,19 @@ async fn prepare_attachment(
         .await
         .map_err(|e| format!("Failed to resolve workspace: {e}"))?;
     let candidate = resolve_workspace_path(workspace_dir, requested_path)?;
-    path_guard::check_path(&candidate.to_string_lossy())?;
-    let resolved = match tokio::fs::canonicalize(&candidate).await {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("File not found: {requested_path}"));
-        }
-        Err(error) => return Err(format!("Failed to resolve attachment: {error}")),
-    };
-
+    let checked = path_guard::check_path(&candidate)?;
+    let resolved = checked.as_path().to_path_buf();
     if !resolved.starts_with(&workspace_root) {
         return Err(format!(
             "Attachment path must stay within workspace: {requested_path}"
         ));
     }
-    path_guard::check_path(&resolved.to_string_lossy())?;
 
-    let mut file = match tokio::fs::File::open(&resolved).await {
-        Ok(file) => file,
+    let opened = tokio::task::spawn_blocking(move || checked.open())
+        .await
+        .map_err(|error| format!("Failed to read attachment: {error}"))?;
+    let mut file = match opened {
+        Ok(file) => tokio::fs::File::from_std(file),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(format!("File not found: {requested_path}"));
         }

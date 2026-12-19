@@ -1,17 +1,21 @@
-//! LLM エージェント向けファイル操作・シェルツール群。
+//! LLM エージェント向けの built-in ツール群。
 //!
-//! ワークスペース内で動作する read / write / edit / bash / grep / find / ls の
-//! 7 種のファイル操作ツールと、スキル遅延読み込み用の activate_skill を提供する。
-//! 各ツールは出力を行数・バイト数で切り詰め、LLM のコンテキストウィンドウに収まるよう制御する。
+//! ワークスペース内で動作するファイル操作・シェル実行・検索（read / write / edit /
+//! bash / grep / find / ls）、スキル読み込み（activate_skill）、メッセージ送信
+//! （send_attachment / agent_send）、Pulse 管理（pulse）、記憶想起（memory_recall）、
+//! Web 取得（web_fetch）を提供する。各ツールは出力を行数・バイト数で切り詰め、
+//! LLM のコンテキストウィンドウに収まるよう制御する。
 
 mod activate_skill;
 mod agent_send;
 mod bash_sandbox;
+mod checked_path;
 mod command_guard;
 mod contextual_redaction;
 mod dotenv_secrets;
 mod files;
 pub(crate) mod mcp;
+mod memory_recall;
 mod path_guard;
 mod pulse;
 mod sanitizer;
@@ -22,6 +26,9 @@ mod text;
 mod web_fetch;
 
 pub(crate) use files::*;
+pub(crate) use memory_recall::MemoryRecallTool;
+#[cfg(test)]
+pub(crate) use path_guard::RuntimePathPolicy;
 pub(crate) use pulse::PulseTool;
 pub(crate) use sanitizer::*;
 pub(crate) use search::*;
@@ -320,7 +327,8 @@ impl ToolRegistry {
     /// Instantiate all built-in tools scoped to the configured workspace.
     ///
     /// `dotenv` is the secrets file that skill `required_env` values and
-    /// output redaction read from; `bash_sandbox` decides how bash children run.
+    /// output redaction read from; `bash_sandbox` decides how bash and search
+    /// children run.
     pub(crate) fn new(
         config: &Config,
         skill_manager: Arc<SkillManager>,
@@ -328,6 +336,7 @@ impl ToolRegistry {
         bash_sandbox: BashSandbox,
     ) -> Self {
         let bash_sandbox_status = bash_sandbox.status();
+        let sandbox = Arc::new(bash_sandbox);
         let workspace_dir = match config.workspace_dir() {
             Ok(dir) => dir,
             Err(error) => {
@@ -355,19 +364,32 @@ impl ToolRegistry {
             );
         }
 
+        let policy = path_guard::RuntimePathPolicy::new(
+            config.runtime_dir(),
+            config.agents_dir(),
+            workspace_dir.clone(),
+        );
         let tools: Vec<Box<dyn Tool>> = vec![
-            Box::new(ReadTool::new(workspace_dir.clone())),
+            Box::new(ReadTool::new(workspace_dir.clone(), policy.clone())),
             Box::new(BashTool::new(
                 workspace_dir.clone(),
                 Arc::clone(&skill_manager),
                 dotenv.clone(),
-                bash_sandbox,
+                Arc::clone(&sandbox),
             )),
-            Box::new(EditTool::new(workspace_dir.clone())),
-            Box::new(WriteTool::new(workspace_dir.clone())),
-            Box::new(GrepTool::new(workspace_dir.clone())),
-            Box::new(FindTool::new(workspace_dir.clone())),
-            Box::new(LsTool::new(workspace_dir)),
+            Box::new(EditTool::new(workspace_dir.clone(), policy.clone())),
+            Box::new(WriteTool::new(workspace_dir.clone(), policy.clone())),
+            Box::new(GrepTool::new(
+                workspace_dir.clone(),
+                policy.clone(),
+                Arc::clone(&sandbox),
+            )),
+            Box::new(FindTool::new(
+                workspace_dir.clone(),
+                policy.clone(),
+                sandbox,
+            )),
+            Box::new(LsTool::new(workspace_dir, policy)),
             Box::new(ActivateSkillTool::new(skill_manager, dotenv.clone())),
             Box::new(WebFetchTool::new(Arc::new(config.clone()))),
         ];
