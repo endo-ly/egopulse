@@ -152,23 +152,28 @@ impl BashSandbox {
     }
 
     /// `bash --noprofile --norc -c <command>` を実行するコマンドを組み立てる。
-    pub(crate) fn bash_command(&self, command: &str) -> Command {
-        let mut cmd = self.command("bash");
+    pub(crate) fn bash_command(&self, command: &str, cwd: &Path) -> Command {
+        let mut cmd = self.command("bash", cwd);
         cmd.args(["--noprofile", "--norc", "-c", command]);
         cmd
     }
 
-    /// `program` を隔離の中で実行するコマンドを組み立てる。
-    pub(crate) fn command(&self, program: &str) -> Command {
-        match self {
+    /// `program` を `cwd` で、隔離の中で実行するコマンドを組み立てる。
+    ///
+    /// bwrap は元の作業ディレクトリに戻れないと `HOME` へ移るため、`--chdir` でも
+    /// `cwd` を指定し、移動できない場合は起動を失敗させる。
+    pub(crate) fn command(&self, program: &str, cwd: &Path) -> Command {
+        let mut command = match self {
             Self::Isolated(sandbox) => {
                 let mut cmd = Command::new(&sandbox.bwrap);
                 cmd.args(sandbox.args());
-                cmd.arg(program);
+                cmd.arg("--chdir").arg(cwd).arg("--").arg(program);
                 cmd
             }
             Self::Unisolated { .. } => Command::new(program),
-        }
+        };
+        command.current_dir(cwd);
+        command
     }
 }
 
@@ -194,7 +199,6 @@ impl BwrapSandbox {
             ));
             args.extend(["--remount-ro".into(), runtime_dir.into()]);
         }
-        args.push("--".into());
         args
     }
 
@@ -204,7 +208,7 @@ impl BwrapSandbox {
     fn verify(&self) -> Result<(), String> {
         let output = std::process::Command::new(&self.bwrap)
             .args(self.args())
-            .arg("true")
+            .args(["--", "true"])
             .stdin(Stdio::null())
             .output()
             .map_err(|error| format!("failed to run {}: {error}", self.bwrap.display()))?;
@@ -315,7 +319,6 @@ mod tests {
                 format!("{root}/runtime/{HIDDEN_DIR_MARKER}"),
                 "--remount-ro".to_string(),
                 format!("{root}/runtime"),
-                "--".to_string(),
             ]
         );
     }
@@ -368,7 +371,6 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--ro-bind" || arg == "--tmpfs")
         );
-        assert_eq!(args.last().map(String::as_str), Some("--"));
     }
 
     #[test]
@@ -389,7 +391,13 @@ mod tests {
                 .is_some_and(|reason| reason.contains("bubblewrap")),
             "{status:?}"
         );
-        assert_eq!(sandbox.bash_command("true").as_std().get_program(), "bash");
+        assert_eq!(
+            sandbox
+                .bash_command("true", Path::new("/"))
+                .as_std()
+                .get_program(),
+            "bash"
+        );
     }
 
     #[test]
@@ -441,7 +449,7 @@ mod tests {
 
     async fn run(sandbox: &BashSandbox, script: &str) -> String {
         let output = sandbox
-            .bash_command(script)
+            .bash_command(script, Path::new("/"))
             .output()
             .await
             .expect("run bash");
@@ -495,8 +503,8 @@ mod tests {
         let link = fixture.root.join("swapped");
         std::os::unix::fs::symlink(&fixture.protected.runtime_dir, &link).expect("symlink");
         let search = |sandbox: &BashSandbox| {
-            let mut command = sandbox.command("rg");
-            command.args(["--text", "SQLite", "."]).current_dir(&link);
+            let mut command = sandbox.command("rg", &link);
+            command.args(["--text", "SQLite", "."]);
             command
         };
 
@@ -510,6 +518,25 @@ mod tests {
         // Assert
         assert!(control.status.success(), "{control:?}");
         assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+
+    #[tokio::test]
+    async fn command_fails_when_its_working_directory_disappears() {
+        // Arrange: the directory is gone by the time bwrap enters it.
+        let fixture = fixture();
+        let Some(sandbox) = real_sandbox(fixture.protected.clone()) else {
+            eprintln!("skipped: bwrap is not usable here");
+            return;
+        };
+        let mut command = sandbox.command("pwd", &fixture.root.join("moved-away"));
+        command.current_dir(&fixture.root);
+
+        // Act
+        let output = command.output().await.expect("run bwrap");
+
+        // Assert
+        assert!(!output.status.success(), "{output:?}");
         assert!(output.stdout.is_empty(), "{output:?}");
     }
 

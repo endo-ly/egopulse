@@ -329,6 +329,7 @@ Local API の Turn は Session の Channel identity を維持するが、TUI Cli
 |---|---|
 | ファイルシステム | ホストのものをそのまま見せる。PID・ネットワーク・`/run` も分離しないため、`systemctl`・`journalctl`・tmux（呼び出しをまたいで残るセッションを含む）は通常どおり使える |
 | Capability | Docker が root のコンテナに既定で与える組から `CAP_MKNOD` を除いたものに絞る。パッケージ管理等の通常の root 作業は動く。一方で `CAP_SYS_ADMIN`（マウント）・`CAP_SYS_PTRACE`（他プロセスの検査）・`CAP_DAC_READ_SEARCH`（ファイルハンドル経由の読み取り）を持たないため、隠したマウントの解除、`/proc/<pid>/root` / `/proc/<pid>/fd` 経由の読み取り、より多くの Capability を持つプロセス（root で動く通常のサービス等）の環境変数の読み取りは拒否される |
+| 作業ディレクトリ | `--chdir` で明示する。起動の途中で移動・削除されていた場合は、別の場所で実行せずに失敗する |
 | `bwrap` の場所 | システムのディレクトリ（`/usr/bin`、`/usr/local/bin`、`/bin`）からだけ探し、`PATH` 上の偽の実行ファイルを掴まない |
 
 ### 隔離できない場合

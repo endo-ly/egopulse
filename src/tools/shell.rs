@@ -173,9 +173,8 @@ impl BashTool {
         let stderr = output
             .try_clone()
             .map_err(|error| format!("Failed to prepare bash output file: {error}"))?;
-        let mut cmd = self.sandbox.bash_command(command);
-        cmd.current_dir(&self.workspace_dir)
-            .stdout(Stdio::from(output))
+        let mut cmd = self.sandbox.bash_command(command, &self.workspace_dir);
+        cmd.stdout(Stdio::from(output))
             .stderr(Stdio::from(stderr))
             .process_group(0)
             .kill_on_drop(true)

@@ -212,7 +212,7 @@ impl Tool for GrepTool {
 
         let (cwd, target) = command_scope_for_path(&resolved);
         let show_path = resolved.is_dir();
-        let mut command = self.sandbox.command("rg");
+        let mut command = self.sandbox.command("rg", cwd);
         command.process_group(0).kill_on_drop(true);
         command
             .arg("--line-number")
@@ -243,7 +243,6 @@ impl Tool for GrepTool {
             .arg(pattern)
             .arg("--")
             .arg(target)
-            .current_dir(cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -495,7 +494,7 @@ impl Tool for FindTool {
                 .to_path_buf()
         };
 
-        let mut command = self.sandbox.command("fd");
+        let mut command = self.sandbox.command("fd", &self.workspace_dir);
         command
             .arg("--glob")
             .arg("--color=never")
