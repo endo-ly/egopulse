@@ -1,4 +1,4 @@
-//! bash 子プロセスから EgoPulse の私有データと秘密を隠す隔離。
+//! bash と検索ツールの子プロセスから EgoPulse の私有データと秘密を隠す隔離。
 //!
 //! Linux では bubblewrap (`bwrap`) でホストのファイルシステムをそのまま見せ、
 //! [`ProtectedPaths`] だけを方針メッセージに差し替える。あわせて Capability を
@@ -153,17 +153,22 @@ impl BashSandbox {
 
     /// `bash --noprofile --norc -c <command>` を実行するコマンドを組み立てる。
     pub(crate) fn bash_command(&self, command: &str) -> Command {
-        let mut cmd = match self {
+        let mut cmd = self.command("bash");
+        cmd.args(["--noprofile", "--norc", "-c", command]);
+        cmd
+    }
+
+    /// `program` を隔離の中で実行するコマンドを組み立てる。
+    pub(crate) fn command(&self, program: &str) -> Command {
+        match self {
             Self::Isolated(sandbox) => {
                 let mut cmd = Command::new(&sandbox.bwrap);
                 cmd.args(sandbox.args());
-                cmd.arg("bash");
+                cmd.arg(program);
                 cmd
             }
-            Self::Unisolated { .. } => Command::new("bash"),
-        };
-        cmd.args(["--noprofile", "--norc", "-c", command]);
-        cmd
+            Self::Unisolated { .. } => Command::new(program),
+        }
     }
 }
 
@@ -477,6 +482,35 @@ mod tests {
             std::fs::read_to_string(fixture.root.join(".env")).expect("host dotenv"),
             "TOKEN=plaintext-secret\n"
         );
+    }
+
+    #[tokio::test]
+    async fn search_started_in_a_protected_directory_finds_nothing() {
+        // Arrange: the working directory was swapped for a symlink to the runtime.
+        let fixture = fixture();
+        let Some(sandbox) = real_sandbox(fixture.protected.clone()) else {
+            eprintln!("skipped: bwrap is not usable here");
+            return;
+        };
+        let link = fixture.root.join("swapped");
+        std::os::unix::fs::symlink(&fixture.protected.runtime_dir, &link).expect("symlink");
+        let search = |sandbox: &BashSandbox| {
+            let mut command = sandbox.command("rg");
+            command.args(["--text", "SQLite", "."]).current_dir(&link);
+            command
+        };
+
+        // Act
+        let output = search(&sandbox).output().await.expect("sandboxed rg");
+        let control = search(&BashSandbox::unisolated("control"))
+            .output()
+            .await
+            .expect("plain rg");
+
+        // Assert
+        assert!(control.status.success(), "{control:?}");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stdout.is_empty(), "{output:?}");
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@
 mod activate_skill;
 mod agent_send;
 mod bash_sandbox;
+mod checked_path;
 mod command_guard;
 mod contextual_redaction;
 mod dotenv_secrets;
@@ -326,7 +327,8 @@ impl ToolRegistry {
     /// Instantiate all built-in tools scoped to the configured workspace.
     ///
     /// `dotenv` is the secrets file that skill `required_env` values and
-    /// output redaction read from; `bash_sandbox` decides how bash children run.
+    /// output redaction read from; `bash_sandbox` decides how bash and search
+    /// children run.
     pub(crate) fn new(
         config: &Config,
         skill_manager: Arc<SkillManager>,
@@ -334,6 +336,7 @@ impl ToolRegistry {
         bash_sandbox: BashSandbox,
     ) -> Self {
         let bash_sandbox_status = bash_sandbox.status();
+        let sandbox = Arc::new(bash_sandbox);
         let workspace_dir = match config.workspace_dir() {
             Ok(dir) => dir,
             Err(error) => {
@@ -372,12 +375,20 @@ impl ToolRegistry {
                 workspace_dir.clone(),
                 Arc::clone(&skill_manager),
                 dotenv.clone(),
-                bash_sandbox,
+                Arc::clone(&sandbox),
             )),
             Box::new(EditTool::new(workspace_dir.clone(), policy.clone())),
             Box::new(WriteTool::new(workspace_dir.clone(), policy.clone())),
-            Box::new(GrepTool::new(workspace_dir.clone(), policy.clone())),
-            Box::new(FindTool::new(workspace_dir.clone(), policy.clone())),
+            Box::new(GrepTool::new(
+                workspace_dir.clone(),
+                policy.clone(),
+                Arc::clone(&sandbox),
+            )),
+            Box::new(FindTool::new(
+                workspace_dir.clone(),
+                policy.clone(),
+                sandbox,
+            )),
             Box::new(LsTool::new(workspace_dir, policy)),
             Box::new(ActivateSkillTool::new(skill_manager, dotenv.clone())),
             Box::new(WebFetchTool::new(Arc::new(config.clone()))),

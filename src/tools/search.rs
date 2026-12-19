@@ -1,18 +1,19 @@
 //! 検索ツール群 — grep / find / ls。
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
+use std::{fs, io};
 
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use tokio::time::timeout;
 
 use crate::llm::ToolDefinition;
 
+use super::bash_sandbox::BashSandbox;
 use super::path_guard::{self, PathAccessMode, RuntimePathPolicy};
 use super::text::{format_size, truncate_head};
 use super::{
@@ -94,13 +95,19 @@ async fn kill_on_timeout(child: &mut tokio::process::Child) {
 pub(crate) struct GrepTool {
     pub(super) workspace_dir: PathBuf,
     policy: RuntimePathPolicy,
+    sandbox: Arc<BashSandbox>,
 }
 
 impl GrepTool {
-    pub(crate) fn new(workspace_dir: PathBuf, policy: RuntimePathPolicy) -> Self {
+    pub(crate) fn new(
+        workspace_dir: PathBuf,
+        policy: RuntimePathPolicy,
+        sandbox: Arc<BashSandbox>,
+    ) -> Self {
         Self {
             workspace_dir,
             policy,
+            sandbox,
         }
     }
 }
@@ -205,7 +212,7 @@ impl Tool for GrepTool {
 
         let (cwd, target) = command_scope_for_path(&resolved);
         let show_path = resolved.is_dir();
-        let mut command = Command::new("rg");
+        let mut command = self.sandbox.command("rg");
         command.process_group(0).kill_on_drop(true);
         command
             .arg("--line-number")
@@ -304,10 +311,12 @@ impl Tool for GrepTool {
                 let stdout = String::from_utf8_lossy(&stdout_bytes);
                 let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
-                if stdout.trim().is_empty() && status.code() == Some(1) {
+                // rg reports "no match" as a silent exit code 1; a sandbox that
+                // fails to start rg exits with 1 and explains itself on stderr.
+                if status.code() == Some(1) && stderr.is_empty() {
                     return ToolResult::success("No matches found".to_string());
                 }
-                if !status.success() && status.code() != Some(1) {
+                if !status.success() {
                     return ToolResult::error_with_kind(
                         ToolErrorKind::ExitNonZero,
                         if stderr.is_empty() {
@@ -395,13 +404,19 @@ impl Tool for GrepTool {
 pub(crate) struct FindTool {
     pub(super) workspace_dir: PathBuf,
     policy: RuntimePathPolicy,
+    sandbox: Arc<BashSandbox>,
 }
 
 impl FindTool {
-    pub(crate) fn new(workspace_dir: PathBuf, policy: RuntimePathPolicy) -> Self {
+    pub(crate) fn new(
+        workspace_dir: PathBuf,
+        policy: RuntimePathPolicy,
+        sandbox: Arc<BashSandbox>,
+    ) -> Self {
         Self {
             workspace_dir,
             policy,
+            sandbox,
         }
     }
 }
@@ -480,7 +495,7 @@ impl Tool for FindTool {
                 .to_path_buf()
         };
 
-        let mut command = Command::new("fd");
+        let mut command = self.sandbox.command("fd");
         command
             .arg("--glob")
             .arg("--color=never")
@@ -705,47 +720,42 @@ impl Tool for LsTool {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = self.policy.check(&resolved, context, PathAccessMode::Read) {
-            return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
-        }
-        if !resolved.exists() {
-            return ToolResult::error_with_kind(
-                ToolErrorKind::NotFound,
-                format!("Path not found: {}", resolved.display()),
-            );
-        }
-        if !resolved.is_dir() {
-            return ToolResult::error_with_kind(
-                ToolErrorKind::InvalidInput,
-                format!("Not a directory: {}", resolved.display()),
-            );
-        }
+        let checked = match self.policy.check(&resolved, context, PathAccessMode::Read) {
+            Ok(checked) => checked,
+            Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
+        };
         let limit = params
             .limit
             .map(|value| value.max(1) as usize)
             .unwrap_or(DEFAULT_LS_LIMIT);
 
-        let mut entries = match tokio::fs::read_dir(&resolved).await {
-            Ok(mut dir) => {
-                let mut names = Vec::new();
-                while let Some(entry) = dir.next_entry().await.ok().flatten() {
-                    let entry_path = entry.path();
-                    if self
-                        .policy
-                        .check(&entry_path, context, PathAccessMode::Read)
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    let mut name = entry.file_name().to_string_lossy().to_string();
-                    if let Ok(file_type) = entry.file_type().await {
-                        if file_type.is_dir() {
-                            name.push('/');
-                        }
-                    }
-                    names.push(name);
-                }
-                names
+        let listed = tokio::task::spawn_blocking(move || checked.read_dir())
+            .await
+            .unwrap_or_else(|error| Err(io::Error::other(error)));
+        let mut entries = match listed {
+            Ok(entries) => entries
+                .into_iter()
+                .filter(|(name, _)| {
+                    self.policy
+                        .check(&resolved.join(name), context, PathAccessMode::Read)
+                        .is_ok()
+                })
+                .map(|(name, is_dir)| {
+                    let suffix = if is_dir { "/" } else { "" };
+                    format!("{}{suffix}", name.to_string_lossy())
+                })
+                .collect::<Vec<_>>(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return ToolResult::error_with_kind(
+                    ToolErrorKind::NotFound,
+                    format!("Path not found: {}", resolved.display()),
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                return ToolResult::error_with_kind(
+                    ToolErrorKind::InvalidInput,
+                    format!("Not a directory: {}", resolved.display()),
+                );
             }
             Err(error) => return ToolResult::error(format!("Cannot read directory: {error}")),
         };
@@ -889,6 +899,10 @@ mod tests {
     use crate::test_util::test_policy;
     use serde_json::json;
 
+    fn unsandboxed() -> Arc<BashSandbox> {
+        Arc::new(crate::test_util::unisolated_bash())
+    }
+
     #[tokio::test]
     async fn grep_find_ls_reject_runtime_and_other_agent_paths() {
         // Arrange
@@ -902,8 +916,8 @@ mod tests {
         std::fs::create_dir_all(other_agent.join("memory")).expect("other agent");
         std::fs::write(other_agent.join("SOUL.md"), "other-soul").expect("other soul");
         let context = crate::test_util::test_tool_context();
-        let grep = GrepTool::new(workspace.clone(), policy.clone());
-        let find = FindTool::new(workspace.clone(), policy.clone());
+        let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let find = FindTool::new(workspace.clone(), policy.clone(), unsandboxed());
         let ls = LsTool::new(workspace, policy);
         let targets = [
             "../runtime".to_string(),
@@ -971,8 +985,8 @@ mod tests {
         )
         .expect("visible");
         let context = crate::test_util::test_tool_context();
-        let grep = GrepTool::new(workspace.clone(), policy.clone());
-        let find = FindTool::new(workspace.clone(), policy.clone());
+        let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let find = FindTool::new(workspace.clone(), policy.clone(), unsandboxed());
         let ls = LsTool::new(workspace, policy);
         let search_root = root.to_string_lossy().into_owned();
 
@@ -1024,8 +1038,8 @@ mod tests {
         let normal_context = crate::test_util::test_tool_context();
         let mut secret_context = crate::test_util::test_tool_context();
         secret_context.scope = ConversationScope::Secret;
-        let grep = GrepTool::new(workspace.clone(), policy.clone());
-        let find = FindTool::new(workspace.clone(), policy.clone());
+        let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let find = FindTool::new(workspace.clone(), policy.clone(), unsandboxed());
         let ls = LsTool::new(workspace, policy);
 
         // Act
@@ -1095,8 +1109,8 @@ mod tests {
         let policy =
             RuntimePathPolicy::new(root.join("runtime"), root.join("agents"), workspace.clone());
         let context = crate::test_util::test_tool_context();
-        let grep = GrepTool::new(workspace.clone(), policy.clone());
-        let find = FindTool::new(workspace.clone(), policy);
+        let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let find = FindTool::new(workspace.clone(), policy, unsandboxed());
         let search_root = dir.path().to_string_lossy().into_owned();
 
         // Act
@@ -1149,8 +1163,8 @@ mod tests {
             workspace.clone(),
         );
         let context = crate::test_util::test_tool_context();
-        let grep = GrepTool::new(workspace.clone(), policy.clone());
-        let find = FindTool::new(workspace.clone(), policy);
+        let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let find = FindTool::new(workspace.clone(), policy, unsandboxed());
         let search_root = link_root.to_string_lossy().into_owned();
 
         // Act
@@ -1237,7 +1251,7 @@ mod tests {
         )
         .expect("target file");
         let context = crate::test_util::test_tool_context();
-        let grep = GrepTool::new(workspace, policy);
+        let grep = GrepTool::new(workspace, policy, unsandboxed());
 
         // Act
         let directory_result = grep

@@ -1,6 +1,7 @@
 //! ファイル操作ツール群 — read / write / edit。
 
 use std::cmp::min;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -9,6 +10,7 @@ use serde_json::json;
 
 use crate::llm::{MessageContent, MessageContentPart, ToolDefinition};
 
+use super::checked_path::CheckedPath;
 use super::path_guard::{PathAccessMode, RuntimePathPolicy};
 use super::search::resolve_workspace_path;
 use super::text::{
@@ -51,6 +53,22 @@ pub(crate) fn detect_supported_image_mime_type(bytes: &[u8], path: &Path) -> Opt
         Some("webp") => Some("image/webp"),
         _ => None,
     }
+}
+
+async fn read_bytes(path: CheckedPath) -> io::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        path.open()?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+async fn write_bytes(path: CheckedPath, bytes: Vec<u8>) -> io::Result<()> {
+    tokio::task::spawn_blocking(move || path.create()?.write_all(&bytes))
+        .await
+        .map_err(io::Error::other)?
 }
 
 /// Reads text files and images from the workspace, with line/byte truncation.
@@ -125,11 +143,12 @@ impl Tool for ReadTool {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = self.policy.check(&resolved, context, PathAccessMode::Read) {
-            return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
-        }
+        let checked = match self.policy.check(&resolved, context, PathAccessMode::Read) {
+            Ok(checked) => checked,
+            Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
+        };
 
-        let bytes = match tokio::fs::read(&resolved).await {
+        let bytes = match read_bytes(checked).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return ToolResult::error_with_kind(
@@ -235,30 +254,23 @@ impl Tool for WriteTool {
             content: String,
         }
 
-        let params: Params = match super::parse_params(input) {
+        let Params { path, content } = match super::parse_params(input) {
             Ok(p) => p,
             Err(e) => return e,
         };
-        let path = &params.path;
-        let content = &params.content;
-        let resolved = match resolve_workspace_path(&self.workspace_dir, path) {
+        let resolved = match resolve_workspace_path(&self.workspace_dir, &path) {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = self.policy.check(&resolved, context, PathAccessMode::Write) {
-            return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
-        }
-        if let Some(parent) = resolved.parent()
-            && let Err(error) = tokio::fs::create_dir_all(parent).await
-        {
-            return ToolResult::error(format!("Failed to create directories: {error}"));
-        }
-        match tokio::fs::write(&resolved, content).await {
-            Ok(()) => ToolResult::success(format!(
-                "Successfully wrote {} bytes to {}",
-                content.len(),
-                path
-            )),
+        let checked = match self.policy.check(&resolved, context, PathAccessMode::Write) {
+            Ok(checked) => checked,
+            Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
+        };
+        let byte_count = content.len();
+        match write_bytes(checked, content.into_bytes()).await {
+            Ok(()) => {
+                ToolResult::success(format!("Successfully wrote {byte_count} bytes to {path}"))
+            }
             Err(error) => ToolResult::error(format!("Failed to write file: {error}")),
         }
     }
@@ -338,11 +350,15 @@ impl Tool for EditTool {
             Ok(path) => path,
             Err(error) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, error),
         };
-        if let Err(reason) = self.policy.check(&resolved, context, PathAccessMode::Write) {
-            return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
-        }
+        let checked = match self.policy.check(&resolved, context, PathAccessMode::Write) {
+            Ok(checked) => checked,
+            Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
+        };
 
-        let raw_content = match tokio::fs::read_to_string(&resolved).await {
+        let raw_content = match read_bytes(checked.clone()).await.and_then(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+        }) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return ToolResult::error_with_kind(
@@ -365,7 +381,7 @@ impl Tool for EditTool {
             "{bom}{}",
             restore_line_endings(&applied.new_content, original_ending)
         );
-        match tokio::fs::write(&resolved, final_content).await {
+        match write_bytes(checked, final_content.into_bytes()).await {
             Ok(()) => {
                 let diff = generate_diff_string(path, &applied.base_content, &applied.new_content);
                 let first_changed_line =

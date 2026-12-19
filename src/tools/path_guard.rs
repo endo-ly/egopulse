@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::conversation::ConversationScope;
 
+use super::checked_path::CheckedPath;
 use super::{GUARD_POLICY_NOTE, ToolExecutionContext};
 
 const BLOCKED_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube"];
@@ -121,13 +122,14 @@ impl RuntimePathPolicy {
         }
     }
 
-    /// ランタイムの隔離境界を適用してパスを検査する。
+    /// ランタイムの隔離境界を適用してパスを検査する。ファイル操作は、返した
+    /// [`CheckedPath`] を通して行う。
     pub(crate) fn check(
         &self,
         resolved_path: &Path,
         context: &ToolExecutionContext,
         mode: PathAccessMode,
-    ) -> Result<(), String> {
+    ) -> Result<CheckedPath, String> {
         let normalized = check_static_path(resolved_path, Some(&self.workspace_dir))?;
 
         if normalized.starts_with(&self.runtime_dir) {
@@ -138,7 +140,7 @@ impl RuntimePathPolicy {
         }
 
         let Ok(relative) = normalized.strip_prefix(&self.agents_dir) else {
-            return Ok(());
+            return Ok(CheckedPath::new(normalized));
         };
         let Some(Component::Normal(owner)) = relative.components().next() else {
             return Err(access_denied(
@@ -173,7 +175,7 @@ impl RuntimePathPolicy {
                 "is a secret file and cannot be accessed in normal conversations",
             ));
         }
-        Ok(())
+        Ok(CheckedPath::new(normalized))
     }
 
     /// 検索ルート配下の保護対象を、検索ルート起点の除外パターン（`/runtime` 形式）で返す。
@@ -202,8 +204,8 @@ impl RuntimePathPolicy {
 }
 
 /// パスがセキュリティポリシーでブロックされるか検査する。
-pub(crate) fn check_path(path: &str) -> Result<(), String> {
-    check_static_path(Path::new(path), None).map(|_| ())
+pub(crate) fn check_path(path: &Path) -> Result<CheckedPath, String> {
+    check_static_path(path, None).map(CheckedPath::new)
 }
 
 fn access_denied(path: &Path, detail: &str) -> String {
@@ -219,7 +221,7 @@ fn check_static_path(path: &Path, workspace_dir: Option<&Path>) -> Result<PathBu
     if normalized != path {
         validate_symlink_safety(&normalized, workspace_dir)?;
     }
-    if is_blocked(path) {
+    if is_blocked(path, &normalized) {
         return Err(access_denied(
             path,
             "is a sensitive path and cannot be accessed",
@@ -458,9 +460,8 @@ fn is_blocked_filename(name: &str) -> bool {
     BLOCKED_FILE_NAMES.contains(&lower.as_str())
 }
 
-pub(crate) fn is_blocked(path: &Path) -> bool {
-    let resolved = canonicalize_with_nonexistent_tail(path);
-
+/// `resolved` は `path` の正規化結果。
+fn is_blocked(path: &Path, resolved: &Path) -> bool {
     let original_str = path.to_string_lossy();
     let resolved_str = resolved.to_string_lossy();
     for blocked in BLOCKED_ABSOLUTE {
@@ -585,16 +586,13 @@ fn validate_symlink_safety(path: &Path, workspace_dir: Option<&Path>) -> Result<
 }
 
 #[cfg(test)]
-pub(crate) fn filter_paths(paths: Vec<String>) -> Vec<String> {
-    paths
-        .into_iter()
-        .filter(|p| !is_blocked(Path::new(p)))
-        .collect()
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn path_is_blocked(path: &str) -> bool {
+        let path = Path::new(path);
+        is_blocked(path, &canonicalize_with_nonexistent_tail(path))
+    }
 
     #[test]
     fn blocked_path_matrix_covers_sensitive_locations_and_traversal() {
@@ -633,7 +631,7 @@ mod tests {
         ];
 
         for path in blocked {
-            assert!(is_blocked(Path::new(path)), "should block: {path}");
+            assert!(path_is_blocked(path), "should block: {path}");
         }
     }
 
@@ -649,29 +647,15 @@ mod tests {
         ];
 
         for path in allowed {
-            assert!(!is_blocked(Path::new(path)), "should allow: {path}");
+            assert!(!path_is_blocked(path), "should allow: {path}");
         }
     }
 
     #[test]
     fn check_path_returns_error_for_blocked() {
-        let result = check_path("/home/user/.ssh/id_rsa");
+        let result = check_path(Path::new("/home/user/.ssh/id_rsa"));
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Access denied"));
-    }
-
-    #[test]
-    fn filter_paths_removes_blocked() {
-        let paths = vec![
-            "src/main.rs".to_string(),
-            "/home/user/.ssh/id_rsa".to_string(),
-            "README.md".to_string(),
-            "/project/.env".to_string(),
-        ];
-        let filtered = filter_paths(paths);
-        assert_eq!(filtered.len(), 2);
-        assert_eq!(filtered[0], "src/main.rs");
-        assert_eq!(filtered[1], "README.md");
     }
 
     #[test]
