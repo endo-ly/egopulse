@@ -95,8 +95,8 @@ function scheduleViewPath(view: ScheduleView): string {
 }
 
 /**
- * Parses a pathname into an AppRoute following the URL structure defined in
- * docs/webui/layout.md §4. Returns null for paths that don't map to a view.
+ * Parses a pathname into an AppRoute. Returns null for paths that don't map to
+ * a view.
  */
 export function parseRoute(pathname: string): AppRoute | null {
   // A single trailing slash is tolerated; any other empty segment

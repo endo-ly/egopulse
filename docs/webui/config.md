@@ -1,112 +1,65 @@
 # EgoPulse WebUI — Config Tab
 
-ランタイム設定（`~/.egopulse/egopulse.config.yaml`）を確認し、再起動なしで反映される設定をその場で編集するグローバルタブ。全セクションを1ページに縦に並べ、目次から移動する。値は「実際に効く形」で見せる：未指定のモデルは解決後の値と解決元を、秘密は設定状態だけを表示する。
+ランタイム設定（`~/.egopulse/egopulse.config.yaml`）を 1 ページで確認し、再起動不要な項目をその場で編集するグローバル画面。
 
-## 1. 構成
+## 1. 構成とセクション
 
-```
-┌ Sidebar ──────────────┐ Config                     ~/.egopulse/egopulse.config.yaml
-│ SECTIONS              │ Every runtime setting…                    Revision 42
-│ General               │ [General][Agents][Providers]…[YAML file]  ← sticky
-│   Default agent Lyre  │ ─────────────────────────────────────────────
-│ Agents      4 agents  │ General                        Default agent Lyre
-│ Providers             │ Defaults every agent falls back to…
-│   1 missing API key   │ ┌ Defaults ─────────────────────── [Edit] ┐
-│ …                     │ │ Default agent  Lyre                      │
-│ ───────────────────── │ └──────────────────────────────────────────┘
-│ YAML file  Revision 42│ ┌ Process ────────────────────────────────┐
-└───────────────────────┘ │ Log level  info                          │
-                          └──────────────────────────────────────────┘
-                          Agents                              4 agents
-                          The model each agent runs on…
-                          …
-```
-
-- セクションは General → Agents → Providers → Channels → Sleep → Pulse → Webhooks → Backup → Web Fetch → MCP → YAML file の順に1ページへ並ぶ
-- Header に設定ファイルのパスと revision を表示する
-- 本文上部の sticky なセクションバーと Sidebar の SECTIONS が目次になる。どちらもクリックでそのセクションへスクロールし、スクロール位置に追従して現在地を強調する
-- 各セクションの見出しは「名前 + 説明 + 現在の状態」で始まる。注意が必要な状態（API key 未設定、MCP 接続失敗、Backup 無効）は warning / danger 色にし、セクションバーにも色付きのドットを出す
-- URL（`/config`、`/config/:section`）は [layout.md §4](./layout.md#4-url-構造) の扱い
-- モバイルではセクションバーを横スクロールし、横に広い表はカード内で横スクロールする
-
----
-
-## 2. セクション
+Header に設定ファイルパスと `revision` を表示し、上部 sticky バーと Sidebar の両方をスクロール追従目次とする。URL（`/config` / `/config/:section`）は初期スクロール先を表す。
 
 | セクション | 内容 | 編集 |
 |---|---|---|
-| General | 既定 agent / provider / model、timezone、履歴と compaction の値。Process（log level・state directory）は再起動必須 | Defaults カード |
-| Agents | agent ごとのカード：実効モデルと解決元、reasoning effort、Bot 紐づけ、channel profiles | agent ごと（名前・provider・model・reasoning effort・Discord bot・Telegram bot） |
-| Providers | provider ごとのカード：base URL、API key の状態、default model、models（context window・custom instructions の有無）、追加ヘッダ名、使っている agent | provider ごと（名前・base URL・models・default model・API key の Replace / Remove。プロセス環境変数由来の key と、API key が必須の provider の Remove を除く） |
-| Channels | Web（listen address・auth token・allowed origins）/ Discord・Telegram（Bot と token 状態・紐づく agent、許可チャネルの表）/ Voice | — |
-| Sleep | 実行時刻、対象 agent、実効モデル、reasoning effort、retry（初回を含む最大試行回数） | Sleep batch カード |
-| Pulse | tick interval。agent ごとの Pulse 定義は Schedule へ | Scheduler カード |
+| General | 既定 agent / provider / model、timezone、履歴・compaction。Process（log level・state directory）は再起動必須 | Defaults カード |
+| Agents | agent ごとの実効モデル・解決元・reasoning effort・bot 紐づけ・channel profiles | agent ごと（名前・provider・model・reasoning effort・bots） |
+| Providers | base URL・API key 状態・default model・models・追加ヘッダ名・利用 agent | provider ごと（名前・base URL・models・default model・API key Replace / Remove） |
+| Channels | Web / Discord / Telegram / Voice の状態と許可チャネル | — |
+| Sleep | 実行時刻・対象 agent・実効モデル・reasoning effort・retry | Sleep batch カード |
+| Pulse | `tick_interval`（agent 別定義は Schedule 側） | Scheduler カード |
 | Webhooks | receiver ごとの配送先・agent・token 状態 | — |
-| Backup / Web Fetch | 値の一覧 | —（再起動必須） |
-| MCP | サーバー定義（transport・command のプログラム名 / endpoint の origin・env と header のキー名・timeout）と接続状態、定義ファイルの探索順 | — |
-| YAML file | マスク済み YAML（行番号・Copy）。既定は折りたたみ、`Show file` で開いたときだけ取得する | — |
+| Backup / Web Fetch | 設定値一覧 | —（再起動必須） |
+| MCP | サーバー定義・接続状態・探索順 | — |
+| YAML file | マスク済み YAML（既定折りたたみ、`Show file` 展開時のみ取得） | — |
 
-編集できない設定の変更方法は、セクションまたはカード単位で 1 回だけ示す（「YAML を編集して再起動」など）。フィールドごとのバッジは付けない。
+編集不可項目の変更方法（YAML 編集＋再起動など）はセクション/カード単位で 1 回だけ示す。注意が必要な状態（API key 未設定・MCP 接続失敗・Backup 無効）はセクションバーにもドット表示する。
 
-### 2.1 値の表示
+## 2. 値の表示規則
 
-- 環境変数で上書きされている：値に `env NAME` タグ（hover で説明）
-- 既定値と同じ（General の数値・timezone、Pulse の tick interval）：値に `default` タグ
-- 未指定で継承している（agent / Sleep の provider・model）：解決後の値と、2 行目に解決元（`Provider inherited from the global default` / `the provider's default model` など）
-- 秘密（API key・token）：値そのものは返さず、設定元だけを示す
-  - `.env` の変数：`Set from {VARIABLE} in .env`
-  - プロセス環境変数：`Set from {VARIABLE} in the process environment`
-  - `exec`：`Set from a command`
-  - YAML 直書き：`Set written in the YAML file`
-  - 未設定：`Not set`。key が不要な provider は `Not needed`
-  - token が環境変数で上書きされている：`Set from the {VARIABLE} environment variable`
+- 環境変数上書きは `env NAME` タグ、既定値一致は `default` タグ、未指定継承は解決後の値＋解決元の 2 行表示
+- 秘密（API key / token）は値そのものを返さず、設定元のみ表示する
 
-値そのもの、`exec` のコマンド、provider の追加ヘッダ値、MCP の args・env と header の値・endpoint のパスと query は返さない。
+| 秘密の由来 | 表示 |
+|---|---|
+| `.env` | `Set from {VARIABLE} in .env` |
+| プロセス環境変数 | `Set from {VARIABLE} in the process environment`（読み取り専用） |
+| `exec` | `Set from a command` |
+| YAML 直書き | `Set written in the YAML file` |
+| token の環境変数上書き | `Set from the {VARIABLE} environment variable` |
+| 未設定 / 不要 | `Not set` / `Not needed` |
 
----
+秘密値本体、`exec` コマンド文字列、追加ヘッダ値、MCP の `args`・env/header 値・endpoint のパスと query は API から返さない。
 
-## 3. 編集
+## 3. 編集と競合制御
 
-1. カードの `Edit` でそのカードがフォームになる。編集中は他のカードの `Edit` を無効にする
-2. フォーム下に変更点（`Model: Not set (anthropic/claude-sonnet-4) → google/gemini-2.5-pro`）を常に表示する。変更がなければ Save は無効
-3. `Save` は変更したフィールドだけを `expected_fingerprint` 付きで送る。成功するとカードは閲覧に戻り、トーストで知らせる
-4. セクション間の移動はページ内スクロールなので、開いているフォームは閉じない
+1. カードの `Edit` でフォーム化（同時編集は 1 カードのみ。スクロール移動ではフォームを閉じない）
+2. フォーム下に変更差分を常時表示（変更なしで Save 無効）
+3. `Save` は変更フィールドのみを `expected_fingerprint` 付きで `PATCH` 送信する。更新はすべてランタイム設定インターフェース経由（[config.md §8](../config.md#8-設定の反映再起動要否秘匿フィールド)）
 
 | 状況 | 振る舞い |
 |---|---|
-| 編集中に他所（YAML・スラッシュコマンド）で設定が変わった | 触っていないフィールドは最新値に追従する。触ったフィールドが他所でも変わっていれば、変更点に `Also changed elsewhere; saving replaces it` を出す |
-| `409 config_conflict` | 最新を再取得し、上と同じ三者比較で下書きを残したまま再表示する |
-| `400` | サーバーのメッセージをフォーム上部に表示する |
-| 未保存の変更がある | 画面・agent の切替、ブラウザの戻る / 進む、ページ離脱で確認ダイアログ |
+| 編集中の外部変更 / `409 config_conflict` | 未編集フィールドは最新へ追従し、競合フィールドには `Also changed elsewhere; saving replaces it` を表示（下書き維持） |
+| `400` | サーバーエラーをフォーム上部へ表示 |
+| 未保存変更あり | 画面/agent 切替・履歴移動・ページ離脱時に確認ダイアログ |
 
-- 更新はすべてランタイムの設定変更インターフェース（[config.md §8](../config.md#8-設定の反映再起動要否秘匿フィールド)）を通る。YAML 全体を書き込む経路は設けない
-- API key の新しい値は `.env` に保存され、YAML には SecretRef として記録される
-- API key がプロセス環境変数から解決されている場合、その値は読み取り専用。変更するにはプロセス環境変数を変更する
-- API key が必須の provider では Remove を無効化する。キーを変更する場合は Replace を使う
-- 複数の provider が同じ SecretRef を参照している場合、Replace するとその provider 専用の `.env` 参照へ切り替わる。他の provider の値は変わらない
-- API key の Remove は `.env` の該当キーも削除する。同じ変数を参照する他の SecretRef がある場合は残す
+- **API key 操作**: 新しい値は `.env` に保存され YAML には SecretRef が記録される。プロセス環境変数由来は変更不可、必須 provider では Remove 無効（Replace を使用）。複数 provider で共有された SecretRef を Replace するとその provider 専用の `.env` 参照へ分離され、Remove 時は他参照が残っていれば `.env` の変数を残す
 
----
-
-## 4. データソース
+## 4. データソースと範囲外
 
 | 用途 | API | ポーリング |
 |---|---|---|
-| 構造化した設定 | `GET /api/config` | 可視時 10 秒（外部変更への追従） |
-| YAML ビュー | `GET /api/config/yaml` | `Show file` で開いたとき、および revision が変わったとき |
-| MCP の定義 | `GET /api/config/mcp` | ページ表示時 |
-| MCP の接続状態 | `GET /api/status` | 10 秒 |
-| 更新 | `PATCH /api/config/{general,sleep,pulse}`、`PATCH /api/config/agents/{id}`、`PATCH /api/config/providers/{id}` | — |
+| 構造化設定 | `GET /api/config` | 可視時 10 秒 |
+| YAML ビュー | `GET /api/config/yaml` | `Show file` 時・`revision` 変化時 |
+| MCP 定義 / 接続状態 | `GET /api/config/mcp` / `GET /api/status` | 表示時 / 10 秒 |
+| 更新 | `PATCH /api/config/{general,sleep,pulse}`、`PATCH /api/config/{agents,providers}/{id}` | — |
 
-詳細は [api.md §6](../api.md#6-設定)。
+API 詳細は [api.md §6](../api.md#6-設定)。
 
----
-
-## 5. Out of Scope
-
-- agent / provider の追加・削除
-- channel profiles、model ごとのメタデータ（context window・instructions）、Channels・Webhooks の編集
-- `.env` の閲覧
-- 設定バックアップ（`egopulse.config.backups/`）の閲覧・復元
-- 設定の import / export
-- MCP サーバー定義の編集
+- 範囲外: agent / provider の追加削除、channel profiles・model メタデータ・Channels・Webhooks・MCP 定義の編集、`.env` 閲覧、設定バックアップ閲覧・復元、import / export

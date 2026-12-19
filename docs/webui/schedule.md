@@ -1,220 +1,85 @@
 # EgoPulse WebUI — Schedule Tab
 
-選択中 agent の Pulse（決まった時刻に注意を向けて必要なら声をかける）と Sleep（会話を長期記憶へ蒸留する）について、実行の監視と設定の確認を行うタブ。
+選択中 agent の Pulse と Sleep について、実行監視・設定確認・Pulse intention 編集を行う画面。
 
-## 1. 構成
+## 1. 構成と URL
 
-Sidebar の文脈領域（[layout.md §2.5](./layout.md#25-context-section)）に、Agent 画面の SECTIONS と同じ形で 3 つの区画を並べる。
-
-| 区画 | 役割 | 内容 |
+| 区画 | 役割 | Sidebar 2 行目要約 |
 |---|---|---|
-| Activity | 監視 | 問題の要約・Upcoming（これから）・History（これまで）。run を選ぶと右に詳細を開く（§2） |
-| Pulse | 設定 | agent 単位の状態と、intention ごとの定義（§3） |
-| Sleep | 設定 | 次回チェックと実行の見込み（§4） |
-
-```
-┌ Sidebar ──────────────┐┌ Activity ───────────────────────────────┬ Pulse run ─────────────┐
-│ SECTIONS              ││ ● Wrap up the day failed on its last …  │ Check the calendar     │
-│ ▤ Activity            ││ UPCOMING                                │ Notified · 07:00 · 8s  │
-│   1 needs attention   ││  Today 09:00  ⌁ Check the calendar      │ ┌────────────────────┐ │
-│ ⌁ Pulse               ││  Tomorrow 03:00 ☾ Sleep  Likely to skip │ │ 通知本文            │ │
-│   2 of 3 active       ││ ● NOW ───────────────────────────────   │ └────────────────────┘ │
-│ ☾ Sleep               ││ HISTORY               ☐ Show quiet runs │ Sent to Discord · Team │
-│   Tomorrow 03:00      ││ Today                                   │ ATTENTION              │
-│                       ││  07:00 ⌁ Check the calendar  Notified … │                        │
-└───────────────────────┘└─────────────────────────────────────────┴────────────────────────┘
-```
-
-| 行 | 2 行目の要約 |
-|---|---|
-| Activity | 問題があれば `{n} needs attention`、PULSE.yaml がパースできなければ `PULSE.yaml error`、なければ直近の予定（`Next: Today 09:00`）。何もなければ `Nothing scheduled` |
-| Pulse | `{有効数} of {総数} active`。agent の Pulse が無効なら `Off`、PULSE.yaml がパースできなければ `PULSE.yaml error` |
-| Sleep | 次回チェックの時刻。スケジューラが無効なら `Manual only`、agent が対象外なら `Not scheduled` |
-
-- 区画を移るのは Sidebar で選んだときだけ。Activity の中で run を開いても区画は変わらない
-- Pulse と Sleep はそれぞれ固有の色とアイコンを持つ（Pulse: accent-2 / 波形、Sleep: accent / 月）。Sidebar・Timeline の行・run 詳細の見出しで一貫して使う
-- 対象 agent は Sidebar の選択 agent に従う。agent 横断の状況は Metrics タブで扱う
-- 手動の再読み込みボタンは置かない。表示中のデータは表示時に再取得し、以降は可視時ポーリング（10 秒）で追従する
-
----
-
-## 2. Activity
-
-Timeline と、選んだ run の詳細を左右に並べる。それぞれ独立してスクロールする。639px 以下では run 詳細を開くと Timeline を隠し、`×` で戻る。
-
-### 2.1 問題の要約
-
-Timeline の上に、直近の run に問題がある intention / Sleep を新しい順に並べる。問題がなければ何も表示しない。
-
-| 対象 | 問題とみなす条件 | 表示 |
-|---|---|---|
-| Pulse intention | agent の Pulse と intention が有効で、最新の run が `failed` | `{intention id} failed on its last firing` |
-| Pulse intention | agent の Pulse と intention が有効で、最新の run が `skipped`（配送先の会話が解決できず通知できなかった） | `{intention id} could not deliver its last notification` |
-| Sleep | 実際に処理した最新の run（`skipped` を除く）が `failed` / `partial_failure` | `Sleep failed on its last run` / `Sleep partly failed on its last run` |
-
-- 各行は status dot・タイトル・時刻と `View`（その run を右に開く）
-- その後に成功した run があれば問題は解消したとみなし、表示しない
-- Pulse または intention が無効なものは対象外
-- PULSE.yaml がパースできない場合は、その旨（scheduler はその agent の intention を発火しない）とパースエラーを同じ枠に表示する
-
-### 2.2 Upcoming
-
-有効な intention の次回発火と Sleep の次回チェックを時刻順に並べる。発火時刻を過ぎて次のスキャン待ちの intention があれば先頭に置く。行はいずれも設定のある区画への入口で（Pulse 行 → その intention、Sleep 行 → Sleep 区画）、設定を直すときはここから 1 クリックで届く。
-
-- 各行は時刻（日付ラベルと `09:00`。スキャン待ちは `Due`）・アイコン・タイトルと、2 行目
-  - Pulse: `{schedule} → {配送先}`。配送先が解決できなければ `Not deliverable` を warning 色で添える
-  - Sleep: 見込み（`Expected to run` / `Likely to skip`）と `41 of 65 new messages`（閾値 64 を超える 65 件目で実行する）
-- 次回発火はサーバーが `pulse` ツールの `list` と同じ判定（カレンダー候補 + 実行履歴）で返す。WebUI は独自に計算しない
-- agent の Pulse が無効なら `Pulse is off for this agent.` を示す。何もなければ、会話の中で agent に頼めば作られることを示す
-
-Upcoming と History の間に `Now` の区切りを置く。
-
-### 2.3 History
-
-Pulse run と Sleep run を新しい順に 1 本にまとめ、ローカル日付ごとに `Today` / `Yesterday` / `Mon, Nov 3` の見出しで区切る。
-
-| 要素 | 内容 |
-|---|---|
-| 時刻 | `07:00`（ホバーで日時） |
-| タイトル | Pulse は intention の id、Sleep は `Sleep`（trigger が `manual` / `backfill` なら `Manual sleep` / `Backfill sleep`）。attention は行に出さず、Pulse 区画と run 詳細で読む |
-| 結果 | Pulse: `Notified` / `Silent` / `Failed` / `Not delivered` / `Running`。Sleep: status。status の色で示す |
-| 要約 | Pulse: 通知本文の先頭行（Markdown 記法を除く）/ `Nothing worth reporting` / エラー / skip 理由。Sleep: `Updated episodic, semantic` / `Memory unchanged` / エラー / skip 理由 |
-
-- **Quiet run**: 注意が要らなかった run（Pulse run は報告対象が無く、Sleep run は実行を見送り）。同じ日に 2 件以上続く場合は `{n} quiet runs`（時間帯と内訳 `Silent ×1 · Skipped ×1`）の 1 行にまとめ、選ぶとその場で展開する。`Show quiet runs` で全件を展開する
-- skip された Pulse run は「通知が届かなかった」を意味するため quiet には含めない
-- 行を選ぶと右に run 詳細を開く（§5）。開いている run の行は active 表示にする
-- 最新 20 件を表示時に取得し、以降は可視時ポーリングで追従する
-- `Load earlier`：20 件ずつ遡って足していく（カーソルの仕様は [api.md §5.1](../api.md#51-sleep-batch)）。`has_more` が偽になったら履歴の先頭に到達したので、ボタンを消す
-- 遡り始めたら一覧は凍結し、ポーリングも止める。追従を続けると最新ページの範囲がずれ、取得済みページとの間に抜けができるため。開いている run の詳細は別途追従する
-- 一方の仕組みにまだ古い run が残っている間は、その最古の run より前を表示しない（もう一方だけが古い run を出すと、抜けがあるように見えるため）
-
----
-
-## 3. Pulse
-
-Skills と同じく、intention の一覧と選んだ intention の定義を左右に並べる。
-
-| 要素 | 内容 |
-|---|---|
-| agent 単位の設定 | Status（`On` / `Off`）・Timezone・Default destination（`default_delivery`。なければ直近の Discord / Telegram / Web 会話） |
-| 一覧 | PULSE.yaml の定義順。各行は id と schedule、続いて発火状態（下表）。無効な intention（または agent の Pulse が無効）は薄くして `Off` を添える |
-| 定義 | intention の要素を順に示す：見出し（id）・状態（`Active` / `Off` / `Off (Pulse is off)`）・When（schedule と timezone）・Next（無効なら `Does not fire while off`）・Sends to（§3.1）・Attention（DocumentCard で全文）。Attention を見出しに重ねて二度並べることはしない |
-
-一覧行の発火状態は、intention の `next.state` に対応する。
-
-| `next.state` | 行の表示 |
-|---|---|
-| `scheduled` | `· next {次回発火}` |
-| `due_now` | `· due now` |
-| `attempted_this_period` | `· done for this period` |
-| `attempted_once` | `· already fired` |
-| `no_upcoming` | `· no upcoming` |
-
-- 選択は URL に持つ。指定がなければ先頭の intention を選ぶ。指定した intention が PULSE.yaml から消えている場合は、先頭に置き換えず、その旨を表示する
-- PULSE.yaml がパースできない場合は、agent 単位の設定と一覧の代わりにその旨とパースエラーを表示する
-- intention がない場合は、会話の中で agent に頼めば作られることを示す
-- 実行の結果はここに出さない（Activity で見る）
-
-### 3.1 配送先の表示
-
-- 解決順は intention 固有 → `default_delivery` → 直近の Discord / Telegram / Web 会話。サーバーが scheduler と同じ解決を行い、届く会話（`target`）を返す。どう決まったか（intention 固有 / agent の既定 / 直近の会話）と `Open in Chat` を添える
-- 表示名の付いた会話は `Discord · Team chat` のように示し、ない会話は設定された配送先（`Discord · 123456789`）またはチャンネル名（`Discord`）で示す。会話の最終メッセージは発火のたびに変わり、別の intention の通知も含むため、配送先の表示には使わない
-- Web の配送先はセッション ID（`chat:{id}`）で指定し、`target.session_key` も同じ形式になる
-- 解決できない場合は設定された配送先（`Telegram · 987654321`）または `Latest conversation` を示す。有効な intention では発火が skip されることを warning 色で伝え、無効な intention では有効化後に解決する旨を note で伝える
-
----
-
-## 4. Sleep
-
-| 項目 | 内容 |
-|---|---|
-| Next check | 次にスケジューラが Sleep を試みる時刻。スケジューラが無効なら `Scheduled sleep is off; it runs only when started by hand.`、agent が対象外なら `This agent is not included in scheduled sleep.` |
-| Decision | 現時点の実行見込み。scheduled なら `Expected to run` / `Likely to skip`、それ以外なら手動実行の見込みとして `Manual run would proceed` / `Manual run would skip` |
-| Messages | 閾値に対する新しいメッセージ数のメーター（閾値を超えると Sleep の色）。説明文は `41 new messages so far; it runs when there are more than 64.`（手動のときは `a manual run proceeds`） |
-
-Sleep は決まった時刻に起動するが、実行するかはその時点の状態で決まる（新しいメッセージが閾値以下ならスキップ、agent が会話中なら見送り）。
-
----
-
-## 5. Run detail
-
-見出しは種別（`Pulse run` / `Sleep run`、各色）と閉じるボタン `×`。本文は「結果 → 中身 → 過程」の順に並べる。
-
-### 5.1 Pulse run
-
-- 見出し：intention の id。PULSE.yaml に残っていれば押すと Pulse 区画のその intention へ移る（`↗`）。消えている場合や PULSE.yaml が読めない場合はリンクにしない。メタ行に結果・開始時刻・所要時間（開始時刻の直後に括弧で添える）
-- Outcome：`notify` は通知本文をカードで Markdown 表示。`silent` は報告することがなく送信しなかった旨。`failed` はエラー。`skipped` は通知できなかった旨と理由（warning 色）
-- 配送先：会話に表示名があれば `Sent to Discord · Team chat`、なければチャンネル名（`Sent to Discord`）。`Open in Chat` で通知を保存した会話を Chat タブで開く。通知がなくても intention が残っていれば `Open intention` で定義へ移れる。intention が消えている場合はその旨を、PULSE.yaml が読めない場合は読めない旨を示す
-- Attention：run 開始時点の attention。PULSE.yaml がその後編集されても当時の内容を表示する。記録のない run は `Not recorded for this run.`
-
-Activation 中のツール実行は、通知を保存した会話の Pulse trace として Chat タブで確認する（[chat.md](./chat.md)）。Pulse Capsule の内部（注入されたコンテキスト等）は表示しない。
-
-### 5.2 Sleep run
-
-実行の記録（サマリーとステップ）を上段に左右で並べ、その下に Memory changes を全幅で置く。実行の記録は横に広げず、diff が幅を使う。ペインが狭いときは上段を縦積みにする。
-
-- 見出し：`Sleep` / `Manual sleep` / `Backfill sleep`
-- Run summary（上段の左）：status（`Success` / `Partial failure` / `Failed` / `Skipped` / `Running`）と、Tokens・Sessions・Started・Took・Run（`#` + 先頭6文字、ホバーで全 ID）。Took は Started の下に置く。値のない項目は出さない。ステップの成否は Pipeline が示すため件数は繰り返さない
-- Pipeline（上段の右）：3 ステップ（Event extraction → Episodic update → Semantic update）をパイプライン順に 1 行ずつ。行はアイコン・ステップ名・トークン数（入力 + 出力、0 は非表示）。成功は `✓`（success 色）、失敗は `✕`（danger 色）、skipped / pending は薄く表示する。全ステップ成功でも各ステップを残し、失敗ステップのエラーは全文表示する
-- Memory changes：公開済みの run（`success` / `partial_failure`）だけに表示する。見出しの右に、変更のあったファイルを増減行数付き（`episodic +4 −0`）のチップで並べ、選んだファイルの diff を表示する。既定は最初のファイル。変更がなければ `Memory was left unchanged.`
-
-表示の例外：
-
-- 実行しないと判定した run は `Did not run: {理由}.` を表示し、Pipeline は出さない
-- ステップを1つも実行せず失敗した run は run のエラーを表示する
-- `running` の run の snapshot は公開前の候補なので Memory changes に出さない
-
-### 5.3 DiffViewer
-
-行レベル diff。文字単位の diff は行わない。
-
-- split / unified の2モード。既定値はビューポート幅に追従（desktop は split、1023px 以下は unified）し、明示的な切替を優先する
-- 追加行は success 系背景、削除行は danger 系背景（unified では `+` / `-` prefix）
-- 最大高さ 60vh でスクロール。500 行超は先頭 500 行のみ表示し `Show all {n} lines` で展開
-
-Agent タブの Memory でも同じコンポーネントを使う。
-
----
-
-## 6. Intention の編集
-
-intention の追加・変更・削除・有効化 / 無効化は、`pulse` ツールと同じ操作（`add` / `update` / `remove` / `enable` / `disable`）を API として呼び出す。PULSE.yaml を直接書き換える経路は設けない（書き込みはツール経由のみ、[pulse.md §2](../pulse.md#2-ファイル責務と操作)）。編集は Pulse 区画の定義（§3）から行う。
-
----
-
-## 7. URL 構造
+| Activity | 問題の要約・Upcoming・History と run 詳細 | `{n} needs attention` / `PULSE.yaml error` / `Next: {時刻}` / `Nothing scheduled` |
+| Pulse | agent 設定と intention 定義・編集 | `{有効} of {総数} active` / `Off` / `PULSE.yaml error` |
+| Sleep | 次回チェックと実行見込み | 次回時刻 / `Manual only` / `Not scheduled` |
 
 | URL | 状態 |
 |---|---|
 | `/agents/:agentId/schedule` | Activity |
 | `/agents/:agentId/schedule/runs/{pulse\|sleep}/:runId` | Activity + run 詳細 |
-| `/agents/:agentId/schedule/pulse` | Pulse（先頭の intention を選択） |
-| `/agents/:agentId/schedule/pulse/:intentionId` | Pulse + その intention |
+| `/agents/:agentId/schedule/pulse` / `.../:intentionId` | Pulse（省略時は先頭選択） |
 | `/agents/:agentId/schedule/sleep` | Sleep |
 
-agent を切り替えると Activity に戻る（run と intention は agent ごとに異なるため）。
+- agent 切替時は Activity へ戻る。手動再読み込みボタンは持たず、表示時に再取得して以降は可視時 10 秒ポーリングで追従する
+- Pulse と Sleep は固有色・アイコンで一貫表示する（Pulse: `accent-2` / 波形、Sleep: `accent` / 月）
 
----
+## 2. Activity
 
-## 8. バックエンド
+Timeline と run 詳細を左右に並べる（639px 以下は詳細表示時に Timeline を隠し、`×` で戻る）。
 
-### 8.1 API
+### 問題の要約
 
-Pulse の定義と run、Sleep の次回判定と run は、[api.md §5.1](../api.md#51-sleep-batch)・[§5.2](../api.md#52-pulse) の API を使う。intention の編集（§6）は `POST /api/agents/:agentId/pulse/intentions/...` を呼ぶ。
+最新 run に問題があり、その後の成功 run で解消されていない項目のみ表示する（無効な Pulse / intention は対象外）。
 
-- 問題の要約（§2.1）では、Sleep の実際に処理した最新 run を `GET /api/sleep/runs?agent_id=&status=running,success,partial_failure,failed&limit=1` で取得する
+| 対象 | 条件 | 表示 |
+|---|---|---|
+| Pulse intention | 最新 run が `failed` | `{id} failed on its last firing` |
+| Pulse intention | 最新 run が `skipped`（配送先未解決） | `{id} could not deliver its last notification` |
+| Sleep | 最新の実処理 run（`skipped` 除外）が `failed` / `partial_failure` | `Sleep failed on its last run` / `Sleep partly failed on its last run` |
 
-### 8.2 記録されるデータ
+`PULSE.yaml` のパース失敗時は、発火停止中である旨とパースエラーを同枠に表示する。
 
-- **Sleep のスキップ**: 新しいメッセージが閾値以下でスキップした回と、agent が会話中で見送った回も、理由付きの `skipped` run として `sleep_runs` に記録する（[sleep.md](../sleep.md)）。History で毎日の結果を監査できる
-- **Pulse の attention スナップショット**: `pulse_runs.attention_snapshot` に run 開始時点の attention を保存する（[pulse.md §8](../pulse.md#8-pulse_runs)）
+### Upcoming と History
 
----
+- **Upcoming**: 有効 intention の次回発火（スキャン待ち `Due` は先頭）と Sleep 次回チェックを時刻順に表示。Pulse 次回発火はサーバー判定をそのまま使う（フロントで独自計算しない）。Sleep 行は見込みと `41 of 65 new messages` を示す。各行は Pulse / Sleep 区画への入口。`Now` 区切り線を挟んで History に続く
+- **History**: Pulse / Sleep run を新しい順に統合し、ローカル日付ごと（`Today` / `Yesterday` / `Mon, Nov 3`）に区切る。表示は時刻・タイトル（`intention_id` または `Sleep` / `Manual sleep` / `Backfill sleep`）・結果・要約
+- **Quiet run**: 報告なしの Pulse と実行見送りの Sleep。同日に 2 件以上連続すれば `{n} quiet runs` に折りたたみ、`Show quiet runs` で全展開する。通知未配信の Pulse `skipped` は quiet に含めない
+- **ページング**: 初回 20 件取得し、`Load earlier` で 20 件ずつ遡る（[api.md §5.1](../api.md#51-sleep-batch)）。遡り始めたら一覧を凍結してポーリングを停止する（開いている run 詳細は継続追従）。片方の仕組みに古い run が残っている間、その最古時刻より前は表示しない
 
-## 9. Out of Scope
+## 3. Pulse
 
-- Pulse の手動発火、Sleep の手動実行
-- run の再実行・強制 skip
-- 発火頻度・成功率などの集計（Metrics タブで扱う）
-- LLM 入力プロンプト・Pulse Capsule 内部の表示
-- 月・週のカレンダー表示（未来の発火を WebUI で展開しないため）
+- **agent 単位設定**: Status（`On` / `Off`）、Timezone、`default_delivery`
+- **一覧と定義**: `PULSE.yaml` 定義順。URL 指定の intention が削除済みの場合は先頭へ置換せず不在メッセージを出す。パース失敗時はエラーのみ表示
+- **発火状態（`next.state`）**: `scheduled`（`next {時刻}`）/ `due_now` / `attempted_this_period`（`done for this period`）/ `attempted_once`（`already fired`）/ `no_upcoming`
+- **配送先解決表示**: 解決順は intention 固有 → `default_delivery` → 直近会話（サーバー解決結果をそのまま表示）。表示名があれば `{Channel} · {Name}`、なければ設定値またはチャネル名（最終メッセージは使わない）。Web は `chat:{id}`。未解決時は有効 intention で skip 警告、無効 intention で有効化後解決の注記を出す
+- **Intention 編集**: Pulse 区画から `pulse` ツールと同じ操作（`add` / `update` / `remove` / `enable` / `disable`）を `POST /api/agents/:agentId/pulse/intentions/...` で呼ぶ。`PULSE.yaml` の直接編集経路は設けない（[pulse.md §2](../pulse.md#2-ファイル責務と操作)）
+
+## 4. Sleep
+
+- **Next check**: 次回試行時刻。無効時は手動実行のみ、対象外時は未スケジュールである旨を示す
+- **Decision**: scheduled 時は `Expected to run` / `Likely to skip`、それ以外は手動見込み（`Manual run would proceed` / `Manual run would skip`）
+- **Messages**: 閾値（既定 64 を超える 65 件目で実行）に対する新規メッセージ数メーター
+
+## 5. Run 詳細と DiffViewer
+
+### Pulse run
+
+- 見出しは `intention_id`（`PULSE.yaml` 残存時は Pulse 区画へのリンク）、メタ行に結果・開始時刻・所要時間
+- 本文は結果（`notify` は Markdown 本文 / `silent` / `failed` / `skipped` + 理由）、配送先と `Open in Chat`、run 開始時点の `attention_snapshot`（未記録なら `Not recorded for this run.`）
+- Activation 中のツール実行は Chat タブの Pulse trace で確認し、Capsule 内部は表示しない
+
+### Sleep run
+
+- 上段左に Run summary（status・Tokens・Sessions・Started・Took・Run ID 先頭 6 桁）、上段右に Pipeline（Event extraction → Episodic update → Semantic update。失敗ステップはエラー全文）
+- 下段全幅に Memory changes（公開済み `success` / `partial_failure` のみ。変更ファイル別チップで DiffViewer 表示。変更なしは `Memory was left unchanged.`）
+- 例外: 見送り run は `Did not run: {理由}.` で Pipeline 非表示、ステップ未実行失敗は run エラー表示、`running` 中の未公開 snapshot は非表示
+
+### DiffViewer
+
+Agent タブの Memory と共用する行レベル diff コンポーネント。
+
+- split / unified の 2 モード（既定は `>= 1024px` で split、`<= 1023px` で unified。手動切替を優先）
+- 最大高さ 60vh スクロール。500 行超は先頭 500 行のみ表示し `Show all {n} lines` で展開
+
+## 6. データソースと範囲外
+
+- API は [api.md §5.1](../api.md#51-sleep-batch)・[§5.2](../api.md#52-pulse)。問題の要約の Sleep 最新 run は `GET /api/sleep/runs?agent_id=&status=running,success,partial_failure,failed&limit=1` を使用する
+- `sleep_runs` には閾値以下スキップ・会話中見送りも理由付き `skipped` として記録され（[sleep.md](../sleep.md)）、`pulse_runs.attention_snapshot` に開始時点の attention が保存される（[pulse.md §8](../pulse.md#8-pulse_runs)）
+- 範囲外: Pulse / Sleep の手動実行・再実行・強制 skip、集計（Metrics 側）、LLM プロンプト / Capsule 内部表示、カレンダー表示

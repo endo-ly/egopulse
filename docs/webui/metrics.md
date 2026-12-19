@@ -1,117 +1,40 @@
 # EgoPulse WebUI — Metrics Tab
 
-ランタイム全体を監視するグローバルタブ。次の 3 つの問いに一画面で答え、原因の調査は各 agent の Chat / Agent / Schedule へ降りて行う。
+ランタイム全体の健全性、トークン利用、失敗傾向を一画面で監視するグローバル画面。
 
-| 問い | セクション |
+## 1. 構成とフィルタ
+
+- セクションは Health / Usage / Reliability / Agents の 4 領域（Sidebar 文脈領域に各 1 行要約を表示）
+- フィルタは期間（`24h` / `7d` / `30d`、既定 `7d`）と agent。URL query（`/metrics?range=30d&agent=lyre`、既定値は省略）で保持する
+- フィルタが効くのは Usage と Reliability のみ。Health は現在値、Agents は比較のため常に全 agent を表示する
+- 系列色は agent が Sidebar 順、用途が固定順（フィルタで減っても不変）。9 番目以降の agent は `Other` 色
+
+## 2. セクション定義
+
+| セクション | 内容・KPI 定義 |
 |---|---|
-| いま壊れているものはあるか | Health |
-| トークンを何に使っているか（agent・用途・モデル・Pulse intention） | Usage |
-| 何が失敗しているか、どこを見ればよいか | Reliability |
+| Health | 異常なしは `All systems normal`、異常時は件数と一覧（右に Version / Uptime / Running turns）。下段に Channels / MCP servers / Runtime。`danger`: critical task failure・DB 不良・チャネル `failed`・MCP 接続失敗。`warning`: shutdown 中・入力受付停止・bash 隔離なし |
+| Usage | KPI（Tokens 前期間比 / LLM calls / Cache hit / Per call）、積み上げ棒グラフ（`24h` は UTC 時単位、`7d`/`30d` は `Config.timezone` 日単位、`By agent` / `By use` 切替）、用途別割合（Conversation / Pulse / Sleep / Compaction）、provider・model 別、Pulse intention 別（未帰属は `Unattributed`） |
+| Reliability | KPI（Turns / Turn failures / Turn duration / Tool failures / Pulse & Sleep 失敗数）、`error_kind` 別内訳、失敗 tool 上位 10 件、Recent failures 最新 20 件（turn → Chat、run → Schedule 詳細へ遷移） |
+| Agents | 全 agent の Turns / Tokens（割合バー）/ Failures / Pulse / Last sleep（`skipped` 除外）/ Last active（期間非依存）。行クリックで Agent 画面へ遷移 |
 
-agent ごとの比較は Agents セクションの表で行う。
+主な KPI 計算ルール:
 
-## 1. 構成
+- **Cache hit**: cached tokens を報告した呼び出しの入力に対する割合（報告なしは `—`）
+- **Per call**: Sleep を除く呼び出しあたりの平均入力（`by_model` の `input_tokens ÷ llm_calls`）
+- **Turn failures**: `failed` + `uncertain` の割合
+- **Turn duration**: 完了 turn の中央値と 95 パーセンタイル
 
-```
-Metrics                                         [All agents ▾]  [24h | 7d | 30d]
-HEALTH                                                                     Live
- ● 2 issues need attention          Version 2026.10.31  Uptime 3d 4h  Running turns 2
-   telegram channel failed          Unauthorized: bot token was revoked
-   Channels           MCP servers            Runtime
-USAGE                                                         The last 7 days
- [Tokens 142M ▲+14%] [LLM calls 2,207] [Cache hit 46%] [Per call 61k]
- Tokens per day                                            [By agent | By use]
- 積み上げ棒グラフ + 凡例
- By use（用途別の割合）              By model（calls / tokens / cache hit）
- Pulse intentions（runs / per run / tokens / share of Pulse）
-RELIABILITY
- [Turns] [Turn failures] [Turn duration] [Tool failures] [Pulse and Sleep]
- Turn failures by kind              Tool failures by kind
- Tools with failures
- Recent failures（行から Chat / Schedule の run へ移動）
-AGENTS
- agent / turns / tokens（割合バー）/ failures / Pulse / last sleep / last active
-```
-
-- 期間（`24h` / `7d` / `30d`、既定 `7d`）と agent フィルタは Usage と Reliability に効く。Health は現在値、Agents は比較のため常に全 agent を表示し、フィルタ中の agent を強調する
-- 期間と agent は URL の query（`/metrics?range=30d&agent=lyre`）で保持する。既定値は省略する
-- Sidebar の文脈領域には 4 セクションを並べ、各行の 2 行目に要約（`All normal` / `2 issues`、`142M tokens in 7d`、`3 failures`、`5 agents`）を出す
-
-## 2. セクション
-
-### 2.1 Health
-
-- 判定行：問題がなければ `All systems normal`、あれば件数と一覧。問題の定義は下表
-- 判定行の右に Version / Uptime / Running turns
-- 下段に Channels（state と、`last_error` または最終アクティビティ）、MCP servers（失敗サーバーを先頭に、接続済みは tool 数）、Runtime（Database / Bash sandbox / Input）
-
-| 問題 | 重さ |
-|---|---|
-| critical task failure / DB 不良 / チャネル `failed` / MCP 接続失敗 | danger |
-| shutdown 中 / 入力受付停止 / bash が隔離なしで実行 | warning |
-
-### 2.2 Usage
-
-| 要素 | 内容 |
-|---|---|
-| KPI | Tokens（前期間比）/ LLM calls / Cache hit / Per call |
-| 推移 | `24h` は UTC の時単位、それ以外は `Config.timezone` のローカル日単位の積み上げ棒（バケットの詳細は [api.md §7.4](../api.md#74-メトリクス)）。ラベルは `Config.timezone` で表示する。`By agent` と `By use` を切り替える。hover で内訳を表示 |
-| By use | Conversation（`agent_loop`）/ Pulse / Sleep / Compaction の割合 |
-| By model | provider・model ごとの calls / tokens / cache hit |
-| Pulse intentions | intention ごとの runs / run あたりトークン / 合計 / Pulse 全体に占める割合。どの run にも入らない Pulse 利用は `Unattributed` |
-
-KPI の定義：
-
-- Cache hit：cached tokens を報告した呼び出しの入力に対する割合。報告がなければ `—`
-- Per call：Sleep を除く呼び出しあたりの平均入力（`by_model` の input_tokens ÷ `llm_calls`）
-
-色は agent が Sidebar の並び順、用途が固定順に割り当てる（フィルタで系列が減っても色は変わらない）。9 番目以降の agent は `Other` 色になる。
-
-### 2.3 Reliability
-
-| 要素 | 内容 |
-|---|---|
-| KPI | Turns（前期間比）/ Turn failures / Turn duration / Tool failures / Pulse and Sleep の失敗数 |
-| Failure kinds | turn の `error_kind` 別、tool の `error_kind` 別の件数 |
-| Tools with failures | 失敗のある tool を失敗数の多い順に最大 10 件 |
-| Recent failures | 失敗 turn・失敗 Pulse run・失敗 / 部分失敗 Sleep run を新しい順に最大 20 件。turn は Chat のセッション、run は Schedule の run 詳細を開く |
-
-KPI の定義：
-
-- Turn failures：`failed` + `uncertain` の割合
-- Turn duration：完了 turn の中央値と 95 パーセンタイル
-
-### 2.4 Agents
-
-設定済みの全 agent の表。行クリックでその agent の Agent 画面を開く。
-
-| 列 | 内容 |
-|---|---|
-| Turns / Tokens / Failures | 期間内の件数。Tokens は全 agent に占める割合のバーを添える |
-| Pulse | 期間内の run 数と失敗数 |
-| Last sleep | 最新の（`skipped` を除く）Sleep run の status |
-| Last active | 最終 turn の時刻（期間に依存しない） |
-
----
-
-## 3. データソース
+## 3. データソースと制約
 
 | セクション | API | ポーリング |
 |---|---|---|
 | Health | `GET /api/status` | 可視時 10 秒 |
 | Usage / Reliability / Agents | `GET /api/metrics?range=&agent=` | 可視時 60 秒 |
 
-集計の詳細は [api.md §7.4](../api.md#74-メトリクス)。UI が前提とする点のみ記す。
+集計仕様は [api.md §7.4](../api.md#74-メトリクス)。UI が前提とする制約:
 
-- Sleep のトークンは `sleep_runs` から取る（Sleep は `llm_usage_logs` に記録されない）。§2.2 の Per call が Sleep を除くのはこのため
-- Pulse intention 別トークンの帰属は、同じ agent の `pulse_runs` の時間窓 `[started_at, finished_at]` が重ならないことを前提とする（Pulse は agent を逐次スキャンする）
-- Secret スコープ（`secret.db`）は集計しない。WebUI は Secret 会話を表出しない
-
----
-
-## 4. Out of Scope
-
-- ログストリーミング（`tracing` ログの表示）
-- アラート設定
-- メトリクスの export
-- Health 状態の WS プッシュ
+- Sleep のトークンは `llm_usage_logs` ではなく `sleep_runs` から取得する（Per call が Sleep を除く理由）
+- Pulse intention 別の帰属は、同一 agent の `pulse_runs` 時間窓 `[started_at, finished_at]` が重ならない前提に基づく
+- Secret スコープ（`secret.db`）は集計しない
+- 範囲外: ログストリーミング、アラート設定、メトリクス export、Health の WS プッシュ
