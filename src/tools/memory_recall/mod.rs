@@ -222,7 +222,7 @@ impl MemoryRecallTool {
                     engine.chat_context(&agent_id, chat_id, seq, before, after)
                 })
                 .await?;
-                let output = render_chat_context(&messages, timezone);
+                let output = render_chat_context(&messages, seq, timezone);
                 let details = json!({
                     "op": "context",
                     "mode": "chat",
@@ -1293,6 +1293,62 @@ mod tests {
         assert_eq!(result.content.matches('あ').count(), 997);
         assert!(result.content.contains("..."));
         assert!(!result.content.contains(&"あ".repeat(1500)));
+    }
+
+    #[tokio::test]
+    async fn context_keeps_target_message_when_neighbors_exceed_the_response_limit() {
+        // Arrange: every message fills its body limit with three-byte characters,
+        // so the eleven-message window cannot fit into one response.
+        let fixture = Fixture::new();
+        insert_chat(&fixture.normal_db, 1, "agent-a", "private");
+        for seq in 1..=11 {
+            insert_message(
+                &fixture.normal_db,
+                MessageRow {
+                    id: format!("m{seq}"),
+                    seq: Some(seq),
+                    timestamp: format!("2026-01-01T00:00:{seq:02}Z"),
+                    content: "あ".repeat(1500),
+                    ..MessageRow::default()
+                },
+            );
+        }
+        for (id, refs) in [
+            ("evt-refs", Some(r#"[{"chat_id":1,"message_id":"m6"}]"#)),
+            ("evt-near", None),
+        ] {
+            insert_event(
+                &fixture.normal_db,
+                EventRow {
+                    id: id.to_string(),
+                    experienced_at: "2026-01-01T00:00:06Z".to_string(),
+                    source_refs_json: refs.map(str::to_string),
+                    ..EventRow::default()
+                },
+            );
+        }
+        let tool = fixture.tool();
+        let context = fixture.context("agent-a");
+
+        for input in [
+            json!({"op": "context", "chat_id": 1, "seq": 6}),
+            json!({"op": "context", "event_id": "evt-refs"}),
+            json!({"op": "context", "event_id": "evt-near"}),
+        ] {
+            // Act
+            let result = run(&tool, &context, input.clone()).await;
+
+            // Assert: the target and its closest neighbors survive in order.
+            assert!(!result.is_error, "{result:?}");
+            assert!(result.content.len() <= MAX_RESPONSE_BYTES);
+            assert_eq!(details(&result)["truncated"], true);
+            let position = |seq: i64| result.content.find(&format!("seq={seq} |"));
+            let (before, target, after) = (position(5), position(6), position(7));
+            assert!(before.is_some(), "{input}");
+            assert!(before < target && target < after, "{input}");
+            assert_eq!(position(1), None, "{input}");
+            assert_eq!(position(11), None, "{input}");
+        }
     }
 
     #[tokio::test]

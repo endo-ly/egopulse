@@ -532,16 +532,16 @@ episodic_update の rollup で生成される週次・月次の派生要約。
 |---|---|---|---|
 | `episode_events` | `episode_events_ai` | `episode_events_ad` | `episode_events_au`（`title`, `body_md` 更新時） |
 | `episode_rollups` | `episode_rollups_ai` | `episode_rollups_ad` | `episode_rollups_au`（`summary_md` 更新時） |
-| `messages` | `messages_ai` | `messages_ad` | `messages_au`（`content`, `message_kind`, `sender_kind` 更新時） |
+| `messages` | `messages_ai` | `messages_ad` | `messages_au`（`content`, `message_kind`, `sender_kind`, `parent_message_id` 更新時） |
 
 - `episode_events_au` は `AFTER UPDATE OF title, body_md` に限定する。`recall_count` / `last_recalled_at` の更新では発火しない
 - `episode_rollups_au` は `AFTER UPDATE OF summary_md` に限定する。`upsert_episode_rollup` の `ON CONFLICT DO UPDATE` は `AFTER UPDATE` トリガーを発火するため、rollup 内容の更新も同期される
-- `messages` の同期トリガーは索引対象行だけを扱う。索引対象は `message_kind = 'message'` かつ `sender_kind IN ('user', 'assistant')` のみで、`tool_call` / `system_event` / `agent_send` や `system` / `tool` 送信者、巨大な tool JSON は索引しない
+- `messages` の同期トリガーは索引対象行だけを扱う。索引対象は `message_kind = 'message'` かつ `sender_kind IN ('user', 'assistant')` かつ `parent_message_id IS NULL` の行のみで、`tool_call` / `system_event` / `agent_send` や `system` / `tool` 送信者は索引しない。Tool 結果は assistant の `message` として保存され、`parent_message_id` を持つことで本文の発言と区別されるため、この条件で除外する
 - `messages_au` は更新前が索引対象なら旧内容を削除し、更新後が索引対象なら新内容を挿入する。複数トリガーの発火順は SQLite で保証されないため、この 2 段階を 1 トリガーで順に行う
 
 **初期投入**:
 - `episode_events_fts` / `episode_rollups_fts` はマイグレーション時に `'rebuild'` で既存行を全量投入する
-- `messages_fts` は `'rebuild'` を使わず、`message_kind = 'message'` かつ `sender_kind IN ('user', 'assistant')` の行だけを `INSERT ... SELECT` で投入する。マイグレーション再実行に備えて `'delete-all'` で索引を空にしてから同じ条件で再投入する
+- `messages_fts` は `'rebuild'` を使わず、上記の索引対象条件を満たす行だけを `INSERT ... SELECT` で投入する。マイグレーション再実行に備えて `'delete-all'` で索引を空にしてから同じ条件で再投入する
 
 **書き込み契約**:
 - 本番コードで `messages` に書き込む際は `INSERT OR REPLACE` / `REPLACE INTO` を使わない。SQLite の既定設定（`recursive_triggers = OFF`）では REPLACE による既存行の削除で `AFTER DELETE` トリガーが発火せず、FTS5 に旧内容の索引が残るため。`messages` は append-only で、更新は明示的な `UPDATE` を使う

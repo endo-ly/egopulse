@@ -346,6 +346,7 @@ pub(crate) mod recall_fixture {
         pub message_kind: MessageKind,
         pub timestamp: String,
         pub content: String,
+        pub parent_message_id: Option<String>,
     }
 
     impl Default for MessageRow {
@@ -358,6 +359,7 @@ pub(crate) mod recall_fixture {
                 message_kind: MessageKind::Message,
                 timestamp: "2026-01-01T00:00:00Z".to_string(),
                 content: String::new(),
+                parent_message_id: None,
             }
         }
     }
@@ -366,8 +368,9 @@ pub(crate) mod recall_fixture {
         let conn = db.get_conn().expect("conn");
         conn.execute(
             "INSERT INTO messages
-                 (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind, seq)
-             VALUES (?1, ?2, 'sender', ?3, ?4, ?5, ?6, ?7)",
+                 (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind, seq,
+                  parent_message_id)
+             VALUES (?1, ?2, 'sender', ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 row.id,
                 row.chat_id,
@@ -375,7 +378,8 @@ pub(crate) mod recall_fixture {
                 row.sender_kind.to_string(),
                 row.timestamp,
                 row.message_kind.to_string(),
-                row.seq
+                row.seq,
+                row.parent_message_id
             ],
         )
         .expect("insert message");

@@ -160,6 +160,8 @@ pub(crate) enum EventContextMode {
 pub(crate) struct EventContext {
     pub event: EpisodeEvent,
     pub messages: Vec<StoredMessage>,
+    /// Positions in `messages` that the context is centered on.
+    pub focus: Vec<usize>,
     pub mode: EventContextMode,
 }
 
@@ -321,11 +323,24 @@ impl RecallEngine {
     ) -> Result<EventContext, RecallError> {
         let event = self.get_event(agent_id, event_id)?;
 
-        let windows = self.source_ref_windows(agent_id, &event, before, after)?;
+        let source_refs = parse_source_refs(&event);
+        let windows = self.source_ref_windows(agent_id, &source_refs, before, after)?;
         if !windows.is_empty() {
+            let messages = merge_windows(windows);
+            let focus = messages
+                .iter()
+                .enumerate()
+                .filter(|(_, message)| {
+                    source_refs.iter().any(|reference| {
+                        reference.chat_id == message.chat_id && reference.message_id == message.id
+                    })
+                })
+                .map(|(index, _)| index)
+                .collect();
             return Ok(EventContext {
                 event,
-                messages: merge_windows(windows),
+                messages,
+                focus,
                 mode: EventContextMode::SourceRefs,
             });
         }
@@ -351,9 +366,13 @@ impl RecallEngine {
                 limit,
             )?;
         }
+        let nearest = messages.partition_point(|message| {
+            parse_instant(&message.timestamp).is_some_and(|time| time < anchor)
+        });
         Ok(EventContext {
             event,
             messages,
+            focus: vec![nearest],
             mode: EventContextMode::Approximate,
         })
     }
@@ -375,12 +394,12 @@ impl RecallEngine {
     fn source_ref_windows(
         &self,
         agent_id: &str,
-        event: &EpisodeEvent,
+        source_refs: &[EpisodeSourceRef],
         before: usize,
         after: usize,
     ) -> Result<Vec<Vec<StoredMessage>>, RecallError> {
         let mut windows = Vec::new();
-        for reference in parse_source_refs(event).iter().take(MAX_SOURCE_REFS) {
+        for reference in source_refs {
             let Some(seq) = self.memory_db.find_message_seq_in_chat(
                 agent_id,
                 reference.chat_id,
@@ -648,14 +667,17 @@ fn parse_source_refs(event: &EpisodeEvent) -> Vec<EpisodeSourceRef> {
     let Some(raw) = event.source_refs_json.as_deref() else {
         return Vec::new();
     };
-    serde_json::from_str(raw).unwrap_or_else(|error| {
-        tracing::warn!(
-            event_id = %event.id,
-            error = %error,
-            "ignoring malformed episode source_refs_json"
-        );
-        Vec::new()
-    })
+    let mut source_refs: Vec<EpisodeSourceRef> =
+        serde_json::from_str(raw).unwrap_or_else(|error| {
+            tracing::warn!(
+                event_id = %event.id,
+                error = %error,
+                "ignoring malformed episode source_refs_json"
+            );
+            Vec::new()
+        });
+    source_refs.truncate(MAX_SOURCE_REFS);
+    source_refs
 }
 
 fn merge_windows(windows: Vec<Vec<StoredMessage>>) -> Vec<StoredMessage> {

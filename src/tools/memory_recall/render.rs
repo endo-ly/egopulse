@@ -25,6 +25,8 @@ enum BlockKind {
 struct OutputBlock {
     text: String,
     kind: BlockKind,
+    /// Blocks with a lower rank claim the response budget first.
+    rank: usize,
 }
 
 impl OutputBlock {
@@ -32,6 +34,7 @@ impl OutputBlock {
         Self {
             text,
             kind: BlockKind::Event(event_id),
+            rank: 0,
         }
     }
 
@@ -39,6 +42,7 @@ impl OutputBlock {
         Self {
             text,
             kind: BlockKind::Message,
+            rank: 0,
         }
     }
 
@@ -46,6 +50,7 @@ impl OutputBlock {
         Self {
             text,
             kind: BlockKind::Other,
+            rank: 0,
         }
     }
 
@@ -271,9 +276,14 @@ pub(super) fn render_rollup_detail(detail: &RollupDetail, timezone: &str) -> Rec
     fit_blocks(&blocks)
 }
 
-pub(super) fn render_chat_context(messages: &[StoredMessage], timezone: &str) -> RecallOutput {
+pub(super) fn render_chat_context(
+    messages: &[StoredMessage],
+    target_seq: i64,
+    timezone: &str,
+) -> RecallOutput {
     let mut blocks = Vec::new();
-    append_context_messages(&mut blocks, messages, timezone);
+    let target = messages.partition_point(|message| message.seq < Some(target_seq));
+    append_context_messages(&mut blocks, messages, &[target], timezone);
     fit_blocks(&blocks)
 }
 
@@ -288,13 +298,16 @@ pub(super) fn render_event_context(data: &EventContext, timezone: &str) -> Recal
             format_local_time(&data.event.experienced_at, timezone)
         )));
     }
-    append_context_messages(&mut blocks, &data.messages, timezone);
+    append_context_messages(&mut blocks, &data.messages, &data.focus, timezone);
     fit_blocks(&blocks)
 }
 
+/// Ranks messages by their distance to the nearest `focus` position, so the
+/// messages the context was requested for outlive their neighbors.
 fn append_context_messages(
     blocks: &mut Vec<OutputBlock>,
     messages: &[StoredMessage],
+    focus: &[usize],
     timezone: &str,
 ) {
     if messages.is_empty() {
@@ -303,15 +316,22 @@ fn append_context_messages(
         ));
         return;
     }
-    blocks.extend(
-        messages
+    blocks.extend(messages.iter().enumerate().map(|(index, message)| {
+        let rank = focus
             .iter()
-            .map(|message| OutputBlock::message(context_message_text(message, timezone))),
-    );
+            .map(|position| position.abs_diff(index))
+            .min()
+            .unwrap_or(0);
+        OutputBlock {
+            rank,
+            ..OutputBlock::message(context_message_text(message, timezone))
+        }
+    }));
 }
 
-/// Joins blocks up to the response limit. The block that crosses the limit is
-/// cut, and kept only when its whole heading line fits.
+/// Joins blocks in their given order up to the response limit, admitting them
+/// by rank. The block that crosses the limit is cut, and kept only when its
+/// whole heading line fits.
 fn fit_blocks(blocks: &[OutputBlock]) -> RecallOutput {
     let full_len = FRAME.len()
         + blocks
@@ -324,22 +344,32 @@ fn fit_blocks(blocks: &[OutputBlock]) -> RecallOutput {
     } else {
         MAX_RESPONSE_BYTES
     };
-    let mut content = FRAME.to_string();
-    let mut included = Vec::new();
-    for block in blocks {
-        if content.len() + 1 + block.text.len() <= budget {
-            content.push('\n');
-            content.push_str(&block.text);
-            included.push(block.kind.clone());
+    let mut by_rank: Vec<usize> = (0..blocks.len()).collect();
+    by_rank.sort_by_key(|&index| blocks[index].rank);
+    let mut used = FRAME.len();
+    let mut admitted: Vec<(usize, &str)> = Vec::new();
+    for index in by_rank {
+        let block = &blocks[index];
+        let remaining = budget.saturating_sub(used + 1);
+        if block.text.len() <= remaining {
+            used += 1 + block.text.len();
+            admitted.push((index, &block.text));
             continue;
         }
-        let remaining = budget.saturating_sub(content.len() + 1);
         if remaining >= block.heading().len() {
-            content.push('\n');
-            content.push_str(&block.text[..floor_char_boundary(&block.text, remaining)]);
-            included.push(block.kind.clone());
+            let end = floor_char_boundary(&block.text, remaining);
+            admitted.push((index, &block.text[..end]));
         }
         break;
+    }
+    admitted.sort_by_key(|&(index, _)| index);
+
+    let mut content = FRAME.to_string();
+    let mut included = Vec::with_capacity(admitted.len());
+    for (index, text) in admitted {
+        content.push('\n');
+        content.push_str(text);
+        included.push(blocks[index].kind.clone());
     }
     if truncated {
         content.push_str(TRUNCATION_HINT);

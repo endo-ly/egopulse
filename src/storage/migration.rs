@@ -215,6 +215,8 @@ const EPISODE_FTS_DDL: &str = "
 ///
 /// Shared by both databases. Only conversational rows are indexed; system
 /// events, tool payloads, and agent-to-agent traffic stay out of the index.
+/// Tool results are stored as assistant messages and are told apart only by
+/// their `parent_message_id`.
 /// Updates use one trigger because SQLite does not define the firing order of
 /// separate triggers, and the old entry must be removed before the new one is
 /// added.
@@ -229,6 +231,7 @@ const MESSAGES_FTS_DDL: &str = "
     CREATE TRIGGER IF NOT EXISTS messages_ai
     AFTER INSERT ON messages
     WHEN new.message_kind = 'message' AND new.sender_kind IN ('user', 'assistant')
+        AND new.parent_message_id IS NULL
     BEGIN
         INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
     END;
@@ -236,26 +239,30 @@ const MESSAGES_FTS_DDL: &str = "
     CREATE TRIGGER IF NOT EXISTS messages_ad
     AFTER DELETE ON messages
     WHEN old.message_kind = 'message' AND old.sender_kind IN ('user', 'assistant')
+        AND old.parent_message_id IS NULL
     BEGIN
         INSERT INTO messages_fts(messages_fts, rowid, content)
         VALUES ('delete', old.rowid, old.content);
     END;
 
     CREATE TRIGGER IF NOT EXISTS messages_au
-    AFTER UPDATE OF content, message_kind, sender_kind ON messages
+    AFTER UPDATE OF content, message_kind, sender_kind, parent_message_id ON messages
     BEGIN
         INSERT INTO messages_fts(messages_fts, rowid, content)
         SELECT 'delete', old.rowid, old.content
-        WHERE old.message_kind = 'message' AND old.sender_kind IN ('user', 'assistant');
+        WHERE old.message_kind = 'message' AND old.sender_kind IN ('user', 'assistant')
+          AND old.parent_message_id IS NULL;
         INSERT INTO messages_fts(rowid, content)
         SELECT new.rowid, new.content
-        WHERE new.message_kind = 'message' AND new.sender_kind IN ('user', 'assistant');
+        WHERE new.message_kind = 'message' AND new.sender_kind IN ('user', 'assistant')
+          AND new.parent_message_id IS NULL;
     END;
 
     INSERT INTO messages_fts(messages_fts) VALUES('delete-all');
     INSERT INTO messages_fts(rowid, content)
     SELECT rowid, content FROM messages
-    WHERE message_kind = 'message' AND sender_kind IN ('user', 'assistant');
+    WHERE message_kind = 'message' AND sender_kind IN ('user', 'assistant')
+      AND parent_message_id IS NULL;
 ";
 
 /// 未適用のマイグレーションを逐次実行する。
@@ -4004,6 +4011,15 @@ mod tests {
             )
             .expect("insert v27 message");
         }
+        conn.execute(
+            "INSERT INTO messages
+                (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind,
+                 parent_message_id)
+             VALUES ('msg-tool-result', 1, 'sender', 'toolresultnoise payload', 'assistant',
+                     '2026-01-01T00:00:00Z', 'message', 'msg-assistant')",
+            [],
+        )
+        .expect("insert v27 tool result");
 
         // Act
         super::run_migrations(&conn).expect("migrate v27 to v28");
@@ -4029,7 +4045,12 @@ mod tests {
         );
 
         // Assert: excluded message rows are absent from messages_fts.
-        for excluded in ["toolcallnoise", "systemeventnoise", "agentsendnoise"] {
+        for excluded in [
+            "toolcallnoise",
+            "toolresultnoise",
+            "systemeventnoise",
+            "agentsendnoise",
+        ] {
             assert!(
                 fts_message_ids(&conn, excluded).is_empty(),
                 "{excluded} must not be indexed"
@@ -4062,6 +4083,15 @@ mod tests {
             )
             .expect("insert secret message");
         }
+        conn.execute(
+            "INSERT INTO messages
+                (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind,
+                 parent_message_id)
+             VALUES ('s-tool-result', 1, 'sender', 'secretresultnoise payload', 'assistant',
+                     '2026-01-01T00:00:00Z', 'message', 's-user')",
+            [],
+        )
+        .expect("insert secret tool result");
 
         // Act
         super::run_secret_migrations(&conn).expect("migrate secret v12 to v13");
@@ -4071,6 +4101,7 @@ mod tests {
         assert_eq!(fts_message_ids(&conn, "secretv12marker"), vec!["s-user"]);
         assert!(fts_message_ids(&conn, "secrettoolnoise").is_empty());
         assert!(fts_message_ids(&conn, "secretsystemnoise").is_empty());
+        assert!(fts_message_ids(&conn, "secretresultnoise").is_empty());
         conn.execute_batch("INSERT INTO messages_fts(messages_fts) VALUES('integrity-check');")
             .expect("secret messages fts integrity check");
 
@@ -4253,6 +4284,20 @@ mod tests {
             [],
         )
         .expect("re-include by message_kind");
+        assert_eq!(fts_message_ids(&conn, "betamsg"), vec!["m-user"]);
+
+        // Act / Assert: linking to a parent marks a tool result and removes it.
+        conn.execute(
+            "UPDATE messages SET parent_message_id = 'm-parent' WHERE id = 'm-user'",
+            [],
+        )
+        .expect("exclude by parent_message_id");
+        assert!(fts_message_ids(&conn, "betamsg").is_empty());
+        conn.execute(
+            "UPDATE messages SET parent_message_id = NULL WHERE id = 'm-user'",
+            [],
+        )
+        .expect("re-include by parent_message_id");
         assert_eq!(fts_message_ids(&conn, "betamsg"), vec!["m-user"]);
 
         // Act / Assert: editing while excluded does not index, and re-inclusion

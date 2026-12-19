@@ -20,8 +20,10 @@ const MESSAGE_SELECT_COLUMNS: &str = "m.id, m.chat_id, m.sender_id, m.content, m
      m.timestamp, m.message_kind, m.recipient_agent_id, m.seq, m.turn_id, m.parent_message_id, \
      m.finish_reason";
 
-const CONVERSATIONAL_MESSAGE_PREDICATE: &str =
-    "m.seq IS NOT NULL AND m.message_kind = 'message' AND m.sender_kind IN ('user', 'assistant')";
+/// `parent_message_id` is set only on tool results, which are otherwise stored
+/// as ordinary assistant messages.
+const CONVERSATIONAL_MESSAGE_PREDICATE: &str = "m.seq IS NOT NULL AND m.message_kind = 'message' \
+     AND m.sender_kind IN ('user', 'assistant') AND m.parent_message_id IS NULL";
 
 const SEARCHABLE_CHAT_PREDICATE: &str = "c.chat_type NOT IN ('channel_log', 'voice')";
 
@@ -1172,6 +1174,17 @@ mod tests {
         insert_message(
             &db,
             MessageRow {
+                id: "msg-tool-result".into(),
+                seq: Some(4),
+                sender_kind: SenderKind::Assistant,
+                parent_message_id: Some("msg-ok".into()),
+                content: "検索対象のキーワード".into(),
+                ..Default::default()
+            },
+        );
+        insert_message(
+            &db,
+            MessageRow {
                 id: "msg-sender".into(),
                 seq: Some(3),
                 sender_kind: SenderKind::System,
@@ -1342,10 +1355,10 @@ mod tests {
             MessageRow {
                 id: "m4".into(),
                 seq: Some(4),
-                sender_kind: SenderKind::Tool,
-                message_kind: MessageKind::ToolCall,
+                sender_kind: SenderKind::Assistant,
+                parent_message_id: Some("m3".into()),
                 timestamp: "2026-01-01T00:00:04Z".into(),
-                content: "tool-call".into(),
+                content: "[tool_result]: ok".into(),
                 ..Default::default()
             },
         );
