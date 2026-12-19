@@ -10,6 +10,7 @@ import { createPortal } from "react-dom";
 import { Card } from "../../shared/ui/Card";
 import { EmptyState } from "../../shared/ui/EmptyState";
 import { StatusDot } from "../../shared/ui/StatusDot";
+import { copyText } from "../../shared/lib/clipboard";
 import { channelLabel, channelShortLabel } from "../../shared/lib/format";
 
 import { sessionSubtitle, sessionTitle } from "../../shared/lib/session";
@@ -222,35 +223,10 @@ function SessionRow({
 
   const copySessionId = () => {
     setMenu(null);
-    const finish = (copied: boolean) => {
+    void copyText(sessionId).then((copied) => {
       setCopyState(copied ? "copied" : "failed");
       triggerRef.current?.focus();
-    };
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(sessionId).then(
-        () => finish(true),
-        () => finish(false),
-      );
-      return;
-    }
-    const textarea = document.createElement("textarea");
-    textarea.value = sessionId;
-    textarea.readOnly = true;
-    textarea.style.position = "fixed";
-    textarea.style.top = "0";
-    textarea.style.left = "0";
-    textarea.style.opacity = "0";
-    document.body.appendChild(textarea);
-    textarea.select();
-    let copied = false;
-    try {
-      copied = document.execCommand("copy");
-    } catch {
-      copied = false;
-    } finally {
-      textarea.remove();
-    }
-    finish(copied);
+    });
   };
 
   return (

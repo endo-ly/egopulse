@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render } from "@testing-library/react";
 import { MarkdownRenderer } from "../MarkdownRenderer";
 
 describe("MarkdownRenderer", () => {
-  it("markdown_renders_elements_and_code_block_has_copy", () => {
+  it("markdown_renders_elements_and_code_block_has_header_and_copy", () => {
     const md = "# Title\n\n- item1\n- item2\n\n```js\nconsole.log('hi');\n```";
     const { container } = render(<MarkdownRenderer content={md} />);
 
@@ -16,29 +16,105 @@ describe("MarkdownRenderer", () => {
     const items = container.querySelectorAll("li");
     expect(items.length).toBe(2);
 
-    const pre = container.querySelector("pre");
-    expect(pre).toBeTruthy();
+    const codeBlock = container.querySelector(".code-block");
+    expect(codeBlock).toBeTruthy();
+    expect(codeBlock?.querySelector(".code-block-lang")?.textContent).toBe("js");
+    expect(codeBlock?.querySelector(".code-block-copy")).toBeTruthy();
+    expect(codeBlock?.querySelector("pre")).toBeTruthy();
+  });
 
-    const copyBtn = pre?.querySelector(".code-block-copy");
-    expect(copyBtn).toBeTruthy();
+  it("markdown_wraps_table_for_horizontal_scroll", () => {
+    const md = "| A | B |\n|---|---|\n| 1 | 2 |";
+    const { container } = render(<MarkdownRenderer content={md} />);
+
+    const wrap = container.querySelector(".markdown-table-wrap");
+    expect(wrap?.querySelector("table")).toBeTruthy();
+  });
+
+  it("markdown_opens_external_links_in_new_tab_only", () => {
+    // Arrange
+    const md = "[Docs](https://example.com) and [Section](#overview)";
+
+    // Act
+    const { container } = render(<MarkdownRenderer content={md} />);
+    const links = container.querySelectorAll("a");
+
+    // Assert
+    expect(links).toHaveLength(2);
+    expect(links[0].getAttribute("target")).toBe("_blank");
+    expect(links[0].getAttribute("rel")).toBe("noopener noreferrer");
+    expect(links[1].getAttribute("target")).toBeNull();
+    expect(links[1].getAttribute("rel")).toBeNull();
+  });
+
+  it("code_block_copy_shows_failed_when_copy_fails", async () => {
+    // Arrange
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, "execCommand");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      writable: true,
+      value: undefined,
+    });
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      writable: true,
+      value: vi.fn().mockReturnValue(false),
+    });
+
+    try {
+      // Act
+      const { container } = render(<MarkdownRenderer content={"```\nhello\n```"} />);
+      const copyBtn = container.querySelector(".code-block-copy") as HTMLButtonElement;
+      fireEvent.click(copyBtn);
+      await new Promise((r) => setTimeout(r, 0));
+
+      // Assert
+      expect(copyBtn.textContent).toBe("Failed");
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, "execCommand", originalExecCommand);
+      } else {
+        delete (document as { execCommand?: unknown }).execCommand;
+      }
+    }
   });
 
   it("code_block_copy_calls_clipboard", async () => {
+    // Arrange
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
     const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.assign(navigator, {
-      clipboard: { writeText },
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      writable: true,
+      value: { writeText },
     });
 
-    const md = "```\nhello world\n```";
-    const { container } = render(<MarkdownRenderer content={md} />);
+    try {
+      const md = "```\nhello world\n```";
+      const { container } = render(<MarkdownRenderer content={md} />);
 
-    const copyBtn = container.querySelector(".code-block-copy") as HTMLButtonElement;
-    copyBtn.click();
+      // Act
+      const copyBtn = container.querySelector(".code-block-copy") as HTMLButtonElement;
+      fireEvent.click(copyBtn);
+      await new Promise((r) => setTimeout(r, 0));
 
-    await new Promise((r) => setTimeout(r, 0));
-
-    expect(writeText).toHaveBeenCalled();
-    expect(writeText.mock.calls[0][0]).toContain("hello world");
+      // Assert
+      expect(writeText).toHaveBeenCalled();
+      expect(writeText.mock.calls[0][0]).toContain("hello world");
+      expect(copyBtn.textContent).toBe("Copied");
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
   });
 
   it("code_block_fold_respects_line_threshold", () => {
@@ -59,10 +135,14 @@ describe("MarkdownRenderer", () => {
       if (folds) {
         expect(foldButton).toBeTruthy();
         expect(foldButton?.textContent).toContain("Show all (25 lines)");
+        expect(foldButton?.getAttribute("aria-expanded")).toBe("false");
+        expect(container.querySelector(".code-block-collapsed")).toBeTruthy();
+        expect(foldButton?.closest(".code-block-collapsed")).toBeNull();
         fireEvent.click(foldButton!);
-        expect(container.querySelector(".code-block-fold")?.textContent).toBe(
-          "Collapse",
-        );
+        const toggled = container.querySelector(".code-block-fold");
+        expect(toggled?.textContent).toBe("Collapse");
+        expect(toggled?.getAttribute("aria-expanded")).toBe("true");
+        expect(container.querySelector(".code-block-collapsed")).toBeNull();
       } else {
         expect(foldButton).toBeFalsy();
       }

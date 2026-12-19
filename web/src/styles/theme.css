@@ -38,8 +38,18 @@
   --shadow-glow-accent: 0 0 8px rgba(0, 212, 255, 0.6);
 
   --color-accent-10: rgba(0, 212, 255, 0.1);
-  --color-code-inline-bg: rgba(0, 0, 0, 0.3);
-  --color-code-block-bg: rgba(0, 0, 0, 0.4);
+  --color-code-inline-bg: rgba(255, 255, 255, 0.09);
+  --color-code-block-bg: #0f1115;
+
+  --font-mono:
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    "Liberation Mono",
+    "Courier New",
+    monospace;
 
   --space-xs: 4px;
   --space-sm: 8px;

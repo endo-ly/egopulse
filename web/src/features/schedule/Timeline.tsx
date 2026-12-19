@@ -40,7 +40,7 @@ export interface TimelineProps {
 /** What the agent will do next, then what it did, newest first and grouped by day. */
 export function Timeline(props: TimelineProps) {
   return (
-    <div className="timeline">
+    <div className="schedule-timeline">
       <Upcoming {...props} />
       <div className="timeline-now" role="separator" aria-label="Now">
         <span>Now</span>

@@ -267,6 +267,7 @@
     box-shadow: var(--shadow-modal);
     width: min(520px, 100%);
     max-height: calc(100vh - var(--space-3xl) * 2);
+    max-height: calc(100dvh - var(--space-3xl) * 2);
     overflow-y: auto;
     outline: none;
   }

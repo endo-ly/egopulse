@@ -73,19 +73,41 @@ export function ChatTab({
 
   return (
     <div className="chat-tab">
-      <Timeline
-        sessionKey={sessionKey}
-        jumpRequest={jumpRequest}
-        onReachTop={onLoadOlder}
-        atHistoryStart={atHistoryStart}
-        prependSeq={olderLoadSeq}
-      >
-        {entries.map(({ message: m, pulseTrace }, index) => {
-          const toolEvent = parseToolEvent(m);
-          if (toolEvent) {
-            const attachments = toolAttachments(toolEvent);
-            if (attachments.length > 0) {
-              const caption = toolCaption(toolEvent);
+      <div className="timeline-stage">
+        <Timeline
+          sessionKey={sessionKey}
+          jumpRequest={jumpRequest}
+          onReachTop={onLoadOlder}
+          atHistoryStart={atHistoryStart}
+          prependSeq={olderLoadSeq}
+        >
+          {entries.map(({ message: m, pulseTrace }, index) => {
+            const toolEvent = parseToolEvent(m);
+            if (toolEvent) {
+              const attachments = toolAttachments(toolEvent);
+              if (attachments.length > 0) {
+                const caption = toolCaption(toolEvent);
+                return (
+                  <div key={m.id} className="message-row bubble-tool">
+                    {agentId && startsAssistantTurn(entries, index) && (
+                      <MessageHeader
+                        senderId={agentId}
+                        senderKind="assistant"
+                        timestamp={m.timestamp}
+                        agentAvatars={agentAvatars}
+                      />
+                    )}
+                    {attachments.map((attachment) => (
+                      <AttachmentCard
+                        key={`${m.id}:${attachment.id}`}
+                        attachment={attachment}
+                        caption={caption}
+                        authToken={authToken}
+                      />
+                    ))}
+                  </div>
+                );
+              }
               return (
                 <div key={m.id} className="message-row bubble-tool">
                   {agentId && startsAssistantTurn(entries, index) && (
@@ -96,76 +118,56 @@ export function ChatTab({
                       agentAvatars={agentAvatars}
                     />
                   )}
-                  {attachments.map((attachment) => (
-                    <AttachmentCard
-                      key={`${m.id}:${attachment.id}`}
-                      attachment={attachment}
-                      caption={caption}
-                      authToken={authToken}
-                    />
-                  ))}
+                  <ToolCard event={toolEvent} />
                 </div>
               );
             }
             return (
-              <div key={m.id} className="message-row bubble-tool">
-                {agentId && startsAssistantTurn(entries, index) && (
-                  <MessageHeader
-                    senderId={agentId}
-                    senderKind="assistant"
-                    timestamp={m.timestamp}
-                    agentAvatars={agentAvatars}
-                  />
-                )}
-                <ToolCard event={toolEvent} />
-              </div>
-            );
-          }
-          return (
-            <MessageBubble
-              key={m.id}
-              message={m}
-              agentAvatars={agentAvatars}
-              pulseTrace={pulseTrace}
-              authToken={authToken}
-            />
-          );
-        })}
-        {waitingForAssistant && (
-          <div className="message-row bubble-assistant">
-            {agentId && waitingStartsTurn && (
-              <MessageHeader
-                senderId={agentId}
-                senderKind="assistant"
+              <MessageBubble
+                key={m.id}
+                message={m}
                 agentAvatars={agentAvatars}
+                pulseTrace={pulseTrace}
+                authToken={authToken}
               />
-            )}
-            <div className="message-body">
-              <span className="thinking-dots" aria-label="assistant is responding">
-                <span />
-                <span />
-                <span />
-              </span>
+            );
+          })}
+          {waitingForAssistant && (
+            <div className="message-row bubble-assistant">
+              {agentId && waitingStartsTurn && (
+                <MessageHeader
+                  senderId={agentId}
+                  senderKind="assistant"
+                  agentAvatars={agentAvatars}
+                />
+              )}
+              <div className="message-body">
+                <span className="thinking-dots" aria-label="assistant is responding">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+              </div>
             </div>
+          )}
+        </Timeline>
+        {loadingOlder && (
+          <div className="timeline-older-loading" role="status" aria-live="polite">
+            <Spinner size="sm" />
+            <span>Loading earlier messages…</span>
           </div>
         )}
-      </Timeline>
-      {loadingOlder && (
-        <div className="timeline-older-loading" role="status" aria-live="polite">
-          <Spinner size="sm" />
-          <span>Loading earlier messages…</span>
-        </div>
-      )}
-      {olderError && !loadingOlder && (
-        <div className="timeline-older-error" role="alert">
-          <span>{olderError}</span>
-          {onRetryOlder && (
-            <button type="button" onClick={onRetryOlder}>
-              Retry
-            </button>
-          )}
-        </div>
-      )}
+        {olderError && !loadingOlder && (
+          <div className="timeline-older-error" role="alert">
+            <span>{olderError}</span>
+            {onRetryOlder && (
+              <button type="button" onClick={onRetryOlder}>
+                Retry
+              </button>
+            )}
+          </div>
+        )}
+      </div>
       <div className="composer">
         {readOnly ? (
           <ReadOnlyBanner channel={channel} />
