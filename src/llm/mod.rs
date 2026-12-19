@@ -6,10 +6,8 @@
 mod api_error;
 mod cache;
 pub(crate) mod calibration;
-pub(crate) mod codex_auth;
 mod headers;
 mod messages;
-pub(crate) mod model_catalog;
 mod openai;
 mod responses;
 mod retry;

@@ -360,10 +360,7 @@ fn messages_to_entries(messages: &[crate::llm::Message]) -> Vec<TranscriptEntry>
                     call_id,
                     name,
                     is_error: is_tool_error_message(message),
-                    preview: crate::channels::utils::text::truncate_by_chars(
-                        &tool_result_body(&text),
-                        120,
-                    ),
+                    preview: crate::util::text::truncate_by_chars(&tool_result_body(&text), 120),
                     duration_ms: None,
                 });
             }
@@ -468,10 +465,11 @@ mod tests {
 
     use super::{handle_connection, map_agent_event, messages_to_entries};
     use crate::agent_loop::event::AgentEvent;
-    use crate::channels::adapter::{ChannelAdapter, ChannelRegistry, ConversationKind};
+    use crate::channels::registry::ChannelRegistry;
     use crate::config::{AgentConfig, AgentId, AgentProfileConfig};
     use crate::llm::{LlmProvider, MessagesResponse};
     use crate::llm::{Message, MessageContent, ToolCall};
+    use crate::ports::channel::ChannelAdapter;
     use crate::runtime::local_api::LocalRuntimeClient;
     use crate::runtime::local_api::protocol::{
         CommandOutcome, Request, RequestEnvelope, Response, ResponseEnvelope, SessionReference,
@@ -580,10 +578,6 @@ mod tests {
     impl ChannelAdapter for RecordingAdapter {
         fn name(&self) -> &str {
             "discord"
-        }
-
-        fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)> {
-            Vec::new()
         }
 
         async fn send_text(&self, _external_chat_id: &str, _text: &str) -> Result<(), String> {

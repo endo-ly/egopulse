@@ -452,7 +452,7 @@ mod tests {
         update_session,
     };
     use axum::Json;
-    use axum::extract::{Path, Query, State as AxumState};
+    use axum::extract::{Path, Query, State};
     use axum::http::StatusCode;
 
     use crate::channels::web::{RunHub, WebState};
@@ -536,7 +536,7 @@ mod tests {
         insert_web_chat(&db, "web:session-2", "ace");
         insert_web_chat(&db, "web:session-3", "vega");
 
-        let result = list_sessions(AxumState(web_state)).await.expect("ok");
+        let result = list_sessions(State(web_state)).await.expect("ok");
         let body = result.0;
         let sessions = body["sessions"].as_array().expect("sessions array");
         assert_eq!(sessions.len(), 3);
@@ -559,9 +559,7 @@ mod tests {
         let chat_id = insert_web_chat(&db, "web:session-1:agent:lyre", "lyre");
 
         // Act
-        let result = list_sessions(AxumState(web_state.clone()))
-            .await
-            .expect("ok");
+        let result = list_sessions(State(web_state.clone())).await.expect("ok");
 
         // Assert
         let sessions = result.0["sessions"].as_array().expect("sessions").clone();
@@ -582,7 +580,7 @@ mod tests {
 
         // Act
         let _ = update_session(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Path(chat_id),
             Json(UpdateSessionRequest {
                 name: Some(Some("  設計相談  ".to_string())),
@@ -594,14 +592,12 @@ mod tests {
         .expect("rename ok");
 
         // Assert
-        let sessions = list_sessions(AxumState(web_state.clone()))
-            .await
-            .expect("ok");
+        let sessions = list_sessions(State(web_state.clone())).await.expect("ok");
         assert_eq!(sessions.0["sessions"][0]["name"], "設計相談");
 
         // Act: clear the name
         let _ = update_session(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Path(chat_id),
             Json(UpdateSessionRequest {
                 name: Some(None),
@@ -613,7 +609,7 @@ mod tests {
         .expect("clear ok");
 
         // Assert
-        let sessions = list_sessions(AxumState(web_state)).await.expect("ok");
+        let sessions = list_sessions(State(web_state)).await.expect("ok");
         assert!(sessions.0["sessions"][0]["name"].is_null());
     }
 
@@ -627,7 +623,7 @@ mod tests {
 
         // Act
         let _ = update_session(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Path(chat_id),
             Json(UpdateSessionRequest {
                 name: None,
@@ -639,15 +635,13 @@ mod tests {
         .expect("archive and pin ok");
 
         // Assert: pin state survives archiving
-        let sessions = list_sessions(AxumState(web_state.clone()))
-            .await
-            .expect("ok");
+        let sessions = list_sessions(State(web_state.clone())).await.expect("ok");
         assert_eq!(sessions.0["sessions"][0]["archived"], true);
         assert_eq!(sessions.0["sessions"][0]["pinned"], true);
 
         // Act: unarchive only
         let _ = update_session(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Path(chat_id),
             Json(UpdateSessionRequest {
                 name: None,
@@ -659,7 +653,7 @@ mod tests {
         .expect("unarchive ok");
 
         // Assert
-        let sessions = list_sessions(AxumState(web_state)).await.expect("ok");
+        let sessions = list_sessions(State(web_state)).await.expect("ok");
         assert_eq!(sessions.0["sessions"][0]["archived"], false);
         assert_eq!(sessions.0["sessions"][0]["pinned"], true);
     }
@@ -675,7 +669,7 @@ mod tests {
 
         // Act
         let _ = update_session(
-            AxumState(web_state),
+            State(web_state),
             Path(chat_id),
             Json(UpdateSessionRequest {
                 name: Some(Some("named".to_string())),
@@ -701,7 +695,7 @@ mod tests {
 
         // Act / Assert: empty name
         let empty = update_session(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Path(chat_id),
             Json(UpdateSessionRequest {
                 name: Some(Some("   ".to_string())),
@@ -714,7 +708,7 @@ mod tests {
 
         // Act / Assert: no fields
         let none = update_session(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Path(chat_id),
             Json(UpdateSessionRequest {
                 name: None,
@@ -727,7 +721,7 @@ mod tests {
 
         // Act / Assert: unknown session
         let missing = update_session(
-            AxumState(web_state),
+            State(web_state),
             Path(chat_id + 999),
             Json(UpdateSessionRequest {
                 name: None,
@@ -763,7 +757,7 @@ mod tests {
             limit: None,
             before_seq: None,
         });
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
         let body = result.0;
 
         let messages = body["messages"].as_array().expect("messages array");
@@ -801,7 +795,7 @@ mod tests {
         });
 
         // Act
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
 
         // Assert
         let messages = result.0["messages"].as_array().expect("messages array");
@@ -835,7 +829,7 @@ mod tests {
 
         // Act: newest page.
         let first = get_history(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Query(super::HistoryQuery {
                 session_key: Some(format!("chat:{chat_id}")),
                 limit: Some(2),
@@ -859,7 +853,7 @@ mod tests {
 
         // Act: second page below the cursor.
         let second = get_history(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Query(super::HistoryQuery {
                 session_key: Some(format!("chat:{chat_id}")),
                 limit: Some(2),
@@ -881,7 +875,7 @@ mod tests {
 
         // Act: final page.
         let third = get_history(
-            AxumState(web_state),
+            State(web_state),
             Query(super::HistoryQuery {
                 session_key: Some(format!("chat:{chat_id}")),
                 limit: Some(2),
@@ -921,7 +915,7 @@ mod tests {
 
         // Act
         let body = get_history(
-            AxumState(web_state),
+            State(web_state),
             Query(super::HistoryQuery {
                 session_key: Some(format!("chat:{chat_id}")),
                 limit: Some(0),
@@ -969,7 +963,7 @@ mod tests {
 
         // Act: the newest three rows are all previews.
         let first = get_history(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Query(super::HistoryQuery {
                 session_key: Some(format!("chat:{chat_id}")),
                 limit: Some(3),
@@ -987,7 +981,7 @@ mod tests {
 
         // Act: the next page reaches the visible rows.
         let second = get_history(
-            AxumState(web_state),
+            State(web_state),
             Query(super::HistoryQuery {
                 session_key: Some(format!("chat:{chat_id}")),
                 limit: Some(10),
@@ -1017,7 +1011,7 @@ mod tests {
 
         let chat_id = insert_web_chat(&db, "web:session-1:agent:lyre", "lyre");
 
-        let result = list_sessions(AxumState(web_state)).await.expect("ok");
+        let result = list_sessions(State(web_state)).await.expect("ok");
         let body = result.0;
         let sessions = body["sessions"].as_array().expect("sessions array");
         assert_eq!(sessions.len(), 1);
@@ -1066,7 +1060,7 @@ mod tests {
             limit: None,
             before_seq: None,
         });
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
         let body = result.0;
         let messages = body["messages"].as_array().expect("messages array");
         assert_eq!(messages.len(), 3, "user + assistant + tool card");
@@ -1119,7 +1113,7 @@ mod tests {
             limit: None,
             before_seq: None,
         });
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
 
         // Assert
         let body = result.0;
@@ -1206,7 +1200,7 @@ mod tests {
             limit: None,
             before_seq: None,
         });
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
         let messages = result.0["messages"].as_array().expect("messages array");
 
         // Assert
@@ -1269,7 +1263,7 @@ mod tests {
             limit: None,
             before_seq: None,
         });
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
         let messages = result.0["messages"].as_array().expect("messages array");
         let tool_message = messages
             .iter()
@@ -1366,7 +1360,7 @@ mod tests {
             limit: None,
             before_seq: None,
         });
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
         let body = result.0;
         let messages = body["messages"].as_array().expect("messages array");
 
@@ -1426,7 +1420,7 @@ mod tests {
             limit: None,
             before_seq: None,
         });
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
         let body = result.0;
         let messages = body["messages"].as_array().expect("messages array");
 
@@ -1468,7 +1462,7 @@ mod tests {
             limit: None,
             before_seq: None,
         });
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
         let body = result.0;
         let messages = body["messages"].as_array().expect("messages array");
 
@@ -1518,7 +1512,7 @@ mod tests {
             limit: None,
             before_seq: None,
         });
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
         let body = result.0;
         let messages = body["messages"].as_array().expect("messages array");
 
@@ -1602,7 +1596,7 @@ mod tests {
             limit: None,
             before_seq: None,
         });
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
 
         // Assert
         let messages = result.0["messages"]
@@ -1675,7 +1669,7 @@ mod tests {
             limit: Some(1),
             before_seq: None,
         });
-        let result = get_history(AxumState(web_state), query).await.expect("ok");
+        let result = get_history(State(web_state), query).await.expect("ok");
         let messages = result.0["messages"].as_array().expect("messages array");
 
         let tool_ids: Vec<&str> = messages

@@ -251,7 +251,7 @@ pub(crate) fn build_recovery_capsule(
     }
     prompt.push_str(&format!(
         "error: {}\n",
-        crate::channels::utils::text::truncate_by_chars(&recovery.error, MAX_ERROR_CHARS)
+        crate::util::text::truncate_by_chars(&recovery.error, MAX_ERROR_CHARS)
     ));
     if let Some(record) = &recovery.failure_record {
         prompt.push_str(&format!("failure_record: {record}\n"));

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Regenerates src/llm/model_catalog.json from the reference implementation's
+// Regenerates src/config/model_catalog.json from the reference implementation's
 // bundled provider data.
 //
 // It publishes the context window and output limit of every model it knows in
@@ -26,7 +26,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const outputPath = join(repositoryRoot, "src", "llm", "model_catalog.json");
+const outputPath = join(repositoryRoot, "src", "config", "model_catalog.json");
 
 // Pinned source package. The generated JSON records this version so a catalog
 // can always be traced back to the data it was built from.

@@ -7,7 +7,7 @@
 //! deterministically from tests without freezing the real clock.
 
 use std::sync::Arc;
-use std::time::Duration as StdDuration;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio::time::sleep;
@@ -16,7 +16,8 @@ use tracing::{info, warn};
 use crate::error::EgoPulseError;
 use crate::runtime::AppState;
 use crate::storage::backup::{
-    BackupOutcome, compute_next_backup_run, get_backup_last_run, run_backup, upsert_backup_last_run,
+    BackupOutcome, BackupSchedule, compute_next_backup_run, get_backup_last_run, run_backup,
+    upsert_backup_last_run,
 };
 use crate::storage::call_blocking;
 
@@ -68,20 +69,22 @@ async fn run_backup_scheduler_loop_with_clock(
         }
         let now = clock.now();
         let last_run = call_blocking(Arc::clone(&state.db), get_backup_last_run).await?;
-        let next = match compute_next_backup_run(
-            &snapshot.config.db.backup,
-            &snapshot.config.timezone,
-            now,
-            last_run,
-        ) {
-            Some(t) => t,
-            None => {
-                info!("backup scheduler: no next run, exiting loop");
-                return Ok(());
-            }
+        let backup = &snapshot.config.db.backup;
+        let schedule = BackupSchedule {
+            enabled: backup.enabled,
+            time: &backup.time,
+            interval_days: backup.interval_days,
         };
+        let next =
+            match compute_next_backup_run(&schedule, &snapshot.config.timezone, now, last_run) {
+                Some(t) => t,
+                None => {
+                    info!("backup scheduler: no next run, exiting loop");
+                    return Ok(());
+                }
+            };
 
-        let delay = (next - now).to_std().unwrap_or(StdDuration::ZERO);
+        let delay = (next - now).to_std().unwrap_or(Duration::ZERO);
         info!(
             next_run = %next.to_rfc3339(),
             delay_secs = delay.as_secs(),
@@ -248,14 +251,14 @@ mod tests {
         });
 
         let db_for_poll = Arc::clone(&state.db);
-        let completed = tokio::time::timeout(StdDuration::from_secs(5), async {
+        let completed = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(Some(_)) =
                     call_blocking(Arc::clone(&db_for_poll), get_backup_last_run).await
                 {
                     return;
                 }
-                sleep(StdDuration::from_millis(50)).await;
+                sleep(Duration::from_millis(50)).await;
             }
         })
         .await;

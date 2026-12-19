@@ -1211,12 +1211,11 @@ fn resolve_llm_for_default_agent_matches_resolve_llm() {
 
 // --- Step 1: Discord Agent Bot Config Helper tests ---
 
-use crate::config::secret_ref::{env_resolved_value as lit_val, env_yaml_value as lit_yaml};
+use crate::config::secret_ref::{env_resolved_value, env_yaml_value};
 
 // --- Discord Bot Config tests ---
 
 fn write_env(temp_dir: &tempfile::TempDir, contents: &str) {
-    use std::io::Write as IoWrite;
     let env_path = temp_dir.path().join(".env");
     let mut f = std::fs::File::create(&env_path).expect("create .env");
     write!(f, "{contents}").expect("write .env");
@@ -1771,8 +1770,8 @@ fn discord_bots_preserve_secret_refs_on_save() {
     discord_bots.insert(
         super::BotId::new("main"),
         super::DiscordBotConfig {
-            token: Some(lit_val("DISCORD_BOT_TOKEN", "secret-bot-token")),
-            file_token: Some(lit_yaml("DISCORD_BOT_TOKEN")),
+            token: Some(env_resolved_value("DISCORD_BOT_TOKEN", "secret-bot-token")),
+            file_token: Some(env_yaml_value("DISCORD_BOT_TOKEN")),
         },
     );
 
@@ -1799,7 +1798,7 @@ fn discord_bots_preserve_secret_refs_on_save() {
             super::ProviderConfig::new(
                 "OpenAI".to_string(),
                 "https://api.openai.com/v1".to_string(),
-                Some(lit_val("OPENAI_API_KEY", "sk-test")),
+                Some(env_resolved_value("OPENAI_API_KEY", "sk-test")),
                 "gpt-5".to_string(),
                 HashMap::from([("gpt-5".to_string(), super::ModelConfig::default())]),
             ),

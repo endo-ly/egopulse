@@ -204,7 +204,7 @@ impl SkillManager {
                 out.push_str(&format!(
                     "- {}: {}\n",
                     skill.name,
-                    crate::channels::utils::text::truncate_by_chars(
+                    crate::util::text::truncate_by_chars(
                         &skill.description,
                         MAX_SKILL_DESCRIPTION_CHARS
                     )

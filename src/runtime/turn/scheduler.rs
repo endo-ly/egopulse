@@ -7,7 +7,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use super::ScheduledTurn;
 use crate::conversation::ConversationScope;
-use crate::runtime::metrics;
+use crate::observability::metrics;
 use crate::storage::RecoveredOrigin;
 
 /// In-flight turn tracker used by the sleep scheduler to defer scheduled
@@ -426,17 +426,6 @@ impl TurnTracker {
         Ok(())
     }
 
-    /// Returns the number of turns that have actually begun execution for
-    /// `origin_id`, or `0` if the origin is not tracked.
-    #[cfg(test)]
-    fn executed_count(&self, origin_id: &str) -> usize {
-        let origins = self.origins.lock().expect("turn_tracker lock");
-        origins
-            .get(origin_id)
-            .map(|state| state.executed_turn_count)
-            .unwrap_or(0)
-    }
-
     /// Records the reason a turn chain stopped for the given origin.
     ///
     /// The reason is stored on the origin's state so later turns can read it via
@@ -549,20 +538,6 @@ impl TurnTracker {
             }
             !stale
         });
-    }
-
-    #[cfg(test)]
-    fn new_with_clock(clock: Arc<dyn Clock>) -> Self {
-        Self {
-            origins: Mutex::new(HashMap::new()),
-            clock,
-        }
-    }
-
-    #[cfg(test)]
-    fn tracked_len(&self) -> usize {
-        let origins = self.origins.lock().expect("turn_tracker lock");
-        origins.len()
     }
 }
 
@@ -745,27 +720,6 @@ impl TurnScheduler {
         inner.slots.remove(session_key);
         None
     }
-
-    /// Returns `true` if the given session currently has a turn in progress.
-    #[cfg(test)]
-    fn is_busy(&self, session_key: &str) -> bool {
-        let inner = self.inner.lock().expect("turn_scheduler lock");
-        inner.slots.get(session_key).is_some_and(|s| s.busy)
-    }
-
-    /// Returns the number of queued turns for the given session.
-    #[cfg(test)]
-    fn queue_len(&self, session_key: &str) -> usize {
-        let inner = self.inner.lock().expect("turn_scheduler lock");
-        inner.slots.get(session_key).map_or(0, |s| s.queue.len())
-    }
-
-    /// Returns the total number of queued turns across all sessions.
-    #[cfg(test)]
-    pub(crate) fn global_queued(&self) -> usize {
-        let inner = self.inner.lock().expect("turn_scheduler lock");
-        inner.global_queued
-    }
 }
 
 impl Default for TurnScheduler {
@@ -794,6 +748,50 @@ pub(crate) fn evaluate_stop_conditions(
         return Some(StopReason::AgentNotFound);
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    impl TurnTracker {
+        pub(super) fn executed_count(&self, origin_id: &str) -> usize {
+            let origins = self.origins.lock().expect("turn_tracker lock");
+            origins
+                .get(origin_id)
+                .map(|state| state.executed_turn_count)
+                .unwrap_or(0)
+        }
+
+        pub(super) fn new_with_clock(clock: Arc<dyn Clock>) -> Self {
+            Self {
+                origins: Mutex::new(HashMap::new()),
+                clock,
+            }
+        }
+
+        pub(super) fn tracked_len(&self) -> usize {
+            let origins = self.origins.lock().expect("turn_tracker lock");
+            origins.len()
+        }
+    }
+
+    impl TurnScheduler {
+        pub(super) fn is_busy(&self, session_key: &str) -> bool {
+            let inner = self.inner.lock().expect("turn_scheduler lock");
+            inner.slots.get(session_key).is_some_and(|s| s.busy)
+        }
+
+        pub(super) fn queue_len(&self, session_key: &str) -> usize {
+            let inner = self.inner.lock().expect("turn_scheduler lock");
+            inner.slots.get(session_key).map_or(0, |s| s.queue.len())
+        }
+
+        pub(crate) fn global_queued(&self) -> usize {
+            let inner = self.inner.lock().expect("turn_scheduler lock");
+            inner.global_queued
+        }
+    }
 }
 
 #[cfg(test)]

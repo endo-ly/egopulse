@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::channels::adapter::{ChannelAdapter, ConversationKind};
 use crate::conversation::SurfaceContext;
+use crate::ports::channel::ChannelAdapter;
 use crate::runtime::AppState;
 
 use super::web::WebState;
@@ -31,10 +31,6 @@ impl ChannelAdapter for VoiceAdapter {
     }
 
     /// Registers `voice` conversations as private, agent-scoped sessions.
-    fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)> {
-        vec![("voice", ConversationKind::Private)]
-    }
-
     /// Rejects outbound delivery because voice replies use the HTTP response.
     ///
     /// This method intentionally always returns

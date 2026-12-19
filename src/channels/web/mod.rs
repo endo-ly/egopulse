@@ -20,8 +20,8 @@ use axum::{Router, body::Body};
 use tokio::sync::{Mutex, broadcast};
 
 use crate::attachment::AttachmentInfo;
-use crate::channels::adapter::{ChannelAdapter, ConversationKind, PreparedAttachment};
 use crate::error::EgoPulseError;
+use crate::ports::channel::{ChannelAdapter, PreparedAttachment};
 use crate::runtime::AppState;
 use crate::storage::RunCursor;
 
@@ -132,10 +132,6 @@ impl WebAdapter {
 impl ChannelAdapter for WebAdapter {
     fn name(&self) -> &str {
         "web"
-    }
-
-    fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)> {
-        vec![("web", ConversationKind::Private)]
     }
 
     async fn send_text(&self, _external_chat_id: &str, _text: &str) -> Result<(), String> {
@@ -515,7 +511,7 @@ pub(crate) async fn run_server(
     tracing::info!("EgoPulse server listening on http://{}", addr);
     state
         .runtime_status
-        .update_channel("web", crate::runtime::status::ChannelState::Running);
+        .update_channel("web", crate::observability::status::ChannelState::Running);
 
     let web_state = WebState {
         config_path: state.config_path.clone(),
@@ -645,7 +641,7 @@ mod tests {
 
     use super::*;
     use crate::agent_loop::test_support::FakeProvider;
-    use crate::channels::adapter::ChannelRegistry;
+    use crate::channels::registry::ChannelRegistry;
     use crate::config::secret_ref::ResolvedValue;
     use crate::config::{
         AgentId, ChannelConfig, ChannelName, Config, DiscordChannelConfig, TelegramChatConfig,
@@ -690,24 +686,9 @@ mod tests {
             self.0
         }
 
-        fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)> {
-            Vec::new()
-        }
-
         async fn send_text(&self, _: &str, _: &str) -> Result<(), String> {
             Ok(())
         }
-    }
-
-    #[test]
-    fn web_adapter_properties() {
-        let adapter = test_web_adapter();
-
-        assert_eq!(adapter.name(), "web");
-        assert_eq!(
-            adapter.chat_type_routes(),
-            vec![("web", ConversationKind::Private)]
-        );
     }
 
     #[test]
@@ -935,7 +916,10 @@ mod tests {
                 .channels
                 .get("web")
                 .is_some_and(|channel| {
-                    matches!(channel.state, crate::runtime::status::ChannelState::Running)
+                    matches!(
+                        channel.state,
+                        crate::observability::status::ChannelState::Running
+                    )
                 });
             if running_now {
                 break true;
@@ -962,7 +946,7 @@ mod tests {
         let (app, state) = authenticated_web_test_router(&dir);
         state
             .runtime_status
-            .update_channel("web", crate::runtime::status::ChannelState::Running);
+            .update_channel("web", crate::observability::status::ChannelState::Running);
 
         // Act
         let response = app
@@ -1031,7 +1015,7 @@ mod tests {
         let (app, state) = authenticated_web_test_router(&dir);
         state
             .runtime_status
-            .update_channel("web", crate::runtime::status::ChannelState::Running);
+            .update_channel("web", crate::observability::status::ChannelState::Running);
 
         // Act
         let response = app

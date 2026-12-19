@@ -9,6 +9,7 @@
 //! Both the compaction trigger and the request output limit use these
 //! functions so that one request is never sized by two different estimators.
 
+use crate::error::OutputCapacityError;
 use crate::llm::{Message, MessageContent, MessageContentPart};
 
 /// Characters per token used by the raw estimate.
@@ -105,34 +106,6 @@ pub(crate) fn estimate_prompt_tokens_and_images<'a>(
         has_images |= message.content.is_multimodal();
     }
     (tokens, has_images)
-}
-
-/// Why a request cannot be sized for the model.
-///
-/// The provider boundary turns this into a request error instead of sending a
-/// generation limit that the API would reject, that guarantees an empty
-/// answer, or that exceeds the configured output limit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OutputCapacityError {
-    /// The prompt leaves less room than the API's minimum output.
-    InsufficientRoom {
-        /// Context window of the model, in tokens.
-        context_window: usize,
-        /// Estimated prompt size of the request, in tokens.
-        prompt_tokens: usize,
-        /// Minimum output limit required by the API surface.
-        minimum_output_tokens: usize,
-    },
-    /// The configured output limit is below the API's minimum.
-    ///
-    /// Compacting the conversation cannot fix this: the limit itself is
-    /// unusable for the selected API surface.
-    BelowApiMinimum {
-        /// Output limit configured for the model.
-        intended: usize,
-        /// Minimum output limit required by the API surface.
-        minimum_output_tokens: usize,
-    },
 }
 
 /// Fits the requested output limit into the room left by the prompt.

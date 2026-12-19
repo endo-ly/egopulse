@@ -8,8 +8,10 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 
-use crate::runtime::metrics;
-use crate::runtime::status::{AuditError, ChannelHealth, ChannelState, StatusSnapshot, TurnRecord};
+use crate::observability::metrics;
+use crate::observability::status::{
+    AuditError, ChannelHealth, ChannelState, StatusSnapshot, TurnRecord,
+};
 use crate::tools::BashSandboxStatus;
 use crate::tools::mcp::McpStatus;
 
@@ -272,7 +274,7 @@ mod tests {
     use axum::body::to_bytes;
 
     use super::*;
-    use crate::runtime::status::ChannelState;
+    use crate::observability::status::ChannelState;
 
     fn test_state() -> WebState {
         let dir = tempfile::TempDir::new().unwrap();

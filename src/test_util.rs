@@ -5,14 +5,15 @@
 use std::sync::Arc;
 
 use crate::assets::AssetStore;
-use crate::channels::adapter::ChannelRegistry;
+use crate::channels::registry::ChannelRegistry;
 use crate::config::{
     AgentConfig, AgentId, ChannelConfig, ChannelName, Config, ProviderConfig, ProviderId,
     secret_ref::ResolvedValue,
 };
 use crate::conversation::ConversationScope;
 use crate::memory::MemoryLoader;
-use crate::runtime::{AppState, AppStateParts, RuntimeStatus};
+use crate::observability::status::RuntimeStatus;
+use crate::runtime::{AppState, AppStateParts};
 use crate::skills::SkillManager;
 use crate::storage::Database;
 use crate::tools::ToolRegistry;
@@ -77,12 +78,15 @@ use std::path::Path;
 /// テスト用のワークスペースと `RuntimePathPolicy` を生成する。
 pub(crate) fn test_policy(
     state_root: &Path,
-) -> (crate::tools::RuntimePathPolicy, std::path::PathBuf) {
+) -> (
+    crate::tools::test_support::RuntimePathPolicy,
+    std::path::PathBuf,
+) {
     let config = test_config(state_root.to_str().expect("utf8"));
     let workspace = config.workspace_dir().expect("workspace_dir");
     std::fs::create_dir_all(&workspace).expect("create workspace");
     (
-        crate::tools::RuntimePathPolicy::new(
+        crate::tools::test_support::RuntimePathPolicy::new(
             config.runtime_dir(),
             config.agents_dir(),
             workspace.clone(),

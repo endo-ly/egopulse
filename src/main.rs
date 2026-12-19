@@ -13,9 +13,9 @@ use clap::{CommandFactory, Parser, Subcommand};
 use egopulse::agent_loop;
 use egopulse::config::{Config, default_config_path};
 use egopulse::error::{ConfigError, EgoPulseError};
+use egopulse::observability::init_logging;
 use egopulse::runtime;
 use egopulse::runtime::gateway::{self, GatewayAction};
-use egopulse::runtime::logging::init_logging;
 use egopulse::setup;
 use thiserror::Error;
 
@@ -27,13 +27,6 @@ fn parse_cli() -> Cli {
         error.exit();
     }
     cli
-}
-
-#[cfg(test)]
-fn parse_cli_from(args: &[&str]) -> Result<Cli, clap::Error> {
-    let cli = Cli::try_parse_from(args)?;
-    validate_cli(&cli)?;
-    Ok(cli)
 }
 
 fn validate_cli(cli: &Cli) -> Result<(), clap::Error> {
@@ -468,6 +461,12 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+
+    fn parse_cli_from(args: &[&str]) -> Result<Cli, clap::Error> {
+        let cli = Cli::try_parse_from(args)?;
+        validate_cli(&cli)?;
+        Ok(cli)
+    }
 
     #[test]
     fn parse_print_with_positional_prompt() {

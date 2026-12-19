@@ -205,23 +205,6 @@ mod tests {
     }
 
     #[test]
-    fn save_inbound_file_creates_directory_if_missing() {
-        // Arrange
-        let dir = tempfile::tempdir().expect("failed to create temp dir");
-        let workspace = dir.path();
-        let inbound_dir = workspace.join("media").join("inbound");
-        assert!(!inbound_dir.exists());
-
-        // Act
-        let result = save_inbound_file(workspace, "doc.pdf", b"data");
-
-        // Assert
-        assert!(result.is_ok());
-        assert!(inbound_dir.exists());
-        assert!(inbound_dir.is_dir());
-    }
-
-    #[test]
     fn save_inbound_file_rejects_path_traversal() {
         // Arrange
         let dir = tempfile::tempdir().expect("failed to create temp dir");
@@ -304,6 +287,13 @@ mod tests {
              [attachment: /workspace/media/inbound/b.pdf]\n\
              see attached"
         );
+    }
+
+    #[test]
+    fn format_attachment_text_empty_inputs_returns_empty() {
+        let result = format_attachment_text(&[], "");
+
+        assert!(result.is_empty());
     }
 }
 

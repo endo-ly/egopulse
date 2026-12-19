@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use tokio::process::Command as TokioCommand;
+use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 use tracing::{info, warn};
 
@@ -1001,7 +1001,7 @@ async fn resolve_server_secrets(
 /// Launchers such as `npx` or `uv run` start the actual server as a grandchild.
 /// Running the server in a dedicated group lets transport shutdown kill the
 /// whole tree instead of only the launcher.
-fn spawn_stdio_transport(command: TokioCommand) -> std::io::Result<StdioTransport> {
+fn spawn_stdio_transport(command: Command) -> std::io::Result<StdioTransport> {
     let mut command = process_wrap::tokio::CommandWrap::from(command);
     command.wrap(process_wrap::tokio::ProcessGroup::leader());
     let inner = TokioChildProcess::new(command)?;
@@ -1103,7 +1103,7 @@ async fn connect_stdio(
             detail: "stdio transport requires 'command' field".to_string(),
         })?;
 
-    let mut cmd = TokioCommand::new(command_str);
+    let mut cmd = Command::new(command_str);
     cmd.args(&config.args);
     cmd.current_dir(workspace_dir);
     cmd.envs(resolved.env.iter().map(|(key, value)| (key, value.value())));
@@ -1272,7 +1272,7 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("child.pid");
-        let mut command = TokioCommand::new("sh");
+        let mut command = Command::new("sh");
         command
             .arg("-c")
             .arg("sleep 60 & echo $! > \"$1\"; exit 0")

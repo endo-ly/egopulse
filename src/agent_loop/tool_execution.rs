@@ -7,7 +7,6 @@ use crate::agent_loop::message_format::{
     format_tool_result, message_to_text, tool_message_content,
 };
 use crate::attachment::AttachmentInfo;
-use crate::channels::utils::text::truncate_by_chars;
 use crate::error::EgoPulseError;
 use crate::llm::{Message, ToolCall};
 use crate::storage::call_blocking;
@@ -15,6 +14,7 @@ use crate::storage::{
     ClaimOutcome, ClaimParams, ReadOnlyToolOutcome, canonical_tool_input, input_hash,
 };
 use crate::tools::{ToolExecutionContext, ToolResult};
+use crate::util::text::truncate_by_chars;
 use futures_util::future::join_all;
 
 /// Maximum number of characters included in tool-result event previews.
@@ -228,7 +228,7 @@ impl<'a> ToolExecutor<'a> {
         let finished_at = chrono::Utc::now().to_rfc3339();
 
         if executed {
-            crate::runtime::metrics::inc_tool_calls_total(
+            crate::observability::metrics::inc_tool_calls_total(
                 &tool_call.name,
                 if result.is_error { "error" } else { "ok" },
             );

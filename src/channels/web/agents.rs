@@ -223,7 +223,6 @@ fn percent_encode_rfc3339(version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::extract::State as AxumState;
 
     use crate::channels::web::{RunHub, WebState};
     use crate::error::LlmError;
@@ -286,7 +285,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
 
-        let result = list_agents(AxumState(web_state)).await.expect("ok");
+        let result = list_agents(State(web_state)).await.expect("ok");
         let body = result.0;
         assert_eq!(body["ok"], serde_json::json!(true));
 
@@ -304,7 +303,7 @@ mod tests {
         let web_state = test_web_state(&dir);
 
         let put = put_agent_avatar(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Path("default".to_string()),
             png_headers(),
             Bytes::from_static(b"fake-png-bytes"),
@@ -316,7 +315,7 @@ mod tests {
         assert!(url.starts_with("/api/agents/default/avatar?v="));
 
         let (headers, body) =
-            get_agent_avatar(AxumState(web_state.clone()), Path("DEFAULT".to_string()))
+            get_agent_avatar(State(web_state.clone()), Path("DEFAULT".to_string()))
                 .await
                 .expect("get ok");
         assert_eq!(headers[0].0, header::CONTENT_TYPE);
@@ -324,7 +323,7 @@ mod tests {
         assert_eq!(headers[1].0, header::ETAG);
         assert_eq!(body, b"fake-png-bytes");
 
-        let result = list_agents(AxumState(web_state)).await.expect("ok");
+        let result = list_agents(State(web_state)).await.expect("ok");
         let agents = result.0["agents"].as_array().expect("agents array");
         assert_eq!(
             agents[0]["avatar_url"].as_str().expect("avatar url"),
@@ -339,7 +338,7 @@ mod tests {
         let web_state = test_web_state(&dir);
 
         let error = put_agent_avatar(
-            AxumState(web_state),
+            State(web_state),
             Path("../escape".to_string()),
             png_headers(),
             Bytes::from_static(b"x"),
@@ -357,7 +356,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, "image/gif".parse().expect("header"));
         let error = put_agent_avatar(
-            AxumState(web_state),
+            State(web_state),
             Path("default".to_string()),
             headers,
             Bytes::from_static(b"x"),
@@ -373,7 +372,7 @@ mod tests {
         let web_state = test_web_state(&dir);
 
         let error = put_agent_avatar(
-            AxumState(web_state),
+            State(web_state),
             Path("default".to_string()),
             png_headers(),
             Bytes::from(vec![0u8; MAX_AVATAR_BYTES + 1]),
@@ -389,7 +388,7 @@ mod tests {
         let web_state = test_web_state(&dir);
 
         let error = put_agent_avatar(
-            AxumState(web_state),
+            State(web_state),
             Path("default".to_string()),
             png_headers(),
             Bytes::new(),
@@ -404,7 +403,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
 
-        let error = get_agent_avatar(AxumState(web_state), Path("default".to_string()))
+        let error = get_agent_avatar(State(web_state), Path("default".to_string()))
             .await
             .expect_err("unset avatar must 404");
         assert_eq!(error.0, StatusCode::NOT_FOUND);
@@ -416,7 +415,7 @@ mod tests {
         let web_state = test_web_state(&dir);
 
         let _ = put_agent_avatar(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Path("default".to_string()),
             png_headers(),
             Bytes::from_static(b"fake-png-bytes"),
@@ -424,20 +423,19 @@ mod tests {
         .await
         .expect("put ok");
 
-        let deleted =
-            delete_agent_avatar(AxumState(web_state.clone()), Path("default".to_string()))
-                .await
-                .expect("delete ok");
+        let deleted = delete_agent_avatar(State(web_state.clone()), Path("default".to_string()))
+            .await
+            .expect("delete ok");
         assert_eq!(deleted.0["ok"], serde_json::json!(true));
 
-        let error = get_agent_avatar(AxumState(web_state.clone()), Path("default".to_string()))
+        let error = get_agent_avatar(State(web_state.clone()), Path("default".to_string()))
             .await
             .expect_err("avatar must be gone");
         assert_eq!(error.0, StatusCode::NOT_FOUND);
 
         // Re-upload after delete works (row was fully removed, not tombstoned).
         let _ = put_agent_avatar(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             Path("default".to_string()),
             png_headers(),
             Bytes::from_static(b"second"),
@@ -445,7 +443,7 @@ mod tests {
         .await
         .expect("re-put ok");
 
-        let error = delete_agent_avatar(AxumState(web_state), Path("unknown".to_string()))
+        let error = delete_agent_avatar(State(web_state), Path("unknown".to_string()))
             .await
             .expect_err("unknown agent must fail");
         assert_eq!(error.0, StatusCode::NOT_FOUND);

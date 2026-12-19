@@ -293,7 +293,6 @@ pub(super) async fn get_agent_memory(
 mod tests {
     use super::*;
     use async_trait::async_trait;
-    use axum::extract::State as AxumState;
     use axum::http::StatusCode;
     use std::sync::Arc;
 
@@ -430,7 +429,7 @@ mod tests {
         insert_sleep_run(&web_state.app_state.db, "run-b", "agent-b", "[]");
 
         // Act
-        let body = list_sleep_runs(AxumState(web_state), runs_query("agent-a", None, None))
+        let body = list_sleep_runs(State(web_state), runs_query("agent-a", None, None))
             .await
             .expect("ok")
             .0;
@@ -454,7 +453,7 @@ mod tests {
         }
 
         // Act
-        let body = list_sleep_runs(AxumState(web_state), runs_query("agent-a", None, Some(1)))
+        let body = list_sleep_runs(State(web_state), runs_query("agent-a", None, Some(1)))
             .await
             .expect("ok")
             .0;
@@ -473,13 +472,13 @@ mod tests {
 
         // Act
         let page = list_sleep_runs(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             runs_query("agent-a", None, Some(1)),
         )
         .await
         .expect("ok")
         .0;
-        let all = list_sleep_runs(AxumState(web_state), runs_query("agent-a", None, None))
+        let all = list_sleep_runs(State(web_state), runs_query("agent-a", None, None))
             .await
             .expect("ok")
             .0;
@@ -505,14 +504,14 @@ mod tests {
 
         // Act
         let older = list_sleep_runs(
-            AxumState(web_state.clone()),
+            State(web_state.clone()),
             paged_runs_query("agent-a", "2024-01-03T00:00:00+00:00|run-1"),
         )
         .await
         .expect("ok")
         .0;
         let not_older = list_sleep_runs(
-            AxumState(web_state),
+            State(web_state),
             paged_runs_query("agent-a", "2024-01-02T00:00:00+00:00|run-1"),
         )
         .await
@@ -531,11 +530,8 @@ mod tests {
         let web_state = test_web_state(&dir);
 
         // Act
-        let result = list_sleep_runs(
-            AxumState(web_state),
-            paged_runs_query("agent-a", "yesterday"),
-        )
-        .await;
+        let result =
+            list_sleep_runs(State(web_state), paged_runs_query("agent-a", "yesterday")).await;
 
         // Assert
         let (status, _) = result.expect_err("bad request");
@@ -556,7 +552,7 @@ mod tests {
 
         // Act
         let body = list_sleep_runs(
-            AxumState(web_state),
+            State(web_state),
             runs_query("agent-a", Some("skipped,failed"), None),
         )
         .await
@@ -578,7 +574,7 @@ mod tests {
 
         // Act
         let result = list_sleep_runs(
-            AxumState(web_state),
+            State(web_state),
             runs_query("agent-a", Some("finished"), None),
         )
         .await;
@@ -595,7 +591,7 @@ mod tests {
         let web_state = test_web_state(&dir);
 
         // Act
-        let body = get_agent_sleep_outlook(AxumState(web_state), Path("default".to_string()))
+        let body = get_agent_sleep_outlook(State(web_state), Path("default".to_string()))
             .await
             .expect("ok")
             .0;
@@ -616,8 +612,7 @@ mod tests {
         let web_state = test_web_state(&dir);
 
         // Act
-        let result =
-            get_agent_sleep_outlook(AxumState(web_state), Path("nobody".to_string())).await;
+        let result = get_agent_sleep_outlook(State(web_state), Path("nobody".to_string())).await;
 
         // Assert
         let (status, _) = result.expect_err("not found");
@@ -639,7 +634,7 @@ mod tests {
         insert_memory_snapshot(&web_state.app_state.db, "snap-1", "run-1", "agent-a");
 
         // Act
-        let result = get_sleep_run_detail(AxumState(web_state), Path("run-1".to_string()))
+        let result = get_sleep_run_detail(State(web_state), Path("run-1".to_string()))
             .await
             .expect("ok");
 
@@ -670,7 +665,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
 
-        let state = AxumState(web_state);
+        let state = State(web_state);
         let path = Path("nonexistent-run".to_string());
         let result = get_sleep_run_detail(state, path).await;
         assert!(result.is_err());
@@ -688,7 +683,7 @@ mod tests {
         insert_sleep_run(&web_state.app_state.db, "run-file", "agent-a", "[]");
         insert_memory_snapshot(&web_state.app_state.db, "snap-file", "run-file", "agent-a");
 
-        let state = AxumState(web_state);
+        let state = State(web_state);
         let path = Path("run-file".to_string());
         let result = get_sleep_run_detail(state, path).await.expect("ok");
         let body = result.0;
@@ -727,7 +722,7 @@ mod tests {
             None,
         );
 
-        let state = AxumState(web_state);
+        let state = State(web_state);
         let path = Path("run-steps".to_string());
         let result = get_sleep_run_detail(state, path).await.expect("ok");
         let body = result.0;
@@ -761,7 +756,7 @@ mod tests {
         );
         write_memory_file(dir.path(), "agent-a", "semantic.md", "# Semantic\n");
 
-        let state = AxumState(web_state);
+        let state = State(web_state);
         let path = Path("agent-a".to_string());
         let result = get_agent_memory(state, path).await.expect("ok");
         let body = result.0;
@@ -775,7 +770,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
 
-        let state = AxumState(web_state);
+        let state = State(web_state);
         let path = Path("fresh-agent".to_string());
         let result = get_agent_memory(state, path).await.expect("ok");
         let body = result.0;
@@ -789,7 +784,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
 
-        let state = AxumState(web_state);
+        let state = State(web_state);
         let path = Path("../escape".to_string());
         let result = get_agent_memory(state, path).await;
         assert!(result.is_err());
@@ -812,7 +807,7 @@ mod tests {
         )
         .expect("insert partial_failure run");
 
-        let state = AxumState(web_state);
+        let state = State(web_state);
         let result = list_sleep_runs(state, runs_query("agent-a", None, None))
             .await
             .expect("ok");

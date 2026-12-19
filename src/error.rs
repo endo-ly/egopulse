@@ -3,6 +3,7 @@
 //! thiserror を用いて各ドメイン (Config / LLM / Storage / Channel / TUI / Logging) ごとに
 //! エラーエニュームを定義し、`EgoPulseError` で統一的に扱う。
 
+use std::io;
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -36,11 +37,9 @@ pub enum EgoPulseError {
     #[error(transparent)]
     Mcp(#[from] McpError),
     #[error(transparent)]
-    #[allow(private_interfaces)]
-    Pulse(#[from] crate::pulse::definition::PulseParseError),
+    Pulse(#[from] PulseParseError),
     #[error(transparent)]
-    #[allow(private_interfaces)]
-    SetupWizard(#[from] crate::setup::SetupWizardError),
+    SetupWizard(#[from] SetupWizardError),
     #[error("shutdown_requested")]
     ShutdownRequested,
     /// Another EgoPulse process already holds the exclusive runtime instance
@@ -562,9 +561,8 @@ impl LlmError {
     }
 }
 
-impl From<crate::llm::tokens::OutputCapacityError> for LlmError {
-    fn from(error: crate::llm::tokens::OutputCapacityError) -> Self {
-        use crate::llm::tokens::OutputCapacityError;
+impl From<OutputCapacityError> for LlmError {
+    fn from(error: OutputCapacityError) -> Self {
         match error {
             OutputCapacityError::InsufficientRoom {
                 context_window,
@@ -584,6 +582,70 @@ impl From<crate::llm::tokens::OutputCapacityError> for LlmError {
             },
         }
     }
+}
+
+/// Why a request cannot be sized for the model.
+///
+/// The provider boundary turns this into a request error instead of sending a
+/// generation limit that the API would reject, that guarantees an empty
+/// answer, or that exceeds the configured output limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OutputCapacityError {
+    /// The prompt leaves less room than the API's minimum output.
+    InsufficientRoom {
+        /// Context window of the model, in tokens.
+        context_window: usize,
+        /// Estimated prompt size of the request, in tokens.
+        prompt_tokens: usize,
+        /// Minimum output limit required by the API surface.
+        minimum_output_tokens: usize,
+    },
+    /// The configured output limit is below the API's minimum.
+    ///
+    /// Compacting the conversation cannot fix this: the limit itself is
+    /// unusable for the selected API surface.
+    BelowApiMinimum {
+        /// Output limit configured for the model.
+        intended: usize,
+        /// Minimum output limit required by the API surface.
+        minimum_output_tokens: usize,
+    },
+}
+
+/// Pulse YAML definition errors.
+#[derive(Debug, thiserror::Error)]
+pub enum PulseParseError {
+    #[error("pulse_parse_error: {agent_id}: {detail}")]
+    ParseFailed { agent_id: String, detail: String },
+    #[error("pulse_unsafe_agent_id: {agent_id}")]
+    UnsafeAgentId { agent_id: String },
+    #[error("pulse_duplicate_intention_id: {agent_id}: {id}")]
+    DuplicateIntentionId { agent_id: String, id: String },
+    #[error("pulse_invalid_schedule: {agent_id}: intention={intention_id} {detail}")]
+    InvalidSchedule {
+        agent_id: String,
+        intention_id: String,
+        detail: String,
+    },
+    #[error("pulse_invalid_delivery: {agent_id}: {detail}")]
+    InvalidDelivery { agent_id: String, detail: String },
+    #[error("pulse_save_error: {agent_id}: {detail}")]
+    SaveFailed { agent_id: String, detail: String },
+}
+
+/// セットアップウィザードの実行中に発生しうる構造化エラー。
+#[derive(Debug, thiserror::Error)]
+pub enum SetupWizardError {
+    #[error("setup aborted by user")]
+    Aborted,
+    #[error("prompt error: {0}")]
+    Prompt(String),
+    #[error("failed to save config: {0}")]
+    Save(String),
+    #[error("io error: {0}")]
+    Io(#[from] io::Error),
+    #[error("config path resolution failed: {0}")]
+    ConfigResolve(String),
 }
 
 /// Logging subsystem initialization errors.

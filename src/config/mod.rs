@@ -1,9 +1,13 @@
+pub(crate) mod codex_auth;
 pub(crate) mod loader;
 pub(crate) mod manager;
+mod model_catalog;
 pub(crate) mod model_metadata;
 pub(crate) mod persist;
+pub(crate) mod provider;
 pub(crate) mod resolve;
 pub(crate) mod secret_ref;
+pub(crate) mod secrets;
 pub(crate) mod types;
 pub(crate) mod web_fetch;
 

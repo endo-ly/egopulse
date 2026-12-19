@@ -668,8 +668,8 @@ async fn log_llm_usage(
     let cached_input_tokens = usage.cached_input_tokens;
     let estimated_tokens: i64 = raw_estimate.try_into().unwrap_or(0);
 
-    crate::runtime::metrics::inc_llm_tokens_total("input", &provider, input_tokens);
-    crate::runtime::metrics::inc_llm_tokens_total("output", &provider, output_tokens);
+    crate::observability::metrics::inc_llm_tokens_total("input", &provider, input_tokens);
+    crate::observability::metrics::inc_llm_tokens_total("output", &provider, output_tokens);
 
     let _ = call_blocking(db, move |db| {
         db.log_llm_usage(&crate::storage::LlmUsageLogEntry {

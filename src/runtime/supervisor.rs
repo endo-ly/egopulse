@@ -45,8 +45,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::error::EgoPulseError;
-use crate::runtime::metrics;
-use crate::runtime::{InstanceGuard, RuntimeStatus};
+use crate::observability::metrics;
+use crate::observability::status::RuntimeStatus;
+use crate::runtime::InstanceGuard;
 
 /// Default deadline for draining in-flight turns during shutdown.
 const DEFAULT_TURN_DRAIN_SECS: u64 = 30;
@@ -467,7 +468,6 @@ fn record_task_failure(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering as AtomicOrdering;
 
     fn make_supervisor() -> Arc<RuntimeSupervisor> {
         Arc::new(RuntimeSupervisor::with_drain(
@@ -483,11 +483,11 @@ mod tests {
         let flag = Arc::new(AtomicUsize::new(0));
         let flag_clone = Arc::clone(&flag);
         supervisor.spawn_turn(async move {
-            flag_clone.store(1, AtomicOrdering::SeqCst);
+            flag_clone.store(1, Ordering::SeqCst);
         });
         // Turn runs to completion.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(flag.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(flag.load(Ordering::SeqCst), 1);
         // Shutdown drains the (already-empty) turn set without aborting.
         supervisor.shutdown().await;
         assert!(supervisor.is_shutting_down());
@@ -582,20 +582,20 @@ mod tests {
         supervisor.spawn_long_lived(
             TaskSpec::new(TaskKind::McpReconnect, "mcp", Criticality::NonCritical),
             async move {
-                started_c.store(1, AtomicOrdering::SeqCst);
+                started_c.store(1, Ordering::SeqCst);
                 tokio::select! {
                     _ = token.cancelled() => {}
                     _ = std::future::pending::<()>() => {}
                 }
-                stopped_c.store(1, AtomicOrdering::SeqCst);
+                stopped_c.store(1, Ordering::SeqCst);
                 Ok(())
             },
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(started.load(AtomicOrdering::SeqCst), 1);
+        assert_eq!(started.load(Ordering::SeqCst), 1);
         supervisor.shutdown().await;
         assert_eq!(
-            stopped.load(AtomicOrdering::SeqCst),
+            stopped.load(Ordering::SeqCst),
             1,
             "cancellation-aware task should stop on shutdown"
         );
@@ -645,12 +645,12 @@ mod tests {
         let completed_c = Arc::clone(&completed);
         supervisor.spawn_turn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            completed_c.store(1, AtomicOrdering::SeqCst);
+            completed_c.store(1, Ordering::SeqCst);
         });
         let s = Arc::clone(&supervisor);
         s.shutdown().await;
         assert_eq!(
-            completed.load(AtomicOrdering::SeqCst),
+            completed.load(Ordering::SeqCst),
             1,
             "in-flight turn should complete within the deadline"
         );
@@ -659,9 +659,7 @@ mod tests {
     #[tokio::test]
     async fn accepting_inputs_toggles_with_start_and_shutdown() {
         let supervisor = make_supervisor();
-        supervisor
-            .accepting_inputs
-            .store(false, AtomicOrdering::Release);
+        supervisor.accepting_inputs.store(false, Ordering::Release);
         supervisor.runtime_status.set_accepting_inputs(false);
         assert!(!supervisor.accepting_inputs());
         supervisor.start_accepting();

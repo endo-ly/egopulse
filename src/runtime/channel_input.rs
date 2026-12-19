@@ -10,8 +10,8 @@ use std::sync::{OnceLock, Weak};
 use crate::agent_loop::session::resolve_chat_id;
 use crate::conversation::{ConversationScope, SurfaceContext};
 use crate::error::EgoPulseError;
+use crate::observability::metrics;
 use crate::runtime::AppState;
-use crate::runtime::metrics;
 use crate::runtime::turn::{RejectReason, ScheduleResult, SubmitOutcome};
 use crate::runtime::turn::{
     ResponseDelivery, ScheduledTurn, TurnInputKind, TurnObserver, canonical_request_hash,

@@ -79,9 +79,9 @@ impl OpenAiProvider {
     pub(crate) fn new(config: &ResolvedLlmConfig) -> Result<Self, LlmError> {
         let http = shared_http_client()?;
 
-        let is_codex = crate::llm::codex_auth::is_codex_provider(&config.provider);
+        let is_codex = crate::config::provider::is_codex_provider(&config.provider);
         let (api_key, account_id) = if is_codex {
-            let auth = crate::llm::codex_auth::resolve_codex_auth()
+            let auth = crate::config::codex_auth::resolve_codex_auth()
                 .map_err(|error| LlmError::InitFailed(error.to_string()))?;
             (None, auth.account_id)
         } else {
@@ -139,7 +139,7 @@ impl OpenAiProvider {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
         if self.is_codex {
-            let auth = crate::llm::codex_auth::resolve_codex_auth()
+            let auth = crate::config::codex_auth::resolve_codex_auth()
                 .map_err(|error| LlmError::RequestConstructionFailed(error.to_string()))?;
             let auth_value = HeaderValue::from_str(&format!("Bearer {}", auth.bearer_token))
                 .map_err(|error| LlmError::RequestConstructionFailed(error.to_string()))?;
@@ -230,7 +230,7 @@ impl OpenAiProvider {
         tools: Option<Arc<Vec<ToolDefinition>>>,
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<StreamedResponse, LlmError> {
-        crate::llm::codex_auth::refresh_if_needed(&self.http).await;
+        crate::config::codex_auth::refresh_if_needed(&self.http).await;
 
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
         let mut body = build_responses_request_body(
@@ -1117,7 +1117,7 @@ mod tests {
         let _env =
             crate::test_env::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-codex-token")
                 .also_set("CODEX_HOME", codex_dir.path());
-        crate::llm::codex_auth::clear_auth_cache();
+        crate::config::codex_auth::test_support::clear_auth_cache();
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1361,7 +1361,7 @@ mod tests {
         let _env =
             crate::test_env::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-codex-token")
                 .also_set("CODEX_HOME", codex_dir.path());
-        crate::llm::codex_auth::clear_auth_cache();
+        crate::config::codex_auth::test_support::clear_auth_cache();
 
         let server = MockServer::start().await;
         let sse_body = concat!(

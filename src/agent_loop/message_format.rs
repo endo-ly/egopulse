@@ -221,7 +221,7 @@ fn render_tool_message_text(message: &Message, truncate: bool) -> String {
 
 fn render_tool_body(payload: &str, truncate: bool) -> String {
     if truncate {
-        return crate::channels::utils::text::truncate_by_chars(
+        return crate::util::text::truncate_by_chars(
             &strip_thinking(&tool_result_body(payload)),
             MAX_TOOL_RESULT_TEXT_CHARS,
         );

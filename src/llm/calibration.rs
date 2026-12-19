@@ -4,6 +4,8 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use tokio::sync::RwLock;
 
+use crate::ports::calibration::CalibrationObservation;
+
 const EMA_ALPHA: f64 = 0.3;
 const MIN_FACTOR: f64 = 0.5;
 const MAX_FACTOR: f64 = 3.0;
@@ -44,31 +46,6 @@ impl CalibrationKey {
             has_tools,
         }
     }
-}
-
-/// A persisted observation used to rebuild calibration factors on startup.
-///
-/// Pairs the raw prompt estimate (`estimated_tokens`, UTF-16 code units
-/// divided by 4) with the actual input token count (`input_tokens`) reported
-/// by the provider for one LLM call. The ratio is the measured correction
-/// factor for that call. `created_at` lets the caller merge observations from
-/// multiple databases in true chronological order before replaying the EMA.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CalibrationObservation {
-    /// LLM provider name.
-    pub(crate) provider: String,
-    /// LLM model name.
-    pub(crate) model: String,
-    /// Request path that produced the prompt.
-    pub(crate) request_kind: String,
-    /// Whether the request payload included tool definitions.
-    pub(crate) has_tools: bool,
-    /// Raw prompt estimate (UTF-16 code units divided by 4) for the call.
-    pub(crate) estimated_tokens: usize,
-    /// Actual input token count reported by the provider.
-    pub(crate) input_tokens: i64,
-    /// RFC3339 timestamp of the call, used only to order observations.
-    pub(crate) created_at: String,
 }
 
 /// Learns correction factors between raw prompt estimates and observed usage.

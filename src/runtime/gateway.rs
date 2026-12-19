@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
+use std::process::Command;
 
 use crate::config::Config;
 use crate::error::EgoPulseError;
@@ -125,7 +125,7 @@ fn ensure_user_session() -> Result<Option<String>, EgoPulseError> {
         }
     }
 
-    let uid_output = std::process::Command::new("id")
+    let uid_output = Command::new("id")
         .arg("-u")
         .output()
         .map_err(|e| EgoPulseError::Internal(format!("failed to run id -u: {e}")))?;
@@ -145,7 +145,7 @@ fn ensure_user_session() -> Result<Option<String>, EgoPulseError> {
     if std::env::var("XDG_RUNTIME_DIR").is_err() {
         let runtime_dir = format!("/run/user/{uid}");
         if !std::path::Path::new(&runtime_dir).exists() {
-            let linger_output = ProcessCommand::new("loginctl")
+            let linger_output = Command::new("loginctl")
                 .args(["enable-linger", &uid.to_string()])
                 .output()
                 .map_err(|e| {
@@ -170,7 +170,7 @@ fn ensure_user_session() -> Result<Option<String>, EgoPulseError> {
 }
 
 fn assert_command_exists(cmd: &str) -> Result<(), EgoPulseError> {
-    let output = ProcessCommand::new("which")
+    let output = Command::new("which")
         .arg(cmd)
         .output()
         .map_err(|e| EgoPulseError::Internal(format!("failed to run which: {e}")))?;
@@ -263,8 +263,8 @@ WantedBy=default.target
     )
 }
 
-fn build_systemctl_command(args: &[&str], runtime_dir: Option<&str>) -> ProcessCommand {
-    let mut command = ProcessCommand::new("systemctl");
+fn build_systemctl_command(args: &[&str], runtime_dir: Option<&str>) -> Command {
+    let mut command = Command::new("systemctl");
     command.arg("--user").args(args);
     if let Some(runtime_dir) = runtime_dir {
         command.env("XDG_RUNTIME_DIR", runtime_dir).env(
@@ -348,7 +348,7 @@ impl SystemdUserService {
     }
 
     fn recent_logs(&self) -> Option<String> {
-        let mut cmd = ProcessCommand::new("journalctl");
+        let mut cmd = Command::new("journalctl");
         cmd.args([
             "--user",
             "-u",
@@ -1478,7 +1478,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_live_status_uses_bearer_token_for_diagnostics() {
-        use wiremock::matchers::{header as wiremock_header, method, path};
+        use wiremock::matchers::{header, method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let server = MockServer::start().await;
@@ -1491,7 +1491,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/api/status"))
-            .and(wiremock_header("authorization", "Bearer gateway-secret"))
+            .and(header("authorization", "Bearer gateway-secret"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "ok": false,
                 "version": "0.1.0",
@@ -1501,7 +1501,7 @@ mod tests {
             .await;
         Mock::given(method("GET"))
             .and(path("/telemetry"))
-            .and(wiremock_header("authorization", "Bearer gateway-secret"))
+            .and(header("authorization", "Bearer gateway-secret"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "metrics": {},
                 "recent_turns": [],

@@ -1,7 +1,7 @@
 //! SQLite queries backing memory recall.
 
 use chrono::{DateTime, Utc};
-use rusqlite::types::Value as SqlValue;
+use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 
 use crate::error::StorageError;
@@ -139,7 +139,7 @@ fn like_pattern(token: &str) -> String {
 
 fn append_in_text_clause(
     sql: &mut String,
-    params: &mut Vec<SqlValue>,
+    params: &mut Vec<Value>,
     column: &str,
     values: impl IntoIterator<Item = String>,
 ) {
@@ -155,7 +155,7 @@ fn append_in_text_clause(
             sql.push_str(", ");
         }
         sql.push('?');
-        params.push(SqlValue::Text(value));
+        params.push(Value::Text(value));
     }
     sql.push(')');
 }
@@ -178,20 +178,20 @@ fn append_fts_join(sql: &mut String, fts_match: Option<&str>, fts_table: &str, a
 
 fn append_fts_match(
     sql: &mut String,
-    params: &mut Vec<SqlValue>,
+    params: &mut Vec<Value>,
     fts_match: Option<&str>,
     fts_table: &str,
 ) {
     if let Some(fts_match) = fts_match {
         sql.push_str(&format!(" AND {fts_table} MATCH ?"));
-        params.push(SqlValue::Text(fts_match.to_string()));
+        params.push(Value::Text(fts_match.to_string()));
     }
 }
 
 /// Appends `julianday(column) <comparison> bound + margin_days`.
 fn append_julianday_bound(
     sql: &mut String,
-    params: &mut Vec<SqlValue>,
+    params: &mut Vec<Value>,
     column: &str,
     comparison: &str,
     bound: DateTime<Utc>,
@@ -200,8 +200,8 @@ fn append_julianday_bound(
     sql.push_str(&format!(
         " AND julianday({column}) {comparison} julianday(?) + ?"
     ));
-    params.push(SqlValue::Text(bound.to_rfc3339()));
-    params.push(SqlValue::Real(margin_days));
+    params.push(Value::Text(bound.to_rfc3339()));
+    params.push(Value::Real(margin_days));
 }
 
 fn widened_message_timestamp(instant: DateTime<Utc>, offset_days: i64) -> String {
@@ -212,20 +212,20 @@ fn widened_message_timestamp(instant: DateTime<Utc>, offset_days: i64) -> String
 
 fn append_message_time_range(
     sql: &mut String,
-    params: &mut Vec<SqlValue>,
+    params: &mut Vec<Value>,
     from: Option<DateTime<Utc>>,
     to: Option<DateTime<Utc>>,
 ) {
     if let Some(from) = from {
         sql.push_str(" AND m.timestamp >= ?");
-        params.push(SqlValue::Text(widened_message_timestamp(
+        params.push(Value::Text(widened_message_timestamp(
             from,
             -MESSAGE_PREFIX_WIDENING_DAYS,
         )));
     }
     if let Some(to) = to {
         sql.push_str(" AND m.timestamp < ?");
-        params.push(SqlValue::Text(widened_message_timestamp(
+        params.push(Value::Text(widened_message_timestamp(
             to,
             MESSAGE_PREFIX_WIDENING_DAYS,
         )));
@@ -268,7 +268,7 @@ impl Database {
         );
         append_fts_join(&mut sql, fts_match.as_deref(), "episode_events_fts", "e");
         sql.push_str(" WHERE e.agent_id = ?");
-        let mut params = vec![SqlValue::Text(filter.agent_id.to_string())];
+        let mut params = vec![Value::Text(filter.agent_id.to_string())];
 
         append_in_text_clause(
             &mut sql,
@@ -284,7 +284,7 @@ impl Database {
         );
         if let Some(min_ripple) = filter.min_ripple {
             sql.push_str(" AND e.ripple_strength >= ?");
-            params.push(SqlValue::Integer(min_ripple));
+            params.push(Value::Integer(min_ripple));
         }
         if let Some(from) = filter.from {
             append_julianday_bound(
@@ -315,8 +315,8 @@ impl Database {
         for token in &filter.tokens.like {
             let pattern = like_pattern(token);
             sql.push_str(" AND (e.title LIKE ? ESCAPE '\\' OR e.body_md LIKE ? ESCAPE '\\')");
-            params.push(SqlValue::Text(pattern.clone()));
-            params.push(SqlValue::Text(pattern));
+            params.push(Value::Text(pattern.clone()));
+            params.push(Value::Text(pattern));
         }
 
         let mut stmt = conn.prepare(&sql)?;
@@ -355,11 +355,11 @@ impl Database {
         );
         append_fts_join(&mut sql, fts_match.as_deref(), "episode_rollups_fts", "r");
         sql.push_str(" WHERE r.agent_id = ?");
-        let mut params = vec![SqlValue::Text(filter.agent_id.to_string())];
+        let mut params = vec![Value::Text(filter.agent_id.to_string())];
 
         if let Some(min_ripple) = filter.min_ripple {
             sql.push_str(" AND r.max_ripple >= ?");
-            params.push(SqlValue::Integer(min_ripple));
+            params.push(Value::Integer(min_ripple));
         }
         if let Some(from) = filter.from {
             append_julianday_bound(
@@ -389,7 +389,7 @@ impl Database {
         );
         for token in &filter.tokens.like {
             sql.push_str(" AND r.summary_md LIKE ? ESCAPE '\\'");
-            params.push(SqlValue::Text(like_pattern(token)));
+            params.push(Value::Text(like_pattern(token)));
         }
 
         let mut stmt = conn.prepare(&sql)?;
@@ -443,13 +443,13 @@ impl Database {
         sql.push_str(SEARCHABLE_CHAT_PREDICATE);
         sql.push_str(" AND ");
         sql.push_str(CONVERSATIONAL_MESSAGE_PREDICATE);
-        let mut params = vec![SqlValue::Text(filter.agent_id.to_string())];
+        let mut params = vec![Value::Text(filter.agent_id.to_string())];
 
         append_message_time_range(&mut sql, &mut params, filter.from, filter.to);
         append_fts_match(&mut sql, &mut params, fts_match.as_deref(), "messages_fts");
         for token in &filter.tokens.like {
             sql.push_str(" AND m.content LIKE ? ESCAPE '\\'");
-            params.push(SqlValue::Text(like_pattern(token)));
+            params.push(Value::Text(like_pattern(token)));
         }
 
         let mut stmt = conn.prepare(&sql)?;
@@ -520,8 +520,8 @@ impl Database {
              WHERE agent_id = ? AND id IN ({})",
             placeholders(event_ids.len())
         );
-        let mut params = vec![SqlValue::Text(agent_id.to_string())];
-        params.extend(event_ids.iter().cloned().map(SqlValue::Text));
+        let mut params = vec![Value::Text(agent_id.to_string())];
+        params.extend(event_ids.iter().cloned().map(Value::Text));
         let mut stmt = conn.prepare(&sql)?;
         stmt.query_map(params_from_iter(params.iter()), row_to_episode_event)?
             .collect::<Result<Vec<_>, _>>()
@@ -543,8 +543,8 @@ impl Database {
              WHERE agent_id = ? AND id IN ({})",
             placeholders(rollup_ids.len())
         );
-        let mut params = vec![SqlValue::Text(agent_id.to_string())];
-        params.extend(rollup_ids.iter().cloned().map(SqlValue::Text));
+        let mut params = vec![Value::Text(agent_id.to_string())];
+        params.extend(rollup_ids.iter().cloned().map(Value::Text));
         let mut stmt = conn.prepare(&sql)?;
         stmt.query_map(params_from_iter(params.iter()), row_to_episode_rollup)?
             .collect::<Result<Vec<_>, _>>()
@@ -567,10 +567,10 @@ impl Database {
              FROM messages m JOIN chats c ON c.chat_id = m.chat_id
              WHERE c.agent_id = ? AND ({key_clause})"
         );
-        let mut params = vec![SqlValue::Text(agent_id.to_string())];
+        let mut params = vec![Value::Text(agent_id.to_string())];
         for (chat_id, message_id) in keys {
-            params.push(SqlValue::Integer(*chat_id));
-            params.push(SqlValue::Text((*message_id).to_string()));
+            params.push(Value::Integer(*chat_id));
+            params.push(Value::Text((*message_id).to_string()));
         }
         let mut stmt = conn.prepare(&sql)?;
         stmt.query_map(params_from_iter(params.iter()), |row| {
@@ -699,7 +699,7 @@ impl Database {
                AND {SEARCHABLE_CHAT_PREDICATE}
                AND {CONVERSATIONAL_MESSAGE_PREDICATE}"
         );
-        let mut params = vec![SqlValue::Text(agent_id.to_string())];
+        let mut params = vec![Value::Text(agent_id.to_string())];
         append_message_time_range(&mut sql, &mut params, Some(lower), Some(upper));
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
@@ -757,10 +757,10 @@ impl Database {
             placeholders(event_ids.len())
         );
         let mut params = vec![
-            SqlValue::Text(recalled_at.to_string()),
-            SqlValue::Text(agent_id.to_string()),
+            Value::Text(recalled_at.to_string()),
+            Value::Text(agent_id.to_string()),
         ];
-        params.extend(event_ids.iter().cloned().map(SqlValue::Text));
+        params.extend(event_ids.iter().cloned().map(Value::Text));
         conn.execute(&sql, params_from_iter(params.iter()))?;
         Ok(())
     }

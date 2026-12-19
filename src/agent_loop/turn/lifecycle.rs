@@ -1,12 +1,12 @@
 //! Durable Turn acceptance, state transitions, resume validation, and failure.
 
 use crate::agent_loop::TurnDependencies;
-use crate::channels::utils::text::truncate_by_chars;
 use crate::conversation::{ConversationScope, SurfaceContext};
 use crate::error::EgoPulseError;
 use crate::runtime::turn::StopReason;
 use crate::runtime::turn::{ScheduledTurn, deserialize_scheduled_turn};
 use crate::storage::{AcceptOutcome, TurnFailure, TurnRun, TurnRunState, call_blocking};
+use crate::util::text::truncate_by_chars;
 use tracing::warn;
 
 /// Outcome of idempotent Turn acceptance.

@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use tracing::warn;
 
-use crate::runtime::metrics;
+use crate::observability::metrics;
 
 /// The two long-term memory files published atomically as one bundle.
 ///

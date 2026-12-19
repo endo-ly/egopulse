@@ -474,7 +474,6 @@ mod tests {
     use super::*;
     use crate::test_env::EnvVarGuard;
     use serial_test::serial;
-    use std::io::Write as IoWrite;
 
     #[test]
     fn dotenv_file_lives_next_to_the_config_file() {

@@ -23,16 +23,15 @@ use teloxide::prelude::*;
 use teloxide::types::{FileId, MessageEntityKind};
 use tracing::{debug, error, info, warn};
 
-use crate::channels::adapter::ConversationKind;
-use crate::channels::adapter::{
-    ChannelAdapter, PreparedAttachment, ToolProgressHandle, ToolProgressSink,
-};
-use crate::channels::utils::text::{floor_char_boundary, keep_tail, split_text};
 use crate::config::TelegramChatConfig;
 use crate::config::manager::ConfigSnapshot;
 use crate::conversation::{ConversationScope, SurfaceContext};
+use crate::ports::channel::{
+    ChannelAdapter, PreparedAttachment, ToolProgressHandle, ToolProgressSink,
+};
 use crate::runtime::{AppState, ChannelLogKey, HumanChannelLogMessage};
 use crate::slash_commands::{self, SlashCommandOutcome, process_slash_command};
+use crate::util::text::{floor_char_boundary, keep_tail, split_text};
 
 /// Telegram メッセージ長制限 (文字数)。
 const TELEGRAM_MAX_MESSAGE_LEN: usize = 4096;
@@ -474,19 +473,6 @@ impl ChannelAdapter for TelegramAdapter {
         "telegram"
     }
 
-    fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)> {
-        vec![
-            ("telegram_private", ConversationKind::Private),
-            ("private", ConversationKind::Private),
-            ("telegram_group", ConversationKind::Group),
-            ("group", ConversationKind::Group),
-            ("supergroup", ConversationKind::Group),
-            ("channel", ConversationKind::Group),
-            ("telegram_supergroup", ConversationKind::Group),
-            ("telegram_channel", ConversationKind::Group),
-        ]
-    }
-
     fn tool_progress_sink(&self) -> Option<Arc<dyn ToolProgressSink>> {
         self.tool_progress_sink.clone()
     }
@@ -821,37 +807,36 @@ async fn download_and_save(
     let bytes = tokio::fs::read(&temp_path).await?;
     let _ = tokio::fs::remove_file(&temp_path).await;
 
-    let saved = crate::channels::utils::media::save_inbound_file(workspace_dir, filename, &bytes)?;
+    let saved = crate::channels::media::save_inbound_file(workspace_dir, filename, &bytes)?;
     Ok(saved)
 }
 
 /// Telegram にメッセージを送信 (4096文字制限で自動分割)。
 async fn send_telegram_response(bot: &Bot, chat_id: ChatId, text: &str) {
-    if let Err(error) =
-        crate::channels::utils::text::send_chunked(text, TELEGRAM_MAX_MESSAGE_LEN, |chunk| {
-            let bot = bot.clone();
-            let chunk = chunk.to_string();
-            Box::pin(async move {
-                match bot.send_message(chat_id, &chunk).await {
-                    Ok(_) => {}
-                    Err(teloxide::RequestError::RetryAfter(seconds)) => {
-                        warn!(
-                            retry_after = seconds.duration().as_secs(),
-                            "Telegram: rate limited while sending message chunk"
-                        );
-                        tokio::time::sleep(seconds.duration()).await;
-                        bot.send_message(chat_id, &chunk).await.map_err(|e| {
-                            format!("Telegram: failed to send message chunk after retry: {e}")
-                        })?;
-                    }
-                    Err(e) => {
-                        return Err(format!("Telegram: failed to send message chunk: {e}"));
-                    }
+    if let Err(error) = crate::util::text::send_chunked(text, TELEGRAM_MAX_MESSAGE_LEN, |chunk| {
+        let bot = bot.clone();
+        let chunk = chunk.to_string();
+        Box::pin(async move {
+            match bot.send_message(chat_id, &chunk).await {
+                Ok(_) => {}
+                Err(teloxide::RequestError::RetryAfter(seconds)) => {
+                    warn!(
+                        retry_after = seconds.duration().as_secs(),
+                        "Telegram: rate limited while sending message chunk"
+                    );
+                    tokio::time::sleep(seconds.duration()).await;
+                    bot.send_message(chat_id, &chunk).await.map_err(|e| {
+                        format!("Telegram: failed to send message chunk after retry: {e}")
+                    })?;
                 }
-                Ok(())
-            })
+                Err(e) => {
+                    return Err(format!("Telegram: failed to send message chunk: {e}"));
+                }
+            }
+            Ok(())
         })
-        .await
+    })
+    .await
     {
         error!(
             chat_id = chat_id.0,
@@ -1023,8 +1008,7 @@ async fn handle_message(
         }
     }
 
-    let combined_text =
-        crate::channels::utils::media::format_attachment_text(&attachment_paths, &text);
+    let combined_text = crate::channels::media::format_attachment_text(&attachment_paths, &text);
 
     if combined_text.is_empty() {
         return Ok(());
@@ -1112,7 +1096,6 @@ async fn handle_message(
 // ---------------------------------------------------------------------------
 
 /// 指定した Bot ID で Telegram bot を起動する (multi-bot 用)。
-#[allow(private_interfaces)]
 pub(crate) async fn start_telegram_bot_for_bot(
     state: Arc<AppState>,
     token: &str,
@@ -1169,7 +1152,10 @@ pub(crate) async fn start_telegram_bot_for_bot(
     let handler = Update::filter_message().endpoint(handle_message);
 
     let listener = teloxide::update_listeners::polling_default(bot.clone()).await;
-    runtime_status.update_channel("telegram", crate::runtime::status::ChannelState::Running);
+    runtime_status.update_channel(
+        "telegram",
+        crate::observability::status::ChannelState::Running,
+    );
     let listener_error_handler = teloxide::error_handlers::LoggingErrorHandler::with_custom_text(
         "An error from the Telegram update listener".to_string(),
     );
@@ -1480,33 +1466,6 @@ mod tests {
     // --- Media tests ---
 
     #[test]
-    fn telegram_media_builds_combined_text() {
-        let paths = vec![PathBuf::from("/workspace/media/inbound/photo.jpg")];
-        let text = "check this";
-        let combined = crate::channels::utils::media::format_attachment_text(&paths, text);
-        assert_eq!(
-            combined,
-            "[attachment: /workspace/media/inbound/photo.jpg]\ncheck this"
-        );
-    }
-
-    #[test]
-    fn telegram_text_only_no_regression() {
-        let paths: Vec<PathBuf> = vec![];
-        let text = "hello world";
-        let combined = crate::channels::utils::media::format_attachment_text(&paths, text);
-        assert_eq!(combined, "hello world");
-    }
-
-    #[test]
-    fn telegram_media_without_user_text() {
-        let paths = vec![PathBuf::from("/workspace/media/inbound/voice.ogg")];
-        let text = "";
-        let combined = crate::channels::utils::media::format_attachment_text(&paths, text);
-        assert_eq!(combined, "[attachment: /workspace/media/inbound/voice.ogg]");
-    }
-
-    #[test]
     fn telegram_attachment_text_truncates_at_utf8_byte_boundary() {
         let text = "あ".repeat(342);
 
@@ -1515,30 +1474,6 @@ mod tests {
         assert_eq!(truncated, "あ".repeat(341));
         assert!(truncated.len() <= TELEGRAM_MAX_ATTACHMENT_TEXT_BYTES);
         assert!(truncated.len() < text.len());
-    }
-
-    #[test]
-    fn telegram_media_multiple_attachments() {
-        let paths = vec![
-            PathBuf::from("/workspace/media/inbound/photo.jpg"),
-            PathBuf::from("/workspace/media/inbound/doc.pdf"),
-        ];
-        let text = "see attached";
-        let combined = crate::channels::utils::media::format_attachment_text(&paths, text);
-        assert_eq!(
-            combined,
-            "[attachment: /workspace/media/inbound/photo.jpg]\n\
-             [attachment: /workspace/media/inbound/doc.pdf]\n\
-             see attached"
-        );
-    }
-
-    #[test]
-    fn telegram_empty_text_and_no_attachments_yields_empty() {
-        let paths: Vec<PathBuf> = vec![];
-        let text = "";
-        let combined = crate::channels::utils::media::format_attachment_text(&paths, text);
-        assert!(combined.is_empty());
     }
 
     // --- Routing tests (Step 6) ---

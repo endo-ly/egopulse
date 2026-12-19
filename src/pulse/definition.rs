@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc, Weekday};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
+
+use crate::error::PulseParseError;
 
 /// Explicit delivery destination for pulse notifications.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -55,26 +56,6 @@ pub(crate) enum TemporalSchedule {
         date: String,
         at: String,
     },
-}
-
-#[derive(Debug, Error)]
-pub(crate) enum PulseParseError {
-    #[error("pulse_parse_error: {agent_id}: {detail}")]
-    ParseFailed { agent_id: String, detail: String },
-    #[error("pulse_unsafe_agent_id: {agent_id}")]
-    UnsafeAgentId { agent_id: String },
-    #[error("pulse_duplicate_intention_id: {agent_id}: {id}")]
-    DuplicateIntentionId { agent_id: String, id: String },
-    #[error("pulse_invalid_schedule: {agent_id}: intention={intention_id} {detail}")]
-    InvalidSchedule {
-        agent_id: String,
-        intention_id: String,
-        detail: String,
-    },
-    #[error("pulse_invalid_delivery: {agent_id}: {detail}")]
-    InvalidDelivery { agent_id: String, detail: String },
-    #[error("pulse_save_error: {agent_id}: {detail}")]
-    SaveFailed { agent_id: String, detail: String },
 }
 
 // ===========================================================================
@@ -295,11 +276,6 @@ fn validate_weekday(agent_id: &str, intention_id: &str, day: &str) -> Result<(),
         });
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(crate) fn parse_pulse_definition(content: &str) -> Result<PulseDefinition, PulseParseError> {
-    parse_pulse_definition_inner(content, "")
 }
 
 fn parse_pulse_definition_inner(
@@ -926,6 +902,10 @@ fn parse_weekday(day: &str) -> Option<Weekday> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_pulse_definition(content: &str) -> Result<PulseDefinition, PulseParseError> {
+        parse_pulse_definition_inner(content, "")
+    }
 
     #[test]
     fn format_schedule_covers_all_schedule_kinds() {

@@ -14,8 +14,9 @@ use crate::agent_loop::{resume_input_committed_turn, resume_tools_completed_turn
 use crate::config::manager::ConfigSnapshot;
 use crate::conversation::{ConversationScope, SurfaceContext};
 use crate::error::EgoPulseError;
-use crate::runtime::status::RuntimeStatus;
-use crate::runtime::{AppState, Criticality, TaskKind, TaskSpec, channel_input, metrics};
+use crate::observability::metrics;
+use crate::observability::status::RuntimeStatus;
+use crate::runtime::{AppState, Criticality, TaskKind, TaskSpec, channel_input};
 use crate::storage::{
     DISPATCHER_BATCH_LIMIT, DURABLE_PAYLOAD_INVALID_ERROR_KIND, Database, Recovery, RecoverySource,
     RecoveryState, TurnFailure, TurnRunState, call_blocking,
@@ -1436,7 +1437,7 @@ async fn execute_turn_with_progress_and_snapshot(
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_default();
-        crate::llm::codex_auth::force_refresh_codex_token(&http).await;
+        crate::config::codex_auth::force_refresh_codex_token(&http).await;
     }
 
     // `evt_tx` を全て drop してから await する（さもないと coordinator が EOF を検出できずハングする）。
@@ -1518,7 +1519,7 @@ async fn persisted_failure_message(state: &AppState, turn: &ScheduledTurn) -> Op
 }
 
 async fn send_turn_failure_to_channel(
-    adapter: Option<&dyn crate::channels::adapter::ChannelAdapter>,
+    adapter: Option<&dyn crate::ports::channel::ChannelAdapter>,
     external_chat_id: &str,
     summary: &str,
 ) {

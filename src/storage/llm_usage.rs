@@ -8,7 +8,7 @@
 use rusqlite::params;
 
 use crate::error::StorageError;
-use crate::llm::calibration::CalibrationObservation;
+use crate::ports::calibration::CalibrationObservation;
 
 use super::{Database, LlmUsageLogEntry};
 
@@ -99,28 +99,31 @@ impl Database {
 }
 
 #[cfg(test)]
-impl Database {
-    pub(crate) fn get_llm_usage_summary(
-        &self,
-        chat_id: Option<i64>,
-    ) -> Result<(i64, i64, i64, i64), StorageError> {
-        let conn = self.get_conn()?;
-        let mut sql = String::from(
+pub(crate) mod test_support {
+    use super::*;
+
+    impl Database {
+        pub(crate) fn get_llm_usage_summary(
+            &self,
+            chat_id: Option<i64>,
+        ) -> Result<(i64, i64, i64, i64), StorageError> {
+            let conn = self.get_conn()?;
+            let mut sql = String::from(
             "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), COALESCE(SUM(total_tokens), 0)
              FROM llm_usage_logs WHERE 1=1",
         );
-        let mut params: Vec<&dyn rusqlite::types::ToSql> = Vec::new();
-        if let Some(ref cid) = chat_id {
-            sql.push_str(" AND chat_id = ?");
-            params.push(cid as &dyn rusqlite::types::ToSql);
+            let mut params: Vec<&dyn rusqlite::types::ToSql> = Vec::new();
+            if let Some(ref cid) = chat_id {
+                sql.push_str(" AND chat_id = ?");
+                params.push(cid as &dyn rusqlite::types::ToSql);
+            }
+            let result = conn.query_row(&sql, params.as_slice(), |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            Ok(result)
         }
-        let result = conn.query_row(&sql, params.as_slice(), |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?;
-        Ok(result)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

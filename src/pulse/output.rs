@@ -15,7 +15,6 @@ use crate::agent_loop::session::{
 };
 use crate::agent_loop::session_snapshot::SessionContext;
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
-use crate::channels::utils::text::truncate_by_chars;
 use crate::conversation::{ConversationChanged, ConversationScope, SystemEventKind};
 use crate::error::EgoPulseError;
 use crate::llm::Message;
@@ -25,6 +24,7 @@ use crate::pulse::message_id;
 use crate::pulse::runner::{ActivationResult, ToolPhase};
 use crate::runtime::AppState;
 use crate::storage::{FailureEntry, MessageKind, PulseOutputKind, RecoveryPlan, StoredMessage};
+use crate::util::text::truncate_by_chars;
 
 /// Result of output handling.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -528,7 +528,8 @@ async fn persist_notification_with_loaded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::adapter::{ChannelAdapter, ChannelRegistry, ConversationKind};
+    use crate::channels::registry::ChannelRegistry;
+    use crate::ports::channel::ChannelAdapter;
     use crate::pulse::runner::ToolPhase;
     use crate::storage::{Database, SenderKind};
     use std::sync::Arc;
@@ -587,9 +588,6 @@ mod tests {
     impl ChannelAdapter for MockChannelAdapter {
         fn name(&self) -> &str {
             self.0
-        }
-        fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)> {
-            vec![(self.0, ConversationKind::Private)]
         }
         async fn send_text(&self, _external_chat_id: &str, _text: &str) -> Result<(), String> {
             Ok(())

@@ -10,9 +10,10 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 
-use crate::channels::adapter::{ChannelRegistry, PreparedAttachment};
+use crate::channels::registry::ChannelRegistry;
 use crate::conversation::ConversationScope;
 use crate::llm::ToolDefinition;
+use crate::ports::channel::PreparedAttachment;
 use crate::storage::{Database, call_blocking};
 
 use super::path_guard;
@@ -240,8 +241,8 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::attachment::AttachmentInfo;
-    use crate::channels::adapter::{ChannelAdapter, ConversationKind};
     use crate::channels::web::WebAdapter;
+    use crate::ports::channel::ChannelAdapter;
 
     #[derive(Clone)]
     struct ReceivedAttachment {
@@ -258,10 +259,6 @@ mod tests {
     impl ChannelAdapter for RecordingAdapter {
         fn name(&self) -> &str {
             "cli"
-        }
-
-        fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)> {
-            vec![("cli", ConversationKind::Private)]
         }
 
         async fn send_text(&self, _: &str, _: &str) -> Result<(), String> {

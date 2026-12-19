@@ -7,9 +7,6 @@ pub(crate) mod channel_input;
 pub(crate) mod config_reload;
 pub mod gateway;
 pub(crate) mod local_api;
-pub mod logging;
-pub(crate) mod metrics;
-pub(crate) mod status;
 pub(crate) mod supervisor;
 pub(crate) mod turn;
 
@@ -18,8 +15,6 @@ pub(crate) use channel_input::{
     channel_scope_from_secret, store_human_channel_log_message, submit_agent_turn,
     try_stage_tool_followup,
 };
-pub(crate) use status::ChannelState;
-pub(crate) use status::RuntimeStatus;
 pub(crate) use supervisor::Criticality;
 pub(crate) use supervisor::RuntimeSupervisor;
 pub(crate) use supervisor::TaskKind;
@@ -38,15 +33,18 @@ use tracing::{info, warn};
 
 use crate::agent_loop::prompt::SoulAgentsLoader;
 use crate::assets::AssetStore;
-use crate::channels::adapter::ChannelRegistry;
+use crate::channels::registry::ChannelRegistry;
 use crate::channels::voice::VoiceAdapter;
 use crate::channels::web::WebAdapter;
 use crate::config::{Config, ConfigManager};
 use crate::conversation::{ConversationEventBus, ConversationScope};
 use crate::error::{ChannelError, EgoPulseError};
-use crate::llm::calibration::{CalibrationKey, CalibrationObservation, UsageCalibrator};
+use crate::llm::calibration::{CalibrationKey, UsageCalibrator};
 use crate::llm::{Message, create_provider};
 use crate::memory::MemoryLoader;
+use crate::observability::metrics;
+use crate::observability::status::{ChannelState, RuntimeStatus};
+use crate::ports::calibration::CalibrationObservation;
 use crate::skills::SkillManager;
 use crate::storage::Database;
 use crate::storage::call_blocking;

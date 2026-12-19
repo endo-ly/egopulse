@@ -35,7 +35,7 @@ pub(crate) struct AgentSendTool {
     config_manager: Arc<crate::config::ConfigManager>,
     db: Arc<crate::storage::Database>,
     secret_db: Option<Arc<crate::storage::Database>>,
-    channels: Arc<crate::channels::adapter::ChannelRegistry>,
+    channels: Arc<crate::channels::registry::ChannelRegistry>,
     /// Shared durable-turn intake. Injected at construction so the tool never
     /// holds a reference back to the whole `AppState`: it durably accepts its
     /// target turn (`turn_runs` committed) **before** `delivered: true` is
@@ -52,7 +52,7 @@ impl AgentSendTool {
     pub(crate) fn new_with_manager(
         db: Arc<crate::storage::Database>,
         secret_db: Option<Arc<crate::storage::Database>>,
-        channels: Arc<crate::channels::adapter::ChannelRegistry>,
+        channels: Arc<crate::channels::registry::ChannelRegistry>,
         intake: Arc<TurnIntake>,
         config_manager: Arc<crate::config::ConfigManager>,
     ) -> Self {
@@ -319,7 +319,7 @@ impl Tool for AgentSendTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::adapter::ChannelRegistry;
+    use crate::channels::registry::ChannelRegistry;
     use crate::config::{AgentConfig, AgentId};
     use crate::runtime::turn::deserialize_scheduled_turn;
     use crate::runtime::{AppState, build_sleep_app_state_with_path};
@@ -802,7 +802,7 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use crate::channels::adapter::ChannelRegistry;
+    use crate::channels::registry::ChannelRegistry;
     use crate::config::{AgentConfig, AgentId};
     use crate::runtime::turn::deserialize_scheduled_turn;
     use crate::runtime::{AppState, build_sleep_app_state_with_path};

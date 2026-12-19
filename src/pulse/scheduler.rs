@@ -815,7 +815,7 @@ mod tests {
             }
         }
 
-        let mut channels = crate::channels::adapter::ChannelRegistry::new();
+        let mut channels = crate::channels::registry::ChannelRegistry::new();
         channels.register(Arc::new(MockChannelAdapter("discord")));
         channels.register(Arc::new(MockChannelAdapter("telegram")));
 
@@ -1456,13 +1456,9 @@ intentions:
     struct MockChannelAdapter(&'static str);
 
     #[async_trait::async_trait]
-    impl crate::channels::adapter::ChannelAdapter for MockChannelAdapter {
+    impl crate::ports::channel::ChannelAdapter for MockChannelAdapter {
         fn name(&self) -> &str {
             self.0
-        }
-
-        fn chat_type_routes(&self) -> Vec<(&str, crate::channels::adapter::ConversationKind)> {
-            vec![("dm", crate::channels::adapter::ConversationKind::Private)]
         }
 
         async fn send_text(&self, _external_chat_id: &str, _text: &str) -> Result<(), String> {

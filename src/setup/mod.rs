@@ -4,7 +4,6 @@
 //! `main.rs` から呼ばれる後方互換エントリポイントのみを公開する。
 
 mod channels;
-mod error;
 pub(crate) mod inputs;
 pub(crate) mod prompts;
 mod provider;
@@ -12,9 +11,7 @@ pub(crate) mod slugify;
 mod summary;
 pub(crate) mod wizard;
 
-pub(crate) use error::SetupWizardError;
-
-use crate::error::EgoPulseError;
+use crate::error::{EgoPulseError, SetupWizardError};
 
 /// Runs the interactive setup wizard and writes the resulting configuration file.
 ///

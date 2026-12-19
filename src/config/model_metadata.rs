@@ -5,7 +5,7 @@
 //! models the binary does not know, not a global fallback that hides every known
 //! model's limit.
 
-use crate::llm::model_catalog;
+use super::model_catalog;
 
 use super::{ProviderConfig, ProviderId};
 

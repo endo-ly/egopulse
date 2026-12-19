@@ -274,7 +274,7 @@ impl Transcript {
 
 fn summarize_json(value: &serde_json::Value) -> String {
     let text = value.to_string().replace(['\n', '\r'], " ");
-    crate::channels::utils::text::truncate_by_chars(&text, 120)
+    crate::util::text::truncate_by_chars(&text, 120)
 }
 
 #[cfg(test)]

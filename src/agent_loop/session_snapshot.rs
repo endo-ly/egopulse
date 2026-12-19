@@ -15,7 +15,7 @@ use crate::assets::AssetStore;
 use crate::error::StorageError;
 use crate::llm::{Message, MessageContent, MessageContentPart, ToolCall};
 
-use crate::storage::SESSION_SNAPSHOT_VERSION as SNAPSHOT_VERSION;
+use crate::storage::SESSION_SNAPSHOT_VERSION;
 
 /// Header prepended to a compaction checkpoint when it is projected into an
 /// LLM request. The checkpoint is history, not a new instruction.
@@ -140,7 +140,7 @@ pub(crate) struct SnapshotMessage {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContextSnapshot {
-    /// Envelope version. Only [`SNAPSHOT_VERSION`] is read and written.
+    /// Envelope version. Only [`SESSION_SNAPSHOT_VERSION`] is read and written.
     pub(crate) version: u32,
     /// Compaction checkpoint that precedes the kept messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -215,7 +215,7 @@ pub(crate) fn context_to_snapshot(
     context: &SessionContext,
 ) -> Result<ContextSnapshot, StorageError> {
     Ok(ContextSnapshot {
-        version: SNAPSHOT_VERSION,
+        version: SESSION_SNAPSHOT_VERSION,
         checkpoint: context.checkpoint.clone(),
         messages: messages_to_snapshot(assets, &context.messages)?,
         last_usage: context.last_usage.clone(),
@@ -230,9 +230,9 @@ pub(crate) fn context_from_snapshot(
     assets: &AssetStore,
     snapshot: ContextSnapshot,
 ) -> Result<SessionContext, StorageError> {
-    if snapshot.version != SNAPSHOT_VERSION {
+    if snapshot.version != SESSION_SNAPSHOT_VERSION {
         return Err(StorageError::InvalidSnapshot(format!(
-            "unsupported snapshot version {} (supported: {SNAPSHOT_VERSION})",
+            "unsupported snapshot version {} (supported: {SESSION_SNAPSHOT_VERSION})",
             snapshot.version
         )));
     }

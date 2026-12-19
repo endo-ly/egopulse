@@ -9,8 +9,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::default_config_path;
-use crate::llm::codex_auth::provider_allows_empty_api_key;
-use crate::setup::error::SetupWizardError;
+use crate::config::provider::provider_allows_empty_api_key;
+use crate::error::SetupWizardError;
 use crate::setup::inputs::{SetupInputs, validate_inputs};
 use crate::setup::prompts::format_api_key_for_review;
 use crate::setup::prompts::{DialoguerOutputSink, DialoguerPromptSource, OutputSink, PromptSource};

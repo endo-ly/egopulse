@@ -9,8 +9,8 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::attachment::AttachmentInfo;
-use crate::channels::adapter::PreparedAttachment;
-use crate::channels::utils::media;
+use crate::channels::media;
+use crate::ports::channel::PreparedAttachment;
 
 use super::{ApiError, WebState, internal_error, not_found};
 

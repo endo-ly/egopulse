@@ -897,8 +897,8 @@ async fn log_summarizer_usage(
     let output_tokens = usage.output_tokens;
     let cached_input_tokens = usage.cached_input_tokens;
     let estimated_tokens: i64 = estimated_tokens.try_into().unwrap_or(0);
-    crate::runtime::metrics::inc_llm_tokens_total("input", &provider, input_tokens);
-    crate::runtime::metrics::inc_llm_tokens_total("output", &provider, output_tokens);
+    crate::observability::metrics::inc_llm_tokens_total("input", &provider, input_tokens);
+    crate::observability::metrics::inc_llm_tokens_total("output", &provider, output_tokens);
     let _ = crate::storage::call_blocking(db, move |db| {
         db.log_llm_usage(&crate::storage::LlmUsageLogEntry {
             chat_id,
@@ -1326,12 +1326,12 @@ async fn build_summary(
 }
 
 fn redact_summary_text(text: &str, config: &crate::config::Config) -> String {
-    let secrets = crate::tools::collect_config_secrets(config);
+    let secrets = crate::config::secrets::collect_config_secrets(config);
     sanitize_output_string(text, &secrets)
 }
 
 fn redact_paths(paths: Vec<String>, config: &crate::config::Config) -> Vec<String> {
-    let secrets = crate::tools::collect_config_secrets(config);
+    let secrets = crate::config::secrets::collect_config_secrets(config);
     paths
         .into_iter()
         .map(|path| sanitize_output_string(&path, &secrets))
@@ -1351,7 +1351,7 @@ async fn archive_before_compaction(request: &CompactionRequest<'_>, session: &Se
     messages.extend(session.messages.iter().cloned());
 
     let storage = request.state.storage_for(request.context.scope);
-    let secrets = crate::tools::collect_config_secrets(request.config);
+    let secrets = crate::config::secrets::collect_config_secrets(request.config);
     let now = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let unique_suffix = uuid::Uuid::new_v4().simple();
     if let Err(error) = archive_conversation(

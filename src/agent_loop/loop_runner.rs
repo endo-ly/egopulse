@@ -25,10 +25,10 @@ use crate::agent_loop::tool_execution::{
 use crate::agent_loop::turn::PreparedTurn;
 use crate::agent_loop::turn::lifecycle::TurnLifecycle;
 use crate::agent_loop::turn::persistence::TurnPersistence;
-use crate::channels::utils::text::truncate_by_chars;
 use crate::conversation::SurfaceContext;
 use crate::error::{EgoPulseError, LlmError};
 use crate::llm::{Message, ToolCall, ToolDefinition, TruncationReason};
+use crate::util::text::truncate_by_chars;
 
 /// Maximum number of model/tool iterations allowed for one activation.
 pub(crate) const MAX_TOOL_ITERATIONS: usize = 50;

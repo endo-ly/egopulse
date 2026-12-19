@@ -16,21 +16,20 @@ use reqwest::multipart::{Form, Part};
 use serde_json::json;
 use serenity::builder::{CreateAllowedMentions, CreateMessage};
 use serenity::model::application::Command;
-use serenity::model::channel::Message as DiscordMessage;
+use serenity::model::channel::Message;
 use serenity::model::gateway::Ready;
 use serenity::model::id::{ChannelId, UserId};
 use serenity::prelude::*;
 use tracing::{error, info, warn};
 
-use crate::channels::adapter::ConversationKind;
-use crate::channels::adapter::{
-    ChannelAdapter, PreparedAttachment, ToolProgressHandle, ToolProgressSink, TurnActivity,
-};
-use crate::channels::utils::text::{keep_tail, split_text};
 use crate::config::DiscordChannelConfig;
 use crate::config::manager::ConfigSnapshot;
 use crate::conversation::{ConversationScope, SurfaceContext};
+use crate::ports::channel::{
+    ChannelAdapter, PreparedAttachment, ToolProgressHandle, ToolProgressSink, TurnActivity,
+};
 use crate::runtime::{AppState, ChannelLogKey, HumanChannelLogMessage};
+use crate::util::text::{keep_tail, split_text};
 
 /// Discord API リクエストのタイムアウト (秒)。
 const DISCORD_REQUEST_TIMEOUT_SECS: u64 = 10;
@@ -270,10 +269,6 @@ impl DiscordAdapter {
 impl ChannelAdapter for DiscordAdapter {
     fn name(&self) -> &str {
         "discord"
-    }
-
-    fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)> {
-        vec![("discord", ConversationKind::Private)]
     }
 
     fn tool_progress_sink(&self) -> Option<Arc<dyn ToolProgressSink>> {
@@ -715,7 +710,7 @@ impl Handler {
     }
 
     /// メッセージの mention にこの bot が含まれているかを判定する。
-    fn is_bot_mentioned(&self, msg: &DiscordMessage) -> bool {
+    fn is_bot_mentioned(&self, msg: &Message) -> bool {
         let Some(bot_id) = self.bot_user_id.get() else {
             return false;
         };
@@ -772,7 +767,7 @@ impl Handler {
     async fn process_text_slash_command(
         &self,
         ctx: &Context,
-        msg: &DiscordMessage,
+        msg: &Message,
         channels: &HashMap<u64, DiscordChannelConfig>,
         thread: &str,
         agent_id: &str,
@@ -799,13 +794,13 @@ impl Handler {
     }
 
     /// メッセージの添付ファイルをダウンロードしてローカルに保存する。
-    async fn save_attachments(&self, workspace_dir: &Path, msg: &DiscordMessage) -> Vec<PathBuf> {
+    async fn save_attachments(&self, workspace_dir: &Path, msg: &Message) -> Vec<PathBuf> {
         let mut saved_paths = Vec::new();
         for attachment in &msg.attachments {
             match self.http_client.get(&attachment.url).send().await {
                 Ok(resp) => match resp.error_for_status() {
                     Ok(resp) => match resp.bytes().await {
-                        Ok(bytes) => match crate::channels::utils::media::save_inbound_file(
+                        Ok(bytes) => match crate::channels::media::save_inbound_file(
                             workspace_dir,
                             &attachment.filename,
                             &bytes,
@@ -850,7 +845,7 @@ impl Handler {
 
 #[serenity::async_trait]
 impl EventHandler for Handler {
-    async fn message(&self, ctx: Context, msg: DiscordMessage) {
+    async fn message(&self, ctx: Context, msg: Message) {
         let channel_id = msg.channel_id.get();
         let is_dm = msg.guild_id.is_none();
         let snapshot = self.app_state.config_manager.current_blocking();
@@ -932,8 +927,7 @@ impl EventHandler for Handler {
 
         let saved_paths = self.save_attachments(&workspace_dir, &msg).await;
 
-        let combined_text =
-            crate::channels::utils::media::format_attachment_text(&saved_paths, &text);
+        let combined_text = crate::channels::media::format_attachment_text(&saved_paths, &text);
 
         if combined_text.is_empty() {
             return;
@@ -996,9 +990,10 @@ impl EventHandler for Handler {
             "Discord bot ({}) connected as {}",
             snapshot.config.default_agent, ready.user.name
         );
-        self.app_state
-            .runtime_status
-            .update_channel("discord", crate::runtime::status::ChannelState::Running);
+        self.app_state.runtime_status.update_channel(
+            "discord",
+            crate::observability::status::ChannelState::Running,
+        );
 
         let commands: Vec<serenity::builder::CreateCommand> = crate::slash_commands::all_commands()
             .iter()
@@ -1106,22 +1101,21 @@ impl EventHandler for Handler {
 /// Discord にメッセージを送信する（2000文字制限で自動分割）。
 async fn send_discord_response(ctx: &Context, channel_id: ChannelId, text: &str) {
     let http = &ctx.http;
-    if let Err(error) =
-        crate::channels::utils::text::send_chunked(text, DISCORD_MAX_MESSAGE_LEN, |chunk| {
-            let mentioned_users = extract_user_mention_ids(chunk);
-            let msg = CreateMessage::new()
-                .content(chunk)
-                .allowed_mentions(CreateAllowedMentions::new().users(mentioned_users));
-            let http = http.clone();
-            Box::pin(async move {
-                channel_id
-                    .send_message(&http, msg)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| format!("Discord: failed to send message chunk: {e}"))
-            })
+    if let Err(error) = crate::util::text::send_chunked(text, DISCORD_MAX_MESSAGE_LEN, |chunk| {
+        let mentioned_users = extract_user_mention_ids(chunk);
+        let msg = CreateMessage::new()
+            .content(chunk)
+            .allowed_mentions(CreateAllowedMentions::new().users(mentioned_users));
+        let http = http.clone();
+        Box::pin(async move {
+            channel_id
+                .send_message(&http, msg)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("Discord: failed to send message chunk: {e}"))
         })
-        .await
+    })
+    .await
     {
         error!(
             channel_id = channel_id.get(),
@@ -1229,7 +1223,6 @@ fn interaction_to_command_text(
 }
 
 /// Discord bot を起動する。
-#[allow(private_interfaces)]
 pub(crate) async fn start_discord_bot_for_bot(
     state: Arc<AppState>,
     token: &str,
@@ -1786,33 +1779,6 @@ mod tests {
         let command_text = interaction_to_command_text("nonexistent_cmd", &[]);
         assert!(crate::slash_commands::is_slash_command(&command_text));
         assert_eq!(command_text, "/nonexistent_cmd");
-    }
-
-    #[test]
-    fn discord_attachment_builds_combined_text() {
-        let paths = vec![
-            PathBuf::from("/workspace/media/inbound/20260428-120000-cat.png"),
-            PathBuf::from("/workspace/media/inbound/20260428-120001-notes.pdf"),
-        ];
-        let user_text = "check these files";
-        let combined = crate::channels::utils::media::format_attachment_text(&paths, user_text);
-        assert!(
-            combined.contains("[attachment: /workspace/media/inbound/20260428-120000-cat.png]")
-        );
-        assert!(
-            combined.contains("[attachment: /workspace/media/inbound/20260428-120001-notes.pdf]")
-        );
-        assert!(combined.contains("check these files"));
-        assert!(combined.starts_with("[attachment:"));
-    }
-
-    #[test]
-    fn discord_text_only_no_regression() {
-        let paths: Vec<PathBuf> = vec![];
-        let user_text = "hello world";
-        let combined = crate::channels::utils::media::format_attachment_text(&paths, user_text);
-        assert_eq!(combined, "hello world");
-        assert!(!combined.contains("[attachment:"));
     }
 
     // --- route_message context-agent tests ---

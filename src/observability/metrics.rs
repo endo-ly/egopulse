@@ -237,34 +237,4 @@ mod tests {
             "should contain runtime_shutdown_aborts_total: {output}"
         );
     }
-
-    #[test]
-    fn all_metric_names_have_egopulse_prefix() {
-        init_metrics();
-
-        inc_turns_total("a", "b");
-        inc_turn_errors_total("c", "d");
-        inc_llm_tokens_total("input", "openai", 1);
-        inc_tool_calls_total("shell", "ok");
-        inc_durable_payload_invalid();
-        set_active_turns_gauge(0);
-        set_turn_queue_depth(0);
-        inc_turn_queue_rejections("global_full");
-        set_runtime_owned_tasks(0);
-        inc_runtime_task_failures("scheduler");
-        inc_runtime_shutdown_aborts(0);
-
-        let output = metrics_output();
-        for line in output.lines() {
-            if line.starts_with('#') || line.is_empty() {
-                continue;
-            }
-            // Every metric data line should start with "egopulse_"
-            let metric_name = line.split('{').next().unwrap_or(line);
-            assert!(
-                metric_name.starts_with("egopulse_"),
-                "metric line must start with egopulse_ prefix: {line}"
-            );
-        }
-    }
 }

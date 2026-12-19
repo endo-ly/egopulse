@@ -25,10 +25,13 @@ mod shell;
 mod text;
 mod web_fetch;
 
+#[cfg(test)]
+pub(crate) mod test_support {
+    pub(crate) use super::path_guard::RuntimePathPolicy;
+}
+
 pub(crate) use files::*;
 pub(crate) use memory_recall::MemoryRecallTool;
-#[cfg(test)]
-pub(crate) use path_guard::RuntimePathPolicy;
 pub(crate) use pulse::PulseTool;
 pub(crate) use sanitizer::*;
 pub(crate) use search::*;
@@ -45,6 +48,7 @@ use serde_json::json;
 use crate::attachment::AttachmentInfo;
 use crate::config::Config;
 use crate::config::secret_ref::DotenvFile;
+use crate::config::secrets::collect_config_secrets;
 use crate::conversation::ConversationScope;
 use crate::llm::ToolDefinition;
 use crate::skills::SkillManager;

@@ -341,13 +341,13 @@ fn storage_error(error: crate::error::StorageError) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::extract::State as AxumState;
     use axum::http::StatusCode;
     use chrono::{Datelike, Duration};
 
     use async_trait::async_trait;
 
-    use crate::channels::adapter::{ChannelAdapter, ChannelRegistry, ConversationKind};
+    use crate::channels::registry::ChannelRegistry;
+    use crate::ports::channel::ChannelAdapter;
     use crate::storage::PulseOutputKind;
 
     /// A sendable channel, so delivery targets on it can resolve.
@@ -357,9 +357,6 @@ mod tests {
     impl ChannelAdapter for StubAdapter {
         fn name(&self) -> &str {
             self.0
-        }
-        fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)> {
-            Vec::new()
         }
         async fn send_text(&self, _: &str, _: &str) -> Result<(), String> {
             Ok(())
@@ -446,7 +443,7 @@ intentions:
             .expect("run");
 
         // Act
-        let body = get_agent_pulse(AxumState(state), Path("default".to_string()))
+        let body = get_agent_pulse(State(state), Path("default".to_string()))
             .await
             .expect("ok")
             .0;
@@ -503,7 +500,7 @@ intentions:
             .expect("chat");
 
         // Act
-        let body = get_agent_pulse(AxumState(state), Path("default".to_string()))
+        let body = get_agent_pulse(State(state), Path("default".to_string()))
             .await
             .expect("ok")
             .0;
@@ -548,7 +545,7 @@ intentions:
         );
 
         // Act
-        let body = get_agent_pulse(AxumState(state), Path("default".to_string()))
+        let body = get_agent_pulse(State(state), Path("default".to_string()))
             .await
             .expect("ok")
             .0;
@@ -573,7 +570,7 @@ intentions:
         let state = web_state(&dir);
 
         // Act
-        let body = get_agent_pulse(AxumState(state), Path("default".to_string()))
+        let body = get_agent_pulse(State(state), Path("default".to_string()))
             .await
             .expect("ok")
             .0;
@@ -605,7 +602,7 @@ intentions:
             .expect("skip");
 
         // Act
-        let body = list_pulse_runs(AxumState(state), runs_query(Some("skipped")))
+        let body = list_pulse_runs(State(state), runs_query(Some("skipped")))
             .await
             .expect("ok")
             .0;
@@ -632,7 +629,7 @@ intentions:
             let state = state.clone();
             async move {
                 list_pulse_runs(
-                    AxumState(state),
+                    State(state),
                     Query(PulseRunsQuery {
                         agent_id: "default".to_string(),
                         status: None,
@@ -681,7 +678,7 @@ intentions:
 
         // Act
         let older = list_pulse_runs(
-            AxumState(state),
+            State(state),
             Query(PulseRunsQuery {
                 agent_id: "default".to_string(),
                 status: None,
@@ -721,7 +718,7 @@ intentions:
         .expect("success");
 
         // Act
-        let body = get_pulse_run_detail(AxumState(state), Path("run-1".to_string()))
+        let body = get_pulse_run_detail(State(state), Path("run-1".to_string()))
             .await
             .expect("ok")
             .0;
@@ -742,7 +739,7 @@ intentions:
         let state = web_state(&dir);
 
         // Act
-        let result = get_pulse_run_detail(AxumState(state), Path("nope".to_string())).await;
+        let result = get_pulse_run_detail(State(state), Path("nope".to_string())).await;
 
         // Assert
         let (status, _) = result.expect_err("not found");

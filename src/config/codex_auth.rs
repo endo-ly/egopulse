@@ -12,9 +12,6 @@ use tokio::sync::Mutex;
 
 use crate::error::ConfigError;
 
-/// OpenAI Codex プロバイダーの識別子。
-pub(crate) const CODEX_PROVIDER: &str = "openai-codex";
-
 /// OpenAI トークンリフレッシュエンドポイント。
 const REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 
@@ -52,7 +49,7 @@ pub(crate) struct CodexAuth {
 /// `~/.codex/auth.json` のデフォルトパスを返す。
 ///
 /// `CODEX_HOME` 環境変数が設定されていればそれを優先し、未設定なら `~/.codex/auth.json` を返す。
-pub(crate) fn default_codex_auth_path() -> PathBuf {
+fn default_codex_auth_path() -> PathBuf {
     let base = std::env::var("CODEX_HOME")
         .ok()
         .filter(|v| !v.trim().is_empty())
@@ -60,22 +57,6 @@ pub(crate) fn default_codex_auth_path() -> PathBuf {
         .map(expand_tilde)
         .unwrap_or_else(|| expand_tilde("~/.codex"));
     Path::new(&base).join("auth.json")
-}
-
-/// `openai-codex` プロバイダーかどうかを判定する。
-pub(crate) fn is_codex_provider(provider: &str) -> bool {
-    provider.eq_ignore_ascii_case(CODEX_PROVIDER)
-}
-
-/// api_key 未設定を許容するプロバイダーかどうかを判定する。
-///
-/// ローカルホスト向けプロバイダーに加えて、`openai-codex` もトークンを
-/// `~/.codex/auth.json` から読み取るため api_key 不要。
-pub(crate) fn provider_allows_empty_api_key(provider: &str, base_url: &str) -> bool {
-    if is_codex_provider(provider) {
-        return true;
-    }
-    is_local_url(base_url)
 }
 
 /// Codex 認証トークンを解決する。
@@ -175,7 +156,7 @@ fn resolve_codex_auth_from_file() -> Result<CodexAuth, ConfigError> {
 /// JWT の `exp` クレームが現在時刻を過ぎているかを判定する。
 ///
 /// 不正なフォーマットの場合は `false` を返す（エラーでブロックしない）。
-pub(crate) fn is_jwt_expired(token: &str) -> bool {
+fn is_jwt_expired(token: &str) -> bool {
     let payload = match extract_jwt_payload(token) {
         Some(p) => p,
         None => return false,
@@ -196,8 +177,12 @@ static AUTH_CACHE: LazyLock<std::sync::Mutex<Option<(std::time::Instant, CodexAu
 const CODEX_AUTH_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[cfg(test)]
-pub(crate) fn clear_auth_cache() {
-    *AUTH_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) fn clear_auth_cache() {
+        *AUTH_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 /// access_token の有効期限が切れている場合、refresh_token を使って更新する。
@@ -391,18 +376,9 @@ fn expand_tilde(input: &str) -> String {
     input.to_string()
 }
 
-fn is_local_url(base_url: &str) -> bool {
-    let Ok(url) = url::Url::parse(base_url) else {
-        return false;
-    };
-    matches!(
-        url.host_str(),
-        Some("localhost") | Some("127.0.0.1") | Some("0.0.0.0") | Some("::1")
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    use super::test_support::clear_auth_cache;
     use super::*;
     use crate::test_env::EnvVarGuard;
 
@@ -509,37 +485,6 @@ mod tests {
 
         let path = default_codex_auth_path();
         assert_eq!(path, PathBuf::from(format!("{home}/.codex/auth.json")));
-    }
-
-    #[test]
-    fn is_codex_provider_detects_codex() {
-        assert!(is_codex_provider("openai-codex"));
-        assert!(is_codex_provider("OPENAI-CODEX"));
-        assert!(is_codex_provider("OpenAI-Codex"));
-        assert!(!is_codex_provider("openai"));
-        assert!(!is_codex_provider("codex"));
-    }
-
-    #[test]
-    fn provider_allows_empty_api_key_includes_codex() {
-        assert!(provider_allows_empty_api_key(
-            "openai-codex",
-            "https://chatgpt.com/backend-api/codex"
-        ));
-        assert!(provider_allows_empty_api_key(
-            "openai-codex",
-            "https://remote.example.com/v1"
-        ));
-        // localhost still works
-        assert!(provider_allows_empty_api_key(
-            "anything",
-            "http://127.0.0.1:1234/v1"
-        ));
-        // remote non-codex requires key
-        assert!(!provider_allows_empty_api_key(
-            "openai",
-            "https://api.openai.com/v1"
-        ));
     }
 
     #[test]

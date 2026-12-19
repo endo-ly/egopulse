@@ -13,8 +13,7 @@ use super::provider::{
 };
 use super::slugify::slugify_agent_id;
 use crate::config::secret_ref::{
-    DISCORD_BOT_TOKEN_ENV_NAME, env_resolved_value, env_yaml_value as yaml_value,
-    provider_api_key_env_name,
+    DISCORD_BOT_TOKEN_ENV_NAME, env_resolved_value, env_yaml_value, provider_api_key_env_name,
 };
 use crate::config::{Config, ProviderConfig, ProviderId, default_state_root};
 use crate::error::EgoPulseError;
@@ -161,7 +160,7 @@ pub(crate) fn save_config(
                         DISCORD_BOT_TOKEN_ENV_NAME,
                         discord_bot_token,
                     )),
-                    file_token: Some(yaml_value(DISCORD_BOT_TOKEN_ENV_NAME)),
+                    file_token: Some(env_yaml_value(DISCORD_BOT_TOKEN_ENV_NAME)),
                 },
             );
             Some(bots)

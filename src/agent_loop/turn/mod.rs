@@ -331,7 +331,10 @@ async fn process_turn_inner(
 impl TurnExecutor<'_> {
     async fn run(&self, user_input: &str) -> Result<String, EgoPulseError> {
         self.state.active_turns.begin_turn(&self.context.agent_id);
-        crate::runtime::metrics::inc_turns_total(&self.context.agent_id, &self.context.channel);
+        crate::observability::metrics::inc_turns_total(
+            &self.context.agent_id,
+            &self.context.channel,
+        );
         let _guard = ActiveTurnGuard {
             state: self.state,
             agent_id: &self.context.agent_id,
@@ -492,7 +495,10 @@ impl TurnExecutor<'_> {
         resume_mode: ResumeMode,
     ) -> Result<String, EgoPulseError> {
         self.state.active_turns.begin_turn(&self.context.agent_id);
-        crate::runtime::metrics::inc_turns_total(&self.context.agent_id, &self.context.channel);
+        crate::observability::metrics::inc_turns_total(
+            &self.context.agent_id,
+            &self.context.channel,
+        );
         let _guard = ActiveTurnGuard {
             state: self.state,
             agent_id: &self.context.agent_id,

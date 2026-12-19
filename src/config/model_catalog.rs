@@ -59,7 +59,7 @@ static CATALOG: LazyLock<HashMap<String, HashMap<String, Limits>>> = LazyLock::n
 /// The provider is matched by its configured id first, then by a recognized
 /// alias. The model id must match exactly so two providers cannot claim the
 /// same limits through a shared id.
-pub(crate) fn lookup(provider: &str, model: &str) -> Option<(usize, usize)> {
+pub(super) fn lookup(provider: &str, model: &str) -> Option<(usize, usize)> {
     let provider = provider.trim().to_ascii_lowercase();
     if let Some(limits) = CATALOG.get(&provider).and_then(|models| models.get(model)) {
         return Some((limits.context_window, limits.max_output_tokens));

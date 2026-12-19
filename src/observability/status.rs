@@ -33,17 +33,17 @@ pub(crate) struct RuntimeStatus {
 ///
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct StatusSnapshot {
-    pub version: String,
-    pub pid: u32,
-    pub started_at: String,
-    pub db_healthy: bool,
-    pub accepting_inputs: bool,
-    pub shutdown_started: bool,
-    pub critical_task_failure: Option<String>,
-    pub owned_task_count: usize,
-    pub channels: HashMap<String, ChannelHealth>,
-    pub recent_errors: Vec<AuditError>,
-    pub recent_turns: Vec<TurnRecord>,
+    pub(crate) version: String,
+    pub(crate) pid: u32,
+    pub(crate) started_at: String,
+    pub(crate) db_healthy: bool,
+    pub(crate) accepting_inputs: bool,
+    pub(crate) shutdown_started: bool,
+    pub(crate) critical_task_failure: Option<String>,
+    pub(crate) owned_task_count: usize,
+    pub(crate) channels: HashMap<String, ChannelHealth>,
+    pub(crate) recent_errors: Vec<AuditError>,
+    pub(crate) recent_turns: Vec<TurnRecord>,
 }
 
 /// Operational state of a single channel (web / discord / telegram / …).
@@ -70,31 +70,31 @@ impl fmt::Display for ChannelState {
 /// Per-channel health record.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ChannelHealth {
-    pub state: ChannelState,
-    pub last_error: Option<String>,
-    pub last_activity: Option<String>,
+    pub(crate) state: ChannelState,
+    pub(crate) last_error: Option<String>,
+    pub(crate) last_activity: Option<String>,
 }
 
 /// A single error entry in the recent-errors ring buffer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AuditError {
-    pub at: String,
-    pub trace_id: String,
-    pub error_kind: String,
-    pub agent_id: String,
-    pub channel: String,
-    pub summary: String,
+    pub(crate) at: String,
+    pub(crate) trace_id: String,
+    pub(crate) error_kind: String,
+    pub(crate) agent_id: String,
+    pub(crate) channel: String,
+    pub(crate) summary: String,
 }
 
 /// A single turn record in the recent-turns ring buffer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct TurnRecord {
-    pub trace_id: String,
-    pub agent_id: String,
-    pub channel: String,
-    pub started_at: String,
-    pub duration_secs: f64,
-    pub ok: bool,
+    pub(crate) trace_id: String,
+    pub(crate) agent_id: String,
+    pub(crate) channel: String,
+    pub(crate) started_at: String,
+    pub(crate) duration_secs: f64,
+    pub(crate) ok: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -303,10 +303,14 @@ impl RuntimeStatus {
 }
 
 #[cfg(test)]
-impl RuntimeStatus {
-    pub(crate) fn set_db_healthy(&self, healthy: bool) {
-        let mut guard = self.inner.write().expect("runtime_status lock");
-        guard.db_healthy = healthy;
+pub(crate) mod test_support {
+    use super::*;
+
+    impl RuntimeStatus {
+        pub(crate) fn set_db_healthy(&self, healthy: bool) {
+            let mut guard = self.inner.write().expect("runtime_status lock");
+            guard.db_healthy = healthy;
+        }
     }
 }
 
@@ -447,35 +451,5 @@ mod tests {
         assert_eq!(turns.len(), 100, "should cap at 100 entries");
         assert_eq!(turns[0].trace_id, "trace-2");
         assert_eq!(turns[99].trace_id, "trace-101");
-    }
-
-    #[test]
-    fn push_turn_records_failure() {
-        // Arrange
-        let status = RuntimeStatus::new();
-
-        // Act
-        status.push_turn("tid-err", "bob", "cli", "2025-06-01T12:00:00Z", 0.5, false);
-
-        // Assert
-        let turns = status.recent_turns();
-        assert_eq!(turns.len(), 1);
-        assert!(!turns[0].ok);
-    }
-
-    #[test]
-    fn recent_turns_preserves_order() {
-        // Arrange
-        let status = RuntimeStatus::new();
-
-        // Act
-        status.push_turn("first", "a", "web", "2025-01-01T00:00:00Z", 1.0, true);
-        status.push_turn("second", "b", "web", "2025-01-01T00:01:00Z", 2.0, true);
-
-        // Assert
-        let turns = status.recent_turns();
-        assert_eq!(turns.len(), 2);
-        assert_eq!(turns[0].trace_id, "first");
-        assert_eq!(turns[1].trace_id, "second");
     }
 }

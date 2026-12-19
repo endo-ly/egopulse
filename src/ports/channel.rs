@@ -1,16 +1,5 @@
-//! チャネルアダプターの登録とルーティング。
-//!
-//! 各チャネル (Web / Discord / Telegram) が実装する `ChannelAdapter` トレイトと、
-//! データベース上の chat_type 文字列から適切なアダプターへ解決する `ChannelRegistry` を提供する。
+//! チャネルアダプターと配送に必要な port 定義。
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// Conversation type a channel can represent.
-pub(crate) enum ConversationKind {
-    Private,
-    Group,
-}
-
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -96,8 +85,6 @@ pub(crate) trait ToolProgressHandle: Send {
 #[async_trait]
 pub(crate) trait ChannelAdapter: Send + Sync {
     fn name(&self) -> &str;
-    fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)>;
-
     /// Starts a channel-specific activity indicator for a running turn.
     async fn begin_turn_activity(
         &self,
@@ -141,90 +128,5 @@ pub(crate) trait ChannelAdapter: Send + Sync {
     ) -> Result<Option<AttachmentInfo>, String> {
         let _ = (external_chat_id, text, attachment);
         Err("file attachments not supported on this channel".to_string())
-    }
-}
-
-/// Registry mapping database chat types to their channel adapters.
-#[derive(Default)]
-pub(crate) struct ChannelRegistry {
-    adapters: HashMap<String, Arc<dyn ChannelAdapter>>,
-    type_to_channel: HashMap<String, String>,
-    type_to_conversation: HashMap<String, ConversationKind>,
-}
-
-impl ChannelRegistry {
-    /// Create an empty registry.
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register a channel adapter and index all its chat type routes.
-    pub(crate) fn register(&mut self, adapter: Arc<dyn ChannelAdapter>) {
-        let name = adapter.name().to_string();
-        for (chat_type, kind) in adapter.chat_type_routes() {
-            self.type_to_channel
-                .insert(chat_type.to_string(), name.clone());
-            self.type_to_conversation
-                .insert(chat_type.to_string(), kind);
-        }
-        self.adapters.insert(name, adapter);
-    }
-
-    /// Look up an adapter by its channel name.
-    pub(crate) fn get(&self, name: &str) -> Option<&Arc<dyn ChannelAdapter>> {
-        self.adapters.get(name)
-    }
-
-    /// Returns registered channel names.
-    pub(crate) fn names(&self) -> Vec<&str> {
-        self.adapters.keys().map(String::as_str).collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::*;
-    use crate::channels::web::WebAdapter;
-
-    #[test]
-    fn registry_registers_and_resolves() {
-        let mut registry = ChannelRegistry::new();
-        registry.register(Arc::new(WebAdapter::new(
-            std::env::temp_dir().join("egopulse-test-attachments"),
-        )));
-
-        assert!(registry.get("web").is_some());
-    }
-
-    struct NoopAdapter;
-
-    #[async_trait]
-    impl ChannelAdapter for NoopAdapter {
-        fn name(&self) -> &str {
-            "noop"
-        }
-        fn chat_type_routes(&self) -> Vec<(&str, ConversationKind)> {
-            Vec::new()
-        }
-        async fn send_text(&self, _: &str, _: &str) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn default_tool_progress_sink_is_none() {
-        // Arrange
-        let adapter = NoopAdapter;
-
-        // Act
-        let sink = adapter.tool_progress_sink();
-
-        // Assert
-        assert!(
-            sink.is_none(),
-            "default adapter must not advertise tool progress"
-        );
     }
 }

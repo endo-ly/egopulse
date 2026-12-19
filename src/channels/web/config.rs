@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::config::loader::active_env_overrides;
 use crate::config::manager::ConfigSnapshot;
-use crate::config::resolve as defaults;
+use crate::config::resolve::{default_compaction_config, default_max_history_messages};
 use crate::config::secret_ref::{
     EnvOrigin, ResolvedValue, env_resolved_value, provider_api_key_env_name,
 };
@@ -104,7 +104,7 @@ fn secret_payload(value: Option<&ResolvedValue>) -> Value {
 }
 
 fn general_payload(config: &Config) -> Value {
-    let default_compaction = defaults::default_compaction_config();
+    let default_compaction = default_compaction_config();
     json!({
         "default_agent": config.default_agent.as_str(),
         "default_provider": config.default_provider.as_str(),
@@ -129,7 +129,7 @@ fn general_payload(config: &Config) -> Value {
         "log_level": config.log_level,
         "state_root": config.state_root,
         "defaults": {
-            "max_history_messages": defaults::default_max_history_messages(),
+            "max_history_messages": default_max_history_messages(),
             "compaction_enabled": default_compaction.enabled,
             "compaction_reserve_tokens": default_compaction.reserve_tokens,
             "compaction_keep_recent_tokens": default_compaction.keep_recent_tokens,
@@ -246,7 +246,7 @@ fn providers_payload(config: &Config) -> Vec<Value> {
                 "default_model": provider.default_model,
                 "models": models,
                 "api_key": secret_payload(provider.api_key.as_ref()),
-                "api_key_optional": crate::llm::codex_auth::provider_allows_empty_api_key(id.as_str(), &provider.base_url),
+                "api_key_optional": crate::config::provider::provider_allows_empty_api_key(id.as_str(), &provider.base_url),
                 "header_names": provider.headers.keys().collect::<Vec<_>>(),
                 "used_by": used_by,
             })

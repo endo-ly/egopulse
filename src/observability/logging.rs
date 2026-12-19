@@ -73,7 +73,7 @@ fn is_json_log_format(format: &str) -> bool {
 /// that write fails.  When the stderr pipe is full (e.g. html5ever flood),
 /// this triggers a double-panic → `abort()`, bypassing `catch_unwind`.
 /// This hook discards write failures instead, allowing normal unwinding.
-pub(crate) fn install_eagain_safe_panic_hook() {
+fn install_eagain_safe_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let mut stderr = std::io::stderr().lock();

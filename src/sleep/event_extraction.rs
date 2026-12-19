@@ -10,12 +10,12 @@ use tracing::warn;
 
 use crate::agent_loop::message_format::strip_thinking;
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
-use crate::channels::utils::text::truncate_by_chars;
 use crate::llm::{LlmProvider, Message};
 use crate::storage::{
     EpisodeEvent, EpisodeEventCertainty, EpisodeEventKind, EpisodeSourceRef, SenderKind,
     StoredMessage,
 };
+use crate::util::text::truncate_by_chars;
 
 use super::SleepBatchError;
 use super::prompt::{escape_xml_attr, escape_xml_content, normalize_llm_response};

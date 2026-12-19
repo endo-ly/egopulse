@@ -1664,7 +1664,7 @@ async fn finalize_batch(
         .await?
         .ok_or_else(|| SleepBatchError::Internal(format!("sleep run vanished: {}", ctx.run_id)))?;
     let groups_dir = ctx.config.groups_dir();
-    let secrets = crate::tools::collect_config_secrets(&ctx.config);
+    let secrets = crate::config::secrets::collect_config_secrets(&ctx.config);
     let provider_name = ctx.provider.provider_name().to_string();
     let db_for_finalize = Arc::clone(db);
     // The post-publication finalization (archive writes, truncation, run
@@ -1787,12 +1787,12 @@ fn finalize_published_run_blocking(
         if let Ok(Some(token_run)) = db.get_sleep_run(&run.id) {
             if token_run.input_tokens > 0 || token_run.output_tokens > 0 {
                 let provider_name = provider.to_string();
-                crate::runtime::metrics::inc_llm_tokens_total(
+                crate::observability::metrics::inc_llm_tokens_total(
                     "input",
                     &provider_name,
                     token_run.input_tokens,
                 );
-                crate::runtime::metrics::inc_llm_tokens_total(
+                crate::observability::metrics::inc_llm_tokens_total(
                     "output",
                     &provider_name,
                     token_run.output_tokens,
@@ -1847,7 +1847,7 @@ async fn publish_memory_bundle(
         call_blocking(Arc::clone(db), move |db| db.get_snapshots_for_run(&run_id)).await?;
 
     let Some((before, after)) = build_bundles_from_snapshots(&snapshots) else {
-        crate::runtime::metrics::inc_memory_snapshot_incomplete();
+        crate::observability::metrics::inc_memory_snapshot_incomplete();
         return Err(SleepBatchError::Internal(format!(
             "incomplete memory snapshot set for run {}",
             ctx.run_id
@@ -1956,7 +1956,7 @@ fn recover_run_publication(state: &AppState, run: &SleepRun) -> Result<(), EgoPu
             // run the normal path already finalized is a no-op.
             let config = state.config_manager.current_blocking();
             let groups_dir = config.config.groups_dir();
-            let secrets = crate::tools::collect_config_secrets(&config.config);
+            let secrets = crate::config::secrets::collect_config_secrets(&config.config);
             if let Err(e) = finalize_published_run_blocking(
                 &state.db,
                 &state.assets,
@@ -1990,7 +1990,7 @@ fn recover_run_publication(state: &AppState, run: &SleepRun) -> Result<(), EgoPu
             );
         }
         None => {
-            crate::runtime::metrics::inc_memory_snapshot_incomplete();
+            crate::observability::metrics::inc_memory_snapshot_incomplete();
             let run_id = run.id.clone();
             state
                 .db

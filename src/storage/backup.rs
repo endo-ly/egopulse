@@ -12,10 +12,9 @@ use chrono_tz::Tz;
 use rusqlite::{Connection, OptionalExtension, params};
 use tracing::warn;
 
-use crate::config::BackupConfig;
 use crate::error::StorageError;
-use crate::sleep::scheduler::try_date;
 use crate::storage::Database;
+use crate::util::time::try_date;
 
 const BACKUP_LAST_RUN_KEY: &str = "backup_last_run";
 
@@ -271,6 +270,17 @@ fn is_backup_filename(name: &str, prefix: &str) -> bool {
         })
 }
 
+/// Schedule inputs for computing the next periodic backup run.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BackupSchedule<'a> {
+    /// Whether periodic backups are enabled.
+    pub(crate) enabled: bool,
+    /// Local time of day in `HH:MM` format.
+    pub(crate) time: &'a str,
+    /// Days between periodic backup runs.
+    pub(crate) interval_days: u32,
+}
+
 /// Returns the next UTC instant at which the periodic backup should run.
 ///
 /// When `last_run_at` is `None`, the candidate is the next `time` occurrence
@@ -280,26 +290,26 @@ fn is_backup_filename(name: &str, prefix: &str) -> bool {
 ///
 /// Returns `None` when the config is disabled, the timezone is invalid, or
 /// the `time` string cannot be parsed as `HH:MM`. DST gaps and folds are
-/// resolved via the shared [`try_date`] / [`resolve_gap`] helpers so that
-/// backup scheduling matches the sleep scheduler's semantics.
+/// resolved via the shared [`try_date`] helper so that backup scheduling
+/// matches the sleep scheduler's semantics.
 pub(crate) fn compute_next_backup_run(
-    config: &BackupConfig,
+    schedule: &BackupSchedule<'_>,
     timezone: &str,
     now: DateTime<Utc>,
     last_run_at: Option<DateTime<Utc>>,
 ) -> Option<DateTime<Utc>> {
-    if !config.enabled {
+    if !schedule.enabled {
         return None;
     }
     let tz = timezone.parse::<Tz>().ok()?;
-    let time = parse_hhmm(&config.time)?;
+    let time = parse_hhmm(schedule.time)?;
     let local_now = now.with_timezone(&tz);
 
     let base_date = match last_run_at {
         None => local_now.date_naive(),
         Some(last) => {
             let local_last = last.with_timezone(&tz);
-            local_last.date_naive() + Duration::days(config.interval_days as i64)
+            local_last.date_naive() + Duration::days(schedule.interval_days as i64)
         }
     };
 
@@ -307,7 +317,7 @@ pub(crate) fn compute_next_backup_run(
         return Some(instant);
     }
 
-    let cap = config.interval_days.max(1) as i64 + 1;
+    let cap = schedule.interval_days.max(1) as i64 + 1;
     let mut candidate = base_date;
     for _ in 0..cap {
         candidate += Duration::days(1);
@@ -611,19 +621,19 @@ mod tests {
         assert!(dir.path().join("old").exists(), "subdir preserved");
     }
 
-    fn backup_config(interval_days: u32, time: &str) -> BackupConfig {
-        BackupConfig {
+    fn backup_config<'a>(interval_days: u32, time: &'a str) -> BackupSchedule<'a> {
+        BackupSchedule {
             enabled: true,
+            time,
             interval_days,
-            time: time.to_string(),
-            max_generations: 12,
         }
     }
 
-    fn disabled_config() -> BackupConfig {
-        BackupConfig {
+    fn disabled_config<'a>() -> BackupSchedule<'a> {
+        BackupSchedule {
             enabled: false,
-            ..BackupConfig::default()
+            time: "00:00",
+            interval_days: 1,
         }
     }
 
@@ -687,12 +697,12 @@ mod tests {
     #[test]
     fn compute_next_backup_run_returns_none_for_invalid_time_format() {
         // Arrange
-        let cfg_25_99 = BackupConfig {
-            time: "25:99".to_string(),
+        let cfg_25_99 = BackupSchedule {
+            time: "25:99",
             ..backup_config(1, "03:00")
         };
-        let cfg_abc = BackupConfig {
-            time: "abc".to_string(),
+        let cfg_abc = BackupSchedule {
+            time: "abc",
             ..backup_config(1, "03:00")
         };
         let now: DateTime<Utc> = "2026-06-20T03:00:00Z".parse().unwrap();

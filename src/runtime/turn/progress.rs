@@ -16,7 +16,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::warn;
 
 use crate::agent_loop::event::AgentEvent;
-use crate::channels::adapter::{ToolProgressHandle, ToolProgressSink};
+use crate::ports::channel::{ToolProgressHandle, ToolProgressSink};
 
 /// ターンがこの時間を超えて実行されると進捗表示を開始する。
 const DELAY: Duration = Duration::from_secs(5);

@@ -13,6 +13,8 @@ pub(crate) mod conversation;
 pub mod error;
 pub(crate) mod llm;
 pub(crate) mod memory;
+pub mod observability;
+pub(crate) mod ports;
 pub(crate) mod pulse;
 pub(crate) mod recall;
 pub mod runtime;
@@ -22,6 +24,7 @@ pub(crate) mod slash_commands;
 pub mod sleep;
 pub mod storage;
 pub(crate) mod tools;
+pub(crate) mod util;
 pub(crate) mod webhooks;
 
 #[cfg(test)]
