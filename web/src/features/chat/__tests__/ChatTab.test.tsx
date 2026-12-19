@@ -381,4 +381,50 @@ describe("ChatTab", () => {
     expect(rows[0].querySelector(".pulse-trace")).toBeNull();
     expect(rows[1].querySelector(".pulse-trace-name")?.textContent).toBe("morning_review");
   });
+
+  it("renders_date_separators_without_shifting_timeline_row_indices", () => {
+    // Arrange
+    const day1: ChatMessage = {
+      id: "d1-m1",
+      sender_id: "user",
+      sender_kind: "user",
+      content: "first day",
+      timestamp: "2026-07-03T10:00:00.000Z",
+      message_kind: "message",
+    };
+    const day1Reply: ChatMessage = {
+      id: "d1-m2",
+      sender_id: "lyre",
+      sender_kind: "assistant",
+      content: "same day reply",
+      timestamp: "2026-07-03T11:00:00.000Z",
+      message_kind: "message",
+    };
+    const day2: ChatMessage = {
+      id: "d2-m1",
+      sender_id: "user",
+      sender_kind: "user",
+      content: "next day",
+      timestamp: "2026-07-04T10:00:00.000Z",
+      message_kind: "message",
+    };
+
+    // Act
+    const { container } = render(
+      <ChatTab
+        channel="web"
+        readOnly={false}
+        entries={[{ message: day1 }, { message: day1Reply }, { message: day2 }]}
+        jumpRequest={{ index: 2, seq: 1 }}
+      />,
+    );
+
+    // Assert
+    const rows = container.querySelectorAll(".timeline-messages > *");
+    expect(rows).toHaveLength(3);
+    expect(rows[0].querySelector(".timeline-date-separator")?.textContent).toBe("2026/07/03");
+    expect(rows[1].querySelector(".timeline-date-separator")).toBeNull();
+    expect(rows[2].querySelector(".timeline-date-separator")?.textContent).toBe("2026/07/04");
+    expect(rows[2].classList.contains("search-highlight")).toBe(true);
+  });
 });

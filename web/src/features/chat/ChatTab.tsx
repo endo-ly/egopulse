@@ -50,6 +50,26 @@ function startsAssistantTurn(entries: TimelineEntry[], index: number): boolean {
   return previous.sender_kind !== "assistant" && previous.sender_kind !== "tool";
 }
 
+function localDateKey(timestamp: string | undefined): string | null {
+  if (!timestamp) return null;
+  const d = new Date(timestamp);
+  if (Number.isNaN(d.getTime())) return null;
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function formatDateSeparator(timestamp: string, now = new Date()): string {
+  const d = new Date(timestamp);
+  const startOfDay = (date: Date) =>
+    new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+  const diffDays = Math.round((startOfDay(now) - startOfDay(d)) / 86_400_000);
+  if (diffDays === 0) return "Today";
+  if (diffDays === 1) return "Yesterday";
+  const yyyy = String(d.getFullYear());
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}/${mm}/${dd}`;
+}
+
 export function ChatTab({
   channel,
   readOnly,
@@ -82,13 +102,34 @@ export function ChatTab({
           prependSeq={olderLoadSeq}
         >
           {entries.map(({ message: m, pulseTrace }, index) => {
+            const currentDateKey = localDateKey(m.timestamp);
+            const prevDateKey =
+              index > 0 ? localDateKey(entries[index - 1].message.timestamp) : null;
+            const dateLabel =
+              currentDateKey && currentDateKey !== prevDateKey
+                ? formatDateSeparator(m.timestamp)
+                : null;
+
+            const wrapWithDate = (key: string, row: JSX.Element) =>
+              dateLabel ? (
+                <div key={key} className="timeline-day-entry">
+                  <div className="timeline-date-separator" role="separator" aria-label={dateLabel}>
+                    <span>{dateLabel}</span>
+                  </div>
+                  {row}
+                </div>
+              ) : (
+                row
+              );
+
             const toolEvent = parseToolEvent(m);
             if (toolEvent) {
               const attachments = toolAttachments(toolEvent);
               if (attachments.length > 0) {
                 const caption = toolCaption(toolEvent);
-                return (
-                  <div key={m.id} className="message-row bubble-tool">
+                return wrapWithDate(
+                  m.id,
+                  <div key={dateLabel ? undefined : m.id} className="message-row bubble-tool">
                     {agentId && startsAssistantTurn(entries, index) && (
                       <MessageHeader
                         senderId={agentId}
@@ -105,11 +146,12 @@ export function ChatTab({
                         authToken={authToken}
                       />
                     ))}
-                  </div>
+                  </div>,
                 );
               }
-              return (
-                <div key={m.id} className="message-row bubble-tool">
+              return wrapWithDate(
+                m.id,
+                <div key={dateLabel ? undefined : m.id} className="message-row bubble-tool">
                   {agentId && startsAssistantTurn(entries, index) && (
                     <MessageHeader
                       senderId={agentId}
@@ -119,17 +161,18 @@ export function ChatTab({
                     />
                   )}
                   <ToolCard event={toolEvent} />
-                </div>
+                </div>,
               );
             }
-            return (
+            return wrapWithDate(
+              m.id,
               <MessageBubble
-                key={m.id}
+                key={dateLabel ? undefined : m.id}
                 message={m}
                 agentAvatars={agentAvatars}
                 pulseTrace={pulseTrace}
                 authToken={authToken}
-              />
+              />,
             );
           })}
           {waitingForAssistant && (

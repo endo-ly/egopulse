@@ -169,8 +169,27 @@ export function Timeline({
         {children}
       </div>
       {showJumpButton && (
-        <button type="button" className="jump-to-latest" onClick={jumpToLatest}>
-          Jump to latest
+        <button
+          type="button"
+          className="jump-to-latest"
+          aria-label="Jump to latest"
+          onClick={jumpToLatest}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.25"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 5v14" />
+            <path d="m19 12-7 7-7-7" />
+          </svg>
+          <span>Latest</span>
         </button>
       )}
     </div>

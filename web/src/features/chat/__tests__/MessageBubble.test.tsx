@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { act, cleanup, render } from "@testing-library/react";
+import { describe, it, expect, vi } from "vitest";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { MessageBubble } from "../MessageBubble";
 import type { ChatMessage } from "../../../shared/api/types";
 
@@ -161,5 +161,48 @@ describe("MessageBubble", () => {
     const letterAvatar = withoutImage.container.querySelector(".message-avatar");
     expect(letterAvatar?.querySelector("img")).toBeNull();
     expect(letterAvatar?.textContent).toBe("L");
+  });
+
+  it("assistant_message_shows_copy_button_and_copies_markdown", async () => {
+    // Arrange
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      writable: true,
+      value: { writeText },
+    });
+
+    try {
+      const { container } = render(
+        <MessageBubble message={msg({ sender_kind: "assistant", content: "# Title\n\nBody" })} />,
+      );
+      const userBubble = render(
+        <MessageBubble message={msg({ sender_kind: "user", content: "hi" })} />,
+      );
+      const failureBubble = render(
+        <MessageBubble
+          message={msg({ sender_kind: "system", message_kind: "turn_failure", content: "err" })}
+        />,
+      );
+
+      // Act
+      const copyBtn = container.querySelector(".message-copy-btn") as HTMLButtonElement;
+      fireEvent.click(copyBtn);
+      await new Promise((r) => setTimeout(r, 0));
+
+      // Assert
+      expect(writeText).toHaveBeenCalledWith("# Title\n\nBody");
+      expect(copyBtn.textContent).toContain("Copied");
+      expect(copyBtn.getAttribute("aria-label")).toBe("Copied");
+      expect(userBubble.container.querySelector(".message-copy-btn")).toBeNull();
+      expect(failureBubble.container.querySelector(".message-copy-btn")).toBeNull();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, "clipboard", originalClipboard);
+      } else {
+        delete (navigator as { clipboard?: unknown }).clipboard;
+      }
+    }
   });
 });
