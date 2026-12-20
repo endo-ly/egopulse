@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use crate::agent_loop::message_format::{is_tool_preview_message, tool_preview_narration};
 use crate::conversation::{ConversationChanged, ConversationScope};
-use crate::pulse;
+use crate::pulse_core;
 use crate::storage::{SenderKind, StoredMessage, ToolCall, ToolState, call_blocking};
 
 use super::{WebState, web_external_chat_id, web_session_key};
@@ -232,7 +232,7 @@ pub(super) async fn get_history(
         let tool_calls = db.get_tool_calls_for_messages(chat_id, &message_ids)?;
         let mut pulse_intentions = HashMap::new();
         for message in &messages {
-            let Some(pulse_message) = pulse::message_id::parse(&message.id) else {
+            let Some(pulse_message) = pulse_core::message_id::parse(&message.id) else {
                 continue;
             };
             if pulse_intentions.contains_key(pulse_message.run_id) {
@@ -431,7 +431,7 @@ struct HistoryPage {
 /// row belongs to and its role there, or `null` for rows outside any
 /// activation. Tool calls pass their parent message ID.
 fn pulse_entry(message_id: &str, pulse_intentions: &PulseIntentions) -> serde_json::Value {
-    let Some(pulse_message) = pulse::message_id::parse(message_id) else {
+    let Some(pulse_message) = pulse_core::message_id::parse(message_id) else {
         return serde_json::Value::Null;
     };
     let intention_id = pulse_intentions
@@ -499,7 +499,9 @@ mod tests {
         let state_root = dir.path().to_string_lossy().to_string();
         let app_state = build_state_with_provider(&state_root, Box::new(DummyLlm));
         WebState {
-            app_state: Arc::new(app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             config_path: None,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1556,7 +1558,7 @@ mod tests {
         db.try_create_pulse_run(run_id, "lyre", "morning_review", "2026-10-30", "attention")
             .expect("create pulse run");
         let pulse_input = StoredMessage {
-            id: crate::pulse::message_id::input(run_id),
+            id: crate::pulse_core::message_id::input(run_id),
             sender_id: "pulse".to_string(),
             message_kind: MessageKind::SystemEvent,
             ..StoredMessage::user(chat_id, "pulse".to_string(), "[Pulse: test]".to_string())
@@ -1564,7 +1566,7 @@ mod tests {
         db.store_message_only(&pulse_input)
             .expect("store pulse input");
         let pulse_step = StoredMessage {
-            id: crate::pulse::message_id::step(run_id),
+            id: crate::pulse_core::message_id::step(run_id),
             ..StoredMessage::assistant(
                 chat_id,
                 "lyre".to_string(),
@@ -1584,7 +1586,7 @@ mod tests {
         )
         .expect("store pulse tool call");
         let pulse_output = StoredMessage {
-            id: crate::pulse::message_id::output(run_id),
+            id: crate::pulse_core::message_id::output(run_id),
             ..StoredMessage::assistant(chat_id, "lyre".to_string(), "お知らせです".to_string())
         };
         db.store_message_only(&pulse_output)

@@ -360,7 +360,7 @@ fn append_truncation_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_env::EnvVarGuard;
+    use crate::test_util::EnvVarGuard;
     use serial_test::serial;
 
     fn child_env(parent: &[(&str, &str)], skill_env: &[(&str, &str)]) -> HashMap<String, String> {

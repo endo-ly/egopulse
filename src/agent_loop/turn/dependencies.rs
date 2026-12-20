@@ -14,20 +14,18 @@ use crate::conversation::{ConversationEventBus, ConversationScope};
 use crate::error::EgoPulseError;
 use crate::llm::LlmProvider;
 use crate::memory::MemoryLoader;
-use crate::runtime::ScopedStorage;
-use crate::runtime::turn::ActiveTurnTracker;
 use crate::skills::SkillManager;
 use crate::storage::Database;
+use crate::storage::ScopedStorage;
 use crate::tools::ToolRegistry;
 
 /// Narrow dependency bundle for Turn execution.
 ///
-/// Constructed once per Turn via [`crate::runtime::AppState::turn_dependencies`].
+/// Constructed once per Turn by the caller from its dependency context.
 /// Holds only the services that participate in model/tool loop execution.
 /// Scheduler queues and chain tracking (`TurnScheduler`, `TurnTracker`),
-/// channel dispatch (`ChannelRegistry`), and runtime observability
-/// (`RuntimeStatus`) stay on the caller side. `ActiveTurnTracker` is included
-/// only for Turn-boundary activity bookkeeping owned by `TurnExecutor`.
+/// channel dispatch, active-turn bookkeeping, and runtime observability stay
+/// on the caller side.
 pub(crate) struct TurnDependencies {
     pub(crate) db: Arc<Database>,
     pub(crate) secret_db: Option<Arc<Database>>,
@@ -41,7 +39,6 @@ pub(crate) struct TurnDependencies {
     pub(crate) memory_loader: Arc<MemoryLoader>,
     pub(crate) assets: Arc<crate::assets::AssetStore>,
     pub(crate) usage_calibrator: Arc<crate::llm::calibration::UsageCalibrator>,
-    pub(crate) active_turns: Arc<ActiveTurnTracker>,
     pub(crate) conversation_events: Arc<ConversationEventBus>,
 }
 

@@ -5,15 +5,56 @@
 
 use std::sync::Arc;
 
+use crate::agent_loop::TurnDependencies;
 use crate::agent_loop::compaction::{
     CompactionOutcome, CompactionReason, CompactionRequest, PromptContext, compact,
 };
 use crate::agent_loop::session::{load_messages_for_turn_with_limit, resolve_chat_id};
+use crate::config::ConfigManager;
 use crate::config::{AgentId, ChannelName, Config, ProviderId};
 use crate::conversation::{ConversationScope, SurfaceContext};
 use crate::error::EgoPulseError;
-use crate::runtime::AppState;
+use crate::skills::SkillManager;
+use crate::storage::Database;
 use crate::storage::call_blocking;
+use crate::turn::TurnContext;
+
+/// Dependency surface used by slash command handlers.
+pub(crate) trait SlashContext: Send + Sync {
+    fn db_for(&self, scope: ConversationScope) -> Arc<Database>;
+    fn config_manager(&self) -> &Arc<ConfigManager>;
+    fn skills(&self) -> &Arc<SkillManager>;
+    fn turn_dependencies(&self) -> TurnDependencies;
+}
+
+/// Concrete context assembled by the composition root.
+pub(crate) struct SlashDeps {
+    turn: Arc<TurnContext>,
+}
+
+impl SlashDeps {
+    pub(crate) fn new(turn: Arc<TurnContext>) -> Self {
+        Self { turn }
+    }
+}
+
+impl SlashContext for SlashDeps {
+    fn db_for(&self, scope: ConversationScope) -> Arc<Database> {
+        self.turn.db_for(scope)
+    }
+
+    fn config_manager(&self) -> &Arc<ConfigManager> {
+        &self.turn.config_manager
+    }
+
+    fn skills(&self) -> &Arc<SkillManager> {
+        &self.turn.skills
+    }
+
+    fn turn_dependencies(&self) -> TurnDependencies {
+        self.turn.turn_dependencies()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -67,7 +108,7 @@ pub(crate) enum SlashCommandOutcome {
 /// * `text` — ユーザー入力テキスト
 /// * `sender_id` — 送信者 ID（`/status` で表示）
 pub(crate) async fn process_slash_command(
-    state: &AppState,
+    state: &dyn SlashContext,
     context: &SurfaceContext,
     text: &str,
     sender_id: Option<&str>,
@@ -114,7 +155,7 @@ fn extract_command_name(text: &str) -> Option<&str> {
 ///
 /// コマンドが未知または空の場合は `None` を返す。
 pub(crate) async fn handle_slash_command(
-    state: &AppState,
+    state: &dyn SlashContext,
     chat_id: i64,
     context: &SurfaceContext,
     command_text: &str,
@@ -193,7 +234,11 @@ pub(crate) fn unknown_command_response() -> String {
 // Command handlers
 // ---------------------------------------------------------------------------
 
-async fn handle_new(state: &AppState, scope: ConversationScope, chat_id: i64) -> Option<String> {
+async fn handle_new(
+    state: &dyn SlashContext,
+    scope: ConversationScope,
+    chat_id: i64,
+) -> Option<String> {
     match call_blocking(state.db_for(scope), move |db| {
         let snapshot = db.load_session_snapshot(chat_id, 1)?;
         let session_revision = match snapshot.session_revision {
@@ -220,12 +265,12 @@ async fn handle_new(state: &AppState, scope: ConversationScope, chat_id: i64) ->
 }
 
 async fn handle_compact(
-    state: &AppState,
+    state: &dyn SlashContext,
     chat_id: i64,
     context: &SurfaceContext,
     instructions: &str,
 ) -> Option<String> {
-    let config_snapshot = state.config_manager.current_blocking();
+    let config_snapshot = state.config_manager().current_blocking();
     let runtime = state.turn_dependencies();
     let loaded = match load_messages_for_turn_with_limit(
         &runtime,
@@ -308,12 +353,12 @@ async fn handle_compact(
 }
 
 async fn handle_status(
-    state: &AppState,
+    state: &dyn SlashContext,
     chat_id: i64,
     context: &SurfaceContext,
     sender_id: Option<&str>,
 ) -> Option<String> {
-    let snapshot = state.config_manager.current_blocking();
+    let snapshot = state.config_manager().current_blocking();
     let config = &snapshot.config;
     let agent_id = crate::config::AgentId::new(&context.agent_id);
     let resolved = match config.resolve_llm_for_agent_channel(&agent_id, &context.channel) {
@@ -349,8 +394,8 @@ async fn handle_status(
     Some(status)
 }
 
-fn handle_skills(state: &AppState) -> String {
-    state.skills.list_skills_formatted()
+fn handle_skills(state: &dyn SlashContext) -> String {
+    state.skills().list_skills_formatted()
 }
 
 fn handle_restart() -> String {
@@ -358,7 +403,7 @@ fn handle_restart() -> String {
 }
 
 async fn handle_llm_profile(
-    state: &AppState,
+    state: &dyn SlashContext,
     context: &SurfaceContext,
     input: &str,
 ) -> Option<String> {
@@ -484,7 +529,7 @@ impl std::fmt::Display for ProfileScope {
 }
 
 async fn handle_command(
-    state: &AppState,
+    state: &dyn SlashContext,
     context: &SurfaceContext,
     input: &str,
 ) -> Result<Option<String>, EgoPulseError> {
@@ -501,7 +546,7 @@ async fn handle_command(
 
     match command {
         "/providers" => {
-            let snapshot = state.config_manager.current_blocking();
+            let snapshot = state.config_manager().current_blocking();
             let config = &snapshot.config;
             let scope = command_scope(context);
             let effective = resolved_for_scope(config, &scope)?;
@@ -526,7 +571,7 @@ async fn handle_command(
             .await
             .map(Some),
         "/models" => {
-            let snapshot = state.config_manager.current_blocking();
+            let snapshot = state.config_manager().current_blocking();
             let config = &snapshot.config;
             let scope = parse_scope(&parts[1..], command_scope(context), config)?;
             let resolved = resolved_for_scope(config, &scope)?;
@@ -550,11 +595,11 @@ async fn handle_command(
 }
 
 async fn handle_provider_command(
-    state: &AppState,
+    state: &dyn SlashContext,
     context: &SurfaceContext,
     parts: &[&str],
 ) -> Result<String, EgoPulseError> {
-    let snapshot = state.config_manager.current_blocking();
+    let snapshot = state.config_manager().current_blocking();
     let config = &snapshot.config;
     let scope = parse_scope(&parts[1..], command_scope(context), config)?;
 
@@ -621,11 +666,11 @@ async fn handle_provider_command(
 }
 
 async fn handle_model_command(
-    state: &AppState,
+    state: &dyn SlashContext,
     context: &SurfaceContext,
     parts: &[&str],
 ) -> Result<String, EgoPulseError> {
-    let snapshot = state.config_manager.current_blocking();
+    let snapshot = state.config_manager().current_blocking();
     let config = &snapshot.config;
     let scope = parse_scope(&parts[1..], command_scope(context), config)?;
     let resolved = resolved_for_scope(config, &scope)?;
@@ -704,7 +749,7 @@ async fn handle_model_command(
 }
 
 fn apply_profile_candidate<F>(
-    state: &AppState,
+    state: &dyn SlashContext,
     snapshot: &crate::config::manager::ConfigSnapshot,
     scope: &ProfileScope,
     mutate: F,
@@ -721,7 +766,7 @@ where
     let mut candidate = snapshot.config.clone();
     mutate(&mut candidate)?;
     let updated = state
-        .config_manager
+        .config_manager()
         .apply_candidate(candidate, Some(&snapshot.fingerprint))?;
     let resolved = resolved_for_scope(&updated.config, scope)?;
     Ok((updated, resolved))
@@ -811,7 +856,31 @@ fn resolved_for_scope(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    impl SlashContext for crate::runtime::AppState {
+        fn db_for(&self, scope: ConversationScope) -> Arc<Database> {
+            crate::runtime::AppState::db_for(self, scope)
+        }
+
+        fn config_manager(&self) -> &Arc<ConfigManager> {
+            &self.config_manager
+        }
+
+        fn skills(&self) -> &Arc<SkillManager> {
+            &self.skills
+        }
+
+        fn turn_dependencies(&self) -> TurnDependencies {
+            crate::runtime::AppState::turn_dependencies(self)
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use crate::runtime::AppState;
     use std::sync::Arc;
 
     use async_trait::async_trait;
@@ -821,7 +890,6 @@ mod tests {
     use crate::conversation::{ConversationScope, SurfaceContext};
     use crate::error::LlmError;
     use crate::llm::{LlmProvider, Message, MessagesResponse};
-    use crate::runtime::AppState;
     use crate::storage::{MessageKind, SenderKind, StoredMessage, call_blocking};
 
     use super::{

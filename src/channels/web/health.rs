@@ -121,7 +121,7 @@ pub(super) async fn status(state: State<WebState>) -> Json<DetailedStatusRespons
         active_turns,
         recent_errors_count: snapshot.recent_errors.len(),
         instance_lock: InstanceLockStatus {
-            held: state.app_state.supervisor.instance_lock_held(),
+            held: state.app_state.instance_lock_held,
         },
     })
 }
@@ -287,7 +287,9 @@ mod tests {
             None,
         );
         WebState {
-            app_state: Arc::new(app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             config_path: None,
             run_hub: crate::channels::web::RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

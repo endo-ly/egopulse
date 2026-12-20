@@ -7,26 +7,12 @@ use std::sync::Arc;
 use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
+use super::service::LocalApiContext;
 use crate::error::EgoPulseError;
-use crate::runtime::{AppState, Criticality, TaskKind, TaskSpec};
 
 use super::service;
-use super::socket_path;
 
-pub(crate) fn start(state: &Arc<AppState>) -> Result<(), EgoPulseError> {
-    let path = socket_path(std::path::Path::new(&state.config.state_root));
-    let listener = bind_listener(&path)?;
-    let shutdown = state.supervisor.shutdown_started_token();
-    let supervisor = Arc::clone(&state.supervisor);
-    let runtime = Arc::clone(state);
-    supervisor.spawn_long_lived(
-        TaskSpec::new(TaskKind::LocalApi, "local-api", Criticality::Critical),
-        serve(listener, path, runtime, shutdown),
-    );
-    Ok(())
-}
-
-fn bind_listener(path: &std::path::Path) -> Result<UnixListener, EgoPulseError> {
+pub(crate) fn bind_listener(path: &std::path::Path) -> Result<UnixListener, EgoPulseError> {
     let parent = path.parent().ok_or_else(|| {
         EgoPulseError::RuntimeLocalApi("runtime socket has no parent directory".to_string())
     })?;
@@ -68,10 +54,10 @@ fn bind_listener(path: &std::path::Path) -> Result<UnixListener, EgoPulseError> 
     Ok(listener)
 }
 
-async fn serve(
+pub(crate) async fn serve(
     listener: UnixListener,
     path: PathBuf,
-    state: Arc<AppState>,
+    state: Arc<dyn LocalApiContext>,
     shutdown: CancellationToken,
 ) -> Result<(), EgoPulseError> {
     loop {
@@ -122,7 +108,8 @@ mod tests {
 
     use tokio::net::UnixStream;
 
-    use super::{bind_listener, socket_path, start};
+    use super::super::socket_path;
+    use super::bind_listener;
 
     #[test]
     fn regular_file_at_socket_path_is_not_removed() {
@@ -204,7 +191,7 @@ mod tests {
         let state = Arc::new(crate::test_util::build_state_with_config(
             config, None, None, None, None,
         ));
-        start(&state).expect("start local API");
+        crate::runtime::start_local_api(&state).expect("start local API");
         let path = socket_path(std::path::Path::new(&state.config.state_root));
         let _connection = UnixStream::connect(&path).await.expect("connect socket");
 

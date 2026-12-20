@@ -22,13 +22,17 @@ use serenity::model::id::{ChannelId, UserId};
 use serenity::prelude::*;
 use tracing::{error, info, warn};
 
+use crate::config::Config;
 use crate::config::DiscordChannelConfig;
+use crate::config::manager::ConfigManager;
 use crate::config::manager::ConfigSnapshot;
 use crate::conversation::{ConversationScope, SurfaceContext};
+use crate::observability::status::RuntimeStatus;
 use crate::ports::channel::{
     ChannelAdapter, PreparedAttachment, ToolProgressHandle, ToolProgressSink, TurnActivity,
 };
-use crate::runtime::{AppState, ChannelLogKey, HumanChannelLogMessage};
+use crate::turn::TurnContext;
+use crate::turn::intake::{ChannelLogKey, HumanChannelLogMessage};
 use crate::util::text::{keep_tail, split_text};
 
 /// Discord API リクエストのタイムアウト (秒)。
@@ -566,9 +570,33 @@ impl ToolProgressHandle for DiscordToolProgressHandle {
     }
 }
 
+/// Dependency context for the Discord adapter.
+pub(crate) struct DiscordDeps {
+    config: Config,
+    config_manager: Arc<ConfigManager>,
+    runtime_status: Arc<RuntimeStatus>,
+    turn: Arc<TurnContext>,
+}
+
+impl DiscordDeps {
+    /// Builds Discord dependencies from the composition root's turn context.
+    pub(crate) fn new(turn: Arc<TurnContext>) -> Self {
+        Self {
+            config: turn.config.clone(),
+            config_manager: Arc::clone(&turn.config_manager),
+            runtime_status: Arc::clone(&turn.runtime_status),
+            turn,
+        }
+    }
+
+    fn slash_deps(&self) -> crate::slash_commands::SlashDeps {
+        crate::slash_commands::SlashDeps::new(Arc::clone(&self.turn))
+    }
+}
+
 /// serenity の [`EventHandler`] 実装。インバウンドメッセージを受信してエージェントに振り分ける。
 struct Handler {
-    app_state: Arc<AppState>,
+    app_state: Arc<DiscordDeps>,
     bot_id: String,
     bot_user_id: OnceLock<UserId>,
     chain_state: Arc<BotChainState>,
@@ -693,7 +721,9 @@ impl Handler {
         agent_id: &str,
     ) -> SurfaceContext {
         let scope = self.scope_for_thread(channels, thread);
-        crate::runtime::build_channel_context("discord", user, thread, "discord", agent_id, scope)
+        crate::turn::intake::build_channel_context(
+            "discord", user, thread, "discord", agent_id, scope,
+        )
     }
 
     fn scope_for_thread(
@@ -705,7 +735,7 @@ impl Handler {
             .parse::<u64>()
             .ok()
             .and_then(|cid| channels.get(&cid))
-            .map(|c| crate::runtime::channel_scope_from_secret(c.secret))
+            .map(|c| crate::turn::intake::channel_scope_from_secret(c.secret))
             .unwrap_or(ConversationScope::Normal)
     }
 
@@ -775,8 +805,9 @@ impl Handler {
     ) -> bool {
         let slash_context = self.make_context(channels, &msg.author.name, thread, agent_id);
         let sender_id = msg.author.id.get().to_string();
+        let slash = self.app_state.slash_deps();
         let outcome = crate::slash_commands::process_slash_command(
-            &self.app_state,
+            &slash,
             &slash_context,
             text,
             Some(&sender_id),
@@ -895,8 +926,8 @@ impl EventHandler for Handler {
         let response_agent_id = route.response_agent_id().map(ToString::to_string);
 
         let channel_log_chat_id = if is_multi_agent && !is_dm {
-            crate::runtime::store_human_channel_log_message(
-                &self.app_state,
+            crate::turn::intake::store_human_channel_log_message(
+                &self.app_state.turn,
                 HumanChannelLogMessage {
                     key: ChannelLogKey::Discord(channel_id),
                     scope: self.scope_for_thread(&channels, &thread),
@@ -948,15 +979,15 @@ impl EventHandler for Handler {
         );
 
         if !msg.author.bot {
-            match crate::runtime::try_stage_tool_followup(
-                &self.app_state,
+            match crate::turn::try_stage_tool_followup(
+                &self.app_state.turn,
                 context.clone(),
                 combined_text.clone(),
             )
             .await
             {
-                Ok(crate::runtime::ToolFollowupOutcome::Accepted) => return,
-                Ok(crate::runtime::ToolFollowupOutcome::NoToolPhase) => {}
+                Ok(crate::turn::ToolFollowupOutcome::Accepted) => return,
+                Ok(crate::turn::ToolFollowupOutcome::NoToolPhase) => {}
                 Err(error) => {
                     warn!(error = %error, "Discord follow-up rejected during Tool phase");
                     let _ = msg
@@ -969,8 +1000,8 @@ impl EventHandler for Handler {
         }
 
         let outcome =
-            crate::runtime::submit_agent_turn(&self.app_state, context, combined_text).await;
-        if let crate::runtime::turn::SubmitOutcome::Rejected(reason) = outcome {
+            crate::turn::submit_agent_turn(&self.app_state.turn, context, combined_text).await;
+        if let crate::turn_contract::SubmitOutcome::Rejected(reason) = outcome {
             warn!(reason = %reason, "discord turn rejected: origin or scheduler at capacity");
             let _ = msg
                 .channel_id
@@ -1071,8 +1102,9 @@ impl EventHandler for Handler {
             self.make_context(&channels, &cmd.user.name, &thread, &interaction_agent);
         let sender_id = cmd.user.id.get().to_string();
 
+        let slash = self.app_state.slash_deps();
         let response_text = match crate::slash_commands::process_slash_command(
-            &self.app_state,
+            &slash,
             &slash_context,
             &command_text,
             Some(&sender_id),
@@ -1224,13 +1256,12 @@ fn interaction_to_command_text(
 
 /// Discord bot を起動する。
 pub(crate) async fn start_discord_bot_for_bot(
-    state: Arc<AppState>,
+    state: Arc<DiscordDeps>,
     token: &str,
     bot_id: &crate::config::BotId,
     chain_state: Arc<BotChainState>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // The bot stops when the runtime supervisor cancels its shutdown token.
-    let shutdown = state.supervisor.shutdown_token();
     let intents = GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::DIRECT_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT;
@@ -1287,6 +1318,15 @@ pub(crate) async fn start_discord_bot_for_bot(
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) fn deps_from_app_state(state: &crate::runtime::AppState) -> DiscordDeps {
+        DiscordDeps::new(state.turn_context())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1294,7 +1334,7 @@ mod tests {
         channels: HashMap<u64, DiscordChannelConfig>,
         default_agent: &str,
         agents: Option<HashMap<crate::config::AgentId, crate::config::AgentConfig>>,
-    ) -> Arc<crate::runtime::AppState> {
+    ) -> Arc<DiscordDeps> {
         let mut config = crate::test_util::test_config(
             tempfile::tempdir()
                 .expect("tempdir")
@@ -1311,7 +1351,7 @@ mod tests {
             .entry(crate::config::ChannelName::new("discord"))
             .or_default()
             .discord_channels = Some(channels);
-        Arc::new(crate::agent_loop::test_support::build_state(
+        let state = crate::agent_loop::test_support::build_state(
             config,
             Box::new(crate::agent_loop::test_support::FakeProvider {
                 responses: std::sync::Mutex::new(vec![crate::llm::MessagesResponse {
@@ -1321,6 +1361,9 @@ mod tests {
                     usage: None,
                 }]),
             }),
+        );
+        Arc::new(crate::channels::discord::test_support::deps_from_app_state(
+            &state,
         ))
     }
 

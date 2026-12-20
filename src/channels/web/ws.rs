@@ -1070,7 +1070,9 @@ mod tests {
         let state_root = dir.path().to_string_lossy().to_string();
         let app_state = build_state_with_provider(&state_root, Box::new(StubLlm));
         WebState {
-            app_state: Arc::new(app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             config_path: None,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
@@ -1638,17 +1640,17 @@ mod tests {
             state
                 .app_state
                 .turn_scheduler
-                .submit(crate::runtime::turn::ScheduledTurn {
+                .submit(crate::turn_contract::ScheduledTurn {
                     turn_id: "active-turn".to_string(),
                     origin_id: "active-origin".to_string(),
                     context: active_context,
                     input: "active".to_string(),
-                    input_kind: crate::runtime::turn::TurnInputKind::Direct,
+                    input_kind: crate::turn_contract::TurnInputKind::Direct,
                     config_snapshot: None,
                     received_at: None,
-                    response_delivery: crate::runtime::turn::ResponseDelivery::Channel,
+                    response_delivery: crate::turn_contract::ResponseDelivery::Channel,
                 }),
-            crate::runtime::turn::ScheduleResult::Started(_)
+            crate::turn_contract::ScheduleResult::Started(_)
         ));
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();

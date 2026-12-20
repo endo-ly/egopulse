@@ -16,15 +16,15 @@ use crate::attachment::AttachmentInfo;
 use crate::config::AgentId;
 use crate::conversation::SurfaceContext;
 use crate::error::EgoPulseError;
-use crate::runtime::channel_input::{
+use crate::turn::{
     ObservedTurnSubmission, session_has_unfinished_turn, submit_observed_agent_turn_with_identity,
     try_stage_tool_followup_with_turn_id,
 };
-use crate::runtime::turn::SubmitOutcome;
+use crate::turn_contract::SubmitOutcome;
 
 use super::sessions::parse_chat_id_from_session_key;
-use super::sse::AgentEvent;
 use super::{RUN_TTL_SECONDS, RunHub, RunLookupError, WEB_ACTOR, WebState, web_session_key};
+use crate::agent_loop::event::AgentEvent;
 use crate::storage::{TurnRun, TurnRunState, call_blocking};
 
 #[derive(Debug, Serialize)]
@@ -526,7 +526,7 @@ pub(super) async fn accept_web_input(
         .await;
 
     if crate::slash_commands::is_slash_command(&message) {
-        if session_has_unfinished_turn(&state.app_state, &context)
+        if session_has_unfinished_turn(&state.app_state.turn, &context)
             .await
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
         {
@@ -538,10 +538,13 @@ pub(super) async fn accept_web_input(
         return execute_web_slash_command(state, session_key, context, message, actor).await;
     }
 
-    if let Some(turn_id) =
-        try_stage_tool_followup_with_turn_id(&state.app_state, context.clone(), message.clone())
-            .await
-            .map_err(web_input_error)?
+    if let Some(turn_id) = try_stage_tool_followup_with_turn_id(
+        &state.app_state.turn,
+        context.clone(),
+        message.clone(),
+    )
+    .await
+    .map_err(web_input_error)?
     {
         let run = load_turn_run(&state, context.scope, &turn_id).await?;
         let observer = (!run.state.is_terminal())
@@ -557,15 +560,15 @@ pub(super) async fn accept_web_input(
     }
 
     let scope = context.scope;
-    match submit_observed_agent_turn_with_identity(&state.app_state, context, message)
+    match submit_observed_agent_turn_with_identity(&state.app_state.turn, context, message)
         .await
         .map_err(|reason| {
             let status = match reason {
-                crate::runtime::turn::RejectReason::SessionQueueFull
-                | crate::runtime::turn::RejectReason::GlobalQueueFull => {
+                crate::turn_contract::RejectReason::SessionQueueFull
+                | crate::turn_contract::RejectReason::GlobalQueueFull => {
                     StatusCode::TOO_MANY_REQUESTS
                 }
-                crate::runtime::turn::RejectReason::RequestConflict => StatusCode::CONFLICT,
+                crate::turn_contract::RejectReason::RequestConflict => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (status, reason.message().to_string())
@@ -631,7 +634,7 @@ async fn accept_existing_web_run(
     session_key: String,
     scope: crate::conversation::ConversationScope,
     run: TurnRun,
-    observer: Option<crate::runtime::turn::TurnObserver>,
+    observer: Option<crate::turn::TurnObserver>,
     actor: &str,
 ) -> Result<AcceptedWebInput, (StatusCode, String)> {
     let status = if run.state.is_terminal() {
@@ -756,13 +759,9 @@ async fn execute_web_slash_command(
         .run_hub
         .create(&run_id, actor.to_string(), session_key.clone())
         .await;
-    match crate::slash_commands::process_slash_command(
-        &state.app_state,
-        &context,
-        &message,
-        Some(actor),
-    )
-    .await
+    let slash = state.app_state.slash_deps();
+    match crate::slash_commands::process_slash_command(&slash, &context, &message, Some(actor))
+        .await
     {
         crate::slash_commands::SlashCommandOutcome::Respond(response) => {
             // Slash commands run no durable Turn, so the run-scoped stable
@@ -810,11 +809,11 @@ async fn execute_web_slash_command(
 
 fn spawn_observed_run_publisher(
     state: WebState,
-    observer: crate::runtime::turn::TurnObserver,
+    observer: crate::turn::TurnObserver,
     run_id: String,
 ) {
     tokio::spawn(async move {
-        let crate::runtime::turn::TurnObserver {
+        let crate::turn::TurnObserver {
             mut events,
             mut completion,
         } = observer;
@@ -852,7 +851,9 @@ mod tests {
         );
         let app_state = crate::test_util::build_state_with_config(config, None, None, None, None);
         WebState {
-            app_state: Arc::new(app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             config_path: None,
             run_hub: super::super::RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1533,17 +1534,17 @@ mod tests {
             state
                 .app_state
                 .turn_scheduler
-                .submit(crate::runtime::turn::ScheduledTurn {
+                .submit(crate::turn_contract::ScheduledTurn {
                     turn_id: "active-turn".to_string(),
                     origin_id: "active-origin".to_string(),
                     context: active.context,
                     input: "active".to_string(),
-                    input_kind: crate::runtime::turn::TurnInputKind::Direct,
+                    input_kind: crate::turn_contract::TurnInputKind::Direct,
                     config_snapshot: None,
                     received_at: None,
-                    response_delivery: crate::runtime::turn::ResponseDelivery::Channel,
+                    response_delivery: crate::turn_contract::ResponseDelivery::Channel,
                 }),
-            crate::runtime::turn::ScheduleResult::Started(_)
+            crate::turn_contract::ScheduleResult::Started(_)
         ));
 
         let first = accept_web_input(
@@ -1650,7 +1651,7 @@ mod tests {
             .await
             .expect("resolve completed chat");
         let payload_hash =
-            crate::runtime::turn::canonical_request_hash(&resolved.context, &resolved.message);
+            crate::turn_contract::canonical_request_hash(&resolved.context, &resolved.message);
         let run_id = match state
             .app_state
             .db
@@ -1742,7 +1743,7 @@ mod tests {
             .await
             .expect("resolve recovery chat");
         let payload_hash =
-            crate::runtime::turn::canonical_request_hash(&resolved.context, &resolved.message);
+            crate::turn_contract::canonical_request_hash(&resolved.context, &resolved.message);
         let run = match state
             .app_state
             .db
@@ -1978,17 +1979,17 @@ mod tests {
             state
                 .app_state
                 .turn_scheduler
-                .submit(crate::runtime::turn::ScheduledTurn {
+                .submit(crate::turn_contract::ScheduledTurn {
                     turn_id: "lock-holder".to_string(),
                     origin_id: "lock-holder-origin".to_string(),
                     context: resolved.context.clone(),
                     input: "lock holder".to_string(),
-                    input_kind: crate::runtime::turn::TurnInputKind::Direct,
+                    input_kind: crate::turn_contract::TurnInputKind::Direct,
                     config_snapshot: None,
                     received_at: None,
-                    response_delivery: crate::runtime::turn::ResponseDelivery::Channel,
+                    response_delivery: crate::turn_contract::ResponseDelivery::Channel,
                 }),
-            crate::runtime::turn::ScheduleResult::Started(_)
+            crate::turn_contract::ScheduleResult::Started(_)
         ));
         let session_lock = state
             .app_state

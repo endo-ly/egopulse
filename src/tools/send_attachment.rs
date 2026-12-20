@@ -10,10 +10,9 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 
-use crate::channels::registry::ChannelRegistry;
 use crate::conversation::ConversationScope;
 use crate::llm::ToolDefinition;
-use crate::ports::channel::PreparedAttachment;
+use crate::ports::channel::{ChannelDirectory, PreparedAttachment};
 use crate::storage::{Database, call_blocking};
 
 use super::path_guard;
@@ -89,7 +88,7 @@ async fn prepare_attachment(
 /// cases that require explicit file attachment delivery.
 pub(crate) struct SendAttachmentTool {
     workspace_dir: PathBuf,
-    channels: Arc<ChannelRegistry>,
+    channels: Arc<dyn ChannelDirectory>,
     db: Arc<Database>,
     secret_db: Option<Arc<Database>>,
 }
@@ -103,7 +102,7 @@ impl SendAttachmentTool {
     /// conversations when available.
     pub(crate) fn new(
         workspace_dir: PathBuf,
-        channels: Arc<ChannelRegistry>,
+        channels: Arc<dyn ChannelDirectory>,
         db: Arc<Database>,
         secret_db: Option<Arc<Database>>,
     ) -> Self {
@@ -236,6 +235,7 @@ impl Tool for SendAttachmentTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channels::ChannelRegistry;
     use async_trait::async_trait;
     use serde_json::json;
     use std::sync::Mutex;

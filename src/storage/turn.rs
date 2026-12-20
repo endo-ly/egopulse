@@ -60,7 +60,7 @@ pub(crate) struct TurnRun {
     pub updated_at: String,
     pub finished_at: Option<String>,
     pub request_payload_hash: Option<String>,
-    /// Serialized accepted request ([`crate::runtime::turn::ScheduledTurn`]),
+    /// Serialized accepted request ([`crate::turn_contract::ScheduledTurn`]),
     /// present once the turn has been durably accepted. Lets a restarted runtime
     /// rebuild the `SurfaceContext` without re-delivering the platform event.
     pub scheduled_request_json: Option<String>,
@@ -117,7 +117,7 @@ pub(crate) struct RecoveredTurnRun {
 }
 
 /// Per-origin execution count rehydrated from `turn_runs` after a restart.
-/// The in-memory [`crate::runtime::turn::TurnTracker`] is
+/// The in-memory [`crate::turn::TurnTracker`] is
 /// rebuilt from these so a chain that already consumed turns before a crash
 /// keeps its per-chain turn limit instead of resetting to zero. `terminal_reason`
 /// (when present) is the durable terminal stop reason restored from
@@ -1110,7 +1110,7 @@ impl Database {
     }
     ///
     /// Used when the turn dispatcher drops a turn because its origin already has a
-    /// terminal stop reason, or [`crate::runtime::turn::TurnTracker::try_begin_execution`]
+    /// terminal stop reason, or [`crate::turn::TurnTracker::try_begin_execution`]
     /// refuses it (chain depth, turn count, missing agent). Moving the turn to
     /// `cancelled` (with `error_kind` / `error_message`) prevents the dispatcher
     /// from re-scanning and re-dispatching it on every 5s loop — otherwise a
@@ -1335,7 +1335,7 @@ impl Database {
     /// counts toward its origin, because those are exactly the states the turn
     /// dispatcher re-executes live after startup; counting them here would
     /// double-count. Once a turn has begun execution it has consumed a slot via
-    /// [`crate::runtime::turn::TurnTracker::try_begin_execution`],
+    /// [`crate::turn::TurnTracker::try_begin_execution`],
     /// regardless of how it later terminated.
     ///
     /// # Errors
@@ -1370,7 +1370,7 @@ impl Database {
     /// origin. The `executed_turn_count` column is left unchanged (it is derived
     /// from `turn_runs` at startup); only `terminal_reason` is written. A `None`
     /// reason clears it. Called whenever the in-memory
-    /// [`crate::runtime::turn::TurnTracker`] records a terminal reason,
+    /// [`crate::turn::TurnTracker`] records a terminal reason,
     /// so a terminated chain is durably remembered across restarts.
     ///
     /// # Errors
@@ -1844,15 +1844,15 @@ mod tests {
         let mut context = crate::test_util::cli_context(request_key);
         context.chain_depth = chain_depth;
         let payload =
-            crate::runtime::turn::serialize_scheduled_turn(&crate::runtime::turn::ScheduledTurn {
+            crate::turn_contract::serialize_scheduled_turn(&crate::turn_contract::ScheduledTurn {
                 turn_id: String::new(),
                 context,
                 input: "hello".to_string(),
-                input_kind: crate::runtime::turn::TurnInputKind::Direct,
+                input_kind: crate::turn_contract::TurnInputKind::Direct,
                 origin_id: String::new(),
                 received_at: None,
                 config_snapshot: None,
-                response_delivery: crate::runtime::turn::ResponseDelivery::Channel,
+                response_delivery: crate::turn_contract::ResponseDelivery::Channel,
             })
             .expect("serialize request");
         let run = match db

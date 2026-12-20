@@ -464,6 +464,29 @@ fn record_task_failure(
     }
 }
 
+#[async_trait::async_trait]
+impl crate::ports::TurnSupervisor for RuntimeSupervisor {
+    fn is_shutting_down(&self) -> bool {
+        RuntimeSupervisor::is_shutting_down(self)
+    }
+
+    fn accepting_inputs(&self) -> bool {
+        RuntimeSupervisor::accepting_inputs(self)
+    }
+
+    fn start_accepting(&self) {
+        RuntimeSupervisor::start_accepting(self);
+    }
+
+    fn spawn_turn(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
+        RuntimeSupervisor::spawn_turn(self, future);
+    }
+
+    async fn shutdown(&self) {
+        RuntimeSupervisor::shutdown(self).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

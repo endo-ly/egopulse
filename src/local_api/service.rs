@@ -7,14 +7,17 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, WriteHalf};
 use tokio::net::UnixStream;
 
 use crate::agent_loop;
+use crate::agent_loop::TurnDependencies;
 use crate::agent_loop::event::AgentEvent;
 use crate::agent_loop::message_format::{is_tool_error_message, tool_result_body};
+use crate::config::Config;
 use crate::conversation::SurfaceContext;
 use crate::error::EgoPulseError;
-use crate::runtime::AppState;
-use crate::runtime::channel_input::{ToolFollowupOutcome, submit_observed_agent_turn};
-use crate::slash_commands::SlashCommandOutcome;
+use crate::slash_commands::{SlashCommandOutcome, SlashDeps};
+use crate::storage::Database;
 use crate::storage::{SessionSummary as StoredSessionSummary, call_blocking};
+use crate::turn::context::TurnContext;
+use crate::turn::{ToolFollowupOutcome, submit_observed_agent_turn, try_stage_tool_followup};
 use tokio_util::sync::CancellationToken;
 
 use super::PROTOCOL_VERSION;
@@ -23,9 +26,51 @@ use super::protocol::{
     SessionReference, SessionSummary, SessionView, TranscriptEntry, TurnEvent,
 };
 
+/// Dependency surface used by local API request handlers.
+pub(crate) trait LocalApiContext: Send + Sync {
+    fn turn_context(&self) -> Arc<TurnContext>;
+    fn db(&self) -> &Arc<Database>;
+    fn current_config(&self) -> Arc<Config>;
+    fn turn_dependencies(&self) -> TurnDependencies;
+    fn accepting_inputs(&self) -> bool;
+}
+
+/// Concrete context assembled by the composition root.
+pub(crate) struct LocalApiDeps {
+    turn: Arc<TurnContext>,
+}
+
+impl LocalApiDeps {
+    pub(crate) fn new(turn: Arc<TurnContext>) -> Self {
+        Self { turn }
+    }
+}
+
+impl LocalApiContext for LocalApiDeps {
+    fn turn_context(&self) -> Arc<TurnContext> {
+        Arc::clone(&self.turn)
+    }
+
+    fn db(&self) -> &Arc<Database> {
+        &self.turn.db
+    }
+
+    fn current_config(&self) -> Arc<Config> {
+        self.turn.current_config()
+    }
+
+    fn turn_dependencies(&self) -> TurnDependencies {
+        self.turn.turn_dependencies()
+    }
+
+    fn accepting_inputs(&self) -> bool {
+        self.turn.supervisor.accepting_inputs()
+    }
+}
+
 pub(crate) async fn handle_connection(
     stream: UnixStream,
-    state: Arc<AppState>,
+    state: Arc<dyn LocalApiContext>,
     shutdown: CancellationToken,
 ) -> Result<(), EgoPulseError> {
     let (read_half, mut write_half) = tokio::io::split(stream);
@@ -79,13 +124,13 @@ pub(crate) async fn handle_connection(
             )
             .await?;
         }
-        Request::ListSessions => match list_sessions(&state).await {
+        Request::ListSessions => match list_sessions(state.as_ref()).await {
             Ok(sessions) => {
                 write_response(&mut write_half, Response::Sessions { sessions }).await?
             }
             Err(error) => write_error(&mut write_half, error).await?,
         },
-        Request::OpenSession { session } => match open_session(&state, session).await {
+        Request::OpenSession { session } => match open_session(state.as_ref(), session).await {
             Ok(session) => write_response(&mut write_half, Response::Session { session }).await?,
             Err(error) => write_error(&mut write_half, error).await?,
         },
@@ -93,7 +138,7 @@ pub(crate) async fn handle_connection(
             session,
             text,
             sender_id,
-        } => match execute_command(&state, session, &text, sender_id.as_deref()).await {
+        } => match execute_command(state.as_ref(), session, &text, sender_id.as_deref()).await {
             Ok((outcome, provider, model)) => {
                 write_response(
                     &mut write_half,
@@ -122,13 +167,13 @@ pub(crate) async fn handle_connection(
     Ok(())
 }
 
-async fn list_sessions(state: &AppState) -> Result<Vec<SessionSummary>, EgoPulseError> {
-    let sessions = call_blocking(Arc::clone(&state.db), |db| db.list_sessions()).await?;
+async fn list_sessions(state: &dyn LocalApiContext) -> Result<Vec<SessionSummary>, EgoPulseError> {
+    let sessions = call_blocking(Arc::clone(state.db()), |db| db.list_sessions()).await?;
     Ok(sessions.into_iter().map(session_summary).collect())
 }
 
 async fn open_session(
-    state: &AppState,
+    state: &dyn LocalApiContext,
     reference: SessionReference,
 ) -> Result<SessionView, EgoPulseError> {
     let resolved = resolve_session(state, reference).await?;
@@ -153,15 +198,16 @@ async fn open_session(
 }
 
 async fn execute_command(
-    state: &AppState,
+    state: &dyn LocalApiContext,
     reference: SessionReference,
     text: &str,
     sender_id: Option<&str>,
 ) -> Result<(CommandOutcome, String, String), EgoPulseError> {
     ensure_runtime_accepting(state)?;
     let resolved = resolve_session(state, reference).await?;
+    let slash = SlashDeps::new(state.turn_context());
     let outcome =
-        crate::slash_commands::process_slash_command(state, &resolved.context, text, sender_id)
+        crate::slash_commands::process_slash_command(&slash, &resolved.context, text, sender_id)
             .await;
     let outcome = match outcome {
         SlashCommandOutcome::Respond(text) => CommandOutcome::Respond { text },
@@ -173,28 +219,30 @@ async fn execute_command(
 }
 
 async fn stage_followup(
-    state: &Arc<AppState>,
+    state: &Arc<dyn LocalApiContext>,
     reference: SessionReference,
     input: String,
 ) -> Result<FollowupOutcome, EgoPulseError> {
-    let resolved = resolve_session(state, reference).await?;
+    let resolved = resolve_session(state.as_ref(), reference).await?;
     let mut context = resolved.context;
     context.request_key = format!("tui:{}", uuid::Uuid::new_v4());
-    match crate::runtime::try_stage_tool_followup(state, context, input).await? {
+    let turn = state.turn_context();
+    match try_stage_tool_followup(&turn, context, input).await? {
         ToolFollowupOutcome::Accepted => Ok(FollowupOutcome::Accepted),
         ToolFollowupOutcome::NoToolPhase => Ok(FollowupOutcome::NoToolPhase),
     }
 }
 
 async fn execute_turn(
-    state: &Arc<AppState>,
+    state: &Arc<dyn LocalApiContext>,
     writer: &mut WriteHalf<UnixStream>,
     shutdown: &CancellationToken,
     reference: SessionReference,
     prompt: String,
 ) -> Result<(), EgoPulseError> {
-    let resolved = resolve_session(state, reference).await?;
-    let observer = submit_observed_agent_turn(state, resolved.context, prompt)
+    let resolved = resolve_session(state.as_ref(), reference).await?;
+    let turn = state.turn_context();
+    let observer = submit_observed_agent_turn(&turn, resolved.context, prompt)
         .await
         .map_err(|reason| EgoPulseError::RuntimeLocalApi(reason.message().to_string()))?;
     let mut events_rx = observer.events;
@@ -230,18 +278,18 @@ struct ResolvedSession {
 }
 
 async fn resolve_session(
-    state: &AppState,
+    state: &dyn LocalApiContext,
     reference: SessionReference,
 ) -> Result<ResolvedSession, EgoPulseError> {
     let (context, display_surface_thread, chat_title) = match &reference {
         SessionReference::Existing { chat_id } => {
-            let sessions = call_blocking(Arc::clone(&state.db), |db| db.list_sessions()).await?;
+            let sessions = call_blocking(Arc::clone(state.db()), |db| db.list_sessions()).await?;
             let summary = sessions
                 .into_iter()
                 .find(|summary| summary.chat_id == *chat_id)
                 .ok_or_else(|| EgoPulseError::Internal("session chat was not found".to_string()))?;
             let chat_id = *chat_id;
-            let chat = call_blocking(Arc::clone(&state.db), move |db| db.get_chat_by_id(chat_id))
+            let chat = call_blocking(Arc::clone(state.db()), move |db| db.get_chat_by_id(chat_id))
                 .await?
                 .ok_or_else(|| EgoPulseError::Internal("session chat was not found".to_string()))?;
             let agent_id = if chat.agent_id.is_empty() {
@@ -294,7 +342,7 @@ async fn resolve_session(
 }
 
 fn effective_model(
-    state: &AppState,
+    state: &dyn LocalApiContext,
     context: &SurfaceContext,
 ) -> Result<(String, String), EgoPulseError> {
     let config = state.current_config();
@@ -308,8 +356,8 @@ fn effective_model(
     Ok((resolved.provider, resolved.model))
 }
 
-fn ensure_runtime_accepting(state: &AppState) -> Result<(), EgoPulseError> {
-    if state.supervisor.accepting_inputs() {
+fn ensure_runtime_accepting(state: &dyn LocalApiContext) -> Result<(), EgoPulseError> {
+    if state.accepting_inputs() {
         Ok(())
     } else {
         Err(EgoPulseError::ShutdownRequested)
@@ -457,6 +505,33 @@ async fn write_error(
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    impl LocalApiContext for crate::runtime::AppState {
+        fn turn_context(&self) -> Arc<TurnContext> {
+            crate::runtime::AppState::turn_context(self)
+        }
+
+        fn db(&self) -> &Arc<Database> {
+            &self.db
+        }
+
+        fn current_config(&self) -> Arc<Config> {
+            crate::runtime::AppState::current_config(self)
+        }
+
+        fn turn_dependencies(&self) -> TurnDependencies {
+            crate::runtime::AppState::turn_dependencies(self)
+        }
+
+        fn accepting_inputs(&self) -> bool {
+            self.supervisor.accepting_inputs()
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -465,17 +540,16 @@ mod tests {
 
     use super::{handle_connection, map_agent_event, messages_to_entries};
     use crate::agent_loop::event::AgentEvent;
-    use crate::channels::registry::ChannelRegistry;
+    use crate::channels::ChannelRegistry;
     use crate::config::{AgentConfig, AgentId, AgentProfileConfig};
     use crate::llm::{LlmProvider, MessagesResponse};
     use crate::llm::{Message, MessageContent, ToolCall};
-    use crate::ports::channel::ChannelAdapter;
-    use crate::runtime::local_api::LocalRuntimeClient;
-    use crate::runtime::local_api::protocol::{
-        CommandOutcome, Request, RequestEnvelope, Response, ResponseEnvelope, SessionReference,
-        TranscriptEntry, TurnEvent,
+    use crate::local_api::LocalRuntimeClient;
+    use crate::local_api::PROTOCOL_VERSION;
+    use crate::local_api::protocol::{
+        CommandOutcome, Response, ResponseEnvelope, SessionReference, TranscriptEntry, TurnEvent,
     };
-    use crate::runtime::local_api::{PROTOCOL_VERSION, server};
+    use crate::ports::channel::ChannelAdapter;
     use crate::storage::{MessageKind, SenderKind, StoredMessage};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
@@ -631,7 +705,7 @@ mod tests {
         dir: &tempfile::TempDir,
     ) -> (Arc<crate::runtime::AppState>, LocalRuntimeClient) {
         let state = runtime_state(dir);
-        server::start(&state).expect("start local API");
+        crate::runtime::start_local_api(&state).expect("start local API");
         let path = super::super::socket_path(std::path::Path::new(&state.config.state_root));
         let client = LocalRuntimeClient::connect(path)
             .await
@@ -816,7 +890,7 @@ mod tests {
             None,
             None,
         ));
-        server::start(&state).expect("start local API");
+        crate::runtime::start_local_api(&state).expect("start local API");
         let path = super::super::socket_path(std::path::Path::new(&state.config.state_root));
         let client = LocalRuntimeClient::connect(path)
             .await
@@ -868,7 +942,7 @@ mod tests {
             None,
             None,
         ));
-        server::start(&state).expect("start local API");
+        crate::runtime::start_local_api(&state).expect("start local API");
         let path = super::super::socket_path(std::path::Path::new(&state.config.state_root));
         let client = LocalRuntimeClient::connect(path)
             .await
@@ -916,7 +990,7 @@ mod tests {
             None,
             None,
         ));
-        server::start(&state).expect("start local API");
+        crate::runtime::start_local_api(&state).expect("start local API");
         let path = super::super::socket_path(std::path::Path::new(&state.config.state_root));
         let client_a = LocalRuntimeClient::connect(path.clone())
             .await
@@ -980,7 +1054,7 @@ mod tests {
             None,
             None,
         ));
-        server::start(&state).expect("start local API");
+        crate::runtime::start_local_api(&state).expect("start local API");
         let chat_id = state
             .db
             .resolve_or_create_chat_id("discord", "discord:42:agent:default", "dm", "default")
@@ -1002,8 +1076,9 @@ mod tests {
             }
         });
         stats.first_started.notified().await;
-        let channel_outcome = crate::runtime::submit_agent_turn(
-            &state,
+        let turn_context = state.turn_context();
+        let channel_outcome = crate::turn::submit_agent_turn(
+            &turn_context,
             crate::conversation::SurfaceContext::new(
                 "discord".to_string(),
                 "discord-user".to_string(),
@@ -1019,8 +1094,8 @@ mod tests {
         // Assert
         assert!(matches!(
             channel_outcome,
-            crate::runtime::turn::SubmitOutcome::Queued
-                | crate::runtime::turn::SubmitOutcome::Started
+            crate::turn_contract::SubmitOutcome::Queued
+                | crate::turn_contract::SubmitOutcome::Started
         ));
         assert_eq!(stats.max_active.load(Ordering::SeqCst), 1);
         wait_for_provider_idle(&stats).await;
@@ -1058,7 +1133,7 @@ mod tests {
             None,
             Some(Arc::new(channels)),
         ));
-        server::start(&state).expect("start local API");
+        crate::runtime::start_local_api(&state).expect("start local API");
         let chat_id = state
             .db
             .resolve_or_create_chat_id("discord", "discord:42:agent:special", "dm", "special")
@@ -1123,11 +1198,11 @@ mod tests {
             None,
             None,
         ));
-        server::start(&state).expect("start local API");
-        crate::runtime::turn::spawn_turn_dispatcher(
-            Arc::clone(&state),
+        crate::runtime::start_local_api(&state).expect("start local API");
+        let _dispatcher = tokio::spawn(crate::turn::dispatch::run_turn_dispatcher(
+            state.turn_context(),
             state.supervisor.shutdown_token(),
-        );
+        ));
         let path = super::super::socket_path(std::path::Path::new(&state.config.state_root));
         let client = LocalRuntimeClient::connect(path)
             .await
@@ -1211,15 +1286,6 @@ mod tests {
         // Assert
         assert_eq!(response.protocol_version, PROTOCOL_VERSION);
         assert!(matches!(response.response, Response::Error { .. }));
-    }
-
-    #[test]
-    fn protocol_envelope_sets_current_version() {
-        // Arrange / Act
-        let envelope = RequestEnvelope::new(Request::RuntimeInfo);
-
-        // Assert
-        assert_eq!(envelope.protocol_version, PROTOCOL_VERSION);
     }
 
     #[test]

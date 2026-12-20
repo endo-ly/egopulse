@@ -9,13 +9,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::config::default_config_path;
-use crate::config::provider::provider_allows_empty_api_key;
+use crate::config::types::provider_allows_empty_api_key;
 use crate::error::SetupWizardError;
 use crate::setup::inputs::{SetupInputs, validate_inputs};
 use crate::setup::prompts::format_api_key_for_review;
 use crate::setup::prompts::{DialoguerOutputSink, DialoguerPromptSource, OutputSink, PromptSource};
 use crate::setup::provider::{PROVIDER_PRESETS, find_provider_preset, provider_label_for};
-use crate::setup::slugify::slugify_agent_id;
+use crate::setup::slugify_agent_id;
 use crate::setup::summary::{ExistingConfig, parse_existing_config, save_config};
 
 /// Web UI のデフォルトアクセス URL。

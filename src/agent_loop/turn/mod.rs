@@ -22,9 +22,9 @@ use crate::agent_loop::session_snapshot::SessionContext;
 use crate::conversation::{ConversationScope, SurfaceContext, SystemEventKind};
 use crate::error::EgoPulseError;
 use crate::llm::{LlmProvider, Message, ToolDefinition};
-use crate::runtime::turn::{ScheduledTurn, TurnInputKind, serialize_scheduled_turn};
 use crate::storage::{TurnRun, call_blocking};
 use crate::tools::ToolExecutionContext;
+use crate::turn_contract::{ScheduledTurn, TurnInputKind, serialize_scheduled_turn};
 use chrono::Utc;
 use std::sync::Arc;
 use tracing::Instrument;
@@ -59,18 +59,6 @@ pub(crate) fn notice_message_id(turn_id: &str) -> String {
     format!("turn:{turn_id}:notice")
 }
 
-/// RAII guard that decrements the active turn counter on drop.
-struct ActiveTurnGuard<'a> {
-    state: &'a TurnDependencies,
-    agent_id: &'a str,
-}
-
-impl Drop for ActiveTurnGuard<'_> {
-    fn drop(&mut self) {
-        self.state.active_turns.end_turn(self.agent_id);
-    }
-}
-
 pub(super) struct PreparedTurn {
     pub(super) turn_id: String,
     pub(super) chat_id: i64,
@@ -94,47 +82,6 @@ struct TurnExecutor<'a> {
     on_event: EventEmitter,
     config_snapshot: Option<Arc<crate::config::manager::ConfigSnapshot>>,
     received_at: Option<String>,
-}
-
-/// Sends a one-shot prompt within a named persistent session.
-pub async fn ask_in_session(
-    config: crate::config::Config,
-    session: &str,
-    prompt: &str,
-) -> Result<String, EgoPulseError> {
-    let state = crate::runtime::build_app_state(config).await?;
-    ask_in_session_with_state(&state, session, prompt).await
-}
-
-/// Sends a one-shot prompt within a named persistent session on an initialized state.
-///
-/// # Errors
-/// Returns [`EgoPulseError`] when the turn cannot be processed or Ctrl-C interrupts it.
-pub async fn ask_in_session_with_state(
-    state: &crate::runtime::AppState,
-    session: &str,
-    prompt: &str,
-) -> Result<String, EgoPulseError> {
-    let context = SurfaceContext {
-        channel: "cli".to_string(),
-        surface_user: "local_user".to_string(),
-        surface_thread: session.to_string(),
-        chat_type: "cli".to_string(),
-        agent_id: state.current_config().default_agent.to_string(),
-        channel_log_chat_id: None,
-        chain_depth: 0,
-        origin_id: String::new(),
-        trace_id: String::new(),
-        scope: ConversationScope::Normal,
-
-        request_key: String::new(),
-    };
-
-    let runtime = state.turn_dependencies();
-    tokio::select! {
-        response = process_turn(&runtime, &context, prompt) => response,
-        _ = tokio::signal::ctrl_c() => Err(EgoPulseError::ShutdownRequested),
-    }
 }
 
 /// Processes one user turn against the persisted session state.
@@ -330,15 +277,10 @@ async fn process_turn_inner(
 
 impl TurnExecutor<'_> {
     async fn run(&self, user_input: &str) -> Result<String, EgoPulseError> {
-        self.state.active_turns.begin_turn(&self.context.agent_id);
         crate::observability::metrics::inc_turns_total(
             &self.context.agent_id,
             &self.context.channel,
         );
-        let _guard = ActiveTurnGuard {
-            state: self.state,
-            agent_id: &self.context.agent_id,
-        };
 
         let span = self.turn_span();
 
@@ -372,10 +314,10 @@ impl TurnExecutor<'_> {
                 origin_id: self.context.origin_id.clone(),
                 received_at: Some(received_at.clone()),
                 config_snapshot: Some(Arc::clone(&snapshot)),
-                response_delivery: crate::runtime::turn::ResponseDelivery::Channel,
+                response_delivery: crate::turn_contract::ResponseDelivery::Channel,
             })?;
             let payload_hash =
-                crate::runtime::turn::canonical_request_hash(self.context, user_input);
+                crate::turn_contract::canonical_request_hash(self.context, user_input);
             let acceptance = TurnLifecycle::accept(
                 self.state,
                 self.context.scope,
@@ -494,15 +436,10 @@ impl TurnExecutor<'_> {
         turn_run: &TurnRun,
         resume_mode: ResumeMode,
     ) -> Result<String, EgoPulseError> {
-        self.state.active_turns.begin_turn(&self.context.agent_id);
         crate::observability::metrics::inc_turns_total(
             &self.context.agent_id,
             &self.context.channel,
         );
-        let _guard = ActiveTurnGuard {
-            state: self.state,
-            agent_id: &self.context.agent_id,
-        };
         let span = self.turn_span();
 
         let result = async move {
@@ -812,8 +749,8 @@ mod tests {
     use crate::conversation::{ConversationScope, SurfaceContext};
     use crate::error::EgoPulseError;
     use crate::llm::{MessagesResponse, ToolCall};
-    use crate::runtime::turn::{ScheduledTurn, serialize_scheduled_turn};
     use crate::storage::{AcceptOutcome, SenderKind, StoredMessage, TurnRunState, call_blocking};
+    use crate::turn_contract::{ScheduledTurn, serialize_scheduled_turn};
 
     // -----------------------------------------------------------------------
     // Core turn execution
@@ -905,11 +842,11 @@ mod tests {
             turn_id: String::new(),
             context: context.clone(),
             input: "original input".to_string(),
-            input_kind: crate::runtime::turn::TurnInputKind::Direct,
+            input_kind: crate::turn_contract::TurnInputKind::Direct,
             origin_id: context.origin_id.clone(),
             received_at: Some("2026-08-29T12:00:00Z".to_string()),
             config_snapshot: None,
-            response_delivery: crate::runtime::turn::ResponseDelivery::Channel,
+            response_delivery: crate::turn_contract::ResponseDelivery::Channel,
         })
         .expect("scheduled payload");
         let run = match call_blocking(Arc::clone(&state.db), {
@@ -1061,12 +998,12 @@ mod tests {
             state.db.recover_interrupted_turns().expect("recover"),
             Vec::new()
         );
-        let mut scheduled = crate::runtime::turn::deserialize_scheduled_turn(&scheduled_json)
+        let mut scheduled = crate::turn_contract::deserialize_scheduled_turn(&scheduled_json)
             .expect("deserialize scheduled payload");
         scheduled.turn_id = run.turn_id.clone();
 
         // Act: the dispatcher path resumes the next model iteration.
-        crate::runtime::execute_scheduled_turn(&state, scheduled).await;
+        crate::turn::dispatch::execute_scheduled_turn(&state.turn_context(), scheduled).await;
 
         let seen_messages = provider.seen_messages();
         let final_run = state.db.get_turn_run(&run.turn_id).expect("turn run");

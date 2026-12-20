@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::conversation::SurfaceContext;
 use crate::ports::channel::ChannelAdapter;
-use crate::runtime::AppState;
+use crate::turn::TurnContext;
 
 use super::web::WebState;
 
@@ -93,7 +93,7 @@ pub(crate) async fn require_voice_auth(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.app_state.config_manager().current_blocking();
     let Some(expected) = snapshot.config.voice_auth_token() else {
         return error(
             StatusCode::NOT_FOUND,
@@ -140,7 +140,8 @@ pub(crate) async fn turn(
             );
         }
     };
-    match process_request(&state.app_state, request).await {
+    let turn = state.app_state.turn_context();
+    match process_request(&turn, request).await {
         Ok(response) => Json(response).into_response(),
         Err(response) => response,
     }
@@ -152,10 +153,10 @@ pub(crate) async fn turn(
 /// in identity components because it separates the `{surface}:{session_key}`
 /// thread identity. The configured surface allowlist is enforced before a
 /// traced [`SurfaceContext`] is passed to
-/// [`crate::runtime::execute_observed_turn`].
+/// [`crate::turn::execute_observed_turn`].
 #[allow(clippy::result_large_err)]
 async fn process_request(
-    state: &AppState,
+    state: &TurnContext,
     request: VoiceTurnRequest,
 ) -> Result<VoiceTurnResponse, Response> {
     let snapshot = state.config_manager.current_blocking();
@@ -217,7 +218,7 @@ async fn process_request(
         trace_id,
         "processing voice turn"
     );
-    let response = crate::runtime::execute_observed_turn(state, &context, text)
+    let response = crate::turn::execute_observed_turn(state, &context, text)
         .await
         .map_err(|err| {
             tracing::error!(error = %err, trace_id, "voice turn failed");

@@ -1,7 +1,7 @@
 //! チャットライクウィザード向けの入力データ型と検証ロジック。
 
 use crate::config::is_valid_base_url;
-use crate::config::provider::provider_allows_empty_api_key;
+use crate::config::types::provider_allows_empty_api_key;
 use crate::setup::provider::{provider_default_base_url, provider_default_model};
 
 /// チャットライクセットアップウィザードが収集する全入力フィールド。

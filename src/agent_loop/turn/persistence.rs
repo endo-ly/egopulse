@@ -15,8 +15,8 @@ use crate::agent_loop::tool_execution::ToolResultPhase;
 use crate::conversation::SurfaceContext;
 use crate::error::{EgoPulseError, StorageError};
 use crate::llm::Message;
-use crate::runtime::turn::TurnInputKind;
 use crate::storage::{MessageKind, StoredMessage};
+use crate::turn_contract::TurnInputKind;
 
 /// Owns Message and Session persistence for one Turn.
 pub(crate) struct TurnPersistence<'a> {

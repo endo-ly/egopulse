@@ -5,21 +5,24 @@ use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 
-use super::scheduler;
-use super::{
-    ResponseDelivery, ScheduledTurn, ToolProgressCoordinator, TurnInputKind, TurnOutcome,
-    deserialize_scheduled_turn,
-};
+use super::context::TurnContext;
+use super::intake;
+use super::intake::{AcceptedScheduledTurn, accept_scheduled_turn};
+use super::observer::{TurnObserver, TurnOutcome};
+use super::progress::ToolProgressCoordinator;
 use crate::agent_loop::{resume_input_committed_turn, resume_tools_completed_turn};
 use crate::config::manager::ConfigSnapshot;
 use crate::conversation::{ConversationScope, SurfaceContext};
 use crate::error::EgoPulseError;
 use crate::observability::metrics;
 use crate::observability::status::RuntimeStatus;
-use crate::runtime::{AppState, Criticality, TaskKind, TaskSpec, channel_input};
 use crate::storage::{
     DISPATCHER_BATCH_LIMIT, DURABLE_PAYLOAD_INVALID_ERROR_KIND, Database, Recovery, RecoverySource,
     RecoveryState, TurnFailure, TurnRunState, call_blocking,
+};
+use crate::turn_contract::{
+    ORIGIN_TTL, RejectReason, ResponseDelivery, ScheduleResult, ScheduledTurn, StopReason,
+    SubmitOutcome, TurnInputKind, deserialize_scheduled_turn,
 };
 
 // ---------------------------------------------------------------------------
@@ -32,37 +35,26 @@ struct PreparedScheduledTurn {
     origin_id: String,
 }
 
-/// Spawns the turn dispatcher: a long-lived supervisor task that periodically
-/// scans both databases for durably accepted turns (request persisted but never
-/// started) and re-submits them so a crash before execution is fully recovered.
-/// Each scan then starts the due recoveries of failed Turns. Recoveries run
-/// after staged follow-ups are promoted, so a follow-up the user sent after a
-/// failure supersedes its recovery.
-pub(in crate::runtime) fn spawn_turn_dispatcher(state: Arc<AppState>, shutdown: CancellationToken) {
-    let supervisor = Arc::clone(&state.supervisor);
-    supervisor.spawn_long_lived(
-        TaskSpec::new(
-            TaskKind::TurnDispatcher,
-            "turn-dispatcher",
-            Criticality::Critical,
-        ),
-        async move {
-            loop {
-                if shutdown.is_cancelled() {
-                    break;
-                }
-                if let Err(error) = dispatch_durable_turns(&state).await {
-                    tracing::warn!(error = %error, "turn dispatcher scan failed");
-                }
-                recover_failed_turns(&state).await;
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                }
-            }
-            Ok(())
-        },
-    );
+/// Long-lived turn dispatcher loop: periodically scans both databases for
+/// durably accepted turns and due recoveries until shutdown.
+pub(crate) async fn run_turn_dispatcher(
+    state: Arc<TurnContext>,
+    shutdown: CancellationToken,
+) -> Result<(), EgoPulseError> {
+    loop {
+        if shutdown.is_cancelled() {
+            break;
+        }
+        if let Err(error) = dispatch_durable_turns(&state).await {
+            tracing::warn!(error = %error, "turn dispatcher scan failed");
+        }
+        recover_failed_turns(&state).await;
+        tokio::select! {
+            _ = shutdown.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Re-enqueues durably accepted or safely resumable turns found in the
@@ -82,7 +74,7 @@ pub(in crate::runtime) fn spawn_turn_dispatcher(state: Arc<AppState>, shutdown: 
 /// on the next tick from the head, so no turn is ever permanently skipped.
 /// Bounded by `MAX_PAGES_PER_TICK` so a huge backlog cannot monopolise a single
 /// tick; remaining turns are reached on subsequent ticks.
-async fn dispatch_durable_turns(state: &Arc<AppState>) -> Result<(), EgoPulseError> {
+async fn dispatch_durable_turns(state: &Arc<TurnContext>) -> Result<(), EgoPulseError> {
     let mut backlog_total: u64 = 0;
     let mut backlog_ok = true;
     for (scope, db) in state.scoped_databases() {
@@ -102,7 +94,7 @@ async fn dispatch_durable_turns(state: &Arc<AppState>) -> Result<(), EgoPulseErr
 /// fresh root Turns. The operation is shared by startup recovery and the live
 /// dispatcher scan, and deletes the staged row only after durable acceptance.
 async fn promote_terminal_staged_messages(
-    state: &Arc<AppState>,
+    state: &Arc<TurnContext>,
     scope: ConversationScope,
     db: Arc<Database>,
 ) -> Result<(), EgoPulseError> {
@@ -190,8 +182,8 @@ async fn promote_terminal_staged_messages(
             turn.received_at = Some(message.timestamp.clone());
             turn.context.surface_user = message.sender_id.clone();
 
-            match channel_input::accept_scheduled_turn(state, turn).await {
-                Ok(channel_input::AcceptedScheduledTurn::Created(turn)) => {
+            match intake::accept_scheduled_turn(state, turn).await {
+                Ok(intake::AcceptedScheduledTurn::Created(turn)) => {
                     let observer_attached = observer_transferred
                         || (matches!(&template.response_delivery, ResponseDelivery::ClientOwned)
                             && state.turn_observers.has_live_observer(&message.id));
@@ -222,7 +214,7 @@ async fn promote_terminal_staged_messages(
                     .await?;
                     accepted_turns.push(*turn);
                 }
-                Ok(channel_input::AcceptedScheduledTurn::Existing(_)) => {
+                Ok(intake::AcceptedScheduledTurn::Existing(_)) => {
                     let chat_id = message.chat_id;
                     let message_id = message.id;
                     call_blocking(Arc::clone(&db), move |db| {
@@ -241,7 +233,7 @@ async fn promote_terminal_staged_messages(
             }
         }
         for turn in accepted_turns {
-            channel_input::schedule_accepted_turn(state, turn);
+            schedule_accepted_turn(state, turn);
         }
     }
     Ok(())
@@ -280,7 +272,7 @@ const RECOVERIES_PER_SCAN: usize = 32;
 /// It goes through the normal acceptance path, so it is executed, resumed
 /// after a crash and failed like any other Turn. A recovery that cannot start
 /// now stays pending for the next scan.
-async fn recover_failed_turns(state: &Arc<AppState>) {
+async fn recover_failed_turns(state: &Arc<TurnContext>) {
     for (scope, db) in state.scoped_databases() {
         let due = match call_blocking(Arc::clone(&db), |db| {
             db.list_due_recoveries(
@@ -312,7 +304,7 @@ async fn recover_failed_turns(state: &Arc<AppState>) {
 }
 
 async fn recover_turn(
-    state: &Arc<AppState>,
+    state: &Arc<TurnContext>,
     scope: ConversationScope,
     db: &Arc<Database>,
     recovery: &Recovery,
@@ -371,12 +363,9 @@ async fn recover_turn(
     );
     turn.response_delivery = ResponseDelivery::Channel;
 
-    let (recovery_turn_id, accepted) = match channel_input::accept_scheduled_turn(state, turn).await
-    {
-        Ok(channel_input::AcceptedScheduledTurn::Created(turn)) => {
-            (turn.turn_id.clone(), Some(*turn))
-        }
-        Ok(channel_input::AcceptedScheduledTurn::Existing(run)) => (run.turn_id, None),
+    let (recovery_turn_id, accepted) = match intake::accept_scheduled_turn(state, turn).await {
+        Ok(intake::AcceptedScheduledTurn::Created(turn)) => (turn.turn_id.clone(), Some(*turn)),
+        Ok(intake::AcceptedScheduledTurn::Existing(run)) => (run.turn_id, None),
         Err(reason) => {
             tracing::info!(
                 scope = %scope,
@@ -402,7 +391,7 @@ async fn recover_turn(
         "turn recovery: started recovery turn"
     );
     if let Some(turn) = accepted {
-        channel_input::schedule_accepted_turn(state, turn);
+        schedule_accepted_turn(state, turn);
     }
     Ok(())
 }
@@ -429,7 +418,7 @@ async fn close_recovery(
 }
 
 async fn dispatch_durable_turns_for_scope(
-    state: &Arc<AppState>,
+    state: &Arc<TurnContext>,
     scope: ConversationScope,
     db: Arc<Database>,
 ) -> Result<Option<u64>, EgoPulseError> {
@@ -483,7 +472,7 @@ async fn dispatch_durable_turns_for_scope(
             // Re-enqueue. The scheduler deduplicates by `turn_id`, so a turn
             // already running or queued is an idempotent no-op; a turn rejected
             // by capacity stays in its durable state for the next tick.
-            let _ = channel_input::enqueue_durable_turn(state, turn);
+            let _ = enqueue_durable_turn(state, turn);
         }
 
         pages += 1;
@@ -528,7 +517,7 @@ async fn terminalize_invalid_durable_turn(
 }
 
 async fn retry_durable_storage_write<Attempt, WriteFuture, IsAlreadyDone>(
-    state: &AppState,
+    state: &TurnContext,
     identifier: &str,
     operation: &str,
     mut attempt: Attempt,
@@ -601,7 +590,7 @@ where
 ///
 /// Returns [`EgoPulseError`] only when shutdown begins mid-retry.
 async fn persist_turn_rejection(
-    state: &AppState,
+    state: &TurnContext,
     scope: crate::conversation::ConversationScope,
     turn_id: &str,
     reason: &str,
@@ -666,10 +655,10 @@ async fn persist_turn_rejection(
 ///
 /// Returns [`EgoPulseError`] only when shutdown begins mid-retry.
 async fn persist_origin_terminal_reason(
-    state: &AppState,
+    state: &TurnContext,
     scope: crate::conversation::ConversationScope,
     origin_id: &str,
-    reason: scheduler::StopReason,
+    reason: StopReason,
 ) -> Result<(), EgoPulseError> {
     let db = state.db_for(scope);
     let origin_id = origin_id.to_owned();
@@ -697,9 +686,7 @@ async fn persist_origin_terminal_reason(
 ///
 /// Recovery is fail-closed: a failure in any database is returned so startup
 /// cannot accept new turns while durable state is only partially recovered.
-pub(in crate::runtime) async fn recover_durable_state(
-    state: &Arc<AppState>,
-) -> Result<(), EgoPulseError> {
+pub(crate) async fn recover_durable_state(state: &Arc<TurnContext>) -> Result<(), EgoPulseError> {
     for (scope, db) in state.scoped_databases() {
         recover_durable_state_for_db(&db, scope)?;
     }
@@ -751,8 +738,8 @@ fn recover_durable_state_for_db(
 
 /// Rehydrates the in-memory origin tracker from durable turn state after a
 /// restart so chain limits and terminal guards survive process loss.
-pub(in crate::runtime) fn rehydrate_origin_tracker(state: &AppState) -> Result<(), EgoPulseError> {
-    let ttl_secs = scheduler::ORIGIN_TTL.as_secs() as i64;
+pub(crate) fn rehydrate_origin_tracker(state: &TurnContext) -> Result<(), EgoPulseError> {
+    let ttl_secs = ORIGIN_TTL.as_secs() as i64;
     for (scope, db) in state.scoped_databases() {
         rehydrate_origin_tracker_for_db(state, &db, scope, ttl_secs)?;
     }
@@ -760,7 +747,7 @@ pub(in crate::runtime) fn rehydrate_origin_tracker(state: &AppState) -> Result<(
 }
 
 fn rehydrate_origin_tracker_for_db(
-    state: &AppState,
+    state: &TurnContext,
     db: &Database,
     scope: ConversationScope,
     ttl_secs: i64,
@@ -777,8 +764,182 @@ fn rehydrate_origin_tracker_for_db(
     Ok(())
 }
 
+/// Submits an agent turn and starts execution immediately when the session is idle.
+///
+/// Returns [`SubmitOutcome`] so callers can distinguish an accepted turn
+/// (started or queued) from a queue-capacity rejection. Rejections are logged
+/// centrally here so no turn is silently dropped.
+pub(crate) async fn submit_agent_turn(
+    state: &Arc<TurnContext>,
+    context: SurfaceContext,
+    input: String,
+) -> SubmitOutcome {
+    submit_scheduled_turn(
+        state,
+        ScheduledTurn {
+            turn_id: uuid::Uuid::new_v4().to_string(),
+            origin_id: context.origin_id.clone(),
+            context,
+            input,
+            input_kind: TurnInputKind::Direct,
+            config_snapshot: None,
+            received_at: Some(chrono::Utc::now().to_rfc3339()),
+            response_delivery: ResponseDelivery::Channel,
+        },
+    )
+    .await
+}
+
+/// Submits a turn through the shared durable scheduler and observes its output.
+pub(crate) async fn submit_observed_agent_turn(
+    state: &Arc<TurnContext>,
+    context: SurfaceContext,
+    input: String,
+) -> Result<TurnObserver, RejectReason> {
+    submit_observed_agent_turn_with_identity(state, context, input)
+        .await
+        .and_then(|submission| match submission {
+            ObservedTurnSubmission::Created {
+                observer: Some(observer),
+                ..
+            } => Ok(observer),
+            ObservedTurnSubmission::Existing { .. } => Err(RejectReason::Internal),
+            ObservedTurnSubmission::Created { observer: None, .. } => Err(RejectReason::Internal),
+        })
+}
+
+/// A client-owned Turn together with its live observer and durable identity.
+pub(crate) enum ObservedTurnSubmission {
+    Created {
+        observer: Option<TurnObserver>,
+        outcome: SubmitOutcome,
+        turn_id: String,
+    },
+    Existing {
+        run: Box<crate::storage::TurnRun>,
+        observer: Option<TurnObserver>,
+    },
+}
+
+/// Submits a client-owned Turn and returns its durable identity.
+pub(crate) async fn submit_observed_agent_turn_with_identity(
+    state: &Arc<TurnContext>,
+    mut context: SurfaceContext,
+    input: String,
+) -> Result<ObservedTurnSubmission, RejectReason> {
+    if context.request_key.is_empty() {
+        context.request_key = format!("tui:{}", uuid::Uuid::new_v4());
+    }
+    let request_key = context.request_key.clone();
+    let scheduled = ScheduledTurn {
+        turn_id: uuid::Uuid::new_v4().to_string(),
+        origin_id: context.origin_id.clone(),
+        context,
+        input,
+        input_kind: TurnInputKind::Direct,
+        config_snapshot: None,
+        received_at: Some(chrono::Utc::now().to_rfc3339()),
+        response_delivery: ResponseDelivery::ClientOwned,
+    };
+    match accept_scheduled_turn(state, scheduled).await {
+        Ok(AcceptedScheduledTurn::Created(scheduled)) => {
+            let turn_id = scheduled.turn_id.clone();
+            let observer = state.turn_observers.register_if_absent(request_key);
+            let outcome = schedule_and_spawn(state, *scheduled);
+            Ok(ObservedTurnSubmission::Created {
+                observer,
+                outcome,
+                turn_id,
+            })
+        }
+        Ok(AcceptedScheduledTurn::Existing(run)) => {
+            let observer = (!run.state.is_terminal())
+                .then(|| state.turn_observers.register_if_absent(request_key))
+                .flatten();
+            Ok(ObservedTurnSubmission::Existing { run, observer })
+        }
+        Err(reason) => Err(reason),
+    }
+}
+
+/// Submits an agent turn and starts execution immediately when the session is idle.
+///
+/// The turn is durably accepted (its full request persisted to `turn_runs` as
+/// `accepted`) **before** it is handed to the in-memory scheduler, so a crash
+/// during shutdown can never lose an accepted turn: the turn dispatcher resumes
+/// it from the database on the next startup.
+///
+/// Acceptance contract: once the DB commit succeeds the turn *is* accepted and
+/// the caller observes success. Every rejection (shutdown, terminated chain,
+/// origin tracker capacity) is decided **before** the commit, so a rejected
+/// turn never leaves a runnable row that the dispatcher would later execute.
+/// In-memory scheduler capacity after the commit is a wait-time problem, not a
+/// rejection: the turn stays `accepted` and the dispatcher retries as capacity
+/// frees.
+pub(crate) async fn submit_scheduled_turn(
+    state: &Arc<TurnContext>,
+    scheduled: ScheduledTurn,
+) -> SubmitOutcome {
+    match accept_scheduled_turn(state, scheduled).await {
+        Ok(AcceptedScheduledTurn::Created(scheduled)) => schedule_and_spawn(state, *scheduled),
+        Ok(AcceptedScheduledTurn::Existing(_)) => SubmitOutcome::Queued,
+        Err(reason) => SubmitOutcome::Rejected(reason),
+    }
+}
+
+/// Re-enqueues an already-durably-accepted turn (used by the turn dispatcher
+/// to resume or retry turns). Performs no acceptance work and no origin
+/// reservation: live turns reserved at intake, and recovered origins are
+/// rehydrated. The scheduler deduplicates by `turn_id`, so repeat dispatch is
+/// an idempotent no-op; capacity overflow defers to the next scan.
+pub(super) fn enqueue_durable_turn(
+    state: &Arc<TurnContext>,
+    scheduled: ScheduledTurn,
+) -> SubmitOutcome {
+    schedule_and_spawn(state, scheduled)
+}
+
+/// Schedules a turn that has already crossed the durable acceptance boundary.
+pub(crate) fn schedule_accepted_turn(state: &Arc<TurnContext>, scheduled: ScheduledTurn) {
+    let _ = schedule_and_spawn(state, scheduled);
+}
+
+/// Hands the turn to the in-memory scheduler, spawning execution immediately
+/// when the session is idle. A scheduler rejection (capacity) is converted to
+/// `Queued` rather than surfaced: the turn is already durably accepted, so it
+/// must never be reported as rejected to the caller. The dispatcher retries as
+/// capacity frees.
+fn schedule_and_spawn(state: &Arc<TurnContext>, scheduled: ScheduledTurn) -> SubmitOutcome {
+    // Shutdown gate: never start a new turn task once shutdown has begun. The
+    // durable turn stays in `turn_runs` and is resumed on the next startup, so
+    // the supervisor only owns the in-flight turns it is draining (the
+    // dispatcher, an input producer, is still running at this point and would
+    // otherwise spawn into the fresh post-drain JoinSet).
+    if state.supervisor.is_shutting_down() {
+        return SubmitOutcome::Queued;
+    }
+    match state.turn_scheduler.submit(scheduled) {
+        ScheduleResult::Started(turn) => {
+            let turn = *turn;
+            let state = Arc::clone(state);
+            let supervisor = Arc::clone(&state.supervisor);
+            supervisor.spawn_turn(Box::pin(async move {
+                execute_scheduled_turn(&state, turn).await;
+            }));
+            SubmitOutcome::Started
+        }
+        // Enqueued or already-owned by the scheduler: the turn waits in
+        // `turn_runs` for the dispatcher / completion drain.
+        ScheduleResult::Enqueued | ScheduleResult::AlreadyOwned => SubmitOutcome::Queued,
+        ScheduleResult::DeferredCapacity => {
+            tracing::debug!("turn deferred: in-memory scheduler at capacity; dispatcher retries");
+            SubmitOutcome::Queued
+        }
+    }
+}
+
 pub(crate) fn execute_scheduled_turn(
-    state: &AppState,
+    state: &TurnContext,
     turn: ScheduledTurn,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
     Box::pin(async move {
@@ -835,7 +996,7 @@ pub(crate) fn execute_scheduled_turn(
 // ---------------------------------------------------------------------------
 
 async fn prepare_scheduled_turn(
-    state: &AppState,
+    state: &TurnContext,
     mut turn: ScheduledTurn,
 ) -> Option<PreparedScheduledTurn> {
     turn.context.trace_id = uuid::Uuid::new_v4().to_string();
@@ -911,7 +1072,10 @@ enum DurableTurnStateLookup {
     Shutdown,
 }
 
-async fn load_durable_turn_state(state: &AppState, turn: &ScheduledTurn) -> DurableTurnStateLookup {
+async fn load_durable_turn_state(
+    state: &TurnContext,
+    turn: &ScheduledTurn,
+) -> DurableTurnStateLookup {
     let mut backoff = Duration::from_millis(20);
     const MAX_TURN_DB_BACKOFF: Duration = Duration::from_secs(5);
 
@@ -949,7 +1113,7 @@ async fn load_durable_turn_state(state: &AppState, turn: &ScheduledTurn) -> Dura
 }
 
 async fn begin_scheduled_turn(
-    state: &AppState,
+    state: &TurnContext,
     prepared: &PreparedScheduledTurn,
     current_state: Option<TurnRunState>,
     config_snapshot: &ConfigSnapshot,
@@ -1042,7 +1206,7 @@ async fn begin_scheduled_turn(
 
 /// Why the Turn's final message stopped early, when it did.
 async fn truncated_finish_reason(
-    state: &AppState,
+    state: &TurnContext,
     turn: &ScheduledTurn,
 ) -> Option<crate::llm::TruncationReason> {
     let turn_id = turn.turn_id.clone();
@@ -1063,7 +1227,7 @@ fn observer_key(turn: &ScheduledTurn) -> Option<&str> {
 }
 
 async fn retain_observer_for_staged_follow_up(
-    state: &AppState,
+    state: &TurnContext,
     turn: &ScheduledTurn,
 ) -> Result<bool, EgoPulseError> {
     let Some(request_key) = observer_key(turn) else {
@@ -1082,7 +1246,7 @@ async fn retain_observer_for_staged_follow_up(
 }
 
 async fn execute_and_publish_scheduled_turn(
-    state: &AppState,
+    state: &TurnContext,
     prepared: &PreparedScheduledTurn,
     current_state: Option<TurnRunState>,
     config_snapshot: Arc<ConfigSnapshot>,
@@ -1092,7 +1256,7 @@ async fn execute_and_publish_scheduled_turn(
     let session_key = &prepared.session_key;
     let observer_key = observer_key(turn);
     let adapter = if observer_key.is_none() {
-        state.channels.get(&turn.context.channel).cloned()
+        state.channels.get(&turn.context.channel)
     } else {
         None
     };
@@ -1206,12 +1370,12 @@ async fn execute_and_publish_scheduled_turn(
             );
             state
                 .turn_tracker
-                .set_terminal_reason(origin_id, scheduler::StopReason::LlmFailure);
+                .set_terminal_reason(origin_id, StopReason::LlmFailure);
             if let Err(persist_err) = persist_origin_terminal_reason(
                 state,
                 turn.context.scope,
                 origin_id,
-                scheduler::StopReason::LlmFailure,
+                StopReason::LlmFailure,
             )
             .await
             {
@@ -1224,7 +1388,7 @@ async fn execute_and_publish_scheduled_turn(
                 return;
             }
             if let Some(log_chat_id) = turn.context.channel_log_chat_id {
-                let reason = scheduler::StopReason::LlmFailure;
+                let reason = StopReason::LlmFailure;
                 if let Err(db_err) = call_blocking(state.db_for(turn.context.scope), move |db| {
                     db.store_system_event(log_chat_id, &reason)
                 })
@@ -1306,7 +1470,7 @@ fn record_turn_observation(
     }
 }
 
-async fn store_scheduled_turn_response(state: &AppState, turn: &ScheduledTurn, response: &str) {
+async fn store_scheduled_turn_response(state: &TurnContext, turn: &ScheduledTurn, response: &str) {
     if response.is_empty() {
         return;
     }
@@ -1333,7 +1497,7 @@ async fn store_scheduled_turn_response(state: &AppState, turn: &ScheduledTurn, r
 /// in-flight turn task can complete and be reaped by the supervisor drain.
 /// This is the single point that enforces "no new turn starts after shutdown
 /// begins" for turns already buffered in the in-memory scheduler.
-async fn drain_next_queued_turn(state: &AppState, session_key: &str) {
+async fn drain_next_queued_turn(state: &TurnContext, session_key: &str) {
     if let Some(next) = state.turn_scheduler.on_turn_completed(session_key) {
         if state.supervisor.is_shutting_down() {
             state.turn_tracker.release(&next.origin_id);
@@ -1360,7 +1524,7 @@ async fn drain_next_queued_turn(state: &AppState, session_key: &str) {
 /// Propagates any [`EgoPulseError`] returned by the single turn execution.
 /// Such failures are also recorded through `runtime_status.push_error`.
 pub(crate) async fn execute_observed_turn(
-    state: &AppState,
+    state: &TurnContext,
     context: &SurfaceContext,
     input: &str,
 ) -> Result<String, EgoPulseError> {
@@ -1384,10 +1548,10 @@ pub(crate) async fn execute_observed_turn(
 }
 
 async fn execute_turn_with_progress_and_snapshot(
-    state: &AppState,
+    state: &TurnContext,
     context: &SurfaceContext,
     input: &str,
-    input_kind: super::TurnInputKind,
+    input_kind: TurnInputKind,
     config_snapshot: Arc<ConfigSnapshot>,
     received_at: Option<String>,
     observer_key: Option<&str>,
@@ -1456,7 +1620,7 @@ async fn execute_turn_with_progress_and_snapshot(
     result
 }
 
-fn finish_observer(state: &AppState, turn: &ScheduledTurn, message: String) {
+fn finish_observer(state: &TurnContext, turn: &ScheduledTurn, message: String) {
     if let Some(request_key) = observer_key(turn) {
         state
             .turn_observers
@@ -1501,14 +1665,14 @@ fn tool_progress_enabled(config: &crate::config::Config, context: &SurfaceContex
 /// When the entry cannot be read the terminal state is unknown, so the fallback
 /// is the text that asks about the result. Falling back to the error summary
 /// could invite a retry of a Turn that already changed something.
-async fn failure_text_for_delivery(state: &AppState, turn: &ScheduledTurn) -> String {
+async fn failure_text_for_delivery(state: &TurnContext, turn: &ScheduledTurn) -> String {
     persisted_failure_message(state, turn)
         .await
         .unwrap_or_else(|| crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE.to_string())
 }
 
 /// Reads the conversation entry the failure was recorded as.
-async fn persisted_failure_message(state: &AppState, turn: &ScheduledTurn) -> Option<String> {
+async fn persisted_failure_message(state: &TurnContext, turn: &ScheduledTurn) -> Option<String> {
     let message_id = crate::storage::turn_failure_message_id(&turn.turn_id);
     call_blocking(state.db_for(turn.context.scope), move |db| {
         db.get_message_content(&message_id)
@@ -1594,9 +1758,11 @@ mod tests {
             .collect();
         let provider = RecordingProvider::new(responses, vec![0, 0]);
         let provider_observer = provider.clone();
-        let state = Arc::new(crate::test_util::build_state_with_provider(
-            dir.path().to_str().expect("utf8"),
-            Box::new(provider),
+        let state = Arc::new(TurnContext::from(
+            crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(provider),
+            ),
         ));
         let mut context = crate::test_util::cli_context("terminal-follow-up-events");
         context.request_key = "terminal-follow-up-client".to_string();
@@ -1620,7 +1786,7 @@ mod tests {
         let mut events = observer.events;
         let completion = observer.completion;
         let scheduled_json =
-            crate::runtime::turn::serialize_scheduled_turn(&scheduled).expect("serialize route");
+            crate::turn_contract::serialize_scheduled_turn(&scheduled).expect("serialize route");
         let target_turn_id = call_blocking(Arc::clone(&state.db), {
             let scheduled_json = scheduled_json.clone();
             move |db| match db.accept_or_get_turn(crate::storage::AcceptTurnParams {
@@ -1676,7 +1842,7 @@ mod tests {
         .expect("seed terminal staged rows");
 
         let mut terminal_turn =
-            crate::runtime::turn::deserialize_scheduled_turn(&scheduled_json).expect("decode");
+            crate::turn_contract::deserialize_scheduled_turn(&scheduled_json).expect("decode");
         terminal_turn.turn_id = target_turn_id;
         assert!(
             retain_observer_for_staged_follow_up(&state, &terminal_turn)
@@ -1850,16 +2016,16 @@ mod tests {
     async fn execute_scheduled_turn_generates_trace_id() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = TurnContext::from(crate::test_util::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
-        );
+        ));
         let context = crate::test_util::cli_context("sched-trace");
         assert!(context.trace_id.is_empty());
         let capture = TraceCapture::new();
         let _guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
-        let turn = crate::runtime::turn::ScheduledTurn {
+        let turn = crate::turn_contract::ScheduledTurn {
             turn_id: "turn-1".to_string(),
             context,
             input: "scheduled turn".to_string(),
@@ -1953,10 +2119,10 @@ mod tests {
         // the failure path is important because it must also close the event
         // stream.
         let success_dir = tempfile::tempdir().expect("tempdir");
-        let success_state = crate::test_util::build_state_with_provider(
+        let success_state = TurnContext::from(crate::test_util::build_state_with_provider(
             success_dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
-        );
+        ));
         let success_context = crate::test_util::cli_context("progress-success");
         let success_result = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1981,10 +2147,10 @@ mod tests {
             ))],
             vec![0],
         );
-        let failure_state = crate::test_util::build_state_with_provider(
+        let failure_state = TurnContext::from(crate::test_util::build_state_with_provider(
             failure_dir.path().to_str().expect("utf8"),
             Box::new(failure_provider),
-        );
+        ));
         let failure_context = crate::test_util::cli_context("progress-failure");
         let failure_result = tokio::time::timeout(
             Duration::from_secs(10),
@@ -2021,10 +2187,10 @@ mod tests {
             vec![0; retry_count],
         );
         let retry_observer = retry_provider.clone();
-        let state = crate::test_util::build_state_with_provider(
+        let state = TurnContext::from(crate::test_util::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(retry_provider),
-        );
+        ));
         let context = crate::test_util::cli_context("retryable-failure");
 
         // Act
@@ -2069,7 +2235,7 @@ mod tests {
 
     /// Reads the terminal state, the operator diagnostic, and the conversation
     /// entry a failed Turn recorded.
-    fn read_failure(state: &AppState) -> FailureFacts {
+    fn read_failure(state: &TurnContext) -> FailureFacts {
         let conn = state.db.get_conn().expect("connection");
         let (turn_state, diagnostic): (String, String) = conn
             .query_row("SELECT state, error_message FROM turn_runs", [], |row| {
@@ -2096,7 +2262,7 @@ mod tests {
     async fn run_failing_web_turn(
         request_key: &str,
         publish_delta: bool,
-    ) -> (tempfile::TempDir, AppState) {
+    ) -> (tempfile::TempDir, TurnContext) {
         let dir = tempfile::tempdir().expect("tempdir");
         let retry_count = crate::llm::MAX_ATTEMPTS;
         let provider = RecordingProvider::new(
@@ -2116,10 +2282,10 @@ mod tests {
         } else {
             provider
         };
-        let state = crate::test_util::build_state_with_provider(
+        let state = TurnContext::from(crate::test_util::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
-        );
+        ));
         let mut context = crate::test_util::cli_context(request_key);
         context.channel = "web".to_string();
         context.chat_type = "web".to_string();
@@ -2140,7 +2306,7 @@ mod tests {
 
     /// Accepts a Turn for `context` and records `failure` as its outcome.
     async fn seed_failed_turn(
-        state: &AppState,
+        state: &TurnContext,
         context: &SurfaceContext,
         failure: TurnFailure,
     ) -> ScheduledTurn {
@@ -2192,10 +2358,10 @@ mod tests {
     async fn delivery_text_prefers_the_entry_and_falls_back_neutral() {
         // Arrange: a failed Turn whose conversation entry already exists.
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = TurnContext::from(crate::test_util::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
-        );
+        ));
         let context = crate::test_util::cli_context("delivery-text");
         let turn = seed_failed_turn(
             &state,
@@ -2271,8 +2437,8 @@ mod tests {
     #[serial_test::serial]
     async fn scheduled_turn_logs_route_by_conversation_scope() {
         use crate::llm::MessagesResponse;
-        use crate::runtime::turn::ScheduledTurn;
         use crate::storage::call_blocking;
+        use crate::turn_contract::ScheduledTurn;
 
         // Arrange: state with secret DB + recording provider
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2285,10 +2451,10 @@ mod tests {
             })],
             vec![0],
         );
-        let mut state = crate::test_util::build_state_with_provider(
+        let mut state = TurnContext::from(crate::test_util::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
-        );
+        ));
         let secret_path = dir.path().join("runtime").join("secret.db");
         state.secret_db = Some(Arc::new(
             Database::new_secret(&secret_path).expect("secret db"),
@@ -2348,9 +2514,11 @@ mod tests {
         use crate::conversation::ConversationScope;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
-            dir.path().to_str().expect("utf8"),
-            Box::new(final_provider()),
+        let state = Arc::new(TurnContext::from(
+            crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(final_provider()),
+            ),
         ));
         // Inject a permanent storage fault so every recovery read fails.
         state
@@ -2371,10 +2539,10 @@ mod tests {
         use crate::conversation::ConversationScope;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = TurnContext::from(crate::test_util::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
-        );
+        ));
         let chat_id = state
             .db
             .resolve_or_create_chat_id("cli", "cli:rejection-text", "cli", "default")
@@ -2450,10 +2618,10 @@ mod tests {
         use crate::conversation::ConversationScope;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = TurnContext::from(crate::test_util::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
-        );
+        ));
         // Two transient failures, then recovery. The retry loop must keep
         // trying until the DB heals, then succeed.
         state
@@ -2478,8 +2646,8 @@ mod tests {
     async fn db_failure_during_dispatch_retries_and_preserves_turn_order() {
         use crate::conversation::ConversationScope;
         use crate::llm::MessagesResponse;
-        use crate::runtime::turn::ScheduleResult;
-        use crate::runtime::turn::ScheduledTurn;
+        use crate::turn_contract::ScheduleResult;
+        use crate::turn_contract::ScheduledTurn;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = RecordingProvider::new(
@@ -2499,9 +2667,11 @@ mod tests {
             ],
             vec![0, 0],
         );
-        let state = Arc::new(crate::test_util::build_state_with_provider(
-            dir.path().to_str().expect("utf8"),
-            Box::new(provider.clone()),
+        let state = Arc::new(TurnContext::from(
+            crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(provider.clone()),
+            ),
         ));
 
         // Two turns for the same session: A first, B queued behind it.
@@ -2567,20 +2737,21 @@ mod tests {
     #[serial_test::serial]
     async fn dispatch_re_scans_capacity_rejected_turn_after_capacity_frees() {
         use crate::conversation::ConversationScope;
-        use crate::runtime::channel_input;
-        use crate::runtime::turn::ScheduledTurn;
-        use crate::runtime::turn::SubmitOutcome;
         use crate::storage::call_blocking;
+        use crate::turn_contract::ScheduledTurn;
+        use crate::turn_contract::SubmitOutcome;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
-            dir.path().to_str().expect("utf8"),
-            Box::new(final_provider()),
+        let state = Arc::new(TurnContext::from(
+            crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(final_provider()),
+            ),
         ));
         state.supervisor.start_accepting();
 
         let session_key = "cli:session-blk1:agent:default";
-        let max_queued = super::super::scheduler::MAX_QUEUED_TURNS_PER_SESSION;
+        let max_queued = crate::turn_contract::MAX_QUEUED_TURNS_PER_SESSION;
         // Fill the per-session queue: 1 started + max_queued queued.
         for i in 0..=max_queued {
             let mut ctx = crate::test_util::cli_context("session-blk1");
@@ -2617,7 +2788,7 @@ mod tests {
             received_at: None,
             response_delivery: ResponseDelivery::Channel,
         };
-        let outcome = channel_input::submit_scheduled_turn(&state, turn_a).await;
+        let outcome = submit_scheduled_turn(&state, turn_a).await;
         assert!(
             matches!(outcome, SubmitOutcome::Queued),
             "turn A must be deferred (session queue full)"
@@ -2652,13 +2823,21 @@ mod tests {
         dispatch_durable_turns(&state)
             .await
             .expect("dispatch tick 2");
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-
-        let count = call_blocking(state.db_for(ConversationScope::Normal), |db| {
-            db.count_durable_pending()
+        let count = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let count = call_blocking(state.db_for(ConversationScope::Normal), |db| {
+                    db.count_durable_pending()
+                })
+                .await
+                .expect("count");
+                if count == 0 {
+                    break count;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         })
         .await
-        .expect("count");
+        .expect("turn A must finish within timeout");
         assert_eq!(
             count, 0,
             "turn A must have been dispatched and executed on tick 2"
@@ -2668,12 +2847,14 @@ mod tests {
     #[tokio::test]
     async fn persist_origin_terminal_reason_retries_until_db_recovers() {
         use crate::conversation::ConversationScope;
-        use crate::runtime::turn::StopReason;
+        use crate::turn_contract::StopReason;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
-            dir.path().to_str().expect("utf8"),
-            Box::new(final_provider()),
+        let state = Arc::new(TurnContext::from(
+            crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(final_provider()),
+            ),
         ));
         state
             .db_for(ConversationScope::Normal)
@@ -2695,8 +2876,8 @@ mod tests {
     #[serial_test::serial]
     async fn permanent_db_failure_keeps_session_blocked() {
         use crate::conversation::ConversationScope;
-        use crate::runtime::turn::ScheduleResult;
-        use crate::runtime::turn::ScheduledTurn;
+        use crate::turn_contract::ScheduleResult;
+        use crate::turn_contract::ScheduledTurn;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = crate::agent_loop::test_support::RecordingProvider::new(
@@ -2708,10 +2889,10 @@ mod tests {
             })],
             vec![0],
         );
-        let state = crate::test_util::build_state_with_provider(
+        let state = TurnContext::from(crate::test_util::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider.clone()),
-        );
+        ));
 
         let mut ctx = crate::test_util::cli_context("major-session");
         ctx.origin_id = uuid::Uuid::new_v4().to_string();
@@ -2787,9 +2968,11 @@ mod tests {
             })],
             vec![0],
         );
-        let state = Arc::new(crate::test_util::build_state_with_provider(
-            dir.path().to_str().expect("utf8"),
-            Box::new(provider.clone()),
+        let state = Arc::new(TurnContext::from(
+            crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(provider.clone()),
+            ),
         ));
         let chat_id = call_blocking(Arc::clone(&state.db), |db| {
             db.resolve_or_create_chat_id("cli", "invalid-payloads", "cli", "default")
@@ -2865,9 +3048,11 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = final_provider_for(2);
         let provider_observer = provider.clone();
-        let state = Arc::new(crate::test_util::build_state_with_provider(
-            dir.path().to_str().expect("utf8"),
-            Box::new(provider),
+        let state = Arc::new(TurnContext::from(
+            crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(provider),
+            ),
         ));
         let mut context = crate::test_util::cli_context("terminal-follow-up");
         context.request_key = "original-client-request".to_string();
@@ -2891,7 +3076,7 @@ mod tests {
         let mut events = observer.events;
         let completion = observer.completion;
         let scheduled_json =
-            crate::runtime::turn::serialize_scheduled_turn(&scheduled).expect("serialize route");
+            crate::turn_contract::serialize_scheduled_turn(&scheduled).expect("serialize route");
         let target_turn_id = call_blocking(Arc::clone(&state.db), {
             let scheduled_json = scheduled_json.clone();
             move |db| match db.accept_or_get_turn(crate::storage::AcceptTurnParams {
@@ -2947,7 +3132,7 @@ mod tests {
         .expect("seed terminal staged row");
 
         let mut terminal_turn =
-            crate::runtime::turn::deserialize_scheduled_turn(&scheduled_json).expect("decode");
+            crate::turn_contract::deserialize_scheduled_turn(&scheduled_json).expect("decode");
         terminal_turn.turn_id = target_turn_id.clone();
         assert!(
             retain_observer_for_staged_follow_up(&state, &terminal_turn)
@@ -3141,9 +3326,11 @@ mod tests {
     async fn staged_follow_up_read_failure_keeps_client_observer_for_retry() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
-            dir.path().to_str().expect("utf8"),
-            Box::new(final_provider()),
+        let state = Arc::new(TurnContext::from(
+            crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(final_provider()),
+            ),
         ));
         let mut context = crate::test_util::cli_context("staged-read-failure");
         context.request_key = "staged-read-failure-client".to_string();
@@ -3182,9 +3369,11 @@ mod tests {
 
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
-            dir.path().to_str().expect("utf8"),
-            Box::new(final_provider()),
+        let state = Arc::new(TurnContext::from(
+            crate::test_util::build_state_with_provider(
+                dir.path().to_str().expect("utf8"),
+                Box::new(final_provider()),
+            ),
         ));
         let turn_id = call_blocking(Arc::clone(&state.db), |db| {
             let chat_id =
@@ -3240,9 +3429,9 @@ mod tests {
     async fn resume_input_committed_turn_restarts_model_loop() {
         use crate::agent_loop::resume_input_committed_turn;
         use crate::llm::MessagesResponse;
-        use crate::runtime::turn::ScheduledTurn;
-        use crate::runtime::turn::serialize_scheduled_turn;
         use crate::storage::{AcceptOutcome, StoredMessage, TurnRunState};
+        use crate::turn_contract::ScheduledTurn;
+        use crate::turn_contract::serialize_scheduled_turn;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = RecordingProvider::new(
@@ -3254,10 +3443,10 @@ mod tests {
             })],
             vec![0],
         );
-        let state = crate::test_util::build_state_with_provider(
+        let state = TurnContext::from(crate::test_util::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
-        );
+        ));
         let runtime = state.turn_dependencies();
 
         let mut context = crate::test_util::cli_context("resume-input-committed");
@@ -3429,9 +3618,11 @@ mod tests {
             // Arrange: a root Turn fails on a transient provider error.
             let dir = tempfile::tempdir().expect("tempdir");
             let provider = failing_then(&["recovered answer"]);
-            let state = Arc::new(crate::test_util::build_state_with_provider(
-                dir.path().to_str().expect("utf8"),
-                Box::new(provider.clone()),
+            let state = Arc::new(TurnContext::from(
+                crate::test_util::build_state_with_provider(
+                    dir.path().to_str().expect("utf8"),
+                    Box::new(provider.clone()),
+                ),
             ));
             let context = crate::test_util::cli_context("recovery-continues");
             crate::agent_loop::process_turn(&state.turn_dependencies(), &context, "summarize it")
@@ -3493,9 +3684,11 @@ mod tests {
             // Arrange: the user sends another message after the failure.
             let dir = tempfile::tempdir().expect("tempdir");
             let provider = failing_then(&["answer to the next message"]);
-            let state = Arc::new(crate::test_util::build_state_with_provider(
-                dir.path().to_str().expect("utf8"),
-                Box::new(provider),
+            let state = Arc::new(TurnContext::from(
+                crate::test_util::build_state_with_provider(
+                    dir.path().to_str().expect("utf8"),
+                    Box::new(provider),
+                ),
             ));
             let context = crate::test_util::cli_context("recovery-superseded");
             let runtime = state.turn_dependencies();
@@ -3536,9 +3729,11 @@ mod tests {
         async fn recovery_waits_until_it_is_due() {
             // Arrange
             let dir = tempfile::tempdir().expect("tempdir");
-            let state = Arc::new(crate::test_util::build_state_with_provider(
-                dir.path().to_str().expect("utf8"),
-                Box::new(failing_then(&[])),
+            let state = Arc::new(TurnContext::from(
+                crate::test_util::build_state_with_provider(
+                    dir.path().to_str().expect("utf8"),
+                    Box::new(failing_then(&[])),
+                ),
             ));
             let context = crate::test_util::cli_context("recovery-not-due");
             crate::agent_loop::process_turn(&state.turn_dependencies(), &context, "first")

@@ -2,13 +2,16 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use super::ScheduledTurn;
 use crate::conversation::ConversationScope;
 use crate::observability::metrics;
 use crate::storage::RecoveredOrigin;
+use crate::turn_contract::{
+    MAX_GLOBAL_QUEUED_TURNS, MAX_QUEUED_TURNS_PER_SESSION, MAX_TRACKED_ORIGINS, ORIGIN_TTL,
+    RejectReason, ScheduleResult, ScheduledTurn, StopReason, evaluate_stop_conditions,
+};
 
 /// In-flight turn tracker used by the sleep scheduler to defer scheduled
 /// batches while an agent is actively processing a conversation turn.
@@ -50,174 +53,6 @@ impl ActiveTurnTracker {
         let turns = self.turns.lock().expect("active_turns lock");
         turns.values().map(|&c| c as usize).sum()
     }
-}
-
-/// Maximum chain depth for `agent_send` cascading (A→B→C…).
-pub(crate) const MAX_AGENT_CHAIN_DEPTH: usize = 4;
-
-/// Maximum turns allowed per human-originated input chain.
-pub(crate) const MAX_AGENT_TURNS_PER_INPUT: usize = 12;
-
-/// Maximum turns queued for a single session before new turns are rejected.
-///
-/// Bounds memory growth from a single hot session under burst load (e.g.
-/// webhook storms or channel floods) while preserving in-session ordering for
-/// the accepted window.
-pub(crate) const MAX_QUEUED_TURNS_PER_SESSION: usize = 32;
-
-/// Maximum turns queued across the whole runtime before new turns are rejected.
-///
-/// Bounds total scheduler memory across all sessions during sustained
-/// overload. Until a durable queue replaces the in-memory one, this is an
-/// explicit finite capacity rather than an unbounded delay.
-pub(crate) const MAX_GLOBAL_QUEUED_TURNS: usize = 512;
-
-/// Maximum distinct origin IDs tracked by [`TurnTracker`] before new origins
-/// are rejected. Each active human input chain has its own origin; this bounds
-/// tracker memory during prolonged high cardinality.
-pub(crate) const MAX_TRACKED_ORIGINS: usize = 4096;
-
-/// How long a completed or terminal origin is retained before TTL eviction.
-///
-/// Lets the chain guard reject late follow-up turns for the same origin while
-/// keeping the tracker bounded. Active chains refresh `last_touched` on every
-/// operation and are never evicted while progressing.
-pub(crate) const ORIGIN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// Reasons a scheduled turn may be rejected or stopped.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StopReason {
-    ChainDepthExceeded,
-    TurnCountExceeded,
-    AgentNotFound,
-    LlmFailure,
-}
-
-impl std::fmt::Display for StopReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ChainDepthExceeded => write!(f, "chain_depth_exceeded"),
-            Self::TurnCountExceeded => write!(f, "turn_count_exceeded"),
-            Self::AgentNotFound => write!(f, "agent_not_found"),
-            Self::LlmFailure => write!(f, "llm_failure"),
-        }
-    }
-}
-
-impl std::str::FromStr for StopReason {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "chain_depth_exceeded" => Ok(Self::ChainDepthExceeded),
-            "turn_count_exceeded" => Ok(Self::TurnCountExceeded),
-            "agent_not_found" => Ok(Self::AgentNotFound),
-            "llm_failure" => Ok(Self::LlmFailure),
-            other => Err(format!("unknown StopReason: {other}")),
-        }
-    }
-}
-
-/// Reason a turn was rejected by the scheduler queue capacity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RejectReason {
-    /// The per-session queue reached [`MAX_QUEUED_TURNS_PER_SESSION`].
-    SessionQueueFull,
-    /// The runtime-wide queue reached [`MAX_GLOBAL_QUEUED_TURNS`].
-    GlobalQueueFull,
-    /// The request key was already used for a different payload.
-    RequestConflict,
-    /// The origin tracker reached [`MAX_TRACKED_ORIGINS`] capacity for a new
-    /// origin. The turn is refused at acceptance so it is never silently
-    /// dropped after a `202 Accepted` was already returned.
-    OriginTrackerFull,
-    /// The origin already recorded a terminal stop reason (its chain
-    /// terminated earlier). Refused at acceptance rather than accepted and
-    /// dropped later.
-    ChainTerminated,
-    /// The runtime supervisor has stopped accepting new input (shutdown in
-    /// progress). Refused at acceptance so external callers learn the runtime
-    /// is draining instead of accepting work it cannot start.
-    Shutdown,
-    /// The durable accept (persisting the request to `turn_runs`) failed, so
-    /// the turn cannot be made crash-safe. Refused at acceptance so the caller
-    /// can retry instead of accepting work that may be lost on crash.
-    Internal,
-}
-
-impl RejectReason {
-    /// Machine-readable code for the rejection, suitable for error responses
-    /// and metric labels.
-    pub(crate) fn as_str(&self) -> &'static str {
-        match self {
-            Self::SessionQueueFull => "session_queue_full",
-            Self::GlobalQueueFull => "global_queue_full",
-            Self::RequestConflict => "request_conflict",
-            Self::OriginTrackerFull => "tracker_full",
-            Self::ChainTerminated => "chain_terminated",
-            Self::Shutdown => "shutdown",
-            Self::Internal => "internal",
-        }
-    }
-
-    /// User-facing message describing why the turn was rejected.
-    ///
-    /// Used in API/webhook responses so the reason is not masked behind a
-    /// generic "queue at capacity" string when the rejection is actually a
-    /// tracker-capacity or chain-terminated condition.
-    pub(crate) fn message(&self) -> &'static str {
-        match self {
-            Self::SessionQueueFull => "session turn queue is at capacity",
-            Self::GlobalQueueFull => "global turn queue is at capacity",
-            Self::RequestConflict => "request id was already used for different input",
-            Self::OriginTrackerFull => "origin turn tracker is at capacity",
-            Self::ChainTerminated => "turn chain already terminated",
-            Self::Shutdown => "runtime is shutting down",
-            Self::Internal => "internal error during turn acceptance",
-        }
-    }
-}
-
-impl std::fmt::Display for RejectReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Internal result of [`TurnScheduler::submit`].
-///
-/// Each variant names exactly one outcome so the caller does not have to read
-/// comments to distinguish them:
-/// - `Started` hands the turn back so the caller can begin execution.
-/// - `Enqueued` buffered the turn behind an in-progress turn for this session.
-/// - `AlreadyOwned` is an idempotent no-op: the same `turn_id` is already
-///   running or queued, so a dispatcher re-scan does not enqueue a duplicate.
-/// - `DeferredCapacity` hit the per-session or global in-memory capacity. The
-///   turn is already durably accepted, so this is a wait-time problem for the
-///   dispatcher, never a caller-visible rejection; the durable intake maps it
-///   to [`SubmitOutcome::Queued`]. Acceptance-level capacity rejection
-///   (`session_queue_full` / `global_queue_full`) is decided earlier, in the
-///   same transaction as the durable commit.
-pub(crate) enum ScheduleResult {
-    Started(Box<ScheduledTurn>),
-    /// Buffered behind an in-progress turn for this session.
-    Enqueued,
-    /// Same `turn_id` already running or queued (idempotent re-dispatch no-op).
-    AlreadyOwned,
-    /// Per-session or global in-memory capacity full; defer to the dispatcher.
-    DeferredCapacity,
-}
-
-/// Caller-facing outcome of submitting a turn.
-///
-/// Mirrors [`ScheduleResult`] but without the turn payload, since execution is
-/// spawned inside the submit path. Lets callers distinguish an accepted turn
-/// (immediately started or queued) from a rejected one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SubmitOutcome {
-    Started,
-    Queued,
-    Rejected(RejectReason),
 }
 
 /// Clock abstraction used by [`TurnTracker`] for TTL pruning.
@@ -638,7 +473,7 @@ impl TurnScheduler {
     ///
     /// Per-session and global limits are checked under a single lock and no
     /// async work runs while the lock is held. Rejection metrics are recorded
-    /// by the caller ([`submit_scheduled_turn`](crate::runtime::channel_input)),
+    /// by the caller ([`submit_scheduled_turn`](crate::turn)),
     /// not here, so each rejected turn is counted exactly once.
     pub(crate) fn submit(&self, turn: ScheduledTurn) -> ScheduleResult {
         let mut inner = self.inner.lock().expect("turn_scheduler lock");
@@ -728,28 +563,6 @@ impl Default for TurnScheduler {
     }
 }
 
-/// Evaluates all stop conditions for a scheduled turn.
-///
-/// Returns `Some(StopReason)` if the turn should be rejected, or `None` if
-/// execution may proceed.
-pub(crate) fn evaluate_stop_conditions(
-    chain_depth: usize,
-    turn_count: usize,
-    agent_id: &str,
-    valid_agent_ids: &[&str],
-) -> Option<StopReason> {
-    if chain_depth > MAX_AGENT_CHAIN_DEPTH {
-        return Some(StopReason::ChainDepthExceeded);
-    }
-    if turn_count > MAX_AGENT_TURNS_PER_INPUT {
-        return Some(StopReason::TurnCountExceeded);
-    }
-    if !valid_agent_ids.contains(&agent_id) {
-        return Some(StopReason::AgentNotFound);
-    }
-    None
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
@@ -798,6 +611,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use crate::conversation::SurfaceContext;
+    use std::time::Duration;
 
     fn test_context(agent_id: &str) -> SurfaceContext {
         SurfaceContext::new(
@@ -814,11 +628,11 @@ mod tests {
             turn_id: format!("turn-{agent_id}-{origin_id}"),
             context: test_context(agent_id),
             input: "hello".to_string(),
-            input_kind: crate::runtime::turn::TurnInputKind::Direct,
+            input_kind: crate::turn_contract::TurnInputKind::Direct,
             origin_id: origin_id.to_string(),
             config_snapshot: None,
             received_at: None,
-            response_delivery: crate::runtime::turn::ResponseDelivery::Channel,
+            response_delivery: crate::turn_contract::ResponseDelivery::Channel,
         }
     }
 
@@ -855,21 +669,6 @@ mod tests {
     }
 
     // ---- ScheduledTurn tests ----
-
-    #[test]
-    fn scheduled_turn_from_surface_context() {
-        let turn = test_turn("agent_a", "orig-1");
-        assert_eq!(turn.context.agent_id, "agent_a");
-        assert_eq!(turn.input, "hello");
-        assert_eq!(turn.origin_id, "orig-1");
-        assert_eq!(turn.context.chain_depth, 0);
-    }
-
-    #[test]
-    fn scheduled_turn_session_key_matches_surface() {
-        let turn = test_turn("agent_a", "orig-1");
-        assert_eq!(turn.session_key(), turn.context.session_key());
-    }
 
     // ---- TurnScheduler tests ----
 
@@ -1041,12 +840,6 @@ mod tests {
     fn stop_condition_agent_not_found() {
         let result = evaluate_stop_conditions(0, 0, "unknown", &["agent_a"]);
         assert_eq!(result, Some(StopReason::AgentNotFound));
-    }
-
-    #[test]
-    fn stop_condition_none_when_all_ok() {
-        let result = evaluate_stop_conditions(1, 5, "agent_a", &["agent_a"]);
-        assert_eq!(result, None);
     }
 
     // ---- TurnTracker tests ----

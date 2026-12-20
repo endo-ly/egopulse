@@ -3,7 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent};
 use std::ops::Range;
 
-use crate::runtime::local_api::protocol::{SessionReference, SessionSummary};
+use crate::local_api::protocol::{SessionReference, SessionSummary};
 
 /// A local action emitted by the session overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]

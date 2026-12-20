@@ -213,7 +213,7 @@ fn unexpected_response(operation: &str, response: Response) -> EgoPulseError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::local_api::protocol::{Response, ResponseEnvelope};
+    use crate::local_api::protocol::{Response, ResponseEnvelope};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 

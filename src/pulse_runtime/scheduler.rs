@@ -7,12 +7,12 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
+use super::PulseContext;
 use crate::config::AgentId;
 use crate::error::EgoPulseError;
-use crate::pulse::capsule::RecoveryContext;
-use crate::pulse::definition::TemporalIntention;
-use crate::pulse::runner::{ActivationResult, ToolPhase};
-use crate::runtime::AppState;
+use crate::pulse_core::definition::TemporalIntention;
+use crate::pulse_runtime::capsule::RecoveryContext;
+use crate::pulse_runtime::runner::{ActivationResult, ToolPhase};
 use crate::storage::{Database, PulseRun, Recovery};
 
 const PULSE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(45 * 60);
@@ -60,8 +60,8 @@ fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///    output or record the failure
 /// 3. If parse error for one agent → warn and continue to next agent
 /// 4. If execution error for one intention → warn and continue to next intention
-pub(crate) async fn run_pulse_scan(state: &AppState) {
-    let snapshot = state.config_manager.current_blocking();
+pub(crate) async fn run_pulse_scan(state: &dyn PulseContext) {
+    let snapshot = state.config_manager().current_blocking();
 
     let timezone = snapshot.config.timezone.as_str();
 
@@ -83,24 +83,25 @@ pub(crate) async fn run_pulse_scan(state: &AppState) {
 
 /// Scan a single agent's PULSE.yaml and process all due intentions.
 async fn scan_agent(
-    state: &AppState,
+    state: &dyn PulseContext,
     state_root: &Path,
     agent_id: &AgentId,
     timezone: &str,
     now: chrono::DateTime<Utc>,
     snapshot: Arc<crate::config::manager::ConfigSnapshot>,
 ) {
-    let definition = match super::definition::load_pulse_definition(state_root, agent_id.as_str()) {
-        Ok(d) => d,
-        Err(e) => {
-            warn!(
-                agent_id = %agent_id,
-                error = %e,
-                "pulse scan: failed to load PULSE.yaml, skipping agent"
-            );
-            return;
-        }
-    };
+    let definition =
+        match crate::pulse_core::definition::load_pulse_definition(state_root, agent_id.as_str()) {
+            Ok(d) => d,
+            Err(e) => {
+                warn!(
+                    agent_id = %agent_id,
+                    error = %e,
+                    "pulse scan: failed to load PULSE.yaml, skipping agent"
+                );
+                return;
+            }
+        };
 
     abandon_inactive_recoveries(state, agent_id.as_str(), &definition).await;
 
@@ -141,9 +142,9 @@ struct StartedRun {
 /// Abandons pending recoveries of intentions that will no longer run: every
 /// intention of a disabled definition, and removed or disabled intentions.
 async fn abandon_inactive_recoveries(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
-    definition: &super::definition::PulseDefinition,
+    definition: &crate::pulse_core::definition::PulseDefinition,
 ) {
     let (active, reason): (Vec<String>, &'static str) = if definition.enabled {
         (
@@ -158,7 +159,7 @@ async fn abandon_inactive_recoveries(
     } else {
         (Vec::new(), "pulse_disabled")
     };
-    let result = crate::storage::call_blocking(Arc::clone(&state.db), {
+    let result = crate::storage::call_blocking(Arc::clone(state.db()), {
         let agent_id = agent_id.to_string();
         move |db| db.abandon_pulse_recoveries(&agent_id, &active, reason)
     })
@@ -182,10 +183,10 @@ async fn abandon_inactive_recoveries(
 /// not need to wait the full 45 minutes.
 #[allow(clippy::too_many_arguments)]
 async fn process_intention_with_activation_timeout(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &AgentId,
     intention: &TemporalIntention,
-    default_delivery: Option<&super::definition::DeliverySpec>,
+    default_delivery: Option<&crate::pulse_core::definition::DeliverySpec>,
     timezone: &str,
     now: chrono::DateTime<Utc>,
     activation_timeout: Duration,
@@ -200,7 +201,7 @@ async fn process_intention_with_activation_timeout(
 
     // 2. A pending recovery owns the intention until it runs, so the normal
     //    schedule never starts a second activation of the same intention.
-    let pending = match crate::storage::call_blocking(Arc::clone(&state.db), {
+    let pending = match crate::storage::call_blocking(Arc::clone(state.db()), {
         let agent_id = agent_id_str.to_string();
         let intention_id = intention.id.clone();
         move |db| db.pending_pulse_recovery(&agent_id, &intention_id)
@@ -229,10 +230,11 @@ async fn process_intention_with_activation_timeout(
     };
 
     // 3. Resolve home surface
-    let available_channels = state.channels.names();
+    let channel_names = state.channels().names();
+    let available_channels: Vec<&str> = channel_names.iter().map(String::as_str).collect();
     let explicit_delivery = run.intention.delivery.as_ref().or(default_delivery);
     let home_surface = match super::capsule::resolve_home_surface(
-        &state.db,
+        state.db(),
         agent_id_str,
         &available_channels,
         explicit_delivery,
@@ -263,7 +265,7 @@ async fn process_intention_with_activation_timeout(
     // 4. Build capsule
     // Long-term memory is already injected via build_system_prompt() in the
     // system prompt; the capsule does not repeat it.
-    let recent_messages = load_recent_messages(&state.db, home_surface.chat_id).await;
+    let recent_messages = load_recent_messages(state.db(), home_surface.chat_id).await;
     let now_rfc3339 = now.to_rfc3339();
     let capsule = match &run.recovery {
         Some(recovery) => super::capsule::build_recovery_capsule(
@@ -305,11 +307,11 @@ async fn process_intention_with_activation_timeout(
     //    a reschedule to tomorrow) survives.
     if matches!(
         intention.schedule,
-        super::definition::TemporalSchedule::Once { .. }
+        crate::pulse_core::definition::TemporalSchedule::Once { .. }
     ) {
         let state_root = snapshot.config.state_root.clone();
-        let _guard = super::definition::pulse_file_lock();
-        match super::definition::archive_intention(
+        let _guard = crate::pulse_core::definition::pulse_file_lock();
+        match crate::pulse_core::definition::archive_intention(
             std::path::Path::new(&state_root),
             agent_id_str,
             intention,
@@ -343,7 +345,7 @@ async fn process_intention_with_activation_timeout(
 /// Starts the run of a due intention, or returns `None` when it is not due,
 /// already ran for this due key, or must wait for an active Turn.
 async fn start_due_run(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
     intention: &TemporalIntention,
     timezone: &str,
@@ -354,9 +356,9 @@ async fn start_due_run(
     //    consult this value and must not be affected by a fetch failure.
     let last_success_at = if matches!(
         intention.schedule,
-        super::definition::TemporalSchedule::Interval { .. }
+        crate::pulse_core::definition::TemporalSchedule::Interval { .. }
     ) {
-        match load_last_success_started_at(&state.db, agent_id, &intention.id).await {
+        match load_last_success_started_at(state.db(), agent_id, &intention.id).await {
             Ok(dt) => dt,
             Err(e) => {
                 warn!(
@@ -371,15 +373,20 @@ async fn start_due_run(
     } else {
         None
     };
-    let due_check =
-        super::definition::check_due(agent_id, intention, now, timezone, last_success_at);
+    let due_check = crate::pulse_core::definition::check_due(
+        agent_id,
+        intention,
+        now,
+        timezone,
+        last_success_at,
+    );
     if !due_check.due {
         return None;
     }
 
-    let is_active = state.active_turns.is_active(agent_id);
+    let is_active = state.active_turns().is_active(agent_id);
     let decision = match super::capsule::evaluate_gate(
-        &state.db,
+        state.db(),
         agent_id,
         &intention.id,
         &due_check.due_key,
@@ -407,7 +414,7 @@ async fn start_due_run(
 
     let pulse_run_id = uuid::Uuid::new_v4().to_string();
     if let Err(e) = create_pulse_run(
-        &state.db,
+        state.db(),
         &pulse_run_id,
         agent_id,
         &intention.id,
@@ -434,14 +441,14 @@ async fn start_due_run(
 /// Starts the run of a pending recovery once it is due and the agent is idle.
 /// The recovery keeps the attention its failed run was activated with.
 async fn start_recovery_run(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
     intention: &TemporalIntention,
     now: DateTime<Utc>,
     recovery: Recovery,
     failed: PulseRun,
 ) -> Option<StartedRun> {
-    if !recovery.is_due(now) || state.active_turns.is_active(agent_id) {
+    if !recovery.is_due(now) || state.active_turns().is_active(agent_id) {
         return None;
     }
 
@@ -451,7 +458,7 @@ async fn start_recovery_run(
     }
     let pulse_run_id = uuid::Uuid::new_v4().to_string();
     let due_key = format!("{}:recovery:{}", failed.due_key, recovery.attempt);
-    let started = crate::storage::call_blocking(Arc::clone(&state.db), {
+    let started = crate::storage::call_blocking(Arc::clone(state.db()), {
         let recovery_id = recovery.recovery_id.clone();
         let pulse_run_id = pulse_run_id.clone();
         let failed = failed.clone();
@@ -499,7 +506,7 @@ async fn start_recovery_run(
 /// successfully. A failed activation is recorded with the tool phases it
 /// completed, and its recovery is planned by the failure record.
 async fn run_activation(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
     run: &StartedRun,
     home_surface: &super::capsule::HomeSurface,
@@ -590,8 +597,8 @@ async fn run_activation(
     true
 }
 
-async fn mark_skipped(state: &AppState, pulse_run_id: &str, reason: &str) {
-    if let Err(e) = update_run_skipped(&state.db, pulse_run_id, reason).await {
+async fn mark_skipped(state: &dyn PulseContext, pulse_run_id: &str, reason: &str) {
+    if let Err(e) = update_run_skipped(state.db(), pulse_run_id, reason).await {
         warn!(
             pulse_run_id = %pulse_run_id,
             error = %e,
@@ -673,14 +680,14 @@ async fn load_last_success_started_at(
 /// same tick window. Runs until `shutdown` is cancelled, at which point it
 /// returns promptly.
 pub(crate) async fn run_pulse_scheduler(
-    state: Arc<AppState>,
+    state: Arc<dyn PulseContext>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
-    let mut changes = state.config_manager.subscribe();
+    let mut changes = state.config_manager().subscribe();
     info!("pulse scheduler started");
 
     loop {
-        let snapshot = state.config_manager.current_blocking();
+        let snapshot = state.config_manager().current_blocking();
         let pulse = snapshot.config.pulse();
         let tick_interval = Duration::from_secs(pulse.tick_interval_secs);
 
@@ -699,10 +706,10 @@ pub(crate) async fn run_pulse_scheduler(
                 }
                 continue;
             }
-            _ = super::definition::pulse_changed().notified() => {}
+            _ = crate::pulse_core::definition::pulse_changed().notified() => {}
             _ = tokio::time::sleep(delay) => {}
         }
-        run_pulse_scan(&state).await;
+        run_pulse_scan(state.as_ref()).await;
     }
 }
 
@@ -723,7 +730,7 @@ fn earliest_once_due(
 
     for agent_id in snapshot.config.agents.keys() {
         let Ok(definition) =
-            super::definition::load_pulse_definition(state_root, agent_id.as_str())
+            crate::pulse_core::definition::load_pulse_definition(state_root, agent_id.as_str())
         else {
             continue;
         };
@@ -737,11 +744,12 @@ fn earliest_once_due(
             }
             if !matches!(
                 intention.schedule,
-                super::definition::TemporalSchedule::Once { .. }
+                crate::pulse_core::definition::TemporalSchedule::Once { .. }
             ) {
                 continue;
             }
-            let Some(due) = super::definition::estimate_next_due(intention, now, timezone, None)
+            let Some(due) =
+                crate::pulse_core::definition::estimate_next_due(intention, now, timezone, None)
             else {
                 continue;
             };
@@ -777,6 +785,7 @@ fn next_scan_delay(
 mod tests {
     use super::*;
     use crate::config::{AgentConfig, AgentId, PulseConfig};
+    use crate::runtime::AppState;
     use crate::storage::PulseRunStatus;
     use std::fs;
 
@@ -815,7 +824,7 @@ mod tests {
             }
         }
 
-        let mut channels = crate::channels::registry::ChannelRegistry::new();
+        let mut channels = crate::channels::ChannelRegistry::new();
         channels.register(Arc::new(MockChannelAdapter("discord")));
         channels.register(Arc::new(MockChannelAdapter("telegram")));
 
@@ -983,8 +992,8 @@ intentions:
         let earliest = earliest_once_due(&snapshot, now);
 
         // Assert: the 2999-01-02 once wins over 2999-01-03 and the daily is ignored
-        let expected = super::super::definition::estimate_next_due(
-            &super::super::definition::load_pulse_definition(
+        let expected = crate::pulse_core::definition::estimate_next_due(
+            &crate::pulse_core::definition::load_pulse_definition(
                 std::path::Path::new(&snapshot.config.state_root),
                 "agent-b",
             )
@@ -1377,8 +1386,7 @@ intentions:
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
         config.channels.clear();
-        let socket_path =
-            crate::runtime::local_api::socket_path(std::path::Path::new(&config.state_root));
+        let socket_path = crate::local_api::socket_path(std::path::Path::new(&config.state_root));
 
         let state = crate::runtime::build_app_state(config)
             .await
@@ -1628,7 +1636,7 @@ intentions:
             PulseRunStatus::Success
         );
 
-        let definition = super::super::definition::load_pulse_definition(
+        let definition = crate::pulse_core::definition::load_pulse_definition(
             std::path::Path::new(dir.path().to_str().expect("utf8")),
             "default",
         )
@@ -1668,7 +1676,7 @@ intentions:
             PulseRunStatus::Skipped
         );
 
-        let definition = super::super::definition::load_pulse_definition(
+        let definition = crate::pulse_core::definition::load_pulse_definition(
             std::path::Path::new(dir.path().to_str().expect("utf8")),
             "default",
         )
@@ -1797,7 +1805,7 @@ intentions:
             .resolve_or_create_chat_id("discord", "discord:123", "dm", "default")
             .expect("chat");
 
-        let definition = super::super::definition::load_pulse_definition(
+        let definition = crate::pulse_core::definition::load_pulse_definition(
             std::path::Path::new(&state.config.state_root),
             "default",
         )
@@ -1855,7 +1863,7 @@ intentions:
             .resolve_or_create_chat_id("discord", "discord:123", "dm", "default")
             .expect("chat");
 
-        let definition = super::super::definition::load_pulse_definition(
+        let definition = crate::pulse_core::definition::load_pulse_definition(
             std::path::Path::new(&state.config.state_root),
             "default",
         )
@@ -1950,7 +1958,7 @@ intentions:
         now: DateTime<Utc>,
         activation_timeout: Duration,
     ) {
-        let definition = super::super::definition::load_pulse_definition(
+        let definition = crate::pulse_core::definition::load_pulse_definition(
             std::path::Path::new(&state.config.state_root),
             "default",
         )

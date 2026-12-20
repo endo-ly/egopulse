@@ -79,7 +79,7 @@ impl OpenAiProvider {
     pub(crate) fn new(config: &ResolvedLlmConfig) -> Result<Self, LlmError> {
         let http = shared_http_client()?;
 
-        let is_codex = crate::config::provider::is_codex_provider(&config.provider);
+        let is_codex = crate::config::types::is_codex_provider(&config.provider);
         let (api_key, account_id) = if is_codex {
             let auth = crate::config::codex_auth::resolve_codex_auth()
                 .map_err(|error| LlmError::InitFailed(error.to_string()))?;
@@ -1115,7 +1115,7 @@ mod tests {
     async fn codex_429_is_not_retried_inside_the_provider() {
         let codex_dir = tempfile::tempdir().expect("tempdir");
         let _env =
-            crate::test_env::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-codex-token")
+            crate::test_util::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-codex-token")
                 .also_set("CODEX_HOME", codex_dir.path());
         crate::config::codex_auth::test_support::clear_auth_cache();
 
@@ -1359,7 +1359,7 @@ mod tests {
     async fn streams_codex_text_deltas_via_on_delta() {
         let codex_dir = tempfile::tempdir().expect("tempdir");
         let _env =
-            crate::test_env::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-codex-token")
+            crate::test_util::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-codex-token")
                 .also_set("CODEX_HOME", codex_dir.path());
         crate::config::codex_auth::test_support::clear_auth_cache();
 

@@ -1069,20 +1069,6 @@ impl Database {
 // ---------------------------------------------------------------------------
 
 impl Database {
-    /// Seeds or replaces a session snapshot unconditionally.
-    ///
-    /// Production paths must use the CAS-aware writers ([`Self::store_message_with_session`],
-    /// [`Self::replace_session_snapshot`], [`Self::truncate_session_messages`]).
-    #[cfg(test)]
-    pub(crate) fn save_session(
-        &self,
-        chat_id: i64,
-        messages_json: &str,
-    ) -> Result<(), StorageError> {
-        self.update_session_snapshot(chat_id, messages_json, None)?;
-        Ok(())
-    }
-
     /// Updates the user-facing session metadata of one chat.
     ///
     /// * `name`: `None` leaves the title untouched, `Some(None)` clears it and
@@ -1399,6 +1385,22 @@ impl Database {
             finish_reason: None,
         };
         self.store_channel_log_message(&message).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    impl Database {
+        pub(crate) fn save_session(
+            &self,
+            chat_id: i64,
+            messages_json: &str,
+        ) -> Result<(), StorageError> {
+            self.update_session_snapshot(chat_id, messages_json, None)?;
+            Ok(())
+        }
     }
 }
 
@@ -2729,7 +2731,7 @@ mod tests {
         let chat_id = db.resolve_channel_log_chat_id(300).expect("create");
         db.store_system_event(
             chat_id,
-            &crate::runtime::turn::StopReason::ChainDepthExceeded,
+            &crate::turn_contract::StopReason::ChainDepthExceeded,
         )
         .expect("store");
 
@@ -2745,7 +2747,7 @@ mod tests {
         let chat_id = db.resolve_channel_log_chat_id(301).expect("create");
         db.store_system_event(
             chat_id,
-            &crate::runtime::turn::StopReason::TurnCountExceeded,
+            &crate::turn_contract::StopReason::TurnCountExceeded,
         )
         .expect("store");
 
@@ -2844,7 +2846,7 @@ mod tests {
         let (db, _dir) = test_db();
 
         let chat_id = db.resolve_channel_log_chat_id(500).expect("create");
-        db.store_system_event(chat_id, &crate::runtime::turn::StopReason::LlmFailure)
+        db.store_system_event(chat_id, &crate::turn_contract::StopReason::LlmFailure)
             .expect("store");
 
         let msgs = db.get_all_messages(chat_id).expect("messages");
@@ -2860,7 +2862,7 @@ mod tests {
         let chat_id = db.resolve_channel_log_chat_id(600).expect("create");
         db.store_system_event(
             chat_id,
-            &crate::runtime::turn::StopReason::ChainDepthExceeded,
+            &crate::turn_contract::StopReason::ChainDepthExceeded,
         )
         .expect("store");
 

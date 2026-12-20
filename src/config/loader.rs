@@ -448,7 +448,7 @@ pub(super) fn validate_runtime_candidate(config: &Config) -> Result<(), ConfigEr
             .api_key
             .as_ref()
             .is_none_or(|api_key| api_key.value().trim().is_empty())
-            && !super::provider::provider_allows_empty_api_key(
+            && !super::types::provider_allows_empty_api_key(
                 provider_id.as_str(),
                 &provider.base_url,
             )
@@ -1039,7 +1039,7 @@ fn normalize_provider_map(
         let label = normalize_string(file_provider.label).unwrap_or_else(|| key.to_string());
         let base_url = normalize_string(file_provider.base_url)
             .or_else(|| {
-                super::provider::is_codex_provider(key.as_str())
+                super::types::is_codex_provider(key.as_str())
                     .then_some("https://chatgpt.com/backend-api/codex".to_string())
             })
             .ok_or_else(|| ConfigError::MissingProviderBaseUrl {
@@ -1075,7 +1075,7 @@ fn normalize_provider_map(
         let api_key = resolve_string_or_ref(file_provider.api_key, dotenv)?;
         if !allow_missing_api_key
             && api_key.is_none()
-            && !super::provider::provider_allows_empty_api_key(key.as_str(), &base_url)
+            && !super::types::provider_allows_empty_api_key(key.as_str(), &base_url)
         {
             return Err(ConfigError::MissingProviderApiKey {
                 provider: key.to_string(),

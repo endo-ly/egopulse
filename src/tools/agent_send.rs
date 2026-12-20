@@ -12,12 +12,12 @@ use serde_json::json;
 use crate::config::{AgentConfig, AgentId};
 use crate::conversation::{ConversationScope, SurfaceContext};
 use crate::llm::ToolDefinition;
-use crate::runtime::TurnIntake;
-use crate::runtime::turn::SubmitOutcome;
-use crate::runtime::turn::{ResponseDelivery, ScheduledTurn, TurnInputKind};
-use crate::runtime::turn::{StopReason, evaluate_stop_conditions};
+use crate::ports::channel::ChannelDirectory;
 use crate::storage::{MessageKind, StoredMessage, call_blocking};
 use crate::tools::{Tool, ToolExecutionContext, ToolResult, parse_params, schema_object};
+use crate::turn_contract::SubmitOutcome;
+use crate::turn_contract::{ResponseDelivery, ScheduledTurn, TurnInputKind, TurnSubmitter};
+use crate::turn_contract::{StopReason, evaluate_stop_conditions};
 
 use super::{ToolErrorKind, sanitize_tool_result};
 
@@ -35,13 +35,13 @@ pub(crate) struct AgentSendTool {
     config_manager: Arc<crate::config::ConfigManager>,
     db: Arc<crate::storage::Database>,
     secret_db: Option<Arc<crate::storage::Database>>,
-    channels: Arc<crate::channels::registry::ChannelRegistry>,
+    channels: Arc<dyn ChannelDirectory>,
     /// Shared durable-turn intake. Injected at construction so the tool never
     /// holds a reference back to the whole `AppState`: it durably accepts its
     /// target turn (`turn_runs` committed) **before** `delivered: true` is
     /// returned, closing the crash window where an in-memory hand-off could
     /// lose the turn.
-    intake: Arc<TurnIntake>,
+    intake: Arc<dyn TurnSubmitter>,
 }
 
 impl AgentSendTool {
@@ -52,8 +52,8 @@ impl AgentSendTool {
     pub(crate) fn new_with_manager(
         db: Arc<crate::storage::Database>,
         secret_db: Option<Arc<crate::storage::Database>>,
-        channels: Arc<crate::channels::registry::ChannelRegistry>,
-        intake: Arc<TurnIntake>,
+        channels: Arc<dyn ChannelDirectory>,
+        intake: Arc<dyn TurnSubmitter>,
         config_manager: Arc<crate::config::ConfigManager>,
     ) -> Self {
         Self {
@@ -246,7 +246,7 @@ impl Tool for AgentSendTool {
             response_delivery: ResponseDelivery::Channel,
         };
 
-        let delivered = match self.intake.submit(scheduled).await {
+        let delivered = match self.intake.submit_turn(scheduled).await {
             SubmitOutcome::Rejected(reason) => {
                 tracing::warn!(reason = %reason, "agent_send: target turn rejected");
                 false
@@ -319,13 +319,13 @@ impl Tool for AgentSendTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::registry::ChannelRegistry;
+    use crate::channels::ChannelRegistry;
     use crate::config::{AgentConfig, AgentId};
-    use crate::runtime::turn::deserialize_scheduled_turn;
     use crate::runtime::{AppState, build_sleep_app_state_with_path};
     use crate::test_util::test_config;
     use crate::tools::Tool;
     use crate::tools::ToolExecutionContext;
+    use crate::turn_contract::deserialize_scheduled_turn;
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -382,7 +382,7 @@ mod tests {
             Arc::clone(&state_arc.db),
             None,
             Arc::new(ChannelRegistry::new()),
-            Arc::clone(&intake),
+            intake.clone(),
             Arc::clone(&state_arc.config_manager),
         );
         intake.bind(&state_arc);
@@ -802,13 +802,13 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use crate::channels::registry::ChannelRegistry;
+    use crate::channels::ChannelRegistry;
     use crate::config::{AgentConfig, AgentId};
-    use crate::runtime::turn::deserialize_scheduled_turn;
     use crate::runtime::{AppState, build_sleep_app_state_with_path};
     use crate::storage::{MessageKind, SenderKind, call_blocking};
     use crate::test_util::test_config;
     use crate::tools::Tool;
+    use crate::turn_contract::deserialize_scheduled_turn;
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -869,7 +869,7 @@ mod integration_tests {
             Arc::clone(&state_arc.db),
             None,
             Arc::new(ChannelRegistry::new()),
-            Arc::clone(&intake),
+            intake.clone(),
             Arc::clone(&state_arc.config_manager),
         );
         intake.bind(&state_arc);
@@ -936,7 +936,7 @@ mod integration_tests {
             .expect("save initial config");
         // Reload resolves LOG_LEVEL from the environment before the file, while
         // the initial state comes from `config`; pin it so reload sees no change.
-        let _log_level = crate::test_env::EnvVarGuard::set("LOG_LEVEL", &config.log_level);
+        let _log_level = crate::test_util::EnvVarGuard::set("LOG_LEVEL", &config.log_level);
 
         let provider = crate::agent_loop::test_support::RecordingProvider::new(
             vec![Ok(crate::llm::MessagesResponse {
@@ -961,7 +961,7 @@ mod integration_tests {
             Arc::clone(&state.db),
             None,
             Arc::new(ChannelRegistry::new()),
-            Arc::clone(&intake),
+            intake.clone(),
             Arc::clone(&state.config_manager),
         );
         intake.bind(&state);
@@ -989,7 +989,7 @@ mod integration_tests {
         };
         assert!(matches!(
             state.turn_scheduler.submit(blocker),
-            crate::runtime::turn::ScheduleResult::Started(_)
+            crate::turn_contract::ScheduleResult::Started(_)
         ));
 
         let mut parent_context = test_context_with_agent("lyre");
@@ -1060,7 +1060,7 @@ mod integration_tests {
             Some(queued_snapshot.fingerprint.as_str())
         );
 
-        crate::runtime::execute_scheduled_turn(&state, child).await;
+        crate::turn::dispatch::execute_scheduled_turn(&state.turn_context(), child).await;
 
         assert_eq!(provider.seen_messages().len(), 1);
     }

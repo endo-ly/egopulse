@@ -8,7 +8,7 @@
 use rusqlite::params;
 
 use crate::error::StorageError;
-use crate::ports::calibration::CalibrationObservation;
+use crate::ports::CalibrationObservation;
 
 use super::{Database, LlmUsageLogEntry};
 

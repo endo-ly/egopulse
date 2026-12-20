@@ -81,6 +81,16 @@ pub(crate) trait ToolProgressHandle: Send {
     async fn close(self: Box<Self>) -> Result<(), String>;
 }
 
+/// Narrow channel lookup capability used by domain services that need to
+/// address channels without depending on the concrete channel registry.
+pub(crate) trait ChannelDirectory: Send + Sync {
+    /// Returns the adapter registered under `name`, if any.
+    fn get(&self, name: &str) -> Option<Arc<dyn ChannelAdapter>>;
+
+    /// Returns the names of the active channel adapters.
+    fn names(&self) -> Vec<String>;
+}
+
 /// Trait that each channel (Web, Discord, Telegram) implements for outbound message delivery.
 #[async_trait]
 pub(crate) trait ChannelAdapter: Send + Sync {

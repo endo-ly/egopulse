@@ -121,6 +121,17 @@ pub(crate) use tool::{
 pub(crate) use turn::RecoveredOrigin;
 pub(crate) use turn::{AcceptOutcome, AcceptTurnParams, TurnRun, turn_failure_message_id};
 
+/// Resolved storage endpoints for a conversation scope.
+///
+/// Groups the database handle and archive root path so callers do not
+/// need to know scope-specific path conventions.
+pub(crate) struct ScopedStorage {
+    /// The database handle for this scope.
+    pub(crate) db: Arc<Database>,
+    /// Root directory for archived conversations.
+    pub(crate) archive_root: PathBuf,
+}
+
 /// Result of attempting to stage a human follow-up for the active Tool phase.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StageToolFollowupOutcome {
@@ -906,22 +917,6 @@ where
 }
 
 impl Database {
-    /// Constructs a `Database` without running a pre-migration backup.
-    ///
-    /// Only used by tests; production code must use [`Database::new_with_backup`]
-    /// so the runtime can perform a backup before migrations touch the schema.
-    #[cfg(test)]
-    pub(crate) fn new(db_path: &Path) -> Result<Self, StorageError> {
-        prepare_db_path(db_path)?;
-        initialize_database_file(db_path)?;
-        let pool = build_pool_and_migrate(db_path)?;
-        Ok(Self {
-            pool,
-            installation_id: std::sync::OnceLock::new(),
-            fault: std::sync::Mutex::new(FaultConfig::default()),
-        })
-    }
-
     /// Initializes the database with a pre-migration backup when `settings.enabled`
     /// is `true` and the DB file already exists. The backup runs against a raw
     /// connection before the pool is constructed. A failed pre-migration backup
@@ -950,24 +945,6 @@ impl Database {
         }
         initialize_database_file(db_path)?;
         let pool = build_pool_and_migrate(db_path)?;
-        Ok(Self {
-            pool,
-            installation_id: std::sync::OnceLock::new(),
-            fault: std::sync::Mutex::new(FaultConfig::default()),
-        })
-    }
-
-    /// Constructs a `Database` for the secret DB (`secret.db`).
-    ///
-    /// Runs `run_secret_migrations` instead of `run_migrations`. The secret DB
-    /// mirrors the primary schema but is isolated per secret group; it contains
-    /// `chats`, `messages`, `sessions`, `tool_calls`, `llm_usage_logs`,
-    /// `db_meta`, and `schema_migrations`.
-    #[cfg(test)]
-    pub(crate) fn new_secret(db_path: &Path) -> Result<Self, StorageError> {
-        prepare_db_path(db_path)?;
-        initialize_database_file(db_path)?;
-        let pool = build_secret_pool_and_migrate(db_path)?;
         Ok(Self {
             pool,
             installation_id: std::sync::OnceLock::new(),
@@ -1020,36 +997,6 @@ impl Database {
         self.pool
             .get()
             .map_err(|e| StorageError::InitFailed(e.to_string()))
-    }
-
-    /// Test-only: forces the next `n` [`Database::get_conn`] calls to fail with a
-    /// transient [`StorageError::InitFailed`] before succeeding again. No-op in
-    /// production paths that do not call this method.
-    #[cfg(test)]
-    pub(crate) fn fault_inject_next_get_conn(&self, n: u32) {
-        let mut fault = self.fault.lock().expect("fault lock");
-        fault.fail_next_get_conn = n;
-    }
-
-    /// Creates a pool-backed Database without running migrations.
-    /// Used by migration tests that need a specific schema version.
-    #[cfg(test)]
-    pub(crate) fn new_unchecked(db_path: &Path) -> Result<Self, StorageError> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        initialize_database_file(db_path)?;
-
-        let manager = SqliteConnectionManager::new(db_path.to_path_buf());
-        let pool = r2d2::Pool::builder()
-            .max_size(4)
-            .build(manager)
-            .map_err(|e| StorageError::InitFailed(e.to_string()))?;
-        Ok(Self {
-            pool,
-            installation_id: std::sync::OnceLock::new(),
-            fault: std::sync::Mutex::new(FaultConfig::default()),
-        })
     }
 }
 
@@ -1106,6 +1053,58 @@ fn build_secret_pool_and_migrate(db_path: &Path) -> Result<Pool, StorageError> {
         migration::run_secret_migrations(&conn)?;
     }
     Ok(pool)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    impl Database {
+        pub(crate) fn new(db_path: &Path) -> Result<Self, StorageError> {
+            prepare_db_path(db_path)?;
+            initialize_database_file(db_path)?;
+            let pool = build_pool_and_migrate(db_path)?;
+            Ok(Self {
+                pool,
+                installation_id: std::sync::OnceLock::new(),
+                fault: std::sync::Mutex::new(FaultConfig::default()),
+            })
+        }
+
+        pub(crate) fn new_secret(db_path: &Path) -> Result<Self, StorageError> {
+            prepare_db_path(db_path)?;
+            initialize_database_file(db_path)?;
+            let pool = build_secret_pool_and_migrate(db_path)?;
+            Ok(Self {
+                pool,
+                installation_id: std::sync::OnceLock::new(),
+                fault: std::sync::Mutex::new(FaultConfig::default()),
+            })
+        }
+
+        pub(crate) fn fault_inject_next_get_conn(&self, n: u32) {
+            let mut fault = self.fault.lock().expect("fault lock");
+            fault.fail_next_get_conn = n;
+        }
+
+        pub(crate) fn new_unchecked(db_path: &Path) -> Result<Self, StorageError> {
+            if let Some(parent) = db_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            initialize_database_file(db_path)?;
+
+            let manager = SqliteConnectionManager::new(db_path.to_path_buf());
+            let pool = r2d2::Pool::builder()
+                .max_size(4)
+                .build(manager)
+                .map_err(|e| StorageError::InitFailed(e.to_string()))?;
+            Ok(Self {
+                pool,
+                installation_id: std::sync::OnceLock::new(),
+                fault: std::sync::Mutex::new(FaultConfig::default()),
+            })
+        }
+    }
 }
 
 #[cfg(test)]

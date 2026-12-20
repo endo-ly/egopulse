@@ -10,7 +10,6 @@ use chrono::Datelike;
 use chrono::TimeZone;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
-use egopulse::agent_loop;
 use egopulse::config::{Config, default_config_path};
 use egopulse::error::{ConfigError, EgoPulseError};
 use egopulse::observability::init_logging;
@@ -234,7 +233,7 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
         Some(Command::Sleep { agent }) => {
             let state = runtime::build_sleep_app_state_with_path(config, resolved_config_path)
                 .map_err(CliError::Runtime)?;
-            match egopulse::sleep::run_sleep_batch(
+            match runtime::run_sleep_batch(
                 &state,
                 agent.as_deref(),
                 egopulse::storage::SleepRunTrigger::Manual,
@@ -262,7 +261,7 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
                     .as_deref()
                     .map(|d| normalize_date_input_to(d, tz))
                     .transpose()?;
-                match egopulse::sleep::run_events_extract(
+                match runtime::run_events_extract(
                     &state,
                     agent.as_deref(),
                     from.as_deref(),
@@ -377,7 +376,7 @@ async fn run_headless(
                     .await
                     .map_err(CliError::Runtime)?,
             };
-            agent_loop::ask_in_session_with_state(&state, &session, prompt)
+            runtime::ask_in_session_with_state(&state, &session, prompt)
                 .await
                 .map_err(CliError::Runtime)
         }

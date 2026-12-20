@@ -380,7 +380,7 @@ fn expand_tilde(input: &str) -> String {
 mod tests {
     use super::test_support::clear_auth_cache;
     use super::*;
-    use crate::test_env::EnvVarGuard;
+    use crate::test_util::EnvVarGuard;
 
     fn make_expired_jwt() -> String {
         // exp = 1 (1970-01-01), definitely expired

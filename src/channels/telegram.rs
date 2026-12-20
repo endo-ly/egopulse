@@ -23,14 +23,18 @@ use teloxide::prelude::*;
 use teloxide::types::{FileId, MessageEntityKind};
 use tracing::{debug, error, info, warn};
 
+use crate::config::Config;
 use crate::config::TelegramChatConfig;
+use crate::config::manager::ConfigManager;
 use crate::config::manager::ConfigSnapshot;
 use crate::conversation::{ConversationScope, SurfaceContext};
+use crate::observability::status::RuntimeStatus;
 use crate::ports::channel::{
     ChannelAdapter, PreparedAttachment, ToolProgressHandle, ToolProgressSink,
 };
-use crate::runtime::{AppState, ChannelLogKey, HumanChannelLogMessage};
 use crate::slash_commands::{self, SlashCommandOutcome, process_slash_command};
+use crate::turn::TurnContext;
+use crate::turn::intake::{ChannelLogKey, HumanChannelLogMessage};
 use crate::util::text::{floor_char_boundary, keep_tail, split_text};
 
 /// Telegram メッセージ長制限 (文字数)。
@@ -168,8 +172,32 @@ impl RouteDecision {
 ///
 /// 各 Bot は独自の `TelegramHandler` インスタンスを持ち、
 /// 共有の `BotChainState` を通じて連鎖深さを追跡する。
+/// Dependency context for the Telegram adapter.
+pub(crate) struct TelegramDeps {
+    config: Config,
+    config_manager: Arc<ConfigManager>,
+    runtime_status: Arc<RuntimeStatus>,
+    turn: Arc<TurnContext>,
+}
+
+impl TelegramDeps {
+    /// Builds Telegram dependencies from the composition root's turn context.
+    pub(crate) fn new(turn: Arc<TurnContext>) -> Self {
+        Self {
+            config: turn.config.clone(),
+            config_manager: Arc::clone(&turn.config_manager),
+            runtime_status: Arc::clone(&turn.runtime_status),
+            turn,
+        }
+    }
+
+    fn slash_deps(&self) -> crate::slash_commands::SlashDeps {
+        crate::slash_commands::SlashDeps::new(Arc::clone(&self.turn))
+    }
+}
+
 struct TelegramHandler {
-    app_state: Arc<AppState>,
+    app_state: Arc<TelegramDeps>,
     bot_id: String,
     bot_username: String,
     chain_state: Arc<BotChainState>,
@@ -326,7 +354,9 @@ impl TelegramHandler {
         agent_id: &str,
     ) -> SurfaceContext {
         let scope = self.scope_for_thread(snapshot, thread);
-        crate::runtime::build_channel_context("telegram", user, thread, "telegram", agent_id, scope)
+        crate::turn::intake::build_channel_context(
+            "telegram", user, thread, "telegram", agent_id, scope,
+        )
     }
 
     fn scope_for_thread(&self, snapshot: &ConfigSnapshot, thread: &str) -> ConversationScope {
@@ -335,7 +365,7 @@ impl TelegramHandler {
             .parse::<i64>()
             .ok()
             .and_then(|cid| channels.get(&cid))
-            .map(|c| crate::runtime::channel_scope_from_secret(c.secret))
+            .map(|c| crate::turn::intake::channel_scope_from_secret(c.secret))
             .unwrap_or(ConversationScope::Normal)
     }
 
@@ -941,8 +971,8 @@ async fn handle_message(
         }
 
         let sender_id = msg.from.as_ref().map(|u| u.id.0.to_string());
-        match process_slash_command(&handler.app_state, &context, &text, sender_id.as_deref()).await
-        {
+        let slash = handler.app_state.slash_deps();
+        match process_slash_command(&slash, &context, &text, sender_id.as_deref()).await {
             SlashCommandOutcome::Respond(response) => {
                 send_telegram_response(&bot, msg.chat.id, &response).await;
                 return Ok(());
@@ -1016,8 +1046,8 @@ async fn handle_message(
 
     // Channel Log: multi-agent room では combined_text（添付情報込み）を保存
     let channel_log_chat_id = if is_multi_agent && !is_dm {
-        crate::runtime::store_human_channel_log_message(
-            &handler.app_state,
+        crate::turn::intake::store_human_channel_log_message(
+            &handler.app_state.turn,
             HumanChannelLogMessage {
                 key: ChannelLogKey::Telegram(raw_chat_id),
                 scope: handler.scope_for_thread(&snapshot, &thread),
@@ -1054,15 +1084,15 @@ async fn handle_message(
     );
 
     if !author_is_bot {
-        match crate::runtime::try_stage_tool_followup(
-            &handler.app_state,
+        match crate::turn::try_stage_tool_followup(
+            &handler.app_state.turn,
             context.clone(),
             combined_text.clone(),
         )
         .await
         {
-            Ok(crate::runtime::ToolFollowupOutcome::Accepted) => return Ok(()),
-            Ok(crate::runtime::ToolFollowupOutcome::NoToolPhase) => {}
+            Ok(crate::turn::ToolFollowupOutcome::Accepted) => return Ok(()),
+            Ok(crate::turn::ToolFollowupOutcome::NoToolPhase) => {}
             Err(error) => {
                 warn!(error = %error, "Telegram follow-up rejected during Tool phase");
                 send_telegram_response(
@@ -1077,8 +1107,8 @@ async fn handle_message(
     }
 
     let outcome =
-        crate::runtime::submit_agent_turn(&handler.app_state, context, combined_text).await;
-    if let crate::runtime::turn::SubmitOutcome::Rejected(reason) = outcome {
+        crate::turn::submit_agent_turn(&handler.app_state.turn, context, combined_text).await;
+    if let crate::turn_contract::SubmitOutcome::Rejected(reason) = outcome {
         warn!(reason = %reason, "telegram turn rejected: origin or scheduler at capacity");
         let _ = bot
             .send_message(
@@ -1097,13 +1127,12 @@ async fn handle_message(
 
 /// 指定した Bot ID で Telegram bot を起動する (multi-bot 用)。
 pub(crate) async fn start_telegram_bot_for_bot(
-    state: Arc<AppState>,
+    state: Arc<TelegramDeps>,
     token: &str,
     bot_id: &crate::config::BotId,
     chain_state: Arc<BotChainState>,
+    shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // The bot stops when the runtime supervisor cancels its shutdown token.
-    let shutdown = state.supervisor.shutdown_token();
     let bot = Bot::new(token);
 
     bot.delete_webhook().await.inspect_err(|e| {
@@ -1189,6 +1218,15 @@ pub(crate) async fn start_telegram_bot_for_bot(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) fn deps_from_app_state(state: &crate::runtime::AppState) -> TelegramDeps {
+        TelegramDeps::new(state.turn_context())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1196,7 +1234,7 @@ mod tests {
         channels: HashMap<i64, TelegramChatConfig>,
         default_agent: &str,
         agents: Option<HashMap<crate::config::AgentId, crate::config::AgentConfig>>,
-    ) -> Arc<crate::runtime::AppState> {
+    ) -> Arc<TelegramDeps> {
         let mut config = crate::test_util::test_config(
             tempfile::tempdir()
                 .expect("tempdir")
@@ -1213,7 +1251,7 @@ mod tests {
             .entry(crate::config::ChannelName::new("telegram"))
             .or_default()
             .telegram_channels = Some(channels);
-        Arc::new(crate::agent_loop::test_support::build_state(
+        let state = crate::agent_loop::test_support::build_state(
             config,
             Box::new(crate::agent_loop::test_support::FakeProvider {
                 responses: std::sync::Mutex::new(vec![crate::llm::MessagesResponse {
@@ -1223,7 +1261,8 @@ mod tests {
                     usage: None,
                 }]),
             }),
-        ))
+        );
+        Arc::new(crate::channels::telegram::test_support::deps_from_app_state(&state))
     }
 
     fn test_handler(channels: HashMap<i64, TelegramChatConfig>) -> TelegramHandler {

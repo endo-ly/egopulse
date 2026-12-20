@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
-use super::definition::{
+use crate::error::StorageError;
+use crate::pulse_core::definition::{
     TemporalIntention, TemporalSchedule, check_due, estimate_next_day_at, estimate_next_due,
     generate_due_key,
 };
-use crate::error::StorageError;
 use crate::storage::Database;
 
 /// The next firing of an enabled intention.

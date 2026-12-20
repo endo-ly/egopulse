@@ -1,7 +1,7 @@
 //! `pulse` tool — lets an agent manage its own Pulse configuration.
 //!
 //! All writes go through this tool: it loads `agents/{agent_id}/PULSE.yaml`,
-//! mutates the structured [`crate::pulse::definition::PulseDefinition`], and
+//! mutates the structured [`crate::pulse_core::definition::PulseDefinition`], and
 //! saves it with a parse round-trip and an atomic rename, so the agent can
 //! never corrupt the file by a malformed write. The tool description below is
 //! the agent-facing knowledge about Pulse; keep it in sync with
@@ -13,11 +13,11 @@ use serde_json::json;
 
 use crate::config::ConfigManager;
 use crate::conversation::ConversationScope;
-use crate::pulse::definition::{
+use crate::pulse_core::definition::{
     self, DeliverySpec, PulseDefinition, TemporalIntention, TemporalSchedule, format_schedule,
     load_pulse_definition, save_pulse_definition, suggest_intention_id,
 };
-use crate::pulse::next_due::{NextDue, resolve_next_due};
+use crate::pulse_core::next_due::{NextDue, resolve_next_due};
 use crate::storage::Database;
 use crate::tools::{Tool, ToolErrorKind, ToolExecutionContext, ToolResult};
 
@@ -1047,7 +1047,7 @@ mod tests {
         assert_eq!(delivery.external_chat_id, format!("chat:{chat_id}"));
 
         // The stored address must resolve back to the same conversation.
-        let surface = crate::pulse::capsule::resolve_home_surface(
+        let surface = crate::pulse_runtime::capsule::resolve_home_surface(
             &env._state.db,
             "lyre",
             &["web"],

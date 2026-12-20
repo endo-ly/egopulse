@@ -2,26 +2,14 @@
 //!
 //! `AppState` の構築、単発 LLM 実行、各チャネルの起動と監視を提供する。
 
-pub(crate) mod backup_scheduler;
-pub(crate) mod channel_input;
 pub(crate) mod config_reload;
 pub mod gateway;
-pub(crate) mod local_api;
 pub(crate) mod supervisor;
-pub(crate) mod turn;
 
-pub(crate) use channel_input::{
-    ChannelLogKey, HumanChannelLogMessage, ToolFollowupOutcome, TurnIntake, build_channel_context,
-    channel_scope_from_secret, store_human_channel_log_message, submit_agent_turn,
-    try_stage_tool_followup,
-};
 pub(crate) use supervisor::Criticality;
 pub(crate) use supervisor::RuntimeSupervisor;
 pub(crate) use supervisor::TaskKind;
 pub(crate) use supervisor::TaskSpec;
-pub(crate) use turn::{ActiveTurnTracker, execute_observed_turn, execute_scheduled_turn};
-
-use turn::{recover_durable_state, rehydrate_origin_tracker, spawn_turn_dispatcher};
 
 use fs2::FileExt;
 use std::collections::HashSet;
@@ -33,7 +21,7 @@ use tracing::{info, warn};
 
 use crate::agent_loop::prompt::SoulAgentsLoader;
 use crate::assets::AssetStore;
-use crate::channels::registry::ChannelRegistry;
+use crate::channels::ChannelRegistry;
 use crate::channels::voice::VoiceAdapter;
 use crate::channels::web::WebAdapter;
 use crate::config::{Config, ConfigManager};
@@ -44,11 +32,15 @@ use crate::llm::{Message, create_provider};
 use crate::memory::MemoryLoader;
 use crate::observability::metrics;
 use crate::observability::status::{ChannelState, RuntimeStatus};
-use crate::ports::calibration::CalibrationObservation;
+use crate::ports::CalibrationObservation;
+use crate::ports::TurnSupervisor;
+use crate::ports::channel::ChannelDirectory;
 use crate::skills::SkillManager;
 use crate::storage::Database;
 use crate::storage::call_blocking;
 use crate::tools::ToolRegistry;
+use crate::turn::TurnContext;
+use crate::turn_contract::{RejectReason, ScheduledTurn, SubmitOutcome, TurnSubmitter};
 
 // ---------------------------------------------------------------------------
 // Shared state and dependency construction
@@ -118,13 +110,13 @@ pub struct AppState {
     pub(crate) memory_loader: Arc<MemoryLoader>,
     pub(crate) llm_cache: Arc<Mutex<crate::llm::ProviderCache>>,
     /// Tracks in-flight conversation turns per agent for scheduler active-agent detection.
-    pub(crate) active_turns: Arc<ActiveTurnTracker>,
+    pub(crate) active_turns: Arc<crate::turn::ActiveTurnTracker>,
     /// Per-session turn scheduler for concurrency control and ordered execution.
-    pub(crate) turn_scheduler: Arc<turn::TurnScheduler>,
+    pub(crate) turn_scheduler: Arc<crate::turn::TurnScheduler>,
     /// Per-origin turn counter for runaway prevention.
-    pub(crate) turn_tracker: Arc<turn::TurnTracker>,
+    pub(crate) turn_tracker: Arc<crate::turn::TurnTracker>,
     /// Live client observers for turns submitted through a transport adapter.
-    pub(crate) turn_observers: Arc<turn::TurnObserverRegistry>,
+    pub(crate) turn_observers: Arc<crate::turn::TurnObserverRegistry>,
     /// In-memory runtime health summary for observability.
     pub(crate) runtime_status: Arc<RuntimeStatus>,
     /// In-process fan-out for durable conversation changes.
@@ -166,23 +158,26 @@ struct AppStateDependencies {
 struct RuntimeTooling {
     tools: Arc<ToolRegistry>,
     mcp_manager: Arc<tokio::sync::RwLock<crate::tools::mcp::McpManager>>,
-    agent_send_intake: Arc<channel_input::TurnIntake>,
+    agent_send_intake: Arc<TurnIntake>,
     workspace_dir: PathBuf,
-}
-
-/// Resolved storage endpoints for a conversation scope.
-///
-/// Groups the database handle and archive root path so callers do not
-/// need to know scope-specific path conventions.
-pub(crate) struct ScopedStorage {
-    /// The database handle for this scope.
-    pub db: Arc<Database>,
-    /// Root directory for archived conversations.
-    pub archive_root: PathBuf,
 }
 
 impl AppState {
     pub(crate) fn from_parts(parts: AppStateParts) -> Self {
+        let llm_cache = Arc::new(Mutex::new(crate::llm::ProviderCache::new(
+            crate::llm::PROVIDER_CACHE_CAP,
+        )));
+        let active_turns = Arc::new(crate::turn::ActiveTurnTracker::new());
+        let turn_scheduler = Arc::new(crate::turn::TurnScheduler::new());
+        let turn_tracker = Arc::new(crate::turn::TurnTracker::new());
+        let turn_observers = Arc::new(crate::turn::TurnObserverRegistry::new());
+        let conversation_events = Arc::new(ConversationEventBus::default());
+        let usage_calibrator = Arc::new(UsageCalibrator::new());
+        let runtime_status = parts.runtime_status;
+        let supervisor = Arc::new(RuntimeSupervisor::with_instance_guard(
+            Arc::clone(&runtime_status),
+            Arc::clone(&parts.instance_guard),
+        ));
         Self {
             db: parts.db,
             secret_db: parts.secret_db,
@@ -197,35 +192,27 @@ impl AppState {
             assets: parts.assets,
             soul_agents: parts.soul_agents,
             memory_loader: parts.memory_loader,
-            llm_cache: Arc::new(Mutex::new(crate::llm::ProviderCache::new(
-                crate::llm::PROVIDER_CACHE_CAP,
-            ))),
-            active_turns: Arc::new(ActiveTurnTracker::new()),
-            turn_scheduler: Arc::new(turn::TurnScheduler::new()),
-            turn_tracker: Arc::new(turn::TurnTracker::new()),
-            turn_observers: Arc::new(turn::TurnObserverRegistry::new()),
-            runtime_status: parts.runtime_status.clone(),
-            conversation_events: Arc::new(ConversationEventBus::default()),
-            supervisor: Arc::new(RuntimeSupervisor::with_instance_guard(
-                parts.runtime_status,
-                Arc::clone(&parts.instance_guard),
-            )),
-            usage_calibrator: Arc::new(UsageCalibrator::new()),
+            llm_cache,
+            active_turns,
+            turn_scheduler,
+            turn_tracker,
+            turn_observers,
+            runtime_status,
+            conversation_events,
+            supervisor,
+            usage_calibrator,
             _sealed: (),
         }
     }
 
-    /// Builds a [`crate::agent_loop::TurnDependencies`] from the subset of this
-    /// `AppState` that Turn execution actually needs.
-    ///
-    /// Scheduler queues and chain tracking, channel dispatch, and runtime
-    /// observability remain on `AppState` so Turn logic cannot depend on them.
-    /// The active-turn tracker is the exception: `TurnExecutor` owns its
-    /// begin/end activity bookkeeping at the Turn boundary.
-    pub(crate) fn turn_dependencies(&self) -> crate::agent_loop::TurnDependencies {
-        crate::agent_loop::TurnDependencies {
+    /// Builds the shared turn-service context from this state.
+    pub(crate) fn turn_context(&self) -> Arc<TurnContext> {
+        let channels: Arc<dyn ChannelDirectory> = self.channels.clone();
+        let supervisor: Arc<dyn TurnSupervisor> = self.supervisor.clone();
+        Arc::new(TurnContext {
             db: Arc::clone(&self.db),
             secret_db: self.secret_db.clone(),
+            config: self.config.clone(),
             config_manager: Arc::clone(&self.config_manager),
             config_path: self.config_path.clone(),
             llm_override: self.llm_override.clone(),
@@ -238,7 +225,18 @@ impl AppState {
             usage_calibrator: Arc::clone(&self.usage_calibrator),
             active_turns: Arc::clone(&self.active_turns),
             conversation_events: Arc::clone(&self.conversation_events),
-        }
+            turn_scheduler: Arc::clone(&self.turn_scheduler),
+            turn_tracker: Arc::clone(&self.turn_tracker),
+            turn_observers: Arc::clone(&self.turn_observers),
+            runtime_status: Arc::clone(&self.runtime_status),
+            channels,
+            supervisor,
+        })
+    }
+
+    /// Builds a narrow dependency bundle for agent-loop turn execution.
+    pub(crate) fn turn_dependencies(&self) -> crate::agent_loop::TurnDependencies {
+        self.turn_context().turn_dependencies()
     }
 
     /// Returns an owned handle to the appropriate database for `scope`.
@@ -395,19 +393,20 @@ async fn build_runtime_tooling(
 
     let mut tools = build_tool_registry(config, &deps.skills, config_manager);
     tools.set_mcp_manager(Arc::clone(&mcp_manager), mcp_secrets);
+    let channel_directory: Arc<dyn ChannelDirectory> = channels.clone();
     tools.register_tool(Box::new(crate::tools::SendAttachmentTool::new(
         workspace_dir.clone(),
-        Arc::clone(channels),
+        Arc::clone(&channel_directory),
         Arc::clone(&deps.db),
         deps.secret_db.clone(),
     )));
 
-    let agent_send_intake = Arc::new(channel_input::TurnIntake::new());
+    let agent_send_intake = Arc::new(TurnIntake::new());
     tools.register_tool(Box::new(crate::tools::AgentSendTool::new_with_manager(
         Arc::clone(&deps.db),
         deps.secret_db.clone(),
-        Arc::clone(channels),
-        Arc::clone(&agent_send_intake),
+        Arc::clone(&channel_directory),
+        Arc::clone(&agent_send_intake) as Arc<dyn TurnSubmitter>,
         Arc::clone(config_manager),
     )));
 
@@ -561,16 +560,28 @@ pub async fn build_app_state_with_path(
 
 async fn recover_runtime_state(state: &Arc<AppState>) -> Result<(), EgoPulseError> {
     state.warm_up_calibrator().await;
-    recover_durable_state(state).await?;
-    rehydrate_origin_tracker(state)?;
-    crate::sleep::recover_memory_publication(state)?;
+    let turn = state.turn_context();
+    crate::turn::dispatch::recover_durable_state(&turn).await?;
+    crate::turn::dispatch::rehydrate_origin_tracker(&turn)?;
+    let sleep_deps = crate::sleep::SleepDeps::new(turn);
+    crate::sleep::recover_memory_publication(&sleep_deps)?;
     Ok(())
 }
 
 fn spawn_runtime_background_tasks(state: &Arc<AppState>, workspace_dir: PathBuf) {
     // Spawn order is part of the startup contract: recovered turns must be
     // dispatched before MCP reconnect work begins.
-    spawn_turn_dispatcher(Arc::clone(state), state.supervisor.shutdown_token());
+    state.supervisor.spawn_long_lived(
+        TaskSpec::new(
+            TaskKind::TurnDispatcher,
+            "turn-dispatcher",
+            Criticality::Critical,
+        ),
+        crate::turn::dispatch::run_turn_dispatcher(
+            state.turn_context(),
+            state.supervisor.shutdown_token(),
+        ),
+    );
 
     let mcp_manager = state
         .mcp_manager
@@ -628,7 +639,8 @@ pub fn build_sleep_app_state_with_path(
     // Re-drive memory publication for sleep runs interrupted mid-publication
     // before any new batch starts. The instance lock guarantees this process
     // is the sole writer.
-    crate::sleep::recover_memory_publication(&state)?;
+    let sleep_deps = crate::sleep::SleepDeps::new(state.turn_context());
+    crate::sleep::recover_memory_publication(&sleep_deps)?;
     Ok(state)
 }
 
@@ -741,11 +753,32 @@ pub async fn list_session_names(state: &AppState) -> Result<Vec<String>, EgoPuls
         .collect())
 }
 
+/// Runs a manual or backfill sleep batch against an initialized state.
+pub async fn run_sleep_batch(
+    state: &AppState,
+    agent_id: Option<&str>,
+    trigger: crate::storage::SleepRunTrigger,
+) -> Result<(), crate::sleep::SleepBatchError> {
+    let deps = crate::sleep::SleepDeps::new(state.turn_context());
+    crate::sleep::run_sleep_batch(&deps, agent_id, trigger).await
+}
+
+/// Runs event extraction for a time window against an initialized state.
+pub async fn run_events_extract(
+    state: &AppState,
+    agent_id: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<(), crate::sleep::SleepBatchError> {
+    let deps = crate::sleep::SleepDeps::new(state.turn_context());
+    crate::sleep::run_events_extract(&deps, agent_id, from, to).await
+}
+
 /// Resolves the local runtime socket without loading the full configuration.
 pub fn resolve_runtime_socket_path(
     config_path: Option<&Path>,
 ) -> Result<PathBuf, crate::error::ConfigError> {
-    local_api::resolve_socket_path(config_path)
+    crate::local_api::resolve_socket_path(config_path)
 }
 
 fn spawn_web_channel(state: &Arc<AppState>) {
@@ -756,14 +789,18 @@ fn spawn_web_channel(state: &Arc<AppState>) {
     state
         .runtime_status
         .update_channel("web", ChannelState::Starting);
-    let web_state = Arc::clone(state);
+    let web_deps = Arc::new(crate::channels::web::WebDeps::new(
+        state.turn_context(),
+        state.mcp_manager.clone(),
+        state.supervisor.instance_lock_held(),
+    ));
     let host = state.config.web_host().to_owned();
     let port = state.config.web_port();
     let token = state.supervisor.shutdown_token();
     info!("Starting Web UI server on {host}:{port}");
     state.supervisor.spawn_long_lived(
         TaskSpec::new(TaskKind::Channel, "web", Criticality::Critical),
-        async move { crate::channels::web::run_server(web_state, &host, port, token).await },
+        async move { crate::channels::web::run_server(web_deps, &host, port, token).await },
     );
 }
 
@@ -788,20 +825,25 @@ fn spawn_discord_channels(state: &Arc<AppState>) {
         .runtime_status
         .update_channel("discord", ChannelState::Starting);
     let shared_chain_state = Arc::new(crate::channels::discord::BotChainState::new());
+    let discord_deps = Arc::new(crate::channels::discord::DiscordDeps::new(
+        state.turn_context(),
+    ));
     for (bot_id, token) in bot_configs {
-        let discord_state = Arc::clone(state);
         info!("Starting Discord bot '{bot_id}'...");
         let bot_id_for_task = bot_id.clone();
         let chain_state = Arc::clone(&shared_chain_state);
+        let deps = Arc::clone(&discord_deps);
+        let shutdown = state.supervisor.shutdown_token();
         let handle_name = format!("discord[{bot_id}]");
         state.supervisor.spawn_long_lived(
             TaskSpec::new(TaskKind::Channel, handle_name, Criticality::Critical),
             async move {
                 crate::channels::discord::start_discord_bot_for_bot(
-                    discord_state,
+                    deps,
                     &token,
                     &bot_id_for_task,
                     chain_state,
+                    shutdown,
                 )
                 .await
                 .map_err(|error| {
@@ -837,20 +879,25 @@ fn spawn_telegram_channels(state: &Arc<AppState>) {
         .runtime_status
         .update_channel("telegram", ChannelState::Starting);
     let shared_chain_state = Arc::new(crate::channels::telegram::BotChainState::new());
+    let telegram_deps = Arc::new(crate::channels::telegram::TelegramDeps::new(
+        state.turn_context(),
+    ));
     for (bot_id, token) in bot_configs {
-        let telegram_state = Arc::clone(state);
         info!("Starting Telegram bot '{bot_id}'...");
         let bot_id_for_task = bot_id.clone();
         let chain_state = Arc::clone(&shared_chain_state);
+        let deps = Arc::clone(&telegram_deps);
+        let shutdown = state.supervisor.shutdown_token();
         let handle_name = format!("telegram[{bot_id}]");
         state.supervisor.spawn_long_lived(
             TaskSpec::new(TaskKind::Channel, handle_name, Criticality::Critical),
             async move {
                 crate::channels::telegram::start_telegram_bot_for_bot(
-                    telegram_state,
+                    deps,
                     &token,
                     &bot_id_for_task,
                     chain_state,
+                    shutdown,
                 )
                 .await
                 .map_err(|error| {
@@ -886,10 +933,18 @@ async fn spawn_runtime_services(state: &Arc<AppState>) {
             "sleep-scheduler",
             Criticality::NonCritical,
         ),
-        async move { crate::sleep::scheduler::run_scheduler_loop(scheduler_state, token).await },
+        async move {
+            let deps: Arc<dyn crate::sleep::SleepContext> =
+                Arc::new(crate::sleep::SleepDeps::new(scheduler_state.turn_context()));
+            crate::sleep::scheduler::run_scheduler_loop(deps, token).await
+        },
     );
 
-    match call_blocking(Arc::clone(&state.db), |db| db.reap_orphaned_pulse_runs()).await {
+    match call_blocking(state.db_for(ConversationScope::Normal), |db| {
+        db.reap_orphaned_pulse_runs()
+    })
+    .await
+    {
         Ok(n) if n > 0 => info!("reaped {n} orphaned pulse_runs on startup"),
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "failed to reap orphaned pulse_runs on startup"),
@@ -905,7 +960,10 @@ async fn spawn_runtime_services(state: &Arc<AppState>) {
             Criticality::NonCritical,
         ),
         async move {
-            crate::pulse::scheduler::run_pulse_scheduler(pulse_state, token).await;
+            let deps: Arc<dyn crate::pulse_runtime::PulseContext> = Arc::new(
+                crate::pulse_runtime::PulseDeps::new(pulse_state.turn_context()),
+            );
+            crate::pulse_runtime::scheduler::run_pulse_scheduler(deps, token).await;
             Ok(())
         },
     );
@@ -920,7 +978,12 @@ async fn spawn_runtime_services(state: &Arc<AppState>) {
                 "backup-scheduler",
                 Criticality::NonCritical,
             ),
-            async move { backup_scheduler::run_backup_scheduler_loop(backup_state, token).await },
+            async move {
+                let deps: Arc<dyn crate::backup_scheduler::BackupContext> = Arc::new(
+                    crate::backup_scheduler::BackupDeps::new(backup_state.turn_context()),
+                );
+                crate::backup_scheduler::run_backup_scheduler_loop(deps, token).await
+            },
         );
     }
 }
@@ -957,7 +1020,7 @@ async fn os_shutdown_signal() {
 /// MCP servers are closed after in-flight turns have drained because those
 /// turns may still call MCP tools.
 async fn shutdown_runtime(state: &AppState) {
-    state.supervisor.shutdown().await;
+    state.turn_context().supervisor.shutdown().await;
     if let Some(mcp_manager) = &state.mcp_manager {
         mcp_manager.write().await.shutdown().await;
     }
@@ -973,7 +1036,7 @@ async fn supervise_runtime_until(
     state: &AppState,
     shutdown_signal: impl std::future::Future<Output = ()>,
 ) -> Result<(), EgoPulseError> {
-    state.supervisor.start_accepting();
+    state.turn_context().supervisor.start_accepting();
     info!("Runtime active; waiting for a shutdown signal or channel failure");
     tokio::pin!(shutdown_signal);
 
@@ -1011,8 +1074,23 @@ async fn supervise_runtime_until(
 /// Ctrl-C; on either trigger it runs `RuntimeSupervisor::shutdown`, which
 /// stops accepting input, drains in-flight turns, then drains long-lived tasks
 /// within bounded deadlines.
+/// Starts the local API listener owned by the runtime supervisor.
+pub(crate) fn start_local_api(state: &Arc<AppState>) -> Result<(), EgoPulseError> {
+    let path = crate::local_api::socket_path(Path::new(&state.config.state_root));
+    let listener = crate::local_api::server::bind_listener(&path)?;
+    let shutdown = state.supervisor.shutdown_started_token();
+    let deps: Arc<dyn crate::local_api::service::LocalApiContext> = Arc::new(
+        crate::local_api::service::LocalApiDeps::new(state.turn_context()),
+    );
+    state.supervisor.spawn_long_lived(
+        TaskSpec::new(TaskKind::LocalApi, "local-api", Criticality::Critical),
+        crate::local_api::server::serve(listener, path, deps, shutdown),
+    );
+    Ok(())
+}
+
 pub async fn start_channels(state: Arc<AppState>) -> Result<(), EgoPulseError> {
-    local_api::start(&state)?;
+    start_local_api(&state)?;
 
     spawn_web_channel(&state);
 
@@ -1032,6 +1110,78 @@ pub async fn start_channels(state: Arc<AppState>) -> Result<(), EgoPulseError> {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+/// Runtime-owned implementation of the turn submitter port.
+///
+/// Held by tools that submit turns. Binding happens once after `AppState` is
+/// constructed; the weak back-reference avoids an ownership cycle through the
+/// tool registry.
+pub(crate) struct TurnIntake {
+    runtime: std::sync::OnceLock<std::sync::Weak<AppState>>,
+}
+
+impl TurnIntake {
+    pub(crate) fn new() -> Self {
+        Self {
+            runtime: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn bind(&self, state: &Arc<AppState>) {
+        self.runtime
+            .set(Arc::downgrade(state))
+            .expect("TurnIntake must be bound exactly once");
+    }
+}
+
+#[async_trait::async_trait]
+impl TurnSubmitter for TurnIntake {
+    async fn submit_turn(&self, turn: ScheduledTurn) -> SubmitOutcome {
+        match self.runtime.get().and_then(std::sync::Weak::upgrade) {
+            Some(state) => crate::turn::submit_scheduled_turn(&state.turn_context(), turn).await,
+            None => SubmitOutcome::Rejected(RejectReason::Internal),
+        }
+    }
+}
+
+/// Sends a one-shot prompt within a named persistent session.
+pub async fn ask_in_session(
+    config: Config,
+    session: &str,
+    prompt: &str,
+) -> Result<String, EgoPulseError> {
+    let state = build_app_state(config).await?;
+    ask_in_session_with_state(&state, session, prompt).await
+}
+
+/// Sends a one-shot prompt within a named persistent session on an initialized state.
+///
+/// # Errors
+/// Returns [`EgoPulseError`] when the turn cannot be processed or Ctrl-C interrupts it.
+pub async fn ask_in_session_with_state(
+    state: &AppState,
+    session: &str,
+    prompt: &str,
+) -> Result<String, EgoPulseError> {
+    let context = crate::conversation::SurfaceContext {
+        channel: "cli".to_string(),
+        surface_user: "local_user".to_string(),
+        surface_thread: session.to_string(),
+        chat_type: "cli".to_string(),
+        agent_id: state.current_config().default_agent.to_string(),
+        channel_log_chat_id: None,
+        chain_depth: 0,
+        origin_id: String::new(),
+        trace_id: String::new(),
+        scope: ConversationScope::Normal,
+        request_key: String::new(),
+    };
+    let runtime = state.turn_dependencies();
+    tokio::select! {
+        response = crate::agent_loop::process_turn(&runtime, &context, prompt) => response,
+        _ = tokio::signal::ctrl_c() => Err(EgoPulseError::ShutdownRequested),
+    }
+}
 
 #[cfg(test)]
 mod tests {

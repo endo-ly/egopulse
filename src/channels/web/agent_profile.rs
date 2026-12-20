@@ -524,7 +524,9 @@ mod tests {
         );
         let app_state = crate::test_util::build_state_with_config(config, None, None, None, None);
         WebState {
-            app_state: Arc::new(app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             config_path: None,
             run_hub: super::super::RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

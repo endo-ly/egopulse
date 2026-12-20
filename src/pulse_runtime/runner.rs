@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use super::PulseContext;
 use crate::agent_loop::loop_runner::{
     MAX_TOOL_ITERATIONS, append_guard_denial_wrap, apply_guard_denial_state, messages_for_iteration,
 };
@@ -14,9 +15,8 @@ use crate::conversation::SurfaceContext;
 use crate::error::EgoPulseError;
 use crate::error::LlmError;
 use crate::llm::Message;
-use crate::pulse::capsule::HomeSurface;
-use crate::pulse::capsule::PulseCapsule;
-use crate::runtime::AppState;
+use crate::pulse_runtime::capsule::HomeSurface;
+use crate::pulse_runtime::capsule::PulseCapsule;
 use crate::storage::PulseOutputKind;
 use crate::tools::ToolExecutionContext;
 use tracing::warn;
@@ -30,7 +30,7 @@ const GUARD_DENIAL_FALLBACK_NOTICE: &str = "Pulse stopped after repeated securit
 
 /// RAII guard that decrements the active turn counter on drop.
 struct PulseTurnGuard<'a> {
-    tracker: &'a crate::runtime::ActiveTurnTracker,
+    tracker: &'a crate::turn::ActiveTurnTracker,
     agent_id: String,
 }
 
@@ -91,7 +91,7 @@ fn pulse_surface_context(home_surface: &HomeSurface, agent_id: &str) -> SurfaceC
 /// Returns [`EgoPulseError`] when LLM resolution, LLM calls, or tool execution
 /// fails. Usage-recording failures are logged and do not fail the activation.
 pub(crate) async fn run_activation_with_snapshot(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
     capsule: &PulseCapsule,
     home_surface: &HomeSurface,
@@ -99,9 +99,9 @@ pub(crate) async fn run_activation_with_snapshot(
     config_snapshot: Arc<crate::config::manager::ConfigSnapshot>,
     tool_phase_sink: Option<&Arc<Mutex<Vec<ToolPhase>>>>,
 ) -> Result<ActivationResult, EgoPulseError> {
-    state.active_turns.begin_turn(agent_id);
+    state.active_turns().begin_turn(agent_id);
     let _guard = PulseTurnGuard {
-        tracker: &state.active_turns,
+        tracker: state.active_turns(),
         agent_id: agent_id.to_string(),
     };
 
@@ -118,7 +118,7 @@ pub(crate) async fn run_activation_with_snapshot(
                     .get(id)
                     .is_some_and(|channel| channel.multi_agent)
             })
-            .map(crate::runtime::ChannelLogKey::Discord),
+            .map(crate::turn::intake::ChannelLogKey::Discord),
         "telegram" => context
             .surface_thread
             .parse::<i64>()
@@ -130,16 +130,16 @@ pub(crate) async fn run_activation_with_snapshot(
                     .get(id)
                     .is_some_and(|channel| channel.multi_agent)
             })
-            .map(crate::runtime::ChannelLogKey::Telegram),
+            .map(crate::turn::intake::ChannelLogKey::Telegram),
         _ => None,
     };
     if let Some(key) = channel_log_key {
         context.channel_log_chat_id = Some(
             crate::storage::call_blocking(state.db_for(context.scope), move |db| match key {
-                crate::runtime::ChannelLogKey::Discord(channel_id) => {
+                crate::turn::intake::ChannelLogKey::Discord(channel_id) => {
                     db.resolve_channel_log_chat_id(channel_id)
                 }
-                crate::runtime::ChannelLogKey::Telegram(chat_id) => {
+                crate::turn::intake::ChannelLogKey::Telegram(chat_id) => {
                     db.resolve_telegram_channel_log_chat_id(chat_id)
                 }
             })
@@ -182,7 +182,7 @@ pub(crate) async fn run_activation_with_snapshot(
         &config_snapshot.config,
     );
     let mcp_scope = crate::tools::mcp::McpScope::for_agent(&config_snapshot.config, agent_id);
-    let tool_defs = state.tools.definitions_async(&mcp_scope).await;
+    let tool_defs = state.tools().definitions_async(&mcp_scope).await;
     let mut messages = Arc::new(vec![Message::text("user", &capsule.prompt)]);
     let mut tool_phases = Vec::new();
     let guard_tracker = Arc::new(GuardDenialTracker::new());
@@ -267,7 +267,7 @@ pub(crate) async fn run_activation_with_snapshot(
                 ));
             }
         };
-        let assistant_message_id = crate::pulse::message_id::step(pulse_run_id);
+        let assistant_message_id = crate::pulse_core::message_id::step(pulse_run_id);
 
         let tool_outcomes = ToolExecutor::new(
             &turn_dependencies,
@@ -345,9 +345,9 @@ fn classify_output(text: &str) -> PulseOutputKind {
 mod tests {
     use super::*;
     use crate::llm::ToolDefinition;
-    use crate::pulse::capsule::HomeSurface;
-    use crate::pulse::capsule::build_capsule;
-    use crate::pulse::definition::{TemporalIntention, TemporalSchedule};
+    use crate::pulse_core::definition::{TemporalIntention, TemporalSchedule};
+    use crate::pulse_runtime::capsule::HomeSurface;
+    use crate::pulse_runtime::capsule::build_capsule;
     use crate::tools::{Tool, ToolExecutionContext, ToolResult};
     use serial_test::serial;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -911,7 +911,7 @@ mod tests {
         use crate::config::{
             AgentConfig, AgentId, ChannelConfig, ChannelName, DiscordChannelConfig,
         };
-        use crate::runtime::turn::{ResponseDelivery, ScheduleResult, ScheduledTurn};
+        use crate::turn_contract::{ResponseDelivery, ScheduleResult, ScheduledTurn};
 
         for (multi_agent, existing_log) in [(true, true), (true, false), (false, false)] {
             // Arrange: a real tool, durable intake and DB, with the recipient
@@ -955,11 +955,13 @@ mod tests {
                 None,
             );
             let intake = Arc::new(crate::runtime::TurnIntake::new());
+            let channels: Arc<dyn crate::ports::channel::ChannelDirectory> = state.channels.clone();
+            let submitter: Arc<dyn crate::turn_contract::TurnSubmitter> = intake.clone();
             let tool = crate::tools::AgentSendTool::new_with_manager(
                 Arc::clone(&state.db),
                 None,
-                Arc::clone(&state.channels),
-                Arc::clone(&intake),
+                channels,
+                submitter,
                 Arc::clone(&state.config_manager),
             );
             Arc::get_mut(&mut state.tools)
@@ -979,11 +981,11 @@ mod tests {
                 .unwrap();
             let preexisting_log_id =
                 existing_log.then(|| state.db.resolve_channel_log_chat_id(123).unwrap());
-            let surface = crate::pulse::capsule::resolve_home_surface(
+            let surface = crate::pulse_runtime::capsule::resolve_home_surface(
                 &state.db,
                 "default",
                 &["discord"],
-                Some(&crate::pulse::definition::DeliverySpec {
+                Some(&crate::pulse_core::definition::DeliverySpec {
                     channel: "discord".to_string(),
                     external_chat_id: "123".to_string(),
                 }),
@@ -1005,7 +1007,7 @@ mod tests {
                     origin_id: "blocker".to_string(),
                     context: target_context,
                     input: "blocker".to_string(),
-                    input_kind: crate::runtime::turn::TurnInputKind::Direct,
+                    input_kind: crate::turn_contract::TurnInputKind::Direct,
                     config_snapshot: Some(state.config_manager.current_blocking()),
                     received_at: None,
                     response_delivery: ResponseDelivery::Channel,
@@ -1022,7 +1024,7 @@ mod tests {
 
             // Act
             run_activation_with_snapshot(
-                &state,
+                state.as_ref(),
                 "default",
                 &capsule,
                 &surface,
@@ -1060,7 +1062,7 @@ mod tests {
                 .unwrap();
             assert_eq!(count, 1);
             assert_eq!(stored_chat, expected_log.unwrap_or(sender_id));
-            crate::runtime::execute_scheduled_turn(&state, target).await;
+            crate::turn::dispatch::execute_scheduled_turn(&state.turn_context(), target).await;
             let target_chat = state
                 .db
                 .get_chat_by_channel_external_and_agent("discord", "discord:123:agent:vega", "vega")

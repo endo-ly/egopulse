@@ -8,7 +8,19 @@ use crate::channels::web::WebState;
 use crate::channels::web::auth::constant_time_eq;
 use crate::config::{Config, WebhookReceiverId};
 use crate::conversation::{ConversationScope, SurfaceContext};
-use crate::runtime::channel_scope_from_secret;
+use crate::turn::intake::channel_scope_from_secret;
+
+pub(super) fn webhook_error(status: StatusCode, code: &str, message: &str) -> Response {
+    (
+        status,
+        axum::Json(json!({
+            "ok": false,
+            "error": code,
+            "message": message,
+        })),
+    )
+        .into_response()
+}
 
 pub(crate) const MAX_WEBHOOK_PAYLOAD_BYTES: usize = 64 * 1024;
 
@@ -23,7 +35,7 @@ pub(crate) async fn receive_webhook(
     let config = &snapshot.config;
 
     let Some(receiver) = config.webhook_receivers().get(&receiver_id) else {
-        return super::error::webhook_error(
+        return webhook_error(
             StatusCode::NOT_FOUND,
             "webhook_receiver_not_found",
             "receiver is not configured",
@@ -31,7 +43,7 @@ pub(crate) async fn receive_webhook(
     };
 
     let Some(expected_token) = receiver.token.as_ref().map(|rv| rv.value()) else {
-        return super::error::webhook_error(
+        return webhook_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "webhook_not_configured",
             "receiver token is not configured",
@@ -39,7 +51,7 @@ pub(crate) async fn receive_webhook(
     };
 
     let Some(token) = extract_bearer_token(&headers) else {
-        return super::error::webhook_error(
+        return webhook_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "missing or malformed authorization header",
@@ -47,7 +59,7 @@ pub(crate) async fn receive_webhook(
     };
 
     if !constant_time_eq(token, expected_token) {
-        return super::error::webhook_error(
+        return webhook_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
             "invalid receiver token",
@@ -56,7 +68,7 @@ pub(crate) async fn receive_webhook(
 
     let target_channel = receiver.target.channel.as_str();
     if target_channel == "voice" || state.app_state.channels.get(target_channel).is_none() {
-        return super::error::webhook_error(
+        return webhook_error(
             StatusCode::BAD_REQUEST,
             "invalid_target",
             "target channel is not active or is voice",
@@ -69,7 +81,7 @@ pub(crate) async fn receive_webhook(
         .as_ref()
         .unwrap_or(&config.default_agent);
     if !config.agents.contains_key(agent_id) {
-        return super::error::webhook_error(
+        return webhook_error(
             StatusCode::BAD_REQUEST,
             "invalid_target",
             "target agent is not configured",
@@ -77,7 +89,7 @@ pub(crate) async fn receive_webhook(
     }
 
     if target_channel != "web" && receiver.target.thread.trim().is_empty() {
-        return super::error::webhook_error(
+        return webhook_error(
             StatusCode::BAD_REQUEST,
             "invalid_target",
             "target thread is required for non-web channels",
@@ -87,7 +99,7 @@ pub(crate) async fn receive_webhook(
     let payload: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
-            return super::error::webhook_error(
+            return webhook_error(
                 StatusCode::BAD_REQUEST,
                 "invalid_params",
                 "invalid JSON payload",
@@ -103,18 +115,13 @@ pub(crate) async fn receive_webhook(
             context
         }
         Err(code) => {
-            return super::error::webhook_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_target_scope",
-                code,
-            );
+            return webhook_error(StatusCode::BAD_REQUEST, "invalid_target_scope", code);
         }
     };
 
-    let outcome =
-        crate::runtime::channel_input::submit_agent_turn(&state.app_state, context, input).await;
-    if let crate::runtime::turn::SubmitOutcome::Rejected(reason) = outcome {
-        return super::error::webhook_error(
+    let outcome = crate::turn::submit_agent_turn(&state.app_state.turn, context, input).await;
+    if let crate::turn_contract::SubmitOutcome::Rejected(reason) = outcome {
+        return webhook_error(
             StatusCode::TOO_MANY_REQUESTS,
             reason.as_str(),
             reason.message(),

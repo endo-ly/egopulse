@@ -12,7 +12,7 @@ use serial_test::serial;
 
 use super::{Config, ProviderHeaderValue, default_state_root};
 use crate::error::ConfigError;
-use crate::test_env::EnvVarGuard;
+use crate::test_util::EnvVarGuard;
 
 #[test]
 fn runtime_endpoint_resolution_reads_only_state_root() {

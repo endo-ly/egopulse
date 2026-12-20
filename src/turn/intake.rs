@@ -5,22 +5,18 @@
 //! persistence, and scheduled turn submission.
 
 use std::sync::Arc;
-use std::sync::{OnceLock, Weak};
 
+use super::context::TurnContext;
 use crate::agent_loop::session::resolve_chat_id;
 use crate::conversation::{ConversationScope, SurfaceContext};
 use crate::error::EgoPulseError;
 use crate::observability::metrics;
-use crate::runtime::AppState;
-use crate::runtime::turn::{RejectReason, ScheduleResult, SubmitOutcome};
-use crate::runtime::turn::{
-    ResponseDelivery, ScheduledTurn, TurnInputKind, TurnObserver, canonical_request_hash,
-    serialize_scheduled_turn,
-};
 use crate::storage::{AcceptOutcome, AcceptTurnParams};
 use crate::storage::{
     MessageKind, SenderKind, StageToolFollowupOutcome, StoredMessage, call_blocking,
 };
+use crate::turn_contract::RejectReason;
+use crate::turn_contract::{ScheduledTurn, canonical_request_hash, serialize_scheduled_turn};
 
 /// Outcome of trying to attach ordinary human input to the current Tool phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,54 +26,6 @@ pub(crate) enum ToolFollowupOutcome {
     /// No unique `tools_pending` Turn exists; the caller should use normal
     /// input handling for this message.
     NoToolPhase,
-}
-
-/// Narrow capability for durably accepting and scheduling a target turn.
-///
-/// `AgentSendTool` (and only it) needs to push a target agent turn through the
-/// same durable intake channels use. Rather than handing the whole [`AppState`]
-/// to a tool — which would form an `AppState -> ToolRegistry -> AgentSendTool
-/// -> AppState` strong cycle and force a fragile `Arc::get_mut` two-stage
-/// construction — the tool holds an `Arc<TurnIntake>`. The intake is a thin
-/// deferred handle: it is created up front (so the tool can be registered into
-/// the registry before the registry is wrapped in `Arc`), and bound to the live
-/// runtime once, after [`AppState`] is built.
-///
-/// The single `Weak<AppState>` is the minimal back-reference needed because
-/// turn execution (`execute_scheduled_turn`) still runs inside the runtime that
-/// owns this intake; in production the runtime outlives every tool call, so the
-/// upgrade always succeeds. If it ever cannot (runtime already dropped), the
-/// turn is reported as rejected so the tool surfaces `delivered: false`.
-pub(crate) struct TurnIntake {
-    runtime: OnceLock<Weak<AppState>>,
-}
-
-impl TurnIntake {
-    pub(crate) fn new() -> Self {
-        Self {
-            runtime: OnceLock::new(),
-        }
-    }
-
-    /// Binds the intake to the live runtime. Called exactly once, after
-    /// [`AppState`] is constructed. Panics if called more than once, since a
-    /// second bind would be a construction-order invariant violation rather
-    /// than a recoverable condition.
-    pub(crate) fn bind(&self, state: &Arc<AppState>) {
-        self.runtime
-            .set(Arc::downgrade(state))
-            .expect("TurnIntake must be bound exactly once");
-    }
-
-    /// Durably accepts and schedules `turn` through the shared intake. Returns
-    /// [`SubmitOutcome::Rejected`] only if the runtime is not (or no longer)
-    /// bound; otherwise it mirrors [`submit_scheduled_turn`].
-    pub(crate) async fn submit(&self, turn: ScheduledTurn) -> SubmitOutcome {
-        match self.runtime.get().and_then(Weak::upgrade) {
-            Some(state) => submit_scheduled_turn(&state, turn).await,
-            None => SubmitOutcome::Rejected(RejectReason::Internal),
-        }
-    }
 }
 
 /// Platform-specific key used to resolve a multi-agent Channel Log chat.
@@ -130,7 +78,7 @@ pub(crate) fn build_channel_context(
 
 /// Resolves a Channel Log chat and stores one human-originated message.
 pub(crate) async fn store_human_channel_log_message(
-    state: &AppState,
+    state: &TurnContext,
     message: HumanChannelLogMessage,
 ) -> Option<i64> {
     let db = state.db_for(message.scope);
@@ -176,108 +124,10 @@ pub(crate) async fn store_human_channel_log_message(
     }
 }
 
-/// Submits an agent turn and starts execution immediately when the session is idle.
-///
-/// Returns [`SubmitOutcome`] so callers can distinguish an accepted turn
-/// (started or queued) from a queue-capacity rejection. Rejections are logged
-/// centrally here so no turn is silently dropped.
-pub(crate) async fn submit_agent_turn(
-    state: &Arc<AppState>,
-    context: SurfaceContext,
-    input: String,
-) -> SubmitOutcome {
-    submit_scheduled_turn(
-        state,
-        ScheduledTurn {
-            turn_id: uuid::Uuid::new_v4().to_string(),
-            origin_id: context.origin_id.clone(),
-            context,
-            input,
-            input_kind: TurnInputKind::Direct,
-            config_snapshot: None,
-            received_at: Some(chrono::Utc::now().to_rfc3339()),
-            response_delivery: ResponseDelivery::Channel,
-        },
-    )
-    .await
-}
-
-/// Submits a turn through the shared durable scheduler and observes its output.
-pub(crate) async fn submit_observed_agent_turn(
-    state: &Arc<AppState>,
-    context: SurfaceContext,
-    input: String,
-) -> Result<TurnObserver, RejectReason> {
-    submit_observed_agent_turn_with_identity(state, context, input)
-        .await
-        .and_then(|submission| match submission {
-            ObservedTurnSubmission::Created {
-                observer: Some(observer),
-                ..
-            } => Ok(observer),
-            ObservedTurnSubmission::Existing { .. } => Err(RejectReason::Internal),
-            ObservedTurnSubmission::Created { observer: None, .. } => Err(RejectReason::Internal),
-        })
-}
-
-/// A client-owned Turn together with its live observer and durable identity.
-pub(crate) enum ObservedTurnSubmission {
-    Created {
-        observer: Option<TurnObserver>,
-        outcome: SubmitOutcome,
-        turn_id: String,
-    },
-    Existing {
-        run: Box<crate::storage::TurnRun>,
-        observer: Option<TurnObserver>,
-    },
-}
-
-/// Submits a client-owned Turn and returns its durable identity.
-pub(crate) async fn submit_observed_agent_turn_with_identity(
-    state: &Arc<AppState>,
-    mut context: SurfaceContext,
-    input: String,
-) -> Result<ObservedTurnSubmission, RejectReason> {
-    if context.request_key.is_empty() {
-        context.request_key = format!("tui:{}", uuid::Uuid::new_v4());
-    }
-    let request_key = context.request_key.clone();
-    let scheduled = ScheduledTurn {
-        turn_id: uuid::Uuid::new_v4().to_string(),
-        origin_id: context.origin_id.clone(),
-        context,
-        input,
-        input_kind: TurnInputKind::Direct,
-        config_snapshot: None,
-        received_at: Some(chrono::Utc::now().to_rfc3339()),
-        response_delivery: ResponseDelivery::ClientOwned,
-    };
-    match accept_scheduled_turn(state, scheduled).await {
-        Ok(AcceptedScheduledTurn::Created(scheduled)) => {
-            let turn_id = scheduled.turn_id.clone();
-            let observer = state.turn_observers.register_if_absent(request_key);
-            let outcome = schedule_and_spawn(state, *scheduled);
-            Ok(ObservedTurnSubmission::Created {
-                observer,
-                outcome,
-                turn_id,
-            })
-        }
-        Ok(AcceptedScheduledTurn::Existing(run)) => {
-            let observer = (!run.state.is_terminal())
-                .then(|| state.turn_observers.register_if_absent(request_key))
-                .flatten();
-            Ok(ObservedTurnSubmission::Existing { run, observer })
-        }
-        Err(reason) => Err(reason),
-    }
-}
-
 /// Attempts to durably stage ordinary human input for the unique Tool phase
 /// of the context's chat.
 pub(crate) async fn try_stage_tool_followup(
-    state: &Arc<AppState>,
+    state: &Arc<TurnContext>,
     context: SurfaceContext,
     input: String,
 ) -> Result<ToolFollowupOutcome, EgoPulseError> {
@@ -291,7 +141,7 @@ pub(crate) async fn try_stage_tool_followup(
 
 /// Attempts to durably stage ordinary input and returns its owning Turn ID.
 pub(crate) async fn try_stage_tool_followup_with_turn_id(
-    state: &Arc<AppState>,
+    state: &Arc<TurnContext>,
     mut context: SurfaceContext,
     input: String,
 ) -> Result<Option<String>, EgoPulseError> {
@@ -329,7 +179,7 @@ pub(crate) async fn try_stage_tool_followup_with_turn_id(
 
 /// Reports whether the context's chat has a non-terminal durable Turn.
 pub(crate) async fn session_has_unfinished_turn(
-    state: &Arc<AppState>,
+    state: &Arc<TurnContext>,
     context: &SurfaceContext,
 ) -> Result<bool, EgoPulseError> {
     let chat_id = resolve_chat_id(&state.turn_dependencies(), context).await?;
@@ -340,37 +190,12 @@ pub(crate) async fn session_has_unfinished_turn(
     .map_err(EgoPulseError::from)
 }
 
-/// Submits an agent turn and starts execution immediately when the session is idle.
-///
-/// The turn is durably accepted (its full request persisted to `turn_runs` as
-/// `accepted`) **before** it is handed to the in-memory scheduler, so a crash
-/// during shutdown can never lose an accepted turn: the turn dispatcher resumes
-/// it from the database on the next startup.
-///
-/// Acceptance contract: once the DB commit succeeds the turn *is* accepted and
-/// the caller observes success. Every rejection (shutdown, terminated chain,
-/// origin tracker capacity) is decided **before** the commit, so a rejected
-/// turn never leaves a runnable row that the dispatcher would later execute.
-/// In-memory scheduler capacity after the commit is a wait-time problem, not a
-/// rejection: the turn stays `accepted` and the dispatcher retries as capacity
-/// frees.
-pub(crate) async fn submit_scheduled_turn(
-    state: &Arc<AppState>,
-    scheduled: ScheduledTurn,
-) -> SubmitOutcome {
-    match accept_scheduled_turn(state, scheduled).await {
-        Ok(AcceptedScheduledTurn::Created(scheduled)) => schedule_and_spawn(state, *scheduled),
-        Ok(AcceptedScheduledTurn::Existing(_)) => SubmitOutcome::Queued,
-        Err(reason) => SubmitOutcome::Rejected(reason),
-    }
-}
-
 /// Durably accepts a scheduled turn without handing it to the in-memory
 /// scheduler. Promotion of staged follow-ups uses this boundary to finish its
 /// staged-row cleanup before any child turn can start writing conversation
 /// state.
 pub(crate) async fn accept_scheduled_turn(
-    state: &Arc<AppState>,
+    state: &Arc<TurnContext>,
     mut scheduled: ScheduledTurn,
 ) -> Result<AcceptedScheduledTurn, RejectReason> {
     if scheduled.received_at.is_none() {
@@ -477,57 +302,6 @@ pub(crate) enum AcceptedScheduledTurn {
     Existing(Box<crate::storage::TurnRun>),
 }
 
-/// Re-enqueues an already-durably-accepted turn (used by the turn dispatcher
-/// to resume or retry turns). Performs no acceptance work and no origin
-/// reservation: live turns reserved at intake, and recovered origins are
-/// rehydrated. The scheduler deduplicates by `turn_id`, so repeat dispatch is
-/// an idempotent no-op; capacity overflow defers to the next scan.
-pub(super) fn enqueue_durable_turn(
-    state: &Arc<AppState>,
-    scheduled: ScheduledTurn,
-) -> SubmitOutcome {
-    schedule_and_spawn(state, scheduled)
-}
-
-/// Schedules a turn that has already crossed the durable acceptance boundary.
-pub(crate) fn schedule_accepted_turn(state: &Arc<AppState>, scheduled: ScheduledTurn) {
-    let _ = schedule_and_spawn(state, scheduled);
-}
-
-/// Hands the turn to the in-memory scheduler, spawning execution immediately
-/// when the session is idle. A scheduler rejection (capacity) is converted to
-/// `Queued` rather than surfaced: the turn is already durably accepted, so it
-/// must never be reported as rejected to the caller. The dispatcher retries as
-/// capacity frees.
-fn schedule_and_spawn(state: &Arc<AppState>, scheduled: ScheduledTurn) -> SubmitOutcome {
-    // Shutdown gate: never start a new turn task once shutdown has begun. The
-    // durable turn stays in `turn_runs` and is resumed on the next startup, so
-    // the supervisor only owns the in-flight turns it is draining (the
-    // dispatcher, an input producer, is still running at this point and would
-    // otherwise spawn into the fresh post-drain JoinSet).
-    if state.supervisor.is_shutting_down() {
-        return SubmitOutcome::Queued;
-    }
-    match state.turn_scheduler.submit(scheduled) {
-        ScheduleResult::Started(turn) => {
-            let turn = *turn;
-            let state = Arc::clone(state);
-            let supervisor = Arc::clone(&state.supervisor);
-            supervisor.spawn_turn(async move {
-                crate::runtime::execute_scheduled_turn(&state, turn).await;
-            });
-            SubmitOutcome::Started
-        }
-        // Enqueued or already-owned by the scheduler: the turn waits in
-        // `turn_runs` for the dispatcher / completion drain.
-        ScheduleResult::Enqueued | ScheduleResult::AlreadyOwned => SubmitOutcome::Queued,
-        ScheduleResult::DeferredCapacity => {
-            tracing::debug!("turn deferred: in-memory scheduler at capacity; dispatcher retries");
-            SubmitOutcome::Queued
-        }
-    }
-}
-
 /// Persists the full request to `turn_runs` as `accepted` before scheduling.
 ///
 /// Uses the same `(chat_id, request_key)` identity and canonical payload hash
@@ -536,7 +310,7 @@ fn schedule_and_spawn(state: &Arc<AppState>, scheduled: ScheduledTurn) -> Submit
 /// The fully serialized [`ScheduledTurn`] is stored in `scheduled_request_json`
 /// so the turn dispatcher can rebuild and resume it after a crash.
 async fn durably_accept_turn(
-    state: &AppState,
+    state: &TurnContext,
     scheduled: &ScheduledTurn,
 ) -> Result<AcceptOutcome, EgoPulseError> {
     let scope = scheduled.context.scope;
@@ -576,10 +350,12 @@ mod tests {
 
     use crate::runtime::build_sleep_app_state_with_path;
 
-    fn build_test_state(dir: &tempfile::TempDir) -> AppState {
+    fn build_test_state(dir: &tempfile::TempDir) -> TurnContext {
         let config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
-        build_sleep_app_state_with_path(config, Some(dir.path().join("egopulse.config.yaml")))
-            .expect("build sleep state")
+        TurnContext::from(
+            build_sleep_app_state_with_path(config, Some(dir.path().join("egopulse.config.yaml")))
+                .expect("build sleep state"),
+        )
     }
 
     #[test]

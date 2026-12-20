@@ -2403,24 +2403,24 @@ mod tests {
         follow_up_c.surface_user = "user-c".to_string();
         follow_up_c.request_key = "cli:follow-up-c".to_string();
         assert_eq!(
-            crate::runtime::try_stage_tool_followup(
-                &state,
+            crate::turn::try_stage_tool_followup(
+                &state.turn_context(),
                 follow_up_b,
                 "follow-up B".to_string(),
             )
             .await
             .expect("stage B"),
-            crate::runtime::ToolFollowupOutcome::Accepted
+            crate::turn::ToolFollowupOutcome::Accepted
         );
         assert_eq!(
-            crate::runtime::try_stage_tool_followup(
-                &state,
+            crate::turn::try_stage_tool_followup(
+                &state.turn_context(),
                 follow_up_c,
                 "follow-up C".to_string(),
             )
             .await
             .expect("stage C"),
-            crate::runtime::ToolFollowupOutcome::Accepted
+            crate::turn::ToolFollowupOutcome::Accepted
         );
         release.notify_waiters();
         while started.load(std::sync::atomic::Ordering::SeqCst) < 2 {

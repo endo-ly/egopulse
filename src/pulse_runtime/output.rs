@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use tracing::{error, warn};
 
+use super::PulseContext;
 use crate::agent_loop::session::{
     LoadedSession, PersistedTurn, persist_phase, persist_phase_messages,
 };
@@ -18,11 +19,10 @@ use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
 use crate::conversation::{ConversationChanged, ConversationScope, SystemEventKind};
 use crate::error::EgoPulseError;
 use crate::llm::Message;
-use crate::pulse::capsule::HomeSurface;
-use crate::pulse::definition::{TemporalIntention, format_schedule};
-use crate::pulse::message_id;
-use crate::pulse::runner::{ActivationResult, ToolPhase};
-use crate::runtime::AppState;
+use crate::pulse_core::definition::{TemporalIntention, format_schedule};
+use crate::pulse_core::message_id;
+use crate::pulse_runtime::capsule::HomeSurface;
+use crate::pulse_runtime::runner::{ActivationResult, ToolPhase};
 use crate::storage::{FailureEntry, MessageKind, PulseOutputKind, RecoveryPlan, StoredMessage};
 use crate::util::text::truncate_by_chars;
 
@@ -51,7 +51,7 @@ pub(crate) struct OutputResult {
 /// # Errors
 /// Returns `EgoPulseError` when database persistence, channel delivery, or pulse run updates fail.
 pub(crate) async fn handle_output(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
     intention: &TemporalIntention,
     home_surface: &HomeSurface,
@@ -60,7 +60,7 @@ pub(crate) async fn handle_output(
 ) -> Result<OutputResult, EgoPulseError> {
     match activation_result.output_kind {
         PulseOutputKind::Silent => {
-            handle_silent(&state.db, &activation_result.output_text, pulse_run_id).await
+            handle_silent(state.db(), &activation_result.output_text, pulse_run_id).await
         }
         PulseOutputKind::Notify => {
             handle_notify(
@@ -88,7 +88,7 @@ pub(crate) async fn handle_output(
 /// # Errors
 /// Returns [`EgoPulseError`] when the pulse run cannot be marked failed.
 pub(crate) async fn handle_failure(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
     intention: &TemporalIntention,
     home_surface: &HomeSurface,
@@ -130,12 +130,12 @@ pub(crate) async fn handle_failure(
     let error_message = error.to_string();
     let class = error.failure_class();
     let recorded_entry = entry.is_some();
-    let plan = crate::storage::call_blocking(Arc::clone(&state.db), move |db| {
+    let plan = crate::storage::call_blocking(Arc::clone(state.db()), move |db| {
         db.fail_pulse_run(&run_id, &error_message, class, entry.as_ref())
     })
     .await?;
     if recorded_entry {
-        state.conversation_events.publish(ConversationChanged {
+        state.conversation_events().publish(ConversationChanged {
             scope: ConversationScope::Normal,
             chat_id,
         });
@@ -173,7 +173,7 @@ async fn handle_silent(
 
 /// Notification path: send to channel, persist synthetic turn with session snapshot, update pulse run.
 async fn handle_notify(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
     intention: &TemporalIntention,
     home_surface: &HomeSurface,
@@ -183,7 +183,7 @@ async fn handle_notify(
     let chat_id = home_surface.chat_id;
     let output_text = &activation_result.output_text;
 
-    let adapter = match state.channels.get(&home_surface.channel) {
+    let adapter = match state.channels().get(&home_surface.channel) {
         Some(a) => a,
         None => {
             warn!(
@@ -192,7 +192,7 @@ async fn handle_notify(
             );
             let error_msg = format!("channel adapter not found: {}", home_surface.channel);
             let error_for_return = error_msg.clone();
-            mark_pulse_run_failed_or_log(&state.db, pulse_run_id, &error_msg).await;
+            mark_pulse_run_failed_or_log(state.db(), pulse_run_id, &error_msg).await;
             return Err(EgoPulseError::Internal(error_for_return));
         }
     };
@@ -208,7 +208,7 @@ async fn handle_notify(
             "pulse send failed"
         );
         let error_msg = format!("channel send failed: {e}");
-        mark_pulse_run_failed_or_log(&state.db, pulse_run_id, &error_msg).await;
+        mark_pulse_run_failed_or_log(state.db(), pulse_run_id, &error_msg).await;
         return Err(EgoPulseError::Internal(format!(
             "pulse channel send failed: {e}"
         )));
@@ -234,7 +234,7 @@ async fn handle_notify(
                 "pulse notification persistence failed (message was delivered)"
             );
             let error_msg = e.to_string();
-            mark_pulse_run_failed_or_log(&state.db, pulse_run_id, &error_msg).await;
+            mark_pulse_run_failed_or_log(state.db(), pulse_run_id, &error_msg).await;
             return Err(e);
         }
     };
@@ -242,7 +242,7 @@ async fn handle_notify(
     let msg_id_for_update = message_id.clone();
     let output_for_update = output_text.to_string();
     let pulse_run_id_owned = pulse_run_id.to_string();
-    crate::storage::call_blocking(Arc::clone(&state.db), move |db| {
+    crate::storage::call_blocking(Arc::clone(state.db()), move |db| {
         db.update_pulse_run_success(
             &pulse_run_id_owned,
             Some(chat_id),
@@ -284,7 +284,7 @@ async fn mark_pulse_run_failed_or_log(
 }
 
 async fn persist_failed_activation(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
     intention: &TemporalIntention,
     chat_id: i64,
@@ -313,7 +313,7 @@ async fn persist_failed_activation(
 }
 
 async fn persist_pulse_input(
-    state: &AppState,
+    state: &dyn PulseContext,
     intention: &TemporalIntention,
     chat_id: i64,
     pulse_run_id: &str,
@@ -352,7 +352,7 @@ async fn persist_pulse_input(
 }
 
 async fn persist_tool_phases(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
     chat_id: i64,
     pulse_run_id: &str,
@@ -450,7 +450,7 @@ fn format_synthetic_content(intention: &TemporalIntention) -> String {
 }
 
 async fn persist_notification_with_session(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
     intention: &TemporalIntention,
     chat_id: i64,
@@ -477,7 +477,7 @@ async fn persist_notification_with_session(
 }
 
 async fn persist_notification_with_loaded(
-    state: &AppState,
+    state: &dyn PulseContext,
     agent_id: &str,
     intention: &TemporalIntention,
     chat_id: i64,
@@ -528,9 +528,10 @@ async fn persist_notification_with_loaded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::registry::ChannelRegistry;
+    use crate::channels::ChannelRegistry;
     use crate::ports::channel::ChannelAdapter;
-    use crate::pulse::runner::ToolPhase;
+    use crate::pulse_runtime::runner::ToolPhase;
+    use crate::runtime::AppState;
     use crate::storage::{Database, SenderKind};
     use std::sync::Arc;
 
@@ -541,7 +542,7 @@ mod tests {
                 TemporalIntention {
                     id: "morning_review".to_string(),
                     enabled: true,
-                    schedule: crate::pulse::definition::TemporalSchedule::Daily {
+                    schedule: crate::pulse_core::definition::TemporalSchedule::Daily {
                         at: "08:00".to_string(),
                     },
                     attention: "Check today's schedule.\n".to_string(),
@@ -553,7 +554,7 @@ mod tests {
                 TemporalIntention {
                     id: "weekly_reflection".to_string(),
                     enabled: true,
-                    schedule: crate::pulse::definition::TemporalSchedule::Weekly {
+                    schedule: crate::pulse_core::definition::TemporalSchedule::Weekly {
                         day: "sun".to_string(),
                         at: "21:00".to_string(),
                     },
@@ -566,7 +567,7 @@ mod tests {
                 TemporalIntention {
                     id: "test".to_string(),
                     enabled: true,
-                    schedule: crate::pulse::definition::TemporalSchedule::Daily {
+                    schedule: crate::pulse_core::definition::TemporalSchedule::Daily {
                         at: "09:00".to_string(),
                     },
                     attention: "  hello world  \n\n".to_string(),
@@ -615,7 +616,7 @@ mod tests {
         TemporalIntention {
             id: id.to_string(),
             enabled: true,
-            schedule: crate::pulse::definition::TemporalSchedule::Daily {
+            schedule: crate::pulse_core::definition::TemporalSchedule::Daily {
                 at: "09:00".to_string(),
             },
             attention: "Check today's schedule and unresolved items.".to_string(),
@@ -841,7 +842,7 @@ mod tests {
             .get_pulse_run(pulse_run_id)
             .expect("get run")
             .expect("exists");
-        let failure_id = crate::pulse::message_id::output(pulse_run_id);
+        let failure_id = crate::pulse_core::message_id::output(pulse_run_id);
         let expected_entry = "[Pulse: research_content] failed.\n\
              Schedule: daily 09:00\n\
              Error: LLM API rate limited. Please try again later.\n\
@@ -975,15 +976,19 @@ mod tests {
             .db
             .resolve_or_create_chat_id("web", "web:session-1:agent:lyre", "web", agent_id)
             .expect("chat");
-        let spec = crate::pulse::definition::DeliverySpec {
+        let spec = crate::pulse_core::definition::DeliverySpec {
             channel: "web".to_string(),
             external_chat_id: format!("chat:{chat_id}"),
         };
-        let home_surface =
-            crate::pulse::capsule::resolve_home_surface(&state.db, agent_id, &["web"], Some(&spec))
-                .await
-                .expect("resolve")
-                .expect("web surface");
+        let home_surface = crate::pulse_runtime::capsule::resolve_home_surface(
+            &state.db,
+            agent_id,
+            &["web"],
+            Some(&spec),
+        )
+        .await
+        .expect("resolve")
+        .expect("web surface");
         create_pulse_run(&state.db, pulse_run_id, agent_id, &intention.id);
         let activation = ActivationResult {
             output_text: notification_text.to_string(),

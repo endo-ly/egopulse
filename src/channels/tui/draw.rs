@@ -365,7 +365,7 @@ fn draw_sessions(frame: &mut ratatui::Frame<'_>, area: Rect, sessions: &Sessions
 mod tests {
     use super::*;
     use crate::channels::tui::composer::InputEvent;
-    use crate::runtime::local_api::protocol::TurnEvent;
+    use crate::local_api::protocol::TurnEvent;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serde_json::json;

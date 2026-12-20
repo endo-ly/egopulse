@@ -246,7 +246,7 @@ fn providers_payload(config: &Config) -> Vec<Value> {
                 "default_model": provider.default_model,
                 "models": models,
                 "api_key": secret_payload(provider.api_key.as_ref()),
-                "api_key_optional": crate::config::provider::provider_allows_empty_api_key(id.as_str(), &provider.base_url),
+                "api_key_optional": crate::config::types::provider_allows_empty_api_key(id.as_str(), &provider.base_url),
                 "header_names": provider.headers.keys().collect::<Vec<_>>(),
                 "used_by": used_by,
             })
@@ -1059,7 +1059,7 @@ fn config_path(state: &WebState) -> Result<PathBuf, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_env::EnvVarGuard;
+    use crate::test_util::EnvVarGuard;
     use serial_test::serial;
 
     #[test]

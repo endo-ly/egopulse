@@ -122,7 +122,7 @@ const VALID_WEEKDAYS: &[&str] = &["mon", "tue", "wed", "thu", "fri", "sat", "sun
 ///
 /// The WebUI copies session IDs in this form. Only a positive decimal chat id is
 /// accepted, so a typo cannot silently address another session shape.
-pub(super) fn parse_web_chat_id(external_chat_id: &str) -> Option<i64> {
+pub(crate) fn parse_web_chat_id(external_chat_id: &str) -> Option<i64> {
     let raw = external_chat_id.strip_prefix("chat:")?;
     if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;

@@ -2,12 +2,12 @@
 
 pub(crate) mod client;
 pub(crate) mod protocol;
-mod server;
-mod service;
+pub(crate) mod server;
+pub(crate) mod service;
 
 use std::path::{Path, PathBuf};
 
-use crate::error::{ConfigError, EgoPulseError};
+use crate::error::ConfigError;
 
 pub(crate) use client::LocalRuntimeClient;
 
@@ -24,9 +24,4 @@ pub(crate) fn socket_path(state_root: &Path) -> PathBuf {
 pub(crate) fn resolve_socket_path(config_path: Option<&Path>) -> Result<PathBuf, ConfigError> {
     let state_root = crate::config::resolve_state_root(config_path)?;
     Ok(socket_path(&state_root))
-}
-
-/// Starts the local API listener owned by the runtime supervisor.
-pub(crate) fn start(state: &std::sync::Arc<crate::runtime::AppState>) -> Result<(), EgoPulseError> {
-    server::start(state)
 }

@@ -864,7 +864,7 @@ mod tests {
 
     #[test]
     fn resolve_required_env_finds_process_env() {
-        let _guard = crate::test_env::EnvVarGuard::set("EGOPULSE_TEST_SKILL_KEY", "test-value");
+        let _guard = crate::test_util::EnvVarGuard::set("EGOPULSE_TEST_SKILL_KEY", "test-value");
         let dotenv = std::collections::HashMap::new();
         let result = super::resolve_required_env(&["EGOPULSE_TEST_SKILL_KEY".to_string()], &dotenv);
         assert_eq!(result.get("EGOPULSE_TEST_SKILL_KEY").unwrap(), "test-value");
@@ -872,7 +872,7 @@ mod tests {
 
     #[test]
     fn resolve_required_env_falls_back_to_dotenv() {
-        let _guard = crate::test_env::EnvVarGuard::set("EGOPULSE_TEST_DOTENV_KEY", "");
+        let _guard = crate::test_util::EnvVarGuard::set("EGOPULSE_TEST_DOTENV_KEY", "");
         let mut dotenv = std::collections::HashMap::new();
         dotenv.insert(
             "EGOPULSE_TEST_DOTENV_KEY".to_string(),
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn resolve_required_env_skips_missing_keys() {
-        let _guard = crate::test_env::EnvVarGuard::set("EGOPULSE_MISSING_KEY_XYZ", "");
+        let _guard = crate::test_util::EnvVarGuard::set("EGOPULSE_MISSING_KEY_XYZ", "");
         let dotenv = std::collections::HashMap::new();
         let result =
             super::resolve_required_env(&["EGOPULSE_MISSING_KEY_XYZ".to_string()], &dotenv);

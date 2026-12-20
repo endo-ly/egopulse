@@ -73,7 +73,7 @@ pub(crate) struct HomeSurface {
     pub chat_type: String,
 }
 
-use crate::pulse::definition::{DeliverySpec, VALID_DELIVERY_CHANNELS, parse_web_chat_id};
+use crate::pulse_core::definition::{DeliverySpec, VALID_DELIVERY_CHANNELS, parse_web_chat_id};
 
 /// Resolve the home surface for an agent.
 ///
@@ -188,9 +188,9 @@ async fn resolve_auto(
 // Capsule
 // ---------------------------------------------------------------------------
 
-use crate::pulse::definition::TemporalIntention;
+use crate::pulse_core::definition::TemporalIntention;
 
-const CORE_CONTRACT: &str = include_str!("pulse_core_contract.md");
+const CORE_CONTRACT: &str = include_str!("../pulse_core/pulse_core_contract.md");
 
 /// Constructed Pulse Capsule ready to send to LLM.
 #[derive(Clone, Debug)]
@@ -321,7 +321,7 @@ pub(crate) fn build_capsule(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pulse::definition::TemporalSchedule;
+    use crate::pulse_core::definition::TemporalSchedule;
 
     // --- Gate tests ---
 

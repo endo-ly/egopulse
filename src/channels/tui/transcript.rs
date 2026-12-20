@@ -1,6 +1,6 @@
 //! Conversation transcript and active-turn state.
 
-use crate::runtime::local_api::protocol::{TranscriptEntry, TurnEvent};
+use crate::local_api::protocol::{TranscriptEntry, TurnEvent};
 
 /// A committed conversation block that can be sent to terminal scrollback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,7 +280,7 @@ fn summarize_json(value: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::local_api::protocol::TurnEvent;
+    use crate::local_api::protocol::TurnEvent;
 
     use serde_json::json;
 

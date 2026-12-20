@@ -3,9 +3,9 @@
 use crate::agent_loop::TurnDependencies;
 use crate::conversation::{ConversationScope, SurfaceContext};
 use crate::error::EgoPulseError;
-use crate::runtime::turn::StopReason;
-use crate::runtime::turn::{ScheduledTurn, deserialize_scheduled_turn};
 use crate::storage::{AcceptOutcome, TurnFailure, TurnRun, TurnRunState, call_blocking};
+use crate::turn_contract::StopReason;
+use crate::turn_contract::{ScheduledTurn, deserialize_scheduled_turn};
 use crate::util::text::truncate_by_chars;
 use tracing::warn;
 
@@ -494,8 +494,8 @@ mod tests {
     use crate::conversation::{ConversationScope, SurfaceContext};
     use crate::llm::MessagesResponse;
     use crate::runtime::AppState;
-    use crate::runtime::turn::{ScheduledTurn, serialize_scheduled_turn};
     use crate::storage::{AcceptOutcome, StoredMessage, TurnRun, TurnRunState, call_blocking};
+    use crate::turn_contract::{ScheduledTurn, serialize_scheduled_turn};
     use serial_test::serial;
     use std::sync::{Arc, Mutex};
 
@@ -530,11 +530,11 @@ mod tests {
             turn_id: String::new(),
             context: context.clone(),
             input: input.to_string(),
-            input_kind: crate::runtime::turn::TurnInputKind::Direct,
+            input_kind: crate::turn_contract::TurnInputKind::Direct,
             origin_id: context.origin_id.clone(),
             config_snapshot: None,
             received_at: None,
-            response_delivery: crate::runtime::turn::ResponseDelivery::Channel,
+            response_delivery: crate::turn_contract::ResponseDelivery::Channel,
         })
         .expect("serialize scheduled turn")
     }
@@ -716,7 +716,7 @@ mod tests {
         })
         .await
         .expect("chat id");
-        let payload_hash = crate::runtime::turn::canonical_request_hash(&context, "hello");
+        let payload_hash = crate::turn_contract::canonical_request_hash(&context, "hello");
         {
             let conn = state.db.get_conn().expect("conn");
             conn.execute(
@@ -805,7 +805,7 @@ mod tests {
         })
         .await
         .expect("chat id");
-        let payload_hash = crate::runtime::turn::canonical_request_hash(&context, "hello");
+        let payload_hash = crate::turn_contract::canonical_request_hash(&context, "hello");
         {
             let conn = state.db.get_conn().expect("conn");
             conn.execute(

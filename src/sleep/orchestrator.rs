@@ -9,12 +9,12 @@ use chrono_tz::OffsetComponents;
 
 use tracing::{info, warn};
 
+use super::SleepContext;
 use crate::agent_loop::compaction::archive_conversation_blocking;
 use crate::agent_loop::session_snapshot::SessionContext;
 use crate::error::EgoPulseError;
 use crate::llm::{LlmProvider, Message};
 use crate::memory::{MemoryBundle, MemoryError};
-use crate::runtime::AppState;
 use crate::storage::{
     AgentSessionInfo, CheckpointSourceKind, Database, EpisodeEvent, MemoryFile, MemorySnapshot,
     RollupGranularity, SleepRun, SleepRunStatus, SleepRunTrigger, SleepStepCheckpoint,
@@ -144,8 +144,8 @@ fn parse_hhmm_offset(s: &str) -> Option<i32> {
     }
 }
 
-pub async fn run_sleep_batch(
-    state: &AppState,
+pub(crate) async fn run_sleep_batch(
+    state: &dyn SleepContext,
     agent_id: Option<&str>,
     trigger: SleepRunTrigger,
 ) -> Result<(), SleepBatchError> {
@@ -153,13 +153,13 @@ pub async fn run_sleep_batch(
         state,
         agent_id,
         trigger,
-        state.config_manager.current_blocking(),
+        state.config_manager().current_blocking(),
     )
     .await
 }
 
 pub(crate) async fn run_sleep_batch_with_snapshot(
-    state: &AppState,
+    state: &dyn SleepContext,
     agent_id: Option<&str>,
     trigger: SleepRunTrigger,
     snapshot: Arc<crate::config::manager::ConfigSnapshot>,
@@ -169,7 +169,7 @@ pub(crate) async fn run_sleep_batch_with_snapshot(
         None => snapshot.config.default_agent.as_str().to_string(),
     };
 
-    let db = Arc::clone(&state.db);
+    let db = Arc::clone(state.db());
 
     let agent_for_collect = resolved_agent.clone();
     let decision = call_blocking(Arc::clone(&db), move |db| {
@@ -232,13 +232,13 @@ pub(crate) async fn run_sleep_batch_with_snapshot(
 ///
 /// # Panics
 /// None.
-pub async fn run_events_extract(
-    state: &AppState,
+pub(crate) async fn run_events_extract(
+    state: &dyn SleepContext,
     agent_id: Option<&str>,
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<(), SleepBatchError> {
-    let snapshot = state.config_manager.current_blocking();
+    let snapshot = state.config_manager().current_blocking();
     let resolved_agent = match agent_id {
         Some(id) => id.to_string(),
         None => snapshot.config.default_agent.as_str().to_string(),
@@ -247,7 +247,7 @@ pub async fn run_events_extract(
     let from_owned = from.map(str::to_string);
     let to_owned = to.map(str::to_string);
 
-    let db = Arc::clone(&state.db);
+    let db = Arc::clone(state.db());
 
     let agent_for_run = resolved_agent.clone();
     let run_id = call_blocking(Arc::clone(&db), move |db| {
@@ -271,7 +271,7 @@ pub async fn run_events_extract(
             .map_err(|e| SleepBatchError::Llm(e.to_string()))?;
 
         let provider: Arc<dyn LlmProvider> =
-            if let Some(override_provider) = state.llm_override.clone() {
+            if let Some(override_provider) = state.llm_override().clone() {
                 override_provider
             } else {
                 let revision = snapshot.revision;
@@ -710,7 +710,7 @@ fn load_extraction_input(
 }
 
 async fn execute_batch(
-    state: &AppState,
+    state: &dyn SleepContext,
     db: Arc<Database>,
     agent_id: &str,
     sessions: &[AgentSessionInfo],
@@ -785,7 +785,7 @@ async fn create_sleep_run(
 
 /// Prepares batch context: LLM provider, chunks, memory state.
 async fn prepare_batch_context(
-    state: &AppState,
+    state: &dyn SleepContext,
     agent_id: &str,
     sessions: &[AgentSessionInfo],
     run_id: &str,
@@ -796,20 +796,20 @@ async fn prepare_batch_context(
         .resolve_sleep_batch_llm()
         .map_err(|e| SleepBatchError::Llm(e.to_string()))?;
 
-    let provider: Arc<dyn LlmProvider> = if let Some(override_provider) = state.llm_override.clone()
-    {
-        override_provider
-    } else {
-        let revision = snapshot.revision;
-        let headers = state
-            .turn_dependencies()
-            .header_context_for_agent(&resolved, agent_id)
-            .map_err(|error| SleepBatchError::Internal(error.to_string()))?;
-        state
-            .turn_dependencies()
-            .cached_provider(&resolved, revision, headers.as_ref())
-            .map_err(|e| SleepBatchError::Llm(e.to_string()))?
-    };
+    let provider: Arc<dyn LlmProvider> =
+        if let Some(override_provider) = state.llm_override().clone() {
+            override_provider
+        } else {
+            let revision = snapshot.revision;
+            let headers = state
+                .turn_dependencies()
+                .header_context_for_agent(&resolved, agent_id)
+                .map_err(|error| SleepBatchError::Internal(error.to_string()))?;
+            state
+                .turn_dependencies()
+                .cached_provider(&resolved, revision, headers.as_ref())
+                .map_err(|e| SleepBatchError::Llm(e.to_string()))?
+        };
 
     let context_tokens = config
         .resolve_model_metadata(
@@ -818,7 +818,7 @@ async fn prepare_batch_context(
         )
         .context_window;
     let memory_before = state
-        .memory_loader
+        .memory_loader()
         .load_bundle(agent_id)
         .map_err(|e| SleepBatchError::Io(e.to_string()))?;
 
@@ -830,7 +830,7 @@ async fn prepare_batch_context(
         candidate_memory: (*memory_before).clone(),
         context_tokens,
         config,
-        assets: std::sync::Arc::clone(&state.assets),
+        assets: std::sync::Arc::clone(state.assets()),
     })
 }
 
@@ -1010,7 +1010,7 @@ async fn finish_step_skipped(db: &Arc<Database>, run_id: &str, step_name: SleepS
 /// Episodic Update — rollup generation and episodic.md rendering.
 async fn run_episodic_update_step(
     ctx: &mut BatchContext,
-    _state: &AppState,
+    _state: &dyn SleepContext,
     db: &Arc<Database>,
     agent_id: &str,
 ) -> Result<Option<String>, SleepBatchError> {
@@ -1625,7 +1625,7 @@ fn load_semantic_events(
 /// Finalizes batch: writes memory files, archives sessions, logs usage.
 async fn finalize_batch(
     ctx: &BatchContext,
-    state: &AppState,
+    state: &dyn SleepContext,
     db: &Arc<Database>,
     agent_id: &str,
 ) -> Result<(), SleepBatchError> {
@@ -1822,7 +1822,7 @@ fn finalize_published_run_blocking(
 /// `running` on error so startup recovery can retry and the candidate is not
 /// lost; the current on-disk files are never overwritten on a conflict.
 async fn publish_memory_bundle(
-    state: &AppState,
+    state: &dyn SleepContext,
     db: &Arc<Database>,
     ctx: &BatchContext,
     agent_id: &str,
@@ -1856,7 +1856,7 @@ async fn publish_memory_bundle(
 
     // Publication performs several fsyncs; run it on a blocking thread so the
     // async sleep batch never stalls the runtime on disk latency.
-    let memory_loader = Arc::clone(&state.memory_loader);
+    let memory_loader = Arc::clone(state.memory_loader());
     let agent_id_owned = agent_id.to_string();
     let run_id_owned = ctx.run_id.clone();
     let publish_result = tokio::task::spawn_blocking(move || {
@@ -1923,9 +1923,9 @@ fn build_bundles_from_snapshots(
 /// Returns [`EgoPulseError`] only when on-disk content is unclassifiable
 /// (startup must halt). Incomplete snapshots and failed publications are
 /// logged and marked failed without aborting startup.
-pub(crate) fn recover_memory_publication(state: &AppState) -> Result<(), EgoPulseError> {
+pub(crate) fn recover_memory_publication(state: &dyn SleepContext) -> Result<(), EgoPulseError> {
     let runs = state
-        .db
+        .db()
         .list_running_sleep_runs()
         .map_err(EgoPulseError::from)?;
     if runs.is_empty() {
@@ -1937,16 +1937,16 @@ pub(crate) fn recover_memory_publication(state: &AppState) -> Result<(), EgoPuls
     Ok(())
 }
 
-fn recover_run_publication(state: &AppState, run: &SleepRun) -> Result<(), EgoPulseError> {
+fn recover_run_publication(state: &dyn SleepContext, run: &SleepRun) -> Result<(), EgoPulseError> {
     let snapshots = state
-        .db
+        .db()
         .get_snapshots_for_run(&run.id)
         .map_err(EgoPulseError::from)?;
 
     match build_bundles_from_snapshots(&snapshots) {
         Some((before, after)) => {
             state
-                .memory_loader
+                .memory_loader()
                 .recover_publication(&run.agent_id, &run.id, &before, &after)
                 .map_err(|e| recovery_error(run, e))?;
             // Re-drive the same post-publication finalization the normal path
@@ -1954,12 +1954,12 @@ fn recover_run_publication(state: &AppState, run: &SleepRun) -> Result<(), EgoPu
             // publication and finalization still converges to the on-success
             // state rather than leaving sessions un-archived. Idempotent: a
             // run the normal path already finalized is a no-op.
-            let config = state.config_manager.current_blocking();
+            let config = state.config_manager().current_blocking();
             let groups_dir = config.config.groups_dir();
             let secrets = crate::config::secrets::collect_config_secrets(&config.config);
             if let Err(e) = finalize_published_run_blocking(
-                &state.db,
-                &state.assets,
+                state.db(),
+                state.assets(),
                 &groups_dir,
                 &secrets,
                 run,
@@ -1993,7 +1993,7 @@ fn recover_run_publication(state: &AppState, run: &SleepRun) -> Result<(), EgoPu
             crate::observability::metrics::inc_memory_snapshot_incomplete();
             let run_id = run.id.clone();
             state
-                .db
+                .db()
                 .update_sleep_run_failed(
                     &run_id,
                     "memory snapshot set incomplete at startup recovery",
@@ -2148,6 +2148,7 @@ fn parse_session_context(
 mod tests {
     use super::*;
     use crate::llm::{LlmProvider, LlmUsage, Message, MessagesResponse, ToolDefinition};
+    use crate::runtime::AppState;
 
     /// Wraps a legacy message-array JSON body in the snapshot envelope.
     fn session_envelope(messages: &str) -> String {

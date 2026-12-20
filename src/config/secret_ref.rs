@@ -472,7 +472,7 @@ fn validate_dotenv_value(key: &str, value: &str) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_env::EnvVarGuard;
+    use crate::test_util::EnvVarGuard;
     use serial_test::serial;
 
     #[test]

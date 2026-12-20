@@ -711,7 +711,7 @@ mod tests {
     use crate::config::{ChannelConfig, ChannelName, Config};
     use crate::llm::{MessageContent, MessageContentPart, ToolDefinition};
     use crate::skills::SkillManager;
-    use crate::test_env::EnvVarGuard;
+    use crate::test_util::EnvVarGuard;
 
     use serde_json::json;
     use serial_test::serial;

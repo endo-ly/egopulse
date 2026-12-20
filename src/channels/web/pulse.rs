@@ -14,11 +14,11 @@ use super::{
     ApiError, ApiResult, DEFAULT_RUN_LIMIT, MAX_RUN_LIMIT, WebState, internal_error, not_found,
     parse_before, parse_statuses,
 };
-use crate::pulse::capsule::{HomeSurface, resolve_home_surface};
-use crate::pulse::definition::{
+use crate::pulse_core::definition::{
     DeliverySpec, TemporalIntention, TemporalSchedule, load_pulse_definition,
 };
-use crate::pulse::next_due::{NextDue, resolve_next_due};
+use crate::pulse_core::next_due::{NextDue, resolve_next_due};
+use crate::pulse_runtime::capsule::{HomeSurface, resolve_home_surface};
 use crate::storage::{PulseRun, PulseRunStatus, call_blocking};
 
 /// Runs per intention shown as its recent results.
@@ -88,7 +88,8 @@ pub(super) async fn get_agent_pulse(
     };
 
     let now = Utc::now();
-    let available_channels = state.app_state.channels.names();
+    let channel_names = state.app_state.channels.names();
+    let available_channels: Vec<&str> = channel_names.iter().map(String::as_str).collect();
     // Intentions without an explicit delivery all fall back to the same
     // auto-resolved home surface, so resolve it once instead of per intention.
     let auto_target = if definition.default_delivery.is_none()
@@ -346,7 +347,7 @@ mod tests {
 
     use async_trait::async_trait;
 
-    use crate::channels::registry::ChannelRegistry;
+    use crate::channels::ChannelRegistry;
     use crate::ports::channel::ChannelAdapter;
     use crate::storage::PulseOutputKind;
 
@@ -377,7 +378,9 @@ mod tests {
             Some(Arc::new(channels)),
         );
         WebState {
-            app_state: Arc::new(app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             config_path: None,
             run_hub: super::super::RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

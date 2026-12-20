@@ -5,7 +5,6 @@
 
 mod composer;
 mod draw;
-mod event;
 mod markdown;
 mod sessions;
 mod transcript;
@@ -14,7 +13,9 @@ use std::io::{self, Stdout};
 use std::path::PathBuf;
 
 use crossterm::cursor::MoveToColumn;
-use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event, KeyEvent, KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::style::Print;
 use crossterm::terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode};
@@ -27,15 +28,34 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Duration;
 
 use crate::error::{EgoPulseError, TuiError};
-use crate::runtime::local_api::LocalRuntimeClient;
-use crate::runtime::local_api::client::CommandResult;
-use crate::runtime::local_api::protocol::{CommandOutcome, SessionSummary, SessionView, TurnEvent};
+use crate::local_api::LocalRuntimeClient;
+use crate::local_api::client::CommandResult;
+use crate::local_api::protocol::{CommandOutcome, SessionSummary, SessionView, TurnEvent};
 use crate::slash_commands;
 
 use self::composer::{Composer, Effect, InputEvent};
-use self::event::UiEvent;
 use self::sessions::{SessionAction, SessionsOverlay, StartupSession, choose_startup_session};
 use self::transcript::Transcript;
+
+/// A terminal event that can change the TUI state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UiEvent {
+    Key(KeyEvent),
+    Paste(String),
+    Resize { width: u16, height: u16 },
+}
+
+impl UiEvent {
+    /// Converts a crossterm event into an event understood by the TUI.
+    pub(crate) fn from_terminal(event: Event) -> Option<Self> {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => Some(Self::Key(key)),
+            Event::Paste(text) => Some(Self::Paste(text)),
+            Event::Resize(width, height) => Some(Self::Resize { width, height }),
+            _ => None,
+        }
+    }
+}
 
 const MIN_TERMINAL_HEIGHT: u16 = 10;
 const INLINE_VIEWPORT_HEIGHT: u16 = 10;
@@ -273,11 +293,11 @@ impl TuiApp {
                     .stage_followup(self.session.reference.clone(), prompt.clone())
                     .await
                 {
-                    Ok(crate::runtime::local_api::protocol::FollowupOutcome::Accepted) => {
+                    Ok(crate::local_api::protocol::FollowupOutcome::Accepted) => {
                         self.status = "Turn running — follow-up queued".to_string();
                         return true;
                     }
-                    Ok(crate::runtime::local_api::protocol::FollowupOutcome::NoToolPhase) => {}
+                    Ok(crate::local_api::protocol::FollowupOutcome::NoToolPhase) => {}
                     Err(error) => {
                         self.status = format!("Follow-up rejected: {error}");
                         return false;

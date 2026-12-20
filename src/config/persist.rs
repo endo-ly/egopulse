@@ -1673,7 +1673,7 @@ channels:
             ChannelName, WebhookReceiverConfig, WebhookReceiverId, WebhookTargetConfig,
             WebhooksConfig,
         };
-        use crate::test_env::EnvVarGuard;
+        use crate::test_util::EnvVarGuard;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("egopulse.config.yaml");

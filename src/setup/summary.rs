@@ -11,7 +11,7 @@ use super::provider::{
     find_provider_preset, normalize_provider_id, provider_default_base_url, provider_default_model,
     provider_label_for,
 };
-use super::slugify::slugify_agent_id;
+use super::slugify_agent_id;
 use crate::config::secret_ref::{
     DISCORD_BOT_TOKEN_ENV_NAME, env_resolved_value, env_yaml_value, provider_api_key_env_name,
 };

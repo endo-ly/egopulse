@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::Config;
 use super::codex_auth::resolve_codex_auth;
-use super::provider::is_codex_provider;
+use super::types::is_codex_provider;
 
 /// Config から抽出したシークレット値のリストを構築する。
 pub(crate) fn collect_config_secrets(config: &Config) -> Vec<(String, String)> {
@@ -68,7 +68,7 @@ mod tests {
     use super::*;
     use crate::config::secret_ref::ResolvedValue;
     use crate::config::{ChannelConfig, ChannelName, ProviderConfig, ProviderId};
-    use crate::test_env::EnvVarGuard;
+    use crate::test_util::EnvVarGuard;
 
     fn base_config(state_root: &str) -> Config {
         Config {

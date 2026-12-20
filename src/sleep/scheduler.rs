@@ -7,10 +7,10 @@ use chrono::{DateTime, Duration, NaiveTime, Utc};
 use chrono_tz::Tz;
 use tracing::{info, warn};
 
+use super::SleepContext;
 use crate::config::{AgentConfig, AgentId, SleepBatchConfig};
-use crate::runtime::AppState;
 use crate::storage::SleepRunTrigger;
-use crate::util::time::try_date;
+use crate::util::try_date;
 
 use super::{SleepBatchError, recover_memory_publication};
 
@@ -62,8 +62,8 @@ pub(crate) fn resolve_target_agents(
     }
 }
 
-pub(crate) async fn run_scheduled_cycle(state: Arc<AppState>) {
-    let snapshot = state.config_manager.current_blocking();
+pub(crate) async fn run_scheduled_cycle(state: Arc<dyn SleepContext>) {
+    let snapshot = state.config_manager().current_blocking();
     let config = &snapshot.config.sleep_batch;
     if !config.scheduler_enabled() {
         return;
@@ -79,7 +79,9 @@ pub(crate) async fn run_scheduled_cycle(state: Arc<AppState>) {
     // scheduler worker via `spawn_blocking` so it cannot stall other scheduled
     // agents. The join result is awaited so a panicked task stays visible.
     let recovery_state = Arc::clone(&state);
-    match tokio::task::spawn_blocking(move || recover_memory_publication(&recovery_state)).await {
+    match tokio::task::spawn_blocking(move || recover_memory_publication(recovery_state.as_ref()))
+        .await
+    {
         Ok(Ok(())) => {}
         Ok(Err(e)) => warn!(error = %e, "scheduled cycle: pending-publication retry failed"),
         Err(e) => warn!(error = %e, "scheduled cycle: pending-publication task panicked"),
@@ -96,10 +98,10 @@ pub(crate) async fn run_scheduled_cycle(state: Arc<AppState>) {
     }
 
     for agent_id in &agents {
-        if state.active_turns.is_active(agent_id.as_str()) {
+        if state.active_turns().is_active(agent_id.as_str()) {
             info!(agent_id = %agent_id, "scheduled cycle: agent active, deferring");
             let agent = agent_id.to_string();
-            let recorded = crate::storage::call_blocking(Arc::clone(&state.db), move |db| {
+            let recorded = crate::storage::call_blocking(Arc::clone(state.db()), move |db| {
                 db.record_skipped_sleep_run(
                     &agent,
                     SleepRunTrigger::Scheduled,
@@ -113,7 +115,7 @@ pub(crate) async fn run_scheduled_cycle(state: Arc<AppState>) {
             continue;
         }
 
-        match run_agent_with_retry(&state, agent_id, Arc::clone(&snapshot)).await {
+        match run_agent_with_retry(state.as_ref(), agent_id, Arc::clone(&snapshot)).await {
             Ok(()) => {}
             Err(SleepBatchError::AlreadyRunning { .. }) => {
                 info!(agent_id = %agent_id, "scheduled cycle: already running, skipping");
@@ -126,7 +128,7 @@ pub(crate) async fn run_scheduled_cycle(state: Arc<AppState>) {
 }
 
 async fn run_agent_with_retry(
-    state: &AppState,
+    state: &dyn SleepContext,
     agent_id: &AgentId,
     snapshot: Arc<crate::config::manager::ConfigSnapshot>,
 ) -> Result<(), SleepBatchError> {
@@ -177,12 +179,12 @@ async fn run_agent_with_retry(
 /// and executes [`run_scheduled_cycle`]. A disabled schedule waits for a
 /// configuration notification so it can become active without a restart.
 pub(crate) async fn run_scheduler_loop(
-    state: Arc<AppState>,
+    state: Arc<dyn SleepContext>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), crate::error::EgoPulseError> {
-    let mut changes = state.config_manager.subscribe();
+    let mut changes = state.config_manager().subscribe();
     loop {
-        let snapshot = state.config_manager.current_blocking();
+        let snapshot = state.config_manager().current_blocking();
         let now = Utc::now();
         let Some(next) =
             next_scheduled_run(&snapshot.config.sleep_batch, &snapshot.config.timezone, now)
@@ -223,7 +225,10 @@ pub(crate) async fn run_scheduler_loop(
             _ = tokio::time::sleep(delay) => {}
         }
 
-        run_scheduled_cycle(Arc::clone(&state)).await;
+        {
+            let deps: Arc<dyn SleepContext> = state.clone();
+            run_scheduled_cycle(deps).await;
+        }
     }
 }
 
@@ -257,6 +262,7 @@ fn next_run_for_time(tz: Tz, time: NaiveTime, now: DateTime<Utc>) -> Option<Date
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::AppState;
 
     fn enabled_config(schedule: &str, _timezone: &str) -> SleepBatchConfig {
         SleepBatchConfig {
@@ -542,7 +548,10 @@ mod tests {
         let state = scheduler_state(&dir);
 
         // Act
-        run_scheduled_cycle(Arc::clone(&state)).await;
+        {
+            let deps: Arc<dyn SleepContext> = state.clone();
+            run_scheduled_cycle(deps).await;
+        }
 
         // Assert
         let runs = state
@@ -570,7 +579,10 @@ mod tests {
         state.active_turns.begin_turn("default");
 
         // Act
-        run_scheduled_cycle(Arc::clone(&state)).await;
+        {
+            let deps: Arc<dyn SleepContext> = state.clone();
+            run_scheduled_cycle(deps).await;
+        }
         state.active_turns.end_turn("default");
 
         // Assert
@@ -600,7 +612,10 @@ mod tests {
             .expect("create run")
             .expect("run id");
 
-        run_scheduled_cycle(Arc::clone(&state)).await;
+        {
+            let deps: Arc<dyn SleepContext> = state.clone();
+            run_scheduled_cycle(deps).await;
+        }
 
         let runs = state
             .db

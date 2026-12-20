@@ -1230,7 +1230,7 @@ async fn connect_http(
 mod tests {
     use super::*;
     use crate::config::secret_ref::SecretSource;
-    use crate::test_env::EnvVarGuard;
+    use crate::test_util::EnvVarGuard;
     use serial_test::serial;
 
     fn tool(name: &str) -> Tool {

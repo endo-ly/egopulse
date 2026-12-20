@@ -14,7 +14,7 @@ use tracing::warn;
 
 use crate::error::StorageError;
 use crate::storage::Database;
-use crate::util::time::try_date;
+use crate::util::try_date;
 
 const BACKUP_LAST_RUN_KEY: &str = "backup_last_run";
 

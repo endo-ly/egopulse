@@ -17,13 +17,22 @@ use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Router, body::Body};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, RwLock, broadcast};
 
+use crate::agent_loop::TurnDependencies;
+use crate::agent_loop::prompt::SoulAgentsLoader;
 use crate::attachment::AttachmentInfo;
+use crate::config::{Config, ConfigManager};
+use crate::conversation::{ConversationEventBus, ConversationScope};
 use crate::error::EgoPulseError;
-use crate::ports::channel::{ChannelAdapter, PreparedAttachment};
-use crate::runtime::AppState;
-use crate::storage::RunCursor;
+use crate::memory::MemoryLoader;
+use crate::observability::status::RuntimeStatus;
+use crate::ports::channel::{ChannelAdapter, ChannelDirectory, PreparedAttachment};
+use crate::skills::SkillManager;
+use crate::slash_commands::SlashDeps;
+use crate::storage::{Database, RunCursor};
+use crate::tools::ToolRegistry;
+use crate::turn::{ActiveTurnTracker, TurnContext};
 
 mod agent_profile;
 mod agents;
@@ -35,8 +44,8 @@ mod metrics;
 mod pulse;
 mod sessions;
 mod sleep;
-pub(crate) mod sse;
 mod stream;
+pub(crate) mod webhooks;
 mod ws;
 
 include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
@@ -155,10 +164,84 @@ impl ChannelAdapter for WebAdapter {
     }
 }
 
+/// Dependency context for the web adapter and its HTTP handlers.
+pub(crate) struct WebDeps {
+    turn: Arc<TurnContext>,
+    db: Arc<Database>,
+    config: Config,
+    config_manager: Arc<ConfigManager>,
+    channels: Arc<dyn ChannelDirectory>,
+    skills: Arc<SkillManager>,
+    soul_agents: Arc<SoulAgentsLoader>,
+    tools: Arc<ToolRegistry>,
+    memory_loader: Arc<MemoryLoader>,
+    conversation_events: Arc<ConversationEventBus>,
+    runtime_status: Arc<RuntimeStatus>,
+    active_turns: Arc<ActiveTurnTracker>,
+    turn_scheduler: Arc<crate::turn::TurnScheduler>,
+    turn_observers: Arc<crate::turn::TurnObserverRegistry>,
+    mcp_manager: Option<Arc<RwLock<crate::tools::mcp::McpManager>>>,
+    instance_lock_held: bool,
+}
+
+impl WebDeps {
+    /// Builds the web dependency context from the composition root's turn
+    /// context plus the web-only MCP and instance-lock views.
+    pub(crate) fn new(
+        turn: Arc<TurnContext>,
+        mcp_manager: Option<Arc<RwLock<crate::tools::mcp::McpManager>>>,
+        instance_lock_held: bool,
+    ) -> Self {
+        Self {
+            db: Arc::clone(&turn.db),
+            config: turn.config.clone(),
+            config_manager: Arc::clone(&turn.config_manager),
+            channels: Arc::clone(&turn.channels),
+            skills: Arc::clone(&turn.skills),
+            soul_agents: Arc::clone(&turn.soul_agents),
+            tools: Arc::clone(&turn.tools),
+            memory_loader: Arc::clone(&turn.memory_loader),
+            conversation_events: Arc::clone(&turn.conversation_events),
+            runtime_status: Arc::clone(&turn.runtime_status),
+            active_turns: Arc::clone(&turn.active_turns),
+            turn_scheduler: Arc::clone(&turn.turn_scheduler),
+            turn_observers: Arc::clone(&turn.turn_observers),
+            turn,
+            mcp_manager,
+            instance_lock_held,
+        }
+    }
+
+    /// Returns the current configuration manager.
+    pub(crate) fn config_manager(&self) -> &Arc<ConfigManager> {
+        &self.config_manager
+    }
+
+    /// Returns the shared turn-service context.
+    pub(crate) fn turn_context(&self) -> Arc<TurnContext> {
+        Arc::clone(&self.turn)
+    }
+
+    /// Returns an owned handle to the database for `scope`.
+    pub(crate) fn db_for(&self, scope: ConversationScope) -> Arc<Database> {
+        self.turn.db_for(scope)
+    }
+
+    /// Builds the narrow dependency bundle consumed by agent-loop turns.
+    pub(crate) fn turn_dependencies(&self) -> TurnDependencies {
+        self.turn.turn_dependencies()
+    }
+
+    /// Builds slash-command dependencies backed by the same turn context.
+    pub(crate) fn slash_deps(&self) -> SlashDeps {
+        SlashDeps::new(Arc::clone(&self.turn))
+    }
+}
+
 #[derive(Clone)]
 /// Holds shared state for the web server and its live transports.
 pub(crate) struct WebState {
-    pub(crate) app_state: Arc<AppState>,
+    pub(crate) app_state: Arc<WebDeps>,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) run_hub: RunHub,
     pub(crate) active_ws_connections: Arc<AtomicUsize>,
@@ -484,7 +567,7 @@ fn static_asset_exists(path: &str) -> bool {
 
 /// Starts the web server and mounts HTTP, SSE, and WebSocket routes.
 pub(crate) async fn run_server(
-    state: Arc<AppState>,
+    state: Arc<WebDeps>,
     host: &str,
     port: u16,
     shutdown: tokio_util::sync::CancellationToken,
@@ -514,7 +597,7 @@ pub(crate) async fn run_server(
         .update_channel("web", crate::observability::status::ChannelState::Running);
 
     let web_state = WebState {
-        config_path: state.config_path.clone(),
+        config_path: state.turn.config_path.clone(),
         app_state: Arc::clone(&state),
         run_hub: RunHub::default(),
         active_ws_connections: Arc::new(AtomicUsize::new(0)),
@@ -615,10 +698,10 @@ fn build_router(web_state: WebState) -> Router {
     let webhook_routes = Router::new()
         .route(
             "/api/webhooks/{receiver_id}",
-            post(crate::webhooks::handler::receive_webhook),
+            post(crate::channels::web::webhooks::handler::receive_webhook),
         )
         .layer(axum::extract::DefaultBodyLimit::max(
-            crate::webhooks::handler::MAX_WEBHOOK_PAYLOAD_BYTES,
+            crate::channels::web::webhooks::handler::MAX_WEBHOOK_PAYLOAD_BYTES,
         ));
 
     let mut app = Router::new()
@@ -634,14 +717,28 @@ fn build_router(web_state: WebState) -> Router {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) fn deps_from_app_state(state: &crate::runtime::AppState) -> WebDeps {
+        WebDeps::new(
+            state.turn_context(),
+            state.mcp_manager.clone(),
+            state.supervisor.instance_lock_held(),
+        )
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use crate::runtime::AppState;
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
     use tower::ServiceExt;
 
     use super::*;
     use crate::agent_loop::test_support::FakeProvider;
-    use crate::channels::registry::ChannelRegistry;
+    use crate::channels::ChannelRegistry;
     use crate::config::secret_ref::ResolvedValue;
     use crate::config::{
         AgentId, ChannelConfig, ChannelName, Config, DiscordChannelConfig, TelegramChatConfig,
@@ -844,7 +941,9 @@ mod tests {
         ));
         let router = build_router(WebState {
             config_path: None,
-            app_state: Arc::clone(&app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -862,7 +961,9 @@ mod tests {
         let state = build_state_with_config(config, None, None, None, None);
         build_router(WebState {
             config_path: None,
-            app_state: Arc::new(state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &state,
+            )),
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         })
@@ -878,7 +979,9 @@ mod tests {
         let app_state = Arc::new(build_state_with_config(config, None, None, None, None));
         let router = build_router(WebState {
             config_path: None,
-            app_state: Arc::clone(&app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -901,7 +1004,9 @@ mod tests {
         ));
         let shutdown = state.supervisor.shutdown_token();
         let server = tokio::spawn(crate::channels::web::run_server(
-            Arc::clone(&state),
+            Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &state,
+            )),
             "127.0.0.1",
             0,
             shutdown,
@@ -1275,7 +1380,9 @@ mod tests {
         let state = build_state_with_config(config, None, None, None, Some(Arc::new(registry)));
         build_router(WebState {
             config_path: None,
-            app_state: Arc::new(state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &state,
+            )),
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         })
@@ -1565,7 +1672,9 @@ mod tests {
         ));
         let app = build_router(WebState {
             config_path: None,
-            app_state: Arc::clone(&app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -1671,7 +1780,9 @@ mod tests {
         ));
         let app = build_router(WebState {
             config_path: None,
-            app_state: Arc::clone(&app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -1761,7 +1872,9 @@ mod tests {
         ));
         let app = build_router(WebState {
             config_path: None,
-            app_state: Arc::clone(&app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -1875,7 +1988,9 @@ mod tests {
         ));
         let app = build_router(WebState {
             config_path: None,
-            app_state: Arc::clone(&app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -1965,7 +2080,9 @@ mod tests {
         ));
         let app = build_router(WebState {
             config_path: None,
-            app_state: Arc::clone(&app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -1974,7 +2091,7 @@ mod tests {
         // are executed; this only occupies tracker capacity so the next fresh
         // origin must be refused at acceptance rather than accepted and later
         // dropped.
-        for i in 0..crate::runtime::turn::MAX_TRACKED_ORIGINS {
+        for i in 0..crate::turn_contract::MAX_TRACKED_ORIGINS {
             app_state
                 .turn_tracker
                 .reserve(&format!("fill-{i}"))
@@ -2040,6 +2157,7 @@ mod web_adapter_attachment_tests {
 
 #[cfg(test)]
 mod attachment_api_tests {
+    use crate::runtime::AppState;
     use axum::body::{Body, to_bytes};
     use axum::http::{Request, StatusCode, header};
     use tower::ServiceExt;
@@ -2060,7 +2178,9 @@ mod attachment_api_tests {
         let app_state = Arc::new(build_state_with_config(config, None, None, None, None));
         let router = build_router(WebState {
             config_path: None,
-            app_state: Arc::clone(&app_state),
+            app_state: Arc::new(crate::channels::web::test_support::deps_from_app_state(
+                &app_state,
+            )),
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });

@@ -220,7 +220,7 @@ mod tests {
     use crate::config::secrets::collect_config_secrets;
     use crate::config::{ChannelConfig, ChannelName, ProviderConfig, ProviderId};
     use crate::llm::{MessageContent, MessageContentPart};
-    use crate::test_env::EnvVarGuard;
+    use crate::test_util::EnvVarGuard;
     use serde_json::json;
 
     /// Build a Config with no providers/channels/webhooks secrets, for tests that
