@@ -4,18 +4,19 @@
 //! `setup` は初期設定ウィザード、`gateway` は systemd 管理、`update` は自己更新、
 //! `sleep` は手動 sleep batch 実行を担当する。
 
+mod runtime;
+mod setup;
+
 use std::io::{self, IsTerminal, Read, Write};
 
+use crate::runtime::gateway::{self, GatewayAction};
 use chrono::Datelike;
 use chrono::TimeZone;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
-use egopulse::config::{Config, default_config_path};
-use egopulse::error::{ConfigError, EgoPulseError};
-use egopulse::observability::init_logging;
-use egopulse::runtime;
-use egopulse::runtime::gateway::{self, GatewayAction};
-use egopulse::setup;
+use egopulse_runtime::config::{Config, default_config_path};
+use egopulse_runtime::error::{ConfigError, EgoPulseError};
+use egopulse_runtime::observability::init_logging;
 use thiserror::Error;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -208,7 +209,7 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
     if prompt.is_none() && cli.command.is_none() {
         let socket_path = runtime::resolve_runtime_socket_path(resolved_config_path.as_deref())
             .map_err(|error| CliError::Runtime(EgoPulseError::Config(error)))?;
-        return egopulse::channels::run_tui(socket_path, cli.session.as_deref())
+        return egopulse_channels::run_tui(socket_path, cli.session.as_deref())
             .await
             .map_err(Into::into);
     }
@@ -236,12 +237,12 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
             match runtime::run_sleep_batch(
                 &state,
                 agent.as_deref(),
-                egopulse::storage::SleepRunTrigger::Manual,
+                egopulse_runtime::storage::SleepRunTrigger::Manual,
             )
             .await
             {
                 Ok(()) => Ok(()),
-                Err(egopulse::sleep::SleepBatchError::AlreadyRunning { agent_id }) => {
+                Err(egopulse_runtime::sleep::SleepBatchError::AlreadyRunning { agent_id }) => {
                     eprintln!("sleep batch already running for agent '{agent_id}'");
                     std::process::exit(1);
                 }
@@ -270,7 +271,7 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
                 .await
                 {
                     Ok(()) => Ok(()),
-                    Err(egopulse::sleep::SleepBatchError::AlreadyRunning { agent_id }) => {
+                    Err(egopulse_runtime::sleep::SleepBatchError::AlreadyRunning { agent_id }) => {
                         eprintln!("sleep batch already running for agent '{agent_id}'");
                         std::process::exit(1);
                     }

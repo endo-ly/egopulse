@@ -1,8 +1,8 @@
 //! チャットライクウィザード向けの入力データ型と検証ロジック。
 
-use crate::config::is_valid_base_url;
-use crate::config::types::provider_allows_empty_api_key;
 use crate::setup::provider::{provider_default_base_url, provider_default_model};
+use egopulse_runtime::config::is_valid_base_url;
+use egopulse_runtime::config::types::provider_allows_empty_api_key;
 
 /// チャットライクセットアップウィザードが収集する全入力フィールド。
 ///

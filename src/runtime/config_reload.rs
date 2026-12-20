@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::error::{ConfigError, EgoPulseError};
 use crate::runtime::AppState;
+use egopulse_runtime::error::{ConfigError, EgoPulseError};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 // Two polling intervals keep the debounce window aligned with observation ticks.
@@ -60,7 +60,7 @@ impl ReloadDebouncer {
 }
 
 /// Watches the configuration source and applies stable edits through the
-/// shared [`crate::config::ConfigManager`] update boundary.
+/// shared [`egopulse_runtime::config::ConfigManager`] update boundary.
 pub(crate) async fn run_config_reload_loop(
     state: Arc<AppState>,
     shutdown: CancellationToken,
@@ -81,7 +81,7 @@ pub(crate) async fn run_config_reload_loop(
                 return Ok(());
             }
             _ = interval.tick() => {
-                let fingerprint = match crate::config::manager::source_fingerprint(&path) {
+                let fingerprint = match egopulse_runtime::config::manager::source_fingerprint(&path) {
                     Ok(value) => value,
                     Err(error) => {
                         if debouncer.source_unavailable() {

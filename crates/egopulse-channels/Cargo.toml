@@ -1,0 +1,52 @@
+[package]
+name = "egopulse-channels"
+version = "2026.12.19"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/endo-ly/egopulse"
+build = "build.rs"
+
+[features]
+default = ["channel-discord", "channel-telegram"]
+channel-discord = ["dep:serenity"]
+channel-telegram = ["dep:teloxide"]
+
+[dependencies]
+async-stream = "0.3"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+chrono = "0.4"
+chrono-tz = "0.10"
+crossterm = { version = "0.29", features = ["event-stream"] }
+egopulse-runtime = { path = "../egopulse-runtime" }
+futures-util = "0.3"
+include_dir = "0.7"
+pulldown-cmark = "0.13"
+ratatui = "0.30"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "multipart"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serenity = { version = "0.12", optional = true, default-features = false, features = ["client", "gateway", "model", "cache", "rustls_backend"] }
+sha2 = "0.10"
+syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+teloxide = { version = "0.17", optional = true, default-features = false, features = ["rustls", "macros", "ctrlc_handler"] }
+thiserror = "2.0"
+tokio = { version = "1.52", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+tower-http = { version = "0.6", features = ["fs", "trace"] }
+tracing = "0.1"
+unicode-width = "0.2"
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+yaml_serde = "0.10"
+
+[dev-dependencies]
+egopulse-runtime = { path = "../egopulse-runtime", features = ["test-support"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+serial_test = "3.4"
+tempfile = "3.27"
+tokio = { version = "1.52", features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+wiremock = "0.6"

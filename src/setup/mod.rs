@@ -10,7 +10,7 @@ mod provider;
 mod summary;
 pub(crate) mod wizard;
 
-use crate::error::{EgoPulseError, SetupWizardError};
+use egopulse_runtime::error::{EgoPulseError, SetupWizardError};
 
 /// Runs the interactive setup wizard and writes the resulting configuration file.
 ///
@@ -22,7 +22,7 @@ use crate::error::{EgoPulseError, SetupWizardError};
 ///
 /// Returns `Err(EgoPulseError::SetupWizard(_))` when the wizard fails due to
 /// prompt I/O, validation, config save, or config path resolution errors.
-pub async fn run_setup_wizard() -> Result<(), EgoPulseError> {
+pub(crate) async fn run_setup_wizard() -> Result<(), EgoPulseError> {
     match wizard::run() {
         Ok(()) => Ok(()),
         Err(SetupWizardError::Aborted) => Ok(()),

@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::config::Config;
-use crate::error::EgoPulseError;
 use clap::Subcommand;
+use egopulse_runtime::config::Config;
+use egopulse_runtime::error::EgoPulseError;
 use sha2::{Digest, Sha256};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -183,7 +183,7 @@ fn assert_command_exists(cmd: &str) -> Result<(), EgoPulseError> {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum GatewayAction {
+pub(crate) enum GatewayAction {
     /// Install and enable the systemd service
     Install,
     /// Start the installed systemd service
@@ -751,7 +751,7 @@ fn merge_health_and_telemetry_values(
     health_json: &serde_json::Value,
     telemetry: Option<&serde_json::Value>,
 ) -> String {
-    use crate::channels::web::health::{DetailedStatusResponse, GatewayStatusResponse};
+    use egopulse_channels::web::health::{DetailedStatusResponse, GatewayStatusResponse};
 
     let health: DetailedStatusResponse = match serde_json::from_value(health_json.clone()) {
         Ok(h) => h,
@@ -925,7 +925,7 @@ fn restart_service_action() -> Result<(), EgoPulseError> {
 /// # Errors
 ///
 /// Returns an error when systemd operations or configuration resolution fail.
-pub async fn run_gateway(action: Option<GatewayAction>) -> Result<(), EgoPulseError> {
+pub(crate) async fn run_gateway(action: Option<GatewayAction>) -> Result<(), EgoPulseError> {
     let Some(action) = action else {
         print_gateway_help();
         return Ok(());
@@ -946,7 +946,7 @@ pub async fn run_gateway(action: Option<GatewayAction>) -> Result<(), EgoPulseEr
 // ---------------------------------------------------------------------------
 
 /// Updates the installed EgoPulse binary from the latest GitHub release.
-pub async fn run_update() -> Result<(), EgoPulseError> {
+pub(crate) async fn run_update() -> Result<(), EgoPulseError> {
     println!("Current version: {VERSION}");
     if let Some(release_tag) = RELEASE_TAG {
         println!("Current release: {release_tag}");
