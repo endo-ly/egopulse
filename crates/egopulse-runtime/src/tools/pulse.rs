@@ -1,7 +1,7 @@
 //! `pulse` tool — lets an agent manage its own Pulse configuration.
 //!
 //! All writes go through this tool: it loads `agents/{agent_id}/PULSE.yaml`,
-//! mutates the structured [`crate::pulse_core::definition::PulseDefinition`], and
+//! mutates the structured [`egopulse_storage::pulse_core::definition::PulseDefinition`], and
 //! saves it with a parse round-trip and an atomic rename, so the agent can
 //! never corrupt the file by a malformed write. The tool description below is
 //! the agent-facing knowledge about Pulse; keep it in sync with
@@ -11,15 +11,15 @@ use std::sync::Arc;
 
 use serde_json::json;
 
-use crate::config::ConfigManager;
-use crate::conversation::ConversationScope;
-use crate::pulse_core::definition::{
+use crate::tools::{Tool, ToolErrorKind, ToolExecutionContext, ToolResult};
+use egopulse_core::config::ConfigManager;
+use egopulse_core::conversation::ConversationScope;
+use egopulse_storage::pulse_core::definition::{
     self, DeliverySpec, PulseDefinition, TemporalIntention, TemporalSchedule, format_schedule,
     load_pulse_definition, save_pulse_definition, suggest_intention_id,
 };
-use crate::pulse_core::next_due::{NextDue, resolve_next_due};
-use crate::storage::Database;
-use crate::tools::{Tool, ToolErrorKind, ToolExecutionContext, ToolResult};
+use egopulse_storage::pulse_core::next_due::{NextDue, resolve_next_due};
+use egopulse_storage::storage::Database;
 
 const TOOL_DESCRIPTION: &str = "\
 Manage this agent's Pulse: scheduled moments of attention that briefly activate you and, \
@@ -61,7 +61,7 @@ impl PulseTool {
         intention: &TemporalIntention,
         timezone: &str,
         now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<String, crate::error::StorageError> {
+    ) -> Result<String, egopulse_core::error::StorageError> {
         Ok(
             match resolve_next_due(&self.db, agent_id, intention, timezone, now).await? {
                 NextDue::DueNow => "due now (pending next scan)".to_string(),
@@ -782,7 +782,7 @@ fn unique_suggested_id(document: &PulseDefinition, schedule: &TemporalSchedule) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::test_config;
+    use egopulse_core::test_support::test_config;
     use std::collections::HashMap;
 
     struct TestEnv {
@@ -821,7 +821,7 @@ mod tests {
             turn_id: String::new(),
             tool_call_id: String::new(),
             skill_env: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            scope: crate::conversation::ConversationScope::Normal,
+            scope: egopulse_core::conversation::ConversationScope::Normal,
             config_snapshot: None,
         }
     }
@@ -1252,7 +1252,7 @@ mod tests {
         // Arrange
         let env = build_env();
         let mut secret_context = context();
-        secret_context.scope = crate::conversation::ConversationScope::Secret;
+        secret_context.scope = egopulse_core::conversation::ConversationScope::Secret;
 
         // Act
         let result = env
@@ -1522,7 +1522,7 @@ mod tests {
             )
             .expect("insert run");
         {
-            let conn = env._state.db.get_conn().expect("pool");
+            let conn = egopulse_storage::test_support::connection(&env._state.db).expect("pool");
             conn.execute(
                 "UPDATE pulse_runs SET started_at = ?1 WHERE id = ?2",
                 rusqlite::params!["2026-05-10T09:00:00+00:00", "run-success"],
@@ -1535,7 +1535,7 @@ mod tests {
                 "run-success",
                 None,
                 None,
-                crate::storage::PulseOutputKind::Silent,
+                egopulse_storage::storage::PulseOutputKind::Silent,
                 "PULSE_OK",
             )
             .expect("mark success");

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Subcommand;
-use egopulse_runtime::config::Config;
-use egopulse_runtime::error::EgoPulseError;
+use egopulse_core::config::Config;
+use egopulse_core::error::EgoPulseError;
 use sha2::{Digest, Sha256};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");

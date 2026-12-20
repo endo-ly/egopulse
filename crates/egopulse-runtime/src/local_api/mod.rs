@@ -7,7 +7,7 @@ pub mod service;
 
 use std::path::{Path, PathBuf};
 
-use crate::error::ConfigError;
+use egopulse_core::error::ConfigError;
 
 pub use client::LocalRuntimeClient;
 
@@ -22,6 +22,6 @@ pub fn socket_path(state_root: &Path) -> PathBuf {
 
 /// Resolves the local runtime socket without loading provider or secret configuration.
 pub fn resolve_socket_path(config_path: Option<&Path>) -> Result<PathBuf, ConfigError> {
-    let state_root = crate::config::resolve_state_root(config_path)?;
+    let state_root = egopulse_core::config::resolve_state_root(config_path)?;
     Ok(socket_path(&state_root))
 }

@@ -19,20 +19,11 @@ use axum::routing::{get, patch, post};
 use axum::{Router, body::Body};
 use tokio::sync::{Mutex, RwLock, broadcast};
 
-use egopulse_runtime::agent_loop::TurnDependencies;
-use egopulse_runtime::agent_loop::prompt::SoulAgentsLoader;
-use egopulse_runtime::attachment::AttachmentInfo;
-use egopulse_runtime::config::{Config, ConfigManager};
-use egopulse_runtime::conversation::{ConversationEventBus, ConversationScope};
-use egopulse_runtime::error::EgoPulseError;
-use egopulse_runtime::memory::MemoryLoader;
-use egopulse_runtime::observability::status::RuntimeStatus;
-use egopulse_runtime::ports::channel::{ChannelAdapter, ChannelDirectory, PreparedAttachment};
-use egopulse_runtime::skills::SkillManager;
-use egopulse_runtime::slash_commands::SlashDeps;
-use egopulse_runtime::storage::{Database, RunCursor};
-use egopulse_runtime::tools::ToolRegistry;
-use egopulse_runtime::turn::{ActiveTurnTracker, TurnContext};
+use egopulse_core::attachment::AttachmentInfo;
+use egopulse_core::error::EgoPulseError;
+use egopulse_core::ports::channel::{ChannelAdapter, PreparedAttachment};
+use egopulse_runtime::turn::TurnContext;
+use egopulse_storage::storage::RunCursor;
 
 mod agent_profile;
 mod agents;
@@ -164,84 +155,12 @@ impl ChannelAdapter for WebAdapter {
     }
 }
 
-/// Dependency context for the web adapter and its HTTP handlers.
-pub struct WebDeps {
-    turn: Arc<TurnContext>,
-    db: Arc<Database>,
-    config: Config,
-    config_manager: Arc<ConfigManager>,
-    channels: Arc<dyn ChannelDirectory>,
-    skills: Arc<SkillManager>,
-    soul_agents: Arc<SoulAgentsLoader>,
-    tools: Arc<ToolRegistry>,
-    memory_loader: Arc<MemoryLoader>,
-    conversation_events: Arc<ConversationEventBus>,
-    runtime_status: Arc<RuntimeStatus>,
-    active_turns: Arc<ActiveTurnTracker>,
-    turn_scheduler: Arc<egopulse_runtime::turn::TurnScheduler>,
-    turn_observers: Arc<egopulse_runtime::turn::TurnObserverRegistry>,
-    mcp_manager: Option<Arc<RwLock<egopulse_runtime::tools::mcp::McpManager>>>,
-    instance_lock_held: bool,
-}
-
-impl WebDeps {
-    /// Builds the web dependency context from the composition root's turn
-    /// context plus the web-only MCP and instance-lock views.
-    pub fn new(
-        turn: Arc<TurnContext>,
-        mcp_manager: Option<Arc<RwLock<egopulse_runtime::tools::mcp::McpManager>>>,
-        instance_lock_held: bool,
-    ) -> Self {
-        Self {
-            db: Arc::clone(&turn.db),
-            config: turn.config.clone(),
-            config_manager: Arc::clone(&turn.config_manager),
-            channels: Arc::clone(&turn.channels),
-            skills: Arc::clone(&turn.skills),
-            soul_agents: Arc::clone(&turn.soul_agents),
-            tools: Arc::clone(&turn.tools),
-            memory_loader: Arc::clone(&turn.memory_loader),
-            conversation_events: Arc::clone(&turn.conversation_events),
-            runtime_status: Arc::clone(&turn.runtime_status),
-            active_turns: Arc::clone(&turn.active_turns),
-            turn_scheduler: Arc::clone(&turn.turn_scheduler),
-            turn_observers: Arc::clone(&turn.turn_observers),
-            turn,
-            mcp_manager,
-            instance_lock_held,
-        }
-    }
-
-    /// Returns the current configuration manager.
-    pub(crate) fn config_manager(&self) -> &Arc<ConfigManager> {
-        &self.config_manager
-    }
-
-    /// Returns the shared turn-service context.
-    pub(crate) fn turn_context(&self) -> Arc<TurnContext> {
-        Arc::clone(&self.turn)
-    }
-
-    /// Returns an owned handle to the database for `scope`.
-    pub(crate) fn db_for(&self, scope: ConversationScope) -> Arc<Database> {
-        self.turn.db_for(scope)
-    }
-
-    /// Builds the narrow dependency bundle consumed by agent-loop turns.
-    pub(crate) fn turn_dependencies(&self) -> TurnDependencies {
-        self.turn.turn_dependencies()
-    }
-
-    /// Builds slash-command dependencies backed by the same turn context.
-    pub(crate) fn slash_deps(&self) -> SlashDeps {
-        SlashDeps::new(Arc::clone(&self.turn))
-    }
-}
-
 #[derive(Clone)]
 /// Holds shared state for the web server and its live transports.
 pub(crate) struct WebState {
-    pub(crate) app_state: Arc<WebDeps>,
+    pub(crate) turn: Arc<TurnContext>,
+    pub(crate) mcp_manager: Option<Arc<RwLock<egopulse_runtime::tools::mcp::McpManager>>>,
+    pub(crate) instance_lock_held: bool,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) run_hub: RunHub,
     pub(crate) active_ws_connections: Arc<AtomicUsize>,
@@ -567,7 +486,9 @@ fn static_asset_exists(path: &str) -> bool {
 
 /// Starts the web server and mounts HTTP, SSE, and WebSocket routes.
 pub async fn run_server(
-    state: Arc<WebDeps>,
+    turn: Arc<TurnContext>,
+    mcp_manager: Option<Arc<RwLock<egopulse_runtime::tools::mcp::McpManager>>>,
+    instance_lock_held: bool,
     host: &str,
     port: u16,
     shutdown: tokio_util::sync::CancellationToken,
@@ -575,31 +496,33 @@ pub async fn run_server(
     let mut addrs = tokio::net::lookup_host((host, port))
         .await
         .map_err(|error| {
-            EgoPulseError::Channel(egopulse_runtime::error::ChannelError::SendFailed(format!(
+            EgoPulseError::Channel(egopulse_core::error::ChannelError::SendFailed(format!(
                 "failed to resolve address: {error}"
             )))
         })?;
     let addr = addrs.next().ok_or_else(|| {
-        EgoPulseError::Channel(egopulse_runtime::error::ChannelError::SendFailed(format!(
+        EgoPulseError::Channel(egopulse_core::error::ChannelError::SendFailed(format!(
             "no addresses resolved for {host}:{port}"
         )))
     })?;
 
     let listener = tokio::net::TcpListener::bind(addr).await.map_err(|error| {
-        EgoPulseError::Channel(egopulse_runtime::error::ChannelError::SendFailed(format!(
+        EgoPulseError::Channel(egopulse_core::error::ChannelError::SendFailed(format!(
             "failed to bind: {error}"
         )))
     })?;
 
     tracing::info!("EgoPulse server listening on http://{}", addr);
-    state.runtime_status.update_channel(
+    turn.runtime_status.update_channel(
         "web",
-        egopulse_runtime::observability::status::ChannelState::Running,
+        egopulse_core::observability::status::ChannelState::Running,
     );
 
     let web_state = WebState {
-        config_path: state.turn.config_path.clone(),
-        app_state: Arc::clone(&state),
+        config_path: turn.config_path.clone(),
+        turn,
+        mcp_manager,
+        instance_lock_held,
         run_hub: RunHub::default(),
         active_ws_connections: Arc::new(AtomicUsize::new(0)),
     };
@@ -611,7 +534,7 @@ pub async fn run_server(
         .with_graceful_shutdown(shutdown_signal)
         .await
         .map_err(|error| {
-            EgoPulseError::Channel(egopulse_runtime::error::ChannelError::SendFailed(format!(
+            EgoPulseError::Channel(egopulse_core::error::ChannelError::SendFailed(format!(
                 "server error: {error}"
             )))
         })?;
@@ -687,7 +610,7 @@ fn build_router(web_state: WebState) -> Router {
             auth::require_http_auth,
         ));
 
-    let voice_routes = web_state.app_state.config.voice_enabled().then(|| {
+    let voice_routes = web_state.turn.config.voice_enabled().then(|| {
         Router::new()
             .route("/api/voice/turn", post(crate::voice::turn))
             .route_layer(middleware::from_fn_with_state(
@@ -718,16 +641,6 @@ fn build_router(web_state: WebState) -> Router {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-    use egopulse_runtime::turn::TurnContext;
-
-    pub(crate) fn deps_from_turn(turn: &TurnContext) -> WebDeps {
-        WebDeps::new(Arc::new(turn.clone()), None, false)
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::Request;
@@ -736,14 +649,15 @@ mod tests {
 
     use super::*;
     use crate::ChannelRegistry;
-    use egopulse_runtime::agent_loop::test_support::FakeProvider;
-    use egopulse_runtime::config::secret_ref::ResolvedValue;
-    use egopulse_runtime::config::{
+    use egopulse_core::config::secret_ref::ResolvedValue;
+    use egopulse_core::config::{
         AgentId, ChannelConfig, ChannelName, Config, DiscordChannelConfig, TelegramChatConfig,
         WebhookReceiverConfig, WebhookReceiverId, WebhookTargetConfig, WebhooksConfig,
     };
+    use egopulse_core::test_support::test_config;
+    use egopulse_runtime::agent_loop::test_support::FakeProvider;
     use egopulse_runtime::llm::MessagesResponse;
-    use egopulse_runtime::test_util::{build_state_with_config, test_config};
+    use egopulse_runtime::test_util::build_state_with_config;
 
     #[test]
     fn parse_before_reads_the_run_the_cursor_points_at() {
@@ -906,18 +820,16 @@ mod tests {
             .channels
             .get_mut("web")
             .expect("web config")
-            .auth_token = Some(
-            egopulse_runtime::config::secret_ref::ResolvedValue::Literal("web-secret".to_string()),
-        );
+            .auth_token = Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
+            "web-secret".to_string(),
+        ));
         config.channels.insert(
             ChannelName::new("voice"),
             ChannelConfig {
                 enabled: Some(true),
-                auth_token: Some(
-                    egopulse_runtime::config::secret_ref::ResolvedValue::Literal(
-                        "voice-secret".to_string(),
-                    ),
-                ),
+                auth_token: Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
+                    "voice-secret".to_string(),
+                )),
                 default_surface: Some("stackchan".to_string()),
                 default_session: Some("main".to_string()),
                 allowed_surfaces: Some(vec!["stackchan".to_string()]),
@@ -941,7 +853,9 @@ mod tests {
         ));
         let router = build_router(WebState {
             config_path: None,
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::clone(&app_state),
+            mcp_manager: None,
+            instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -959,7 +873,9 @@ mod tests {
         let state = build_state_with_config(config, None, None, None, None);
         build_router(WebState {
             config_path: None,
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&state)),
+            turn: Arc::new(state.clone()),
+            mcp_manager: None,
+            instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         })
@@ -975,7 +891,9 @@ mod tests {
         let app_state = Arc::new(build_state_with_config(config, None, None, None, None));
         let router = build_router(WebState {
             config_path: None,
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::clone(&app_state),
+            mcp_manager: None,
+            instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -998,7 +916,9 @@ mod tests {
         ));
         let shutdown = state.supervisor.shutdown_token();
         let server = tokio::spawn(crate::web::run_server(
-            Arc::new(crate::web::test_support::deps_from_turn(&state)),
+            Arc::clone(&state),
+            None,
+            false,
             "127.0.0.1",
             0,
             shutdown,
@@ -1015,7 +935,7 @@ mod tests {
                 .is_some_and(|channel| {
                     matches!(
                         channel.state,
-                        egopulse_runtime::observability::status::ChannelState::Running
+                        egopulse_core::observability::status::ChannelState::Running
                     )
                 });
             if running_now {
@@ -1043,7 +963,7 @@ mod tests {
         let (app, state) = authenticated_web_test_router(&dir);
         state.runtime_status.update_channel(
             "web",
-            egopulse_runtime::observability::status::ChannelState::Running,
+            egopulse_core::observability::status::ChannelState::Running,
         );
 
         // Act
@@ -1113,7 +1033,7 @@ mod tests {
         let (app, state) = authenticated_web_test_router(&dir);
         state.runtime_status.update_channel(
             "web",
-            egopulse_runtime::observability::status::ChannelState::Running,
+            egopulse_core::observability::status::ChannelState::Running,
         );
 
         // Act
@@ -1307,7 +1227,7 @@ mod tests {
         assert!(body["trace_id"].as_str().is_some_and(|id| !id.is_empty()));
 
         let config = test_config(dir.path().to_str().expect("state root"));
-        let db = egopulse_runtime::storage::Database::new(&config.db_path()).expect("db");
+        let db = egopulse_storage::test_support::open_database(&config.db_path()).expect("db");
         let session = db
             .list_sessions()
             .expect("list sessions")
@@ -1374,7 +1294,9 @@ mod tests {
         let state = build_state_with_config(config, None, None, None, Some(Arc::new(registry)));
         build_router(WebState {
             config_path: None,
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&state)),
+            turn: Arc::new(state.clone()),
+            mcp_manager: None,
+            instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         })
@@ -1664,7 +1586,9 @@ mod tests {
         ));
         let app = build_router(WebState {
             config_path: None,
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::clone(&app_state),
+            mcp_manager: None,
+            instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -1770,7 +1694,9 @@ mod tests {
         ));
         let app = build_router(WebState {
             config_path: None,
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::clone(&app_state),
+            mcp_manager: None,
+            instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -1860,7 +1786,9 @@ mod tests {
         ));
         let app = build_router(WebState {
             config_path: None,
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::clone(&app_state),
+            mcp_manager: None,
+            instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -1900,7 +1828,7 @@ mod tests {
             _system: &str,
             _messages: Arc<Vec<egopulse_runtime::llm::Message>>,
             _tools: Option<Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
-        ) -> Result<egopulse_runtime::llm::MessagesResponse, egopulse_runtime::error::LlmError>
+        ) -> Result<egopulse_runtime::llm::MessagesResponse, egopulse_core::error::LlmError>
         {
             // Signal that a turn has reached the provider (i.e. it is actively
             // executing and holding the session slot, not queued).
@@ -1916,7 +1844,7 @@ mod tests {
             messages: Arc<Vec<egopulse_runtime::llm::Message>>,
             tools: Option<Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
             _on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<egopulse_runtime::llm::MessagesResponse, egopulse_runtime::error::LlmError>
+        ) -> Result<egopulse_runtime::llm::MessagesResponse, egopulse_core::error::LlmError>
         {
             self.send_message(system, messages, tools).await
         }
@@ -1976,7 +1904,9 @@ mod tests {
         ));
         let app = build_router(WebState {
             config_path: None,
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::clone(&app_state),
+            mcp_manager: None,
+            instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -2007,7 +1937,7 @@ mod tests {
 
         // Fill the per-session durable-pending queue up to the limit; each is
         // accepted (202).
-        for i in 1..=egopulse_runtime::storage::MAX_DURABLE_PENDING_PER_SESSION {
+        for i in 1..=egopulse_storage::storage::MAX_DURABLE_PENDING_PER_SESSION {
             let resp = post(i as u64).await.expect("response");
             assert_eq!(resp.status(), StatusCode::ACCEPTED);
         }
@@ -2066,7 +1996,9 @@ mod tests {
         ));
         let app = build_router(WebState {
             config_path: None,
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::clone(&app_state),
+            mcp_manager: None,
+            instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });
@@ -2075,7 +2007,7 @@ mod tests {
         // are executed; this only occupies tracker capacity so the next fresh
         // origin must be refused at acceptance rather than accepted and later
         // dropped.
-        for i in 0..egopulse_runtime::turn_contract::MAX_TRACKED_ORIGINS {
+        for i in 0..egopulse_core::turn_contract::MAX_TRACKED_ORIGINS {
             app_state
                 .turn_tracker
                 .reserve(&format!("fill-{i}"))
@@ -2107,7 +2039,7 @@ mod tests {
 
         // No agent turn was started: the rejection happened before the
         // scheduler was ever touched.
-        assert_eq!(app_state.turn_scheduler.global_queued(), 0);
+        assert_eq!(app_state.active_turns.total_active(), 0);
     }
 }
 
@@ -2147,8 +2079,9 @@ mod attachment_api_tests {
     use tower::ServiceExt;
 
     use super::*;
-    use egopulse_runtime::config::secret_ref::ResolvedValue;
-    use egopulse_runtime::test_util::{build_state_with_config, test_config};
+    use egopulse_core::config::secret_ref::ResolvedValue;
+    use egopulse_core::test_support::test_config;
+    use egopulse_runtime::test_util::build_state_with_config;
 
     const ATTACHMENT_ID: &str = "00000000-0000-4000-8000-000000000000.mp3";
 
@@ -2162,7 +2095,9 @@ mod attachment_api_tests {
         let app_state = Arc::new(build_state_with_config(config, None, None, None, None));
         let router = build_router(WebState {
             config_path: None,
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::clone(&app_state),
+            mcp_manager: None,
+            instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
         });

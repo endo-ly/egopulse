@@ -1,6 +1,6 @@
 use super::*;
 use super::{messages::*, responses::*};
-use crate::config::ModelMetadata;
+use egopulse_core::config::ModelMetadata;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use reqwest::header::HeaderName;
@@ -79,9 +79,9 @@ impl OpenAiProvider {
     pub(crate) fn new(config: &ResolvedLlmConfig) -> Result<Self, LlmError> {
         let http = shared_http_client()?;
 
-        let is_codex = crate::config::types::is_codex_provider(&config.provider);
+        let is_codex = egopulse_core::config::types::is_codex_provider(&config.provider);
         let (api_key, account_id) = if is_codex {
-            let auth = crate::config::codex_auth::resolve_codex_auth()
+            let auth = egopulse_core::config::codex_auth::resolve_codex_auth()
                 .map_err(|error| LlmError::InitFailed(error.to_string()))?;
             (None, auth.account_id)
         } else {
@@ -139,7 +139,7 @@ impl OpenAiProvider {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
         if self.is_codex {
-            let auth = crate::config::codex_auth::resolve_codex_auth()
+            let auth = egopulse_core::config::codex_auth::resolve_codex_auth()
                 .map_err(|error| LlmError::RequestConstructionFailed(error.to_string()))?;
             let auth_value = HeaderValue::from_str(&format!("Bearer {}", auth.bearer_token))
                 .map_err(|error| LlmError::RequestConstructionFailed(error.to_string()))?;
@@ -230,7 +230,7 @@ impl OpenAiProvider {
         tools: Option<Arc<Vec<ToolDefinition>>>,
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<StreamedResponse, LlmError> {
-        crate::config::codex_auth::refresh_if_needed(&self.http).await;
+        egopulse_core::config::codex_auth::refresh_if_needed(&self.http).await;
 
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
         let mut body = build_responses_request_body(
@@ -796,11 +796,11 @@ mod tests {
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use crate::config::ResolvedLlmConfig;
     use crate::llm::{
         LlmProvider, LlmUsage, Message, MessageContent, MessageContentPart, StreamedResponse,
         ToolCall, TruncationReason,
     };
+    use egopulse_core::config::ResolvedLlmConfig;
 
     use bytes::Bytes;
     use futures_util::stream;
@@ -813,7 +813,7 @@ mod tests {
     };
 
     fn config(model: &str, base_url: String, api_key: Option<&str>) -> ResolvedLlmConfig {
-        crate::test_util::llm_config("test", model, base_url, api_key)
+        egopulse_core::test_support::llm_config("test", model, base_url, api_key)
     }
 
     fn message(content: &str) -> Arc<Vec<Message>> {
@@ -1114,10 +1114,11 @@ mod tests {
     #[tokio::test]
     async fn codex_429_is_not_retried_inside_the_provider() {
         let codex_dir = tempfile::tempdir().expect("tempdir");
-        let _env =
-            crate::test_util::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-codex-token")
-                .also_set("CODEX_HOME", codex_dir.path());
-        crate::config::codex_auth::test_support::clear_auth_cache();
+        let _env = egopulse_core::test_support::EnvVarGuard::set(
+            "OPENAI_CODEX_ACCESS_TOKEN",
+            "test-codex-token",
+        )
+        .also_set("CODEX_HOME", codex_dir.path());
 
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -1126,7 +1127,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = OpenAiProvider::new(&crate::test_util::llm_config(
+        let provider = OpenAiProvider::new(&egopulse_core::test_support::llm_config(
             "openai-codex",
             "gpt-5.3-codex",
             format!("{}/v1", server.uri()),
@@ -1358,10 +1359,11 @@ mod tests {
     #[tokio::test]
     async fn streams_codex_text_deltas_via_on_delta() {
         let codex_dir = tempfile::tempdir().expect("tempdir");
-        let _env =
-            crate::test_util::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "test-codex-token")
-                .also_set("CODEX_HOME", codex_dir.path());
-        crate::config::codex_auth::test_support::clear_auth_cache();
+        let _env = egopulse_core::test_support::EnvVarGuard::set(
+            "OPENAI_CODEX_ACCESS_TOKEN",
+            "test-codex-token",
+        )
+        .also_set("CODEX_HOME", codex_dir.path());
 
         let server = MockServer::start().await;
         let sse_body = concat!(
@@ -1381,7 +1383,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let mut codex_config = crate::test_util::llm_config(
+        let mut codex_config = egopulse_core::test_support::llm_config(
             "openai-codex",
             "gpt-5.3-codex",
             format!("{}/v1", server.uri()),
@@ -1469,11 +1471,11 @@ mod tests {
             format!("{}/v1", server.uri()),
             Some("sk-test"),
         );
-        llm_config.model_metadata = crate::config::ModelMetadata {
+        llm_config.model_metadata = egopulse_core::config::ModelMetadata {
             context_window: 5_000,
             max_output_tokens: 16_384,
-            context_window_source: crate::config::ModelValueSource::Configured,
-            max_output_tokens_source: crate::config::ModelValueSource::Configured,
+            context_window_source: egopulse_core::config::ModelValueSource::Configured,
+            max_output_tokens_source: egopulse_core::config::ModelValueSource::Configured,
         };
         let provider = OpenAiProvider::new(&llm_config).expect("provider");
 
@@ -1520,11 +1522,11 @@ mod tests {
             ("https://openrouter.ai/api/v1", OPENROUTER_MIN_OUTPUT_TOKENS),
         ] {
             let mut llm_config = config("gpt-4o-mini", base_url.to_string(), Some("sk-test"));
-            llm_config.model_metadata = crate::config::ModelMetadata {
+            llm_config.model_metadata = egopulse_core::config::ModelMetadata {
                 context_window: 1,
                 max_output_tokens: 16_384,
-                context_window_source: crate::config::ModelValueSource::Configured,
-                max_output_tokens_source: crate::config::ModelValueSource::Configured,
+                context_window_source: egopulse_core::config::ModelValueSource::Configured,
+                max_output_tokens_source: egopulse_core::config::ModelValueSource::Configured,
             };
             let provider = OpenAiProvider::new(&llm_config).expect("provider");
 
@@ -1536,7 +1538,7 @@ mod tests {
 
             // Assert
             match error {
-                crate::error::LlmError::OutputCapacityExceeded {
+                egopulse_core::error::LlmError::OutputCapacityExceeded {
                     context_window,
                     minimum_output_tokens,
                     ..
@@ -1558,11 +1560,11 @@ mod tests {
             "https://api.openai.com/v1".to_string(),
             Some("sk-test"),
         );
-        llm_config.model_metadata = crate::config::ModelMetadata {
+        llm_config.model_metadata = egopulse_core::config::ModelMetadata {
             context_window: 128_000,
             max_output_tokens: 8,
-            context_window_source: crate::config::ModelValueSource::Configured,
-            max_output_tokens_source: crate::config::ModelValueSource::Configured,
+            context_window_source: egopulse_core::config::ModelValueSource::Configured,
+            max_output_tokens_source: egopulse_core::config::ModelValueSource::Configured,
         };
         let provider = OpenAiProvider::new(&llm_config).expect("provider");
         let mut image = Message::text("user", "look");
@@ -1578,7 +1580,7 @@ mod tests {
 
         // Assert
         match error {
-            crate::error::LlmError::OutputLimitBelowApiMinimum {
+            egopulse_core::error::LlmError::OutputLimitBelowApiMinimum {
                 configured,
                 minimum,
             } => {
@@ -1621,7 +1623,7 @@ mod tests {
         // Assert
         assert!(matches!(
             error,
-            crate::error::LlmError::IncompleteResponse(_)
+            egopulse_core::error::LlmError::IncompleteResponse(_)
         ));
         assert!(error.to_string().contains("output limit"), "{error}");
     }
@@ -1821,7 +1823,7 @@ mod tests {
         assert!(!error.is_retryable(), "{error}");
         assert!(matches!(
             error,
-            crate::error::LlmError::IncompleteResponse(_)
+            egopulse_core::error::LlmError::IncompleteResponse(_)
         ));
         assert!(error.to_string().contains("future_reason"), "{error}");
     }
@@ -1840,7 +1842,10 @@ mod tests {
         // Assert: a truncated stream is retryable, unlike a malformed response.
         let error = result.expect_err("incomplete stream");
         assert!(error.is_retryable(), "{error}");
-        assert!(matches!(error, crate::error::LlmError::IncompleteStream(_)));
+        assert!(matches!(
+            error,
+            egopulse_core::error::LlmError::IncompleteStream(_)
+        ));
         assert!(
             error
                 .to_string()
@@ -1886,7 +1891,10 @@ mod tests {
         // Assert: a stream that stops before completion is retryable.
         let error = result.expect_err("incomplete stream");
         assert!(error.is_retryable(), "{error}");
-        assert!(matches!(error, crate::error::LlmError::IncompleteStream(_)));
+        assert!(matches!(
+            error,
+            egopulse_core::error::LlmError::IncompleteStream(_)
+        ));
         assert!(error.to_string().contains("without completion event"));
     }
 

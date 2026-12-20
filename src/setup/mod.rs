@@ -10,7 +10,7 @@ mod provider;
 mod summary;
 pub(crate) mod wizard;
 
-use egopulse_runtime::error::{EgoPulseError, SetupWizardError};
+use egopulse_core::error::{EgoPulseError, SetupWizardError};
 
 /// Runs the interactive setup wizard and writes the resulting configuration file.
 ///

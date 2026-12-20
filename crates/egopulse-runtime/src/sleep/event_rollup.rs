@@ -14,7 +14,7 @@ fn to_fixed(dt: DateTime<chrono_tz::Tz>) -> DateTime<FixedOffset> {
     dt.with_timezone(&dt.offset().fix())
 }
 
-use crate::storage::RollupGranularity;
+use egopulse_storage::storage::RollupGranularity;
 
 // ---------------------------------------------------------------------------
 // Data structures

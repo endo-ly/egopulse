@@ -7,20 +7,20 @@ use tokio::time::Instant;
 
 use tracing::warn;
 
-use crate::agent_loop::TurnDependencies;
+use crate::agent_loop::TurnServices;
 use crate::agent_loop::message_format::{
     sanitize_assistant_response_text, strip_thinking, summarize_tool_calls_with_content,
 };
 use crate::agent_loop::response_guard::{EMPTY_REPLY_RUNTIME_GUARD, runtime_guard_suffix};
-use crate::conversation::ConversationScope;
-use crate::error::{EgoPulseError, LlmError};
 use crate::llm::calibration::CalibrationKey;
 use crate::llm::tokens::estimate_prompt_tokens;
 use crate::llm::{
     LlmProvider, LlmUsage, MAX_ATTEMPTS, Message, MessagesResponse, RetryDecision, RetryPolicy,
     RetryStop, ToolCall, ToolDefinition, decide,
 };
-use crate::storage::call_blocking;
+use egopulse_core::conversation::ConversationScope;
+use egopulse_core::error::{EgoPulseError, LlmError};
+use egopulse_storage::storage::call_blocking;
 
 /// Wall-clock ceiling for one model iteration across every transport attempt.
 ///
@@ -84,7 +84,7 @@ pub(crate) struct ModelStepOutcome {
 
 #[derive(Clone)]
 pub(crate) struct ModelStepRequest<'a> {
-    pub state: &'a TurnDependencies,
+    pub state: &'a TurnServices,
     pub(crate) llm: &'a dyn LlmProvider,
     pub(crate) system_prompt: &'a str,
     pub(crate) messages: Arc<Vec<Message>>,
@@ -100,13 +100,13 @@ pub(crate) struct ModelStepRequest<'a> {
     pub(crate) on_delta: &'a (dyn Fn(String) + Send + Sync),
 }
 
-/// Runs one model step with the fixed dependencies for an agent activation.
+/// Runs one model step with the fixed services for an agent activation.
 pub(crate) struct ModelRunner<'a> {
     request: ModelStepRequest<'a>,
 }
 
 impl<'a> ModelRunner<'a> {
-    /// Creates a model runner from the dependencies shared by one turn.
+    /// Creates a model runner from the services shared by one turn.
     pub(crate) fn new(request: ModelStepRequest<'a>) -> Self {
         Self { request }
     }
@@ -668,11 +668,11 @@ async fn log_llm_usage(
     let cached_input_tokens = usage.cached_input_tokens;
     let estimated_tokens: i64 = raw_estimate.try_into().unwrap_or(0);
 
-    crate::observability::metrics::inc_llm_tokens_total("input", &provider, input_tokens);
-    crate::observability::metrics::inc_llm_tokens_total("output", &provider, output_tokens);
+    egopulse_core::observability::metrics::inc_llm_tokens_total("input", &provider, input_tokens);
+    egopulse_core::observability::metrics::inc_llm_tokens_total("output", &provider, output_tokens);
 
     let _ = call_blocking(db, move |db| {
-        db.log_llm_usage(&crate::storage::LlmUsageLogEntry {
+        db.log_llm_usage(&egopulse_storage::storage::LlmUsageLogEntry {
             chat_id,
             caller_channel: &channel,
             provider: &provider,
@@ -703,11 +703,26 @@ mod tests {
         DeltaThenFailProvider, DeltaThenThinkingProvider, RecordingProvider,
         build_state_with_provider, cli_context,
     };
-    use crate::conversation::SurfaceContext;
-    use crate::error::EgoPulseError;
     use crate::llm::calibration::{CalibrationKey, DEFAULT_FACTOR};
     use crate::llm::{Message, MessagesResponse, ToolCall, ToolDefinition};
-    use crate::storage::call_blocking;
+    use egopulse_core::conversation::SurfaceContext;
+    use egopulse_core::error::EgoPulseError;
+    use egopulse_storage::storage::call_blocking;
+
+    fn llm_usage_summary(
+        db: &egopulse_storage::storage::Database,
+        chat_id: i64,
+    ) -> Result<(i64, i64, i64, i64), egopulse_core::error::StorageError> {
+        let conn = egopulse_storage::test_support::connection(db)?;
+        let summary = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0), COALESCE(SUM(total_tokens), 0)
+             FROM llm_usage_logs WHERE chat_id = ?1",
+            [chat_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        Ok(summary)
+    }
 
     fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
         ToolCall {
@@ -799,7 +814,7 @@ mod tests {
         let provider = RecordingProvider::new(
             (0..MAX_ATTEMPTS)
                 .map(|_| {
-                    Err(crate::error::LlmError::ApiError {
+                    Err(egopulse_core::error::LlmError::ApiError {
                         status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
                         body_preview: "provider error".to_string(),
                         retry_after_secs: Some(0),
@@ -811,8 +826,8 @@ mod tests {
         .with_streaming_delta("unpublished partial output");
         let observer = provider.clone();
         let (state, llm) = state_with_provider(&dir, provider, "transient-retry-limit");
-        let dependencies = state.turn_dependencies();
-        let runner = ModelRunner::new(deadline_test_request(&dependencies, llm.as_ref()));
+        let services = state.turn_services();
+        let runner = ModelRunner::new(deadline_test_request(&services, llm.as_ref()));
 
         // Act
         let result = runner
@@ -838,7 +853,7 @@ mod tests {
         let context = cli_context(session);
         let snapshot = state.config_manager.current_blocking();
         let llm = state
-            .turn_dependencies()
+            .turn_services()
             .llm_for_context_with_snapshot(&context, &snapshot)
             .expect("llm");
         (state, llm)
@@ -846,7 +861,7 @@ mod tests {
 
     /// The model-step request the deadline tests share.
     fn deadline_test_request<'a>(
-        state: &'a TurnDependencies,
+        state: &'a TurnServices,
         llm: &'a dyn LlmProvider,
     ) -> ModelStepRequest<'a> {
         ModelStepRequest {
@@ -888,8 +903,8 @@ mod tests {
         );
         let observer = provider.clone();
         let (state, llm) = state_with_provider(&dir, provider, "iteration-deadline-hang");
-        let dependencies = state.turn_dependencies();
-        let runner = ModelRunner::new(deadline_test_request(&dependencies, llm.as_ref()));
+        let services = state.turn_services();
+        let runner = ModelRunner::new(deadline_test_request(&services, llm.as_ref()));
 
         // Act
         let started = tokio::time::Instant::now();
@@ -904,7 +919,7 @@ mod tests {
         };
         assert!(matches!(
             error,
-            EgoPulseError::Llm(crate::error::LlmError::DeadlineExceeded)
+            EgoPulseError::Llm(egopulse_core::error::LlmError::DeadlineExceeded)
         ));
         assert_eq!(observer.seen_messages().len(), 1);
         let elapsed = started.elapsed();
@@ -927,7 +942,7 @@ mod tests {
         let provider = RecordingProvider::new(
             (0..MAX_ATTEMPTS)
                 .map(|_| {
-                    Err(crate::error::LlmError::ApiError {
+                    Err(egopulse_core::error::LlmError::ApiError {
                         status: reqwest::StatusCode::TOO_MANY_REQUESTS,
                         body_preview: "rate limited".to_string(),
                         retry_after_secs: Some(150),
@@ -938,8 +953,8 @@ mod tests {
         );
         let observer = provider.clone();
         let (state, llm) = state_with_provider(&dir, provider, "iteration-deadline-wait");
-        let dependencies = state.turn_dependencies();
-        let runner = ModelRunner::new(deadline_test_request(&dependencies, llm.as_ref()));
+        let services = state.turn_services();
+        let runner = ModelRunner::new(deadline_test_request(&services, llm.as_ref()));
 
         // Act
         let started = tokio::time::Instant::now();
@@ -957,7 +972,7 @@ mod tests {
         };
         assert!(matches!(
             error,
-            EgoPulseError::Llm(crate::error::LlmError::ApiError { status, .. })
+            EgoPulseError::Llm(egopulse_core::error::LlmError::ApiError { status, .. })
                 if status.as_u16() == 429
         ));
         assert_eq!(observer.seen_messages().len(), 1);
@@ -979,7 +994,7 @@ mod tests {
         let provider = RecordingProvider::new(
             (0..MAX_ATTEMPTS)
                 .map(|_| {
-                    Err(crate::error::LlmError::ApiError {
+                    Err(egopulse_core::error::LlmError::ApiError {
                         status: reqwest::StatusCode::TOO_MANY_REQUESTS,
                         body_preview: "rate limited".to_string(),
                         retry_after_secs: Some(150),
@@ -990,8 +1005,8 @@ mod tests {
         );
         let observer = provider.clone();
         let (state, llm) = state_with_provider(&dir, provider, "iteration-deadline-backoff");
-        let dependencies = state.turn_dependencies();
-        let runner = ModelRunner::new(deadline_test_request(&dependencies, llm.as_ref()));
+        let services = state.turn_services();
+        let runner = ModelRunner::new(deadline_test_request(&services, llm.as_ref()));
 
         // Act
         let result = runner
@@ -1028,7 +1043,7 @@ mod tests {
 
         // Act
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("usage-log-single"),
             "hi",
         )
@@ -1057,7 +1072,7 @@ mod tests {
         for _ in 0..20 {
             let (requests, input_tokens, output_tokens, total_tokens) =
                 call_blocking(Arc::clone(&state.db), move |db| {
-                    db.get_llm_usage_summary(Some(chat_id))
+                    llm_usage_summary(db, chat_id)
                 })
                 .await
                 .expect("summary");
@@ -1066,9 +1081,7 @@ mod tests {
                 assert_eq!(input_tokens, 10);
                 assert_eq!(output_tokens, 20);
                 assert_eq!(total_tokens, 30);
-                let cached: Option<i64> = state
-                    .db
-                    .get_conn()
+                let cached: Option<i64> = egopulse_storage::test_support::connection(&state.db)
                     .expect("conn")
                     .query_row(
                         "SELECT cached_input_tokens FROM llm_usage_logs WHERE chat_id = ?1",
@@ -1109,7 +1122,7 @@ mod tests {
         let context = cli_context("usage-calibration");
         let snapshot = state.config_manager.current_blocking();
         let llm = state
-            .turn_dependencies()
+            .turn_services()
             .llm_for_context_with_snapshot(&context, &snapshot)
             .expect("llm");
         let tools = Arc::new(vec![ToolDefinition {
@@ -1120,7 +1133,7 @@ mod tests {
 
         // Act
         let response = send_model_step(ModelStepRequest {
-            state: &state.turn_dependencies(),
+            state: &state.turn_services(),
             llm: llm.as_ref(),
             system_prompt: "system prompt",
             messages: Arc::new(vec![Message::text("user", "hello")]),
@@ -1159,7 +1172,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = RecordingProvider::new(
             vec![
-                Err(crate::error::LlmError::InvalidResponse(
+                Err(egopulse_core::error::LlmError::InvalidResponse(
                     "assistant content was empty (output_items=1)".to_string(),
                 )),
                 Ok(MessagesResponse {
@@ -1179,7 +1192,7 @@ mod tests {
         let context = cli_context("empty-response-retry");
         let snapshot = state.config_manager.current_blocking();
         let llm = state
-            .turn_dependencies()
+            .turn_services()
             .llm_for_context_with_snapshot(&context, &snapshot)
             .expect("llm");
         let mut retry_attempted = false;
@@ -1187,7 +1200,7 @@ mod tests {
         // Act
         let response = send_model_step_with_empty_retry(
             ModelStepRequest {
-                state: &state.turn_dependencies(),
+                state: &state.turn_services(),
                 llm: llm.as_ref(),
                 system_prompt: "system prompt",
                 messages: Arc::new(vec![Message::text("user", "hello")]),
@@ -1255,10 +1268,10 @@ mod tests {
         let context = cli_context("empty-response-measurement");
         let snapshot = state.config_manager.current_blocking();
         let llm = state
-            .turn_dependencies()
+            .turn_services()
             .llm_for_context_with_snapshot(&context, &snapshot)
             .expect("llm");
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
         let runner = ModelRunner::new(ModelStepRequest {
             state: &runtime,
             llm: llm.as_ref(),
@@ -1300,7 +1313,7 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = RecordingProvider::new(
-            vec![Err(crate::error::LlmError::InvalidResponse(
+            vec![Err(egopulse_core::error::LlmError::InvalidResponse(
                 "choices[0] missing".to_string(),
             ))],
             vec![0],
@@ -1313,7 +1326,7 @@ mod tests {
         let context = cli_context("non-empty-invalid-response");
         let snapshot = state.config_manager.current_blocking();
         let llm = state
-            .turn_dependencies()
+            .turn_services()
             .llm_for_context_with_snapshot(&context, &snapshot)
             .expect("llm");
         let mut retry_attempted = false;
@@ -1321,7 +1334,7 @@ mod tests {
         // Act
         let result = send_model_step_with_empty_retry(
             ModelStepRequest {
-                state: &state.turn_dependencies(),
+                state: &state.turn_services(),
                 llm: llm.as_ref(),
                 system_prompt: "system prompt",
                 messages: Arc::new(vec![Message::text("user", "hello")]),
@@ -1349,7 +1362,7 @@ mod tests {
         assert!(!retry_attempted);
         assert!(matches!(
             error,
-            EgoPulseError::Llm(crate::error::LlmError::InvalidResponse(message))
+            EgoPulseError::Llm(egopulse_core::error::LlmError::InvalidResponse(message))
                 if message == "choices[0] missing"
         ));
         assert_eq!(observer.seen_messages().len(), 1);
@@ -1376,13 +1389,13 @@ mod tests {
         let context = cli_context("usage-calibration-none");
         let snapshot = state.config_manager.current_blocking();
         let llm = state
-            .turn_dependencies()
+            .turn_services()
             .llm_for_context_with_snapshot(&context, &snapshot)
             .expect("llm");
 
         // Act
         let response = send_model_step(ModelStepRequest {
-            state: &state.turn_dependencies(),
+            state: &state.turn_services(),
             llm: llm.as_ref(),
             system_prompt: "system prompt",
             messages: Arc::new(vec![Message::text("user", "hello")]),
@@ -1439,13 +1452,13 @@ mod tests {
         let context = cli_context("usage-calibration-empty-tools");
         let snapshot = state.config_manager.current_blocking();
         let llm = state
-            .turn_dependencies()
+            .turn_services()
             .llm_for_context_with_snapshot(&context, &snapshot)
             .expect("llm");
 
         // Act
         let response = send_model_step(ModelStepRequest {
-            state: &state.turn_dependencies(),
+            state: &state.turn_services(),
             llm: llm.as_ref(),
             system_prompt: "system prompt",
             messages: Arc::new(vec![Message::text("user", "hello")]),
@@ -1534,7 +1547,7 @@ mod tests {
 
         // Act
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("usage-log-multi"),
             "read the file",
         )
@@ -1558,7 +1571,7 @@ mod tests {
         for _ in 0..20 {
             let (requests, input_tokens, output_tokens, total_tokens) =
                 call_blocking(Arc::clone(&state.db), move |db| {
-                    db.get_llm_usage_summary(Some(chat_id))
+                    llm_usage_summary(db, chat_id)
                 })
                 .await
                 .expect("summary");
@@ -1585,12 +1598,12 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = RecordingProvider::new(
             vec![
-                Err(crate::error::LlmError::ApiError {
+                Err(egopulse_core::error::LlmError::ApiError {
                     status: reqwest::StatusCode::TOO_MANY_REQUESTS,
                     body_preview: "rate limited".to_string(),
                     retry_after_secs: Some(0),
                 }),
-                Err(crate::error::LlmError::ApiError {
+                Err(egopulse_core::error::LlmError::ApiError {
                     status: reqwest::StatusCode::TOO_MANY_REQUESTS,
                     body_preview: "rate limited".to_string(),
                     retry_after_secs: Some(0),
@@ -1611,7 +1624,7 @@ mod tests {
         let context = context_with_request_key("retry", "cli:retry:1");
 
         // Act
-        let reply = process_turn(&state.turn_dependencies(), &context, "hello")
+        let reply = process_turn(&state.turn_services(), &context, "hello")
             .await
             .expect("turn");
 
@@ -1637,7 +1650,7 @@ mod tests {
                     tool_calls: Vec::new(),
                     usage: None,
                 }),
-                Err(crate::error::LlmError::ApiError {
+                Err(egopulse_core::error::LlmError::ApiError {
                     status: reqwest::StatusCode::TOO_MANY_REQUESTS,
                     body_preview: "rate limited".to_string(),
                     retry_after_secs: Some(0),
@@ -1662,7 +1675,7 @@ mod tests {
         let context = context_with_request_key("empty-guard-transient", "cli:empty-guard:1");
 
         // Act
-        let reply = process_turn(&state.turn_dependencies(), &context, "hello")
+        let reply = process_turn(&state.turn_services(), &context, "hello")
             .await
             .expect("turn should recover with the guarded request");
 
@@ -1689,7 +1702,7 @@ mod tests {
         for _ in 0..20 {
             let (requests, input_tokens, output_tokens, total_tokens) =
                 call_blocking(Arc::clone(&state.db), move |db| {
-                    db.get_llm_usage_summary(Some(chat_id))
+                    llm_usage_summary(db, chat_id)
                 })
                 .await
                 .expect("usage summary");
@@ -1722,7 +1735,7 @@ mod tests {
         let context = context_with_request_key("partial-delta", "cli:partial:1");
 
         // Act
-        let error = process_turn(&state.turn_dependencies(), &context, "hello")
+        let error = process_turn(&state.turn_services(), &context, "hello")
             .await
             .expect_err("should fail after partial delta");
 
@@ -1739,16 +1752,15 @@ mod tests {
         })
         .await
         .expect("chat id");
-        let (state_str, output_published): (String, i64) = state
-            .db
-            .get_conn()
-            .expect("conn")
-            .query_row(
-                "SELECT state, output_published FROM turn_runs WHERE chat_id = ?1",
-                rusqlite::params![chat_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("turn_run row");
+        let (state_str, output_published): (String, i64) =
+            egopulse_storage::test_support::connection(&state.db)
+                .expect("conn")
+                .query_row(
+                    "SELECT state, output_published FROM turn_runs WHERE chat_id = ?1",
+                    rusqlite::params![chat_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("turn_run row");
         assert_eq!(state_str, "uncertain", "published output -> uncertain");
         assert_eq!(output_published, 1);
     }
@@ -1770,7 +1782,7 @@ mod tests {
         let context = context_with_request_key("thinking-only-after-delta", "cli:thinking-only:1");
 
         // Act
-        let error = process_turn(&state.turn_dependencies(), &context, "hello")
+        let error = process_turn(&state.turn_services(), &context, "hello")
             .await
             .expect_err("should fail after published output");
 
@@ -1792,16 +1804,15 @@ mod tests {
         })
         .await
         .expect("chat id");
-        let (state_str, output_published): (String, i64) = state
-            .db
-            .get_conn()
-            .expect("conn")
-            .query_row(
-                "SELECT state, output_published FROM turn_runs WHERE chat_id = ?1",
-                rusqlite::params![chat_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("turn_run row");
+        let (state_str, output_published): (String, i64) =
+            egopulse_storage::test_support::connection(&state.db)
+                .expect("conn")
+                .query_row(
+                    "SELECT state, output_published FROM turn_runs WHERE chat_id = ?1",
+                    rusqlite::params![chat_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("turn_run row");
         assert_eq!(state_str, "uncertain", "published output -> uncertain");
         assert_eq!(output_published, 1);
     }
@@ -1827,7 +1838,9 @@ mod tests {
                     }],
                     usage: None,
                 }),
-                Err(crate::error::LlmError::InvalidResponse("boom".to_string())),
+                Err(egopulse_core::error::LlmError::InvalidResponse(
+                    "boom".to_string(),
+                )),
             ],
             vec![0, 0],
         );
@@ -1842,7 +1855,7 @@ mod tests {
         let context = context_with_request_key("tc-fail", "cli:tc-fail:1");
 
         // Act
-        let error = process_turn(&state.turn_dependencies(), &context, "read the note")
+        let error = process_turn(&state.turn_services(), &context, "read the note")
             .await
             .expect_err("should fail on the second LLM call");
 
@@ -1853,9 +1866,7 @@ mod tests {
         })
         .await
         .expect("chat id");
-        let state_str: String = state
-            .db
-            .get_conn()
+        let state_str: String = egopulse_storage::test_support::connection(&state.db)
             .expect("conn")
             .query_row(
                 "SELECT state FROM turn_runs WHERE chat_id = ?1",

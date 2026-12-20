@@ -16,7 +16,7 @@ mod dotenv_secrets;
 mod files;
 pub mod mcp;
 mod memory_recall;
-mod path_guard;
+pub(crate) mod path_guard;
 mod pulse;
 mod sanitizer;
 mod search;
@@ -24,11 +24,6 @@ mod send_attachment;
 mod shell;
 mod text;
 pub mod web_fetch;
-
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support {
-    pub use super::path_guard::RuntimePathPolicy;
-}
 
 pub(crate) use files::*;
 pub use memory_recall::MemoryRecallTool;
@@ -45,13 +40,13 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::json;
 
-use crate::attachment::AttachmentInfo;
-use crate::config::Config;
-use crate::config::secret_ref::DotenvFile;
-use crate::config::secrets::collect_config_secrets;
-use crate::conversation::ConversationScope;
 use crate::llm::ToolDefinition;
-use crate::skills::SkillManager;
+use egopulse_core::attachment::AttachmentInfo;
+use egopulse_core::config::Config;
+use egopulse_core::config::secret_ref::DotenvFile;
+use egopulse_core::config::secrets::collect_config_secrets;
+use egopulse_core::conversation::ConversationScope;
+use egopulse_core::skills::SkillManager;
 use mcp::McpScope;
 
 const DEFAULT_MAX_LINES: usize = 2000;
@@ -120,7 +115,7 @@ pub struct ToolExecutionContext {
     ///
     /// Normal turns and Pulse activations populate this at start time. Standalone
     /// tool calls may leave it unset and use the registry's current manager view.
-    pub config_snapshot: Option<Arc<crate::config::manager::ConfigSnapshot>>,
+    pub config_snapshot: Option<Arc<egopulse_core::config::manager::ConfigSnapshot>>,
 }
 
 /// Uniform result type returned by all tool implementations.
@@ -299,11 +294,11 @@ pub trait Tool: Send + Sync {
     /// The default derives from [`Tool::is_read_only`] so the explicit
     /// read-only declaration is the single source of truth; tools that need
     /// the `Idempotent` classification override this method directly.
-    fn idempotency_class(&self) -> crate::storage::IdempotencyClass {
+    fn idempotency_class(&self) -> egopulse_storage::storage::IdempotencyClass {
         if self.is_read_only() {
-            crate::storage::IdempotencyClass::ReadOnly
+            egopulse_storage::storage::IdempotencyClass::ReadOnly
         } else {
-            crate::storage::IdempotencyClass::NonIdempotent
+            egopulse_storage::storage::IdempotencyClass::NonIdempotent
         }
     }
 
@@ -322,7 +317,7 @@ pub struct ToolRegistry {
     config_secrets: Vec<(String, String)>,
     dotenv_secrets: DotenvSecrets,
     bash_sandbox_status: BashSandboxStatus,
-    config_manager: Option<Arc<crate::config::ConfigManager>>,
+    config_manager: Option<Arc<egopulse_core::config::ConfigManager>>,
     mcp_manager: Option<Arc<tokio::sync::RwLock<crate::tools::mcp::McpManager>>>,
     mcp_secrets: Option<crate::tools::mcp::McpSecrets>,
 }
@@ -419,7 +414,10 @@ impl ToolRegistry {
     /// Standalone calls use the current snapshot for redaction. In-flight turns
     /// additionally supply their immutable start snapshot through
     /// [`ToolExecutionContext::config_snapshot`].
-    pub fn set_config_manager(&mut self, config_manager: Arc<crate::config::ConfigManager>) {
+    pub fn set_config_manager(
+        &mut self,
+        config_manager: Arc<egopulse_core::config::ConfigManager>,
+    ) {
         self.config_manager = Some(config_manager);
     }
 
@@ -605,7 +603,10 @@ impl ToolRegistry {
     /// Resolves the idempotency classification for a named tool. Built-in tools
     /// derive it from their `is_read_only` declaration; MCP tools derive it from
     /// the manager's read-only flag; unknown tools default to `NonIdempotent`.
-    pub(crate) async fn idempotency_class(&self, name: &str) -> crate::storage::IdempotencyClass {
+    pub(crate) async fn idempotency_class(
+        &self,
+        name: &str,
+    ) -> egopulse_storage::storage::IdempotencyClass {
         if let Some(&idx) = self.tool_index.get(name) {
             return self.tools[idx].idempotency_class();
         }
@@ -613,13 +614,13 @@ impl ToolRegistry {
             if let Some(mcp_manager) = &self.mcp_manager {
                 let guard = mcp_manager.read().await;
                 return if guard.is_tool_read_only(name) {
-                    crate::storage::IdempotencyClass::ReadOnly
+                    egopulse_storage::storage::IdempotencyClass::ReadOnly
                 } else {
-                    crate::storage::IdempotencyClass::NonIdempotent
+                    egopulse_storage::storage::IdempotencyClass::NonIdempotent
                 };
             }
         }
-        crate::storage::IdempotencyClass::NonIdempotent
+        egopulse_storage::storage::IdempotencyClass::NonIdempotent
     }
 
     /// Resolves the idempotency key for a named tool and its input.
@@ -708,10 +709,10 @@ pub(crate) fn kill_process_group(child: &mut tokio::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::{Tool, ToolErrorKind, ToolExecutionContext, ToolRegistry, ToolResult};
-    use crate::config::{ChannelConfig, ChannelName, Config};
     use crate::llm::{MessageContent, MessageContentPart, ToolDefinition};
-    use crate::skills::SkillManager;
-    use crate::test_util::EnvVarGuard;
+    use egopulse_core::config::{ChannelConfig, ChannelName, Config};
+    use egopulse_core::skills::SkillManager;
+    use egopulse_core::test_support::EnvVarGuard;
 
     use serde_json::json;
     use serial_test::serial;
@@ -746,7 +747,7 @@ mod tests {
     }
 
     fn test_config(state_root: &str) -> Config {
-        crate::test_util::test_config(state_root)
+        egopulse_core::test_support::test_config(state_root)
     }
 
     fn test_context() -> ToolExecutionContext {
@@ -1129,10 +1130,12 @@ mod tests {
         let mut config = test_config(dir.path().to_str().expect("utf8"));
         let mut bots = std::collections::HashMap::new();
         bots.insert(
-            crate::config::BotId::new("main"),
-            crate::config::DiscordBotConfig {
-                token: None,
-                file_token: Some(yaml_serde::Value::String("sk-secret-token-123".to_string())),
+            egopulse_core::config::BotId::new("main"),
+            egopulse_core::config::DiscordBotConfig {
+                token: Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
+                    "sk-secret-token-123".to_string(),
+                )),
+                file_token: None,
             },
         );
         config.channels.insert(
@@ -1181,7 +1184,7 @@ mod tests {
         config.channels.insert(
             ChannelName::new("discord"),
             ChannelConfig {
-                auth_token: Some(crate::config::secret_ref::ResolvedValue::Literal(
+                auth_token: Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
                     "xyz".to_string(),
                 )),
                 ..Default::default()
@@ -1215,19 +1218,19 @@ mod tests {
         let mut current = initial.clone();
         initial
             .providers
-            .get_mut(&crate::config::ProviderId::new("openai"))
+            .get_mut(&egopulse_core::config::ProviderId::new("openai"))
             .expect("provider")
-            .api_key = Some(crate::config::secret_ref::ResolvedValue::Literal(
+            .api_key = Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
             "sk-initial".to_string(),
         ));
         current
             .providers
-            .get_mut(&crate::config::ProviderId::new("openai"))
+            .get_mut(&egopulse_core::config::ProviderId::new("openai"))
             .expect("provider")
-            .api_key = Some(crate::config::secret_ref::ResolvedValue::Literal(
+            .api_key = Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
             "sk-rotated".to_string(),
         ));
-        let manager = Arc::new(crate::config::ConfigManager::new(current, None));
+        let manager = Arc::new(egopulse_core::config::ConfigManager::new(current, None));
         let skills_dir = initial.skills_dir().expect("skills_dir");
         let skills = Arc::new(SkillManager::from_dirs(
             initial.user_skills_dir().expect("user skills dir"),
@@ -1246,9 +1249,9 @@ mod tests {
         }));
 
         let mut context = test_context();
-        context.config_snapshot = Some(Arc::new(crate::config::manager::ConfigSnapshot::new(
-            1, initial, None,
-        )));
+        context.config_snapshot = Some(Arc::new(
+            egopulse_core::config::manager::ConfigSnapshot::new(1, initial, None),
+        ));
 
         let result = registry
             .execute("rotated_secret", json!({}), &context)
@@ -1272,7 +1275,7 @@ mod tests {
         config.channels.insert(
             ChannelName::new("discord"),
             ChannelConfig {
-                auth_token: Some(crate::config::secret_ref::ResolvedValue::Literal(
+                auth_token: Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
                     String::new(),
                 )),
                 ..Default::default()
@@ -1300,7 +1303,7 @@ mod tests {
         config.channels.insert(
             ChannelName::new("discord"),
             ChannelConfig {
-                file_auth_token: Some(yaml_serde::Value::String(
+                auth_token: Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
                     "sk-multimodal-secret".to_string(),
                 )),
                 ..Default::default()
@@ -1866,8 +1869,8 @@ mod tests {
         let _home = EnvVarGuard::set("HOME", dir.path());
         let mut config = test_config(dir.path().to_str().expect("utf8"));
         config.agents.insert(
-            crate::config::AgentId::new("restricted"),
-            crate::config::AgentConfig {
+            egopulse_core::config::AgentId::new("restricted"),
+            egopulse_core::config::AgentConfig {
                 label: "Restricted".to_string(),
                 mcp_servers: Some(Vec::new()),
                 ..Default::default()
@@ -1923,7 +1926,7 @@ mod tests {
         );
 
         // Act / Assert: execution follows the same scope.
-        let snapshot = Arc::new(crate::config::manager::ConfigSnapshot::new(
+        let snapshot = Arc::new(egopulse_core::config::manager::ConfigSnapshot::new(
             0,
             config.clone(),
             None,

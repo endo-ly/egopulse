@@ -36,11 +36,11 @@ pub(crate) fn build_channel_configs(
     discord_enabled: bool,
     telegram_enabled: bool,
     telegram_bot_token: String,
-) -> HashMap<egopulse_runtime::config::ChannelName, egopulse_runtime::config::ChannelConfig> {
-    use egopulse_runtime::config::secret_ref::{
+) -> HashMap<egopulse_core::config::ChannelName, egopulse_core::config::ChannelConfig> {
+    use egopulse_core::config::secret_ref::{
         TELEGRAM_BOT_TOKEN_ENV_NAME, WEB_AUTH_TOKEN_ENV_NAME, env_resolved_value, env_yaml_value,
     };
-    use egopulse_runtime::config::{BotId, ChannelConfig, ChannelName, TelegramBotConfig};
+    use egopulse_core::config::{BotId, ChannelConfig, ChannelName, TelegramBotConfig};
 
     let mut channels = HashMap::new();
 
@@ -192,7 +192,7 @@ mod tests {
         let telegram = channels.get("telegram").expect("telegram");
         let bots = telegram.telegram_bots.as_ref().expect("telegram bots");
         let default_bot = bots
-            .get(&egopulse_runtime::config::BotId::new("default"))
+            .get(&egopulse_core::config::BotId::new("default"))
             .expect("default bot");
         let telegram_file =
             yaml_serde::to_string(default_bot.file_token.as_ref().expect("telegram file"))

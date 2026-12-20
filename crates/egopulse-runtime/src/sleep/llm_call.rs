@@ -116,8 +116,8 @@ mod tests {
     use async_trait::async_trait;
     use reqwest::StatusCode;
 
-    use crate::error::LlmError;
     use crate::llm::{LlmProvider, Message, MessagesResponse, ToolDefinition};
+    use egopulse_core::error::LlmError;
 
     use crate::llm::MAX_ATTEMPTS;
 

@@ -80,9 +80,9 @@ mod tests {
     use super::*;
     use crate::agent_loop::process_turn;
     use crate::agent_loop::test_support::{FakeProvider, build_state_with_provider, cli_context};
-    use crate::conversation::ConversationScope;
-    use crate::error::EgoPulseError;
     use crate::llm::{MessagesResponse, ToolCall};
+    use egopulse_core::conversation::ConversationScope;
+    use egopulse_core::error::EgoPulseError;
     use serial_test::serial;
     use std::sync::Arc;
 
@@ -131,13 +131,9 @@ mod tests {
             }),
         );
 
-        let error = process_turn(
-            &state.turn_dependencies(),
-            &cli_context("empty-guard"),
-            "hello",
-        )
-        .await
-        .expect_err("should fail after retry");
+        let error = process_turn(&state.turn_services(), &cli_context("empty-guard"), "hello")
+            .await
+            .expect_err("should fail after retry");
         assert!(matches!(error, EgoPulseError::Llm(_)));
     }
 
@@ -166,7 +162,7 @@ mod tests {
         );
 
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("declarative-guard"),
             "help me",
         )
@@ -174,7 +170,7 @@ mod tests {
         .expect("should succeed after retry");
         assert_eq!(reply, "Here is the answer you need.");
 
-        let chat_id = crate::storage::call_blocking(Arc::clone(&state.db), move |db| {
+        let chat_id = egopulse_storage::storage::call_blocking(Arc::clone(&state.db), move |db| {
             db.resolve_or_create_chat_id(
                 "cli",
                 "cli:declarative-guard:agent:default",
@@ -185,7 +181,7 @@ mod tests {
         .await
         .expect("chat id");
         let loaded = crate::agent_loop::session::load_messages_for_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             chat_id,
         )
@@ -230,7 +226,7 @@ mod tests {
         );
 
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("malformed-declarative"),
             "test",
         )

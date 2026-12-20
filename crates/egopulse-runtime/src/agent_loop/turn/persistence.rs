@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::agent_loop::TurnDependencies;
+use crate::agent_loop::TurnServices;
 use crate::agent_loop::compaction::RequestMeasurement;
 use crate::agent_loop::event::{AgentEvent, EventEmitter};
 use crate::agent_loop::message_format::format_direct_input;
@@ -12,15 +12,15 @@ use crate::agent_loop::session::{
 };
 use crate::agent_loop::session_snapshot::SessionContext;
 use crate::agent_loop::tool_execution::ToolResultPhase;
-use crate::conversation::SurfaceContext;
-use crate::error::{EgoPulseError, StorageError};
 use crate::llm::Message;
-use crate::storage::{MessageKind, StoredMessage};
-use crate::turn_contract::TurnInputKind;
+use egopulse_core::conversation::SurfaceContext;
+use egopulse_core::error::{EgoPulseError, StorageError};
+use egopulse_core::turn_contract::TurnInputKind;
+use egopulse_storage::storage::{MessageKind, StoredMessage};
 
 /// Owns Message and Session persistence for one Turn.
 pub(crate) struct TurnPersistence<'a> {
-    runtime: &'a TurnDependencies,
+    runtime: &'a TurnServices,
     context: &'a SurfaceContext,
     chat_id: i64,
     turn_id: String,
@@ -45,7 +45,7 @@ pub(super) struct UserInput<'a> {
 impl<'a> TurnPersistence<'a> {
     /// Creates a persistence boundary for one Turn.
     pub(crate) fn new(
-        runtime: &'a TurnDependencies,
+        runtime: &'a TurnServices,
         context: &'a SurfaceContext,
         chat_id: i64,
         turn_id: &str,
@@ -67,7 +67,7 @@ impl<'a> TurnPersistence<'a> {
     pub(super) async fn persist_user_input(
         &self,
         input: UserInput<'_>,
-        config_snapshot: &crate::config::manager::ConfigSnapshot,
+        config_snapshot: &egopulse_core::config::manager::ConfigSnapshot,
     ) -> Result<(SessionContext, Option<i64>), EgoPulseError> {
         let config = &config_snapshot.config;
         let mut loaded = crate::agent_loop::session::load_messages_for_turn_with_limit(
@@ -297,16 +297,16 @@ impl<'a> TurnPersistence<'a> {
         &self,
         mut context: SessionContext,
         session_revision: Option<i64>,
-        config_snapshot: &crate::config::manager::ConfigSnapshot,
+        config_snapshot: &egopulse_core::config::manager::ConfigSnapshot,
         on_event: &EventEmitter,
     ) -> Result<PersistedTurn, EgoPulseError> {
         let Some(mut revision) = session_revision else {
             let turn_id = self.turn_id.clone();
-            let staged =
-                crate::storage::call_blocking(self.runtime.db_for(self.context.scope), move |db| {
-                    db.list_staged_user_messages(&turn_id)
-                })
-                .await?;
+            let staged = egopulse_storage::storage::call_blocking(
+                self.runtime.db_for(self.context.scope),
+                move |db| db.list_staged_user_messages(&turn_id),
+            )
+            .await?;
             if staged.is_empty() {
                 return Ok(PersistedTurn {
                     revision: 0,
@@ -319,11 +319,11 @@ impl<'a> TurnPersistence<'a> {
         };
         for attempt in 0..2 {
             let turn_id = self.turn_id.clone();
-            let staged =
-                crate::storage::call_blocking(self.runtime.db_for(self.context.scope), move |db| {
-                    db.list_staged_user_messages(&turn_id)
-                })
-                .await?;
+            let staged = egopulse_storage::storage::call_blocking(
+                self.runtime.db_for(self.context.scope),
+                move |db| db.list_staged_user_messages(&turn_id),
+            )
+            .await?;
             if staged.is_empty() {
                 return Ok(PersistedTurn { revision, context });
             }
@@ -352,11 +352,11 @@ impl<'a> TurnPersistence<'a> {
                         other => StorageError::TaskJoin(other.to_string()),
                     })?;
             let turn_id = self.turn_id.clone();
-            let committed =
-                crate::storage::call_blocking(self.runtime.db_for(self.context.scope), move |db| {
-                    db.commit_staged_user_messages(&turn_id, &session_json, revision)
-                })
-                .await;
+            let committed = egopulse_storage::storage::call_blocking(
+                self.runtime.db_for(self.context.scope),
+                move |db| db.commit_staged_user_messages(&turn_id, &session_json, revision),
+            )
+            .await;
             match committed {
                 Ok(committed) => {
                     for message in &committed.messages {
@@ -404,12 +404,12 @@ mod tests {
         RecordingProvider, build_state_with_provider, cli_context,
     };
     use crate::agent_loop::turn::lifecycle::TurnLifecycle;
-    use crate::conversation::{ConversationScope, SurfaceContext};
     use crate::llm::{Message, MessagesResponse, ToolCall};
-    use crate::storage::{
+    use crate::turn::TurnContext;
+    use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+    use egopulse_storage::storage::{
         AcceptTurnParams, StoredMessage, TurnFailure, TurnRunState, call_blocking,
     };
-    use crate::turn::TurnContext;
     use serial_test::serial;
     use std::sync::Arc;
 
@@ -427,7 +427,7 @@ mod tests {
     }
 
     fn message_turn_links(state: &TurnContext, chat_id: i64) -> Vec<MessageLink> {
-        let conn = state.db.get_conn().expect("conn");
+        let conn = egopulse_storage::test_support::connection(&state.db).expect("conn");
         let mut stmt = conn
             .prepare(
                 "SELECT seq, id, turn_id, parent_message_id FROM messages
@@ -485,7 +485,7 @@ mod tests {
         let context = context_with_request_key("turn-id-links", "cli:turnid:1");
 
         // Act
-        let reply = process_turn(&state.turn_dependencies(), &context, "read the note")
+        let reply = process_turn(&state.turn_services(), &context, "read the note")
             .await
             .expect("turn");
         assert_eq!(reply, "done");
@@ -499,9 +499,7 @@ mod tests {
         // Assert: every persisted message carries the owning Turn id. The Tool
         // Result message also references the issuing assistant message as its
         // parent.
-        let turn_id: String = state
-            .db
-            .get_conn()
+        let turn_id: String = egopulse_storage::test_support::connection(&state.db)
             .expect("conn")
             .query_row(
                 "SELECT turn_id FROM turn_runs WHERE chat_id = ?1",
@@ -544,7 +542,7 @@ mod tests {
             Box::new(provider),
         );
         let context = context_with_request_key("final-failure", "cli:final-failure:1");
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
         let chat_id = crate::agent_loop::resolve_chat_id(&runtime, &context)
             .await
             .expect("chat id");
@@ -558,12 +556,14 @@ mod tests {
                 origin_id: None,
                 scheduled_request_json: None,
             })? {
-                crate::storage::AcceptOutcome::Created(run) => {
-                    Ok::<String, crate::error::StorageError>(run.turn_id)
+                egopulse_storage::storage::AcceptOutcome::Created(run) => {
+                    Ok::<String, egopulse_core::error::StorageError>(run.turn_id)
                 }
-                crate::storage::AcceptOutcome::Existing(_) => Err(
-                    crate::error::StorageError::Conflict("expected a fresh turn".to_string()),
-                ),
+                egopulse_storage::storage::AcceptOutcome::Existing(_) => {
+                    Err(egopulse_core::error::StorageError::Conflict(
+                        "expected a fresh turn".to_string(),
+                    ))
+                }
             }
         })
         .await

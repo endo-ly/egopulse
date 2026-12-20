@@ -21,8 +21,8 @@ use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ProviderHeaderValue, ResolvedLlmConfig};
-use crate::error::LlmError;
+use egopulse_core::config::{ProviderHeaderValue, ResolvedLlmConfig};
+use egopulse_core::error::LlmError;
 
 pub use cache::{PROVIDER_CACHE_CAP, ProviderCache};
 pub use headers::{HeaderContext, rendered_config};
@@ -338,7 +338,7 @@ mod tests {
     use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use crate::config::{ProviderHeaderValue, ResolvedLlmConfig};
+    use egopulse_core::config::{ProviderHeaderValue, ResolvedLlmConfig};
 
     use super::{
         HeaderContext, LlmError, LlmProvider, Message, MessageContent, MessageContentPart,
@@ -401,7 +401,7 @@ mod tests {
     }
 
     fn config(model: &str, base_url: String, api_key: Option<&str>) -> ResolvedLlmConfig {
-        crate::test_util::llm_config("test", model, base_url, api_key)
+        egopulse_core::test_support::llm_config("test", model, base_url, api_key)
     }
 
     fn chat_sse(content: &str) -> ResponseTemplate {

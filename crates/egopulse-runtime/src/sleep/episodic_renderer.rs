@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, FixedOffset};
 
-use crate::storage::{Database, EpisodeEvent, EpisodeRollup, RollupGranularity, call_blocking};
+use egopulse_storage::storage::{
+    Database, EpisodeEvent, EpisodeRollup, RollupGranularity, call_blocking,
+};
 
 use super::event_rollup;
 use super::orchestrator::resolve_fixed_offset;
@@ -314,7 +316,7 @@ fn adjust_exclusive_end_to_inclusive(dt_str: &str, tz_name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::RollupGranularity;
+    use egopulse_storage::storage::RollupGranularity;
 
     fn make_event(
         experienced_at: &str,

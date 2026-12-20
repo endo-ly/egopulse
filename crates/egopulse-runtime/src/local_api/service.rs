@@ -7,17 +7,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, WriteHalf};
 use tokio::net::UnixStream;
 
 use crate::agent_loop;
-use crate::agent_loop::TurnDependencies;
 use crate::agent_loop::event::AgentEvent;
 use crate::agent_loop::message_format::{is_tool_error_message, tool_result_body};
-use crate::config::Config;
-use crate::conversation::SurfaceContext;
-use crate::error::EgoPulseError;
-use crate::slash_commands::{SlashCommandOutcome, SlashDeps};
-use crate::storage::Database;
-use crate::storage::{SessionSummary as StoredSessionSummary, call_blocking};
+use crate::slash_commands::SlashCommandOutcome;
 use crate::turn::context::TurnContext;
 use crate::turn::{ToolFollowupOutcome, submit_observed_agent_turn, try_stage_tool_followup};
+use egopulse_core::conversation::SurfaceContext;
+use egopulse_core::error::EgoPulseError;
+use egopulse_storage::storage::{SessionSummary as StoredSessionSummary, call_blocking};
 use tokio_util::sync::CancellationToken;
 
 use super::PROTOCOL_VERSION;
@@ -26,51 +23,9 @@ use super::protocol::{
     SessionReference, SessionSummary, SessionView, TranscriptEntry, TurnEvent,
 };
 
-/// Dependency surface used by local API request handlers.
-pub trait LocalApiContext: Send + Sync {
-    fn turn_context(&self) -> Arc<TurnContext>;
-    fn db(&self) -> &Arc<Database>;
-    fn current_config(&self) -> Arc<Config>;
-    fn turn_dependencies(&self) -> TurnDependencies;
-    fn accepting_inputs(&self) -> bool;
-}
-
-/// Concrete context assembled by the composition root.
-pub struct LocalApiDeps {
-    turn: Arc<TurnContext>,
-}
-
-impl LocalApiDeps {
-    pub fn new(turn: Arc<TurnContext>) -> Self {
-        Self { turn }
-    }
-}
-
-impl LocalApiContext for LocalApiDeps {
-    fn turn_context(&self) -> Arc<TurnContext> {
-        Arc::clone(&self.turn)
-    }
-
-    fn db(&self) -> &Arc<Database> {
-        &self.turn.db
-    }
-
-    fn current_config(&self) -> Arc<Config> {
-        self.turn.current_config()
-    }
-
-    fn turn_dependencies(&self) -> TurnDependencies {
-        self.turn.turn_dependencies()
-    }
-
-    fn accepting_inputs(&self) -> bool {
-        self.turn.supervisor.accepting_inputs()
-    }
-}
-
 pub(crate) async fn handle_connection(
     stream: UnixStream,
-    state: Arc<dyn LocalApiContext>,
+    state: Arc<TurnContext>,
     shutdown: CancellationToken,
 ) -> Result<(), EgoPulseError> {
     let (read_half, mut write_half) = tokio::io::split(stream);
@@ -167,20 +122,19 @@ pub(crate) async fn handle_connection(
     Ok(())
 }
 
-async fn list_sessions(state: &dyn LocalApiContext) -> Result<Vec<SessionSummary>, EgoPulseError> {
-    let sessions = call_blocking(Arc::clone(state.db()), |db| db.list_sessions()).await?;
+async fn list_sessions(state: &TurnContext) -> Result<Vec<SessionSummary>, EgoPulseError> {
+    let sessions = call_blocking(Arc::clone(&state.db), |db| db.list_sessions()).await?;
     Ok(sessions.into_iter().map(session_summary).collect())
 }
 
 async fn open_session(
-    state: &dyn LocalApiContext,
+    state: &TurnContext,
     reference: SessionReference,
 ) -> Result<SessionView, EgoPulseError> {
     let resolved = resolve_session(state, reference).await?;
     let messages = match &resolved.reference {
         SessionReference::Existing { .. } => {
-            agent_loop::load_transcript_history(&state.turn_dependencies(), &resolved.context)
-                .await?
+            agent_loop::load_transcript_history(&state.turn_services(), &resolved.context).await?
         }
         SessionReference::Named { .. } => Vec::new(),
     };
@@ -198,16 +152,15 @@ async fn open_session(
 }
 
 async fn execute_command(
-    state: &dyn LocalApiContext,
+    state: &TurnContext,
     reference: SessionReference,
     text: &str,
     sender_id: Option<&str>,
 ) -> Result<(CommandOutcome, String, String), EgoPulseError> {
     ensure_runtime_accepting(state)?;
     let resolved = resolve_session(state, reference).await?;
-    let slash = SlashDeps::new(state.turn_context());
     let outcome =
-        crate::slash_commands::process_slash_command(&slash, &resolved.context, text, sender_id)
+        crate::slash_commands::process_slash_command(state, &resolved.context, text, sender_id)
             .await;
     let outcome = match outcome {
         SlashCommandOutcome::Respond(text) => CommandOutcome::Respond { text },
@@ -219,30 +172,28 @@ async fn execute_command(
 }
 
 async fn stage_followup(
-    state: &Arc<dyn LocalApiContext>,
+    state: &Arc<TurnContext>,
     reference: SessionReference,
     input: String,
 ) -> Result<FollowupOutcome, EgoPulseError> {
     let resolved = resolve_session(state.as_ref(), reference).await?;
     let mut context = resolved.context;
     context.request_key = format!("tui:{}", uuid::Uuid::new_v4());
-    let turn = state.turn_context();
-    match try_stage_tool_followup(&turn, context, input).await? {
+    match try_stage_tool_followup(state, context, input).await? {
         ToolFollowupOutcome::Accepted => Ok(FollowupOutcome::Accepted),
         ToolFollowupOutcome::NoToolPhase => Ok(FollowupOutcome::NoToolPhase),
     }
 }
 
 async fn execute_turn(
-    state: &Arc<dyn LocalApiContext>,
+    state: &Arc<TurnContext>,
     writer: &mut WriteHalf<UnixStream>,
     shutdown: &CancellationToken,
     reference: SessionReference,
     prompt: String,
 ) -> Result<(), EgoPulseError> {
     let resolved = resolve_session(state.as_ref(), reference).await?;
-    let turn = state.turn_context();
-    let observer = submit_observed_agent_turn(&turn, resolved.context, prompt)
+    let observer = submit_observed_agent_turn(state, resolved.context, prompt)
         .await
         .map_err(|reason| EgoPulseError::RuntimeLocalApi(reason.message().to_string()))?;
     let mut events_rx = observer.events;
@@ -278,18 +229,18 @@ struct ResolvedSession {
 }
 
 async fn resolve_session(
-    state: &dyn LocalApiContext,
+    state: &TurnContext,
     reference: SessionReference,
 ) -> Result<ResolvedSession, EgoPulseError> {
     let (context, display_surface_thread, chat_title) = match &reference {
         SessionReference::Existing { chat_id } => {
-            let sessions = call_blocking(Arc::clone(state.db()), |db| db.list_sessions()).await?;
+            let sessions = call_blocking(Arc::clone(&state.db), |db| db.list_sessions()).await?;
             let summary = sessions
                 .into_iter()
                 .find(|summary| summary.chat_id == *chat_id)
                 .ok_or_else(|| EgoPulseError::Internal("session chat was not found".to_string()))?;
             let chat_id = *chat_id;
-            let chat = call_blocking(Arc::clone(state.db()), move |db| db.get_chat_by_id(chat_id))
+            let chat = call_blocking(Arc::clone(&state.db), move |db| db.get_chat_by_id(chat_id))
                 .await?
                 .ok_or_else(|| EgoPulseError::Internal("session chat was not found".to_string()))?;
             let agent_id = if chat.agent_id.is_empty() {
@@ -342,12 +293,12 @@ async fn resolve_session(
 }
 
 fn effective_model(
-    state: &dyn LocalApiContext,
+    state: &TurnContext,
     context: &SurfaceContext,
 ) -> Result<(String, String), EgoPulseError> {
     let config = state.current_config();
     let resolved = match config.resolve_llm_for_agent_channel(
-        &crate::config::AgentId::new(&context.agent_id),
+        &egopulse_core::config::AgentId::new(&context.agent_id),
         &context.channel,
     ) {
         Ok(resolved) => resolved,
@@ -356,8 +307,8 @@ fn effective_model(
     Ok((resolved.provider, resolved.model))
 }
 
-fn ensure_runtime_accepting(state: &dyn LocalApiContext) -> Result<(), EgoPulseError> {
-    if state.accepting_inputs() {
+fn ensure_runtime_accepting(state: &TurnContext) -> Result<(), EgoPulseError> {
+    if state.supervisor.accepting_inputs() {
         Ok(())
     } else {
         Err(EgoPulseError::ShutdownRequested)
@@ -408,7 +359,10 @@ fn messages_to_entries(messages: &[crate::llm::Message]) -> Vec<TranscriptEntry>
                     call_id,
                     name,
                     is_error: is_tool_error_message(message),
-                    preview: crate::util::text::truncate_by_chars(&tool_result_body(&text), 120),
+                    preview: egopulse_core::util::text::truncate_by_chars(
+                        &tool_result_body(&text),
+                        120,
+                    ),
                     duration_ms: None,
                 });
             }
@@ -505,33 +459,6 @@ async fn write_error(
 }
 
 #[cfg(test)]
-mod test_support {
-    use super::*;
-
-    impl LocalApiContext for TurnContext {
-        fn turn_context(&self) -> Arc<TurnContext> {
-            Arc::new(self.clone())
-        }
-
-        fn db(&self) -> &Arc<Database> {
-            &self.db
-        }
-
-        fn current_config(&self) -> Arc<Config> {
-            TurnContext::current_config(self)
-        }
-
-        fn turn_dependencies(&self) -> TurnDependencies {
-            self.turn_dependencies()
-        }
-
-        fn accepting_inputs(&self) -> bool {
-            self.supervisor.accepting_inputs()
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -540,7 +467,6 @@ mod tests {
 
     use super::{handle_connection, map_agent_event, messages_to_entries};
     use crate::agent_loop::event::AgentEvent;
-    use crate::config::{AgentConfig, AgentId, AgentProfileConfig};
     use crate::llm::{LlmProvider, MessagesResponse};
     use crate::llm::{Message, MessageContent, ToolCall};
     use crate::local_api::LocalRuntimeClient;
@@ -548,9 +474,10 @@ mod tests {
     use crate::local_api::protocol::{
         CommandOutcome, Response, ResponseEnvelope, SessionReference, TranscriptEntry, TurnEvent,
     };
-    use crate::ports::channel::ChannelAdapter;
-    use crate::storage::{MessageKind, SenderKind, StoredMessage};
     use crate::test_util::TestChannelRegistry;
+    use egopulse_core::config::{AgentConfig, AgentId, AgentProfileConfig};
+    use egopulse_core::ports::channel::ChannelAdapter;
+    use egopulse_storage::storage::{MessageKind, SenderKind, StoredMessage};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
 
@@ -585,7 +512,7 @@ mod tests {
             )
         }
 
-        async fn respond(&self) -> Result<MessagesResponse, crate::error::LlmError> {
+        async fn respond(&self) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let call = self.stats.calls.fetch_add(1, Ordering::SeqCst) + 1;
             let active = self.stats.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.stats.max_active.fetch_max(active, Ordering::SeqCst);
@@ -619,7 +546,7 @@ mod tests {
             _system: &str,
             _messages: Arc<Vec<Message>>,
             _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             self.respond().await
         }
 
@@ -629,7 +556,7 @@ mod tests {
             _messages: Arc<Vec<Message>>,
             _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let response = self.respond().await?;
             on_delta(response.content.clone());
             Ok(response)
@@ -660,8 +587,9 @@ mod tests {
         }
     }
 
-    fn runtime_config(dir: &tempfile::TempDir) -> crate::config::Config {
-        let mut config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+    fn runtime_config(dir: &tempfile::TempDir) -> egopulse_core::config::Config {
+        let mut config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         config.channels.clear();
         config.agents.insert(
             AgentId::new("special"),
@@ -929,7 +857,7 @@ mod tests {
     async fn runtime_api_streams_turn_events() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let config = egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         let provider: Arc<dyn crate::llm::LlmProvider> =
             Arc::new(crate::agent_loop::test_support::DeltaEmittingProvider {
                 chunks: vec!["one".to_string(), " two".to_string()],
@@ -1079,7 +1007,7 @@ mod tests {
         let turn_context = state.shared();
         let channel_outcome = crate::turn::submit_agent_turn(
             &turn_context,
-            crate::conversation::SurfaceContext::new(
+            egopulse_core::conversation::SurfaceContext::new(
                 "discord".to_string(),
                 "discord-user".to_string(),
                 "42".to_string(),
@@ -1094,8 +1022,8 @@ mod tests {
         // Assert
         assert!(matches!(
             channel_outcome,
-            crate::turn_contract::SubmitOutcome::Queued
-                | crate::turn_contract::SubmitOutcome::Started
+            egopulse_core::turn_contract::SubmitOutcome::Queued
+                | egopulse_core::turn_contract::SubmitOutcome::Started
         ));
         assert_eq!(stats.max_active.load(Ordering::SeqCst), 1);
         wait_for_provider_idle(&stats).await;

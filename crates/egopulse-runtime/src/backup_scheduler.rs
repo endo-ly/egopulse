@@ -13,46 +13,14 @@ use chrono::{DateTime, Utc};
 use tokio::time::sleep;
 use tracing::{info, warn};
 
-use crate::config::ConfigManager;
-use crate::error::EgoPulseError;
-use crate::storage::Database;
 use crate::turn::TurnContext;
+use egopulse_core::error::EgoPulseError;
 
-pub trait BackupContext: Send + Sync {
-    fn db(&self) -> &Arc<Database>;
-    fn secret_db(&self) -> Option<Arc<Database>>;
-    fn config_manager(&self) -> &Arc<ConfigManager>;
-}
-
-pub struct BackupDeps {
-    turn: Arc<TurnContext>,
-}
-
-impl BackupDeps {
-    pub fn new(turn: Arc<TurnContext>) -> Self {
-        Self { turn }
-    }
-}
-
-impl BackupContext for BackupDeps {
-    fn db(&self) -> &Arc<Database> {
-        &self.turn.db
-    }
-
-    fn secret_db(&self) -> Option<Arc<Database>> {
-        self.turn.secret_db.clone()
-    }
-
-    fn config_manager(&self) -> &Arc<ConfigManager> {
-        &self.turn.config_manager
-    }
-}
-
-use crate::storage::backup::{
+use egopulse_storage::storage::backup::{
     BackupOutcome, BackupSchedule, compute_next_backup_run, get_backup_last_run, run_backup,
     upsert_backup_last_run,
 };
-use crate::storage::call_blocking;
+use egopulse_storage::storage::call_blocking;
 
 /// Wall-clock abstraction used by the backup scheduler.
 ///
@@ -75,7 +43,7 @@ impl Clock for RealClock {
 ///
 /// Returns when `shutdown` is cancelled or the scheduler is disabled.
 pub async fn run_backup_scheduler_loop(
-    state: Arc<dyn BackupContext>,
+    state: Arc<TurnContext>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), EgoPulseError> {
     run_backup_scheduler_loop_with_clock(state.as_ref(), Arc::new(RealClock), shutdown).await
@@ -88,20 +56,20 @@ pub async fn run_backup_scheduler_loop(
 /// Returns [`EgoPulseError`] when the underlying storage operations fail
 /// unrecoverably; transient backup failures are logged and the loop continues.
 async fn run_backup_scheduler_loop_with_clock(
-    state: &dyn BackupContext,
+    state: &TurnContext,
     clock: Arc<dyn Clock>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), EgoPulseError> {
-    let mut changes = state.config_manager().subscribe();
+    let mut changes = state.config_manager.subscribe();
 
     loop {
-        let snapshot = state.config_manager().current_blocking();
+        let snapshot = state.config_manager.current_blocking();
         if !snapshot.config.db.backup.scheduler_enabled() {
             info!("backup scheduler: disabled, exiting loop");
             return Ok(());
         }
         let now = clock.now();
-        let last_run = call_blocking(Arc::clone(state.db()), get_backup_last_run).await?;
+        let last_run = call_blocking(Arc::clone(&state.db), get_backup_last_run).await?;
         let backup = &snapshot.config.db.backup;
         let schedule = BackupSchedule {
             enabled: backup.enabled,
@@ -156,20 +124,20 @@ async fn run_backup_scheduler_loop_with_clock(
 /// does not prevent the `backup_last_run` timestamp from being recorded.
 ///
 async fn run_periodic_backup_once_with_config(
-    state: &dyn BackupContext,
-    config: &crate::config::Config,
+    state: &TurnContext,
+    config: &egopulse_core::config::Config,
     now: DateTime<Utc>,
 ) -> Result<BackupOutcome, EgoPulseError> {
     let max_generations = config.db.backup.max_generations;
     let dest_dir = config.backup_dir();
     let tz = config.timezone.clone();
 
-    let outcome = call_blocking(Arc::clone(state.db()), move |db| {
+    let outcome = call_blocking(Arc::clone(&state.db), move |db| {
         run_backup(db, &dest_dir, &tz, now, max_generations, "egopulse")
     })
     .await?;
 
-    if let Some(secret_db) = &state.secret_db() {
+    if let Some(secret_db) = &state.secret_db {
         let dest_dir = config.backup_dir();
         let tz = config.timezone.clone();
         if let Err(error) = call_blocking(Arc::clone(secret_db), move |db| {
@@ -181,7 +149,7 @@ async fn run_periodic_backup_once_with_config(
         }
     }
 
-    call_blocking(Arc::clone(state.db()), move |db| {
+    call_blocking(Arc::clone(&state.db), move |db| {
         upsert_backup_last_run(db, now)
     })
     .await?;
@@ -190,31 +158,13 @@ async fn run_periodic_backup_once_with_config(
 }
 
 #[cfg(test)]
-mod test_support {
-    use super::*;
-
-    impl BackupContext for TurnContext {
-        fn db(&self) -> &Arc<Database> {
-            &self.db
-        }
-
-        fn secret_db(&self) -> Option<Arc<Database>> {
-            self.secret_db.clone()
-        }
-
-        fn config_manager(&self) -> &Arc<ConfigManager> {
-            &self.config_manager
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{BackupConfig, DatabaseConfig};
-    use crate::test_util::{build_state_with_config, test_config};
+    use crate::test_util::build_state_with_config;
     use crate::turn::TurnContext;
     use chrono::TimeZone;
+    use egopulse_core::config::{BackupConfig, DatabaseConfig};
+    use egopulse_core::test_support::test_config;
 
     /// `MockClock` returns a fixed instant so tests can drive the next-run
     /// calculation deterministically without freezing the real clock.
@@ -377,8 +327,9 @@ mod tests {
         let state_root = dir.path().to_str().expect("utf8");
         let mut state = state_with_backup(state_root, backup_enabled_config());
         let secret_path = dir.path().join("runtime").join("secret.db");
-        let secret_db =
-            Arc::new(crate::storage::Database::new_secret(&secret_path).expect("secret db"));
+        let secret_db = Arc::new(
+            egopulse_storage::test_support::open_secret_database(&secret_path).expect("secret db"),
+        );
         state.secret_db = Some(secret_db);
         let now = Utc.with_ymd_and_hms(2026, 6, 20, 3, 0, 0).unwrap();
 

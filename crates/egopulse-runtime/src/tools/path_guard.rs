@@ -5,7 +5,7 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-use crate::conversation::ConversationScope;
+use egopulse_core::conversation::ConversationScope;
 
 use super::checked_path::CheckedPath;
 use super::{GUARD_POLICY_NOTE, ToolExecutionContext};

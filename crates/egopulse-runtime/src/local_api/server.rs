@@ -7,8 +7,8 @@ use std::sync::Arc;
 use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
-use super::service::LocalApiContext;
-use crate::error::EgoPulseError;
+use crate::turn::TurnContext;
+use egopulse_core::error::EgoPulseError;
 
 use super::service;
 
@@ -57,7 +57,7 @@ pub fn bind_listener(path: &std::path::Path) -> Result<UnixListener, EgoPulseErr
 pub async fn serve(
     listener: UnixListener,
     path: PathBuf,
-    state: Arc<dyn LocalApiContext>,
+    state: Arc<TurnContext>,
     shutdown: CancellationToken,
 ) -> Result<(), EgoPulseError> {
     loop {
@@ -107,8 +107,7 @@ pub(crate) fn start_local_api_for_test(
 ) -> Result<(), EgoPulseError> {
     let path = super::socket_path(std::path::Path::new(&state.config.state_root));
     let listener = bind_listener(&path)?;
-    let context: Arc<dyn LocalApiContext> =
-        Arc::new(super::service::LocalApiDeps::new(Arc::clone(state)));
+    let context = Arc::clone(state);
     let shutdown = state.supervisor.shutdown_token();
     tokio::spawn(async move {
         if let Err(error) = serve(listener, path, context, shutdown).await {
@@ -203,7 +202,8 @@ mod tests {
     async fn idle_connection_does_not_delay_runtime_shutdown() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let mut config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         config.channels.clear();
         let state = Arc::new(crate::test_util::build_state_with_config(
             config, None, None, None, None,

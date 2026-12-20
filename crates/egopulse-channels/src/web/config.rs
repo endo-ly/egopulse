@@ -15,17 +15,17 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
-use egopulse_runtime::config::loader::active_env_overrides;
-use egopulse_runtime::config::manager::ConfigSnapshot;
-use egopulse_runtime::config::resolve::{default_compaction_config, default_max_history_messages};
-use egopulse_runtime::config::secret_ref::{
+use egopulse_core::config::loader::active_env_overrides;
+use egopulse_core::config::manager::ConfigSnapshot;
+use egopulse_core::config::resolve::{default_compaction_config, default_max_history_messages};
+use egopulse_core::config::secret_ref::{
     EnvOrigin, ResolvedValue, env_resolved_value, provider_api_key_env_name,
 };
-use egopulse_runtime::config::{
+use egopulse_core::config::{
     AgentId, BotId, Config, LlmSettingSource, ModelConfig, ProviderId, default_config_path,
     parse_duration,
 };
-use egopulse_runtime::error::{ConfigError, EgoPulseError};
+use egopulse_core::error::{ConfigError, EgoPulseError};
 use egopulse_runtime::tools::mcp::{McpServerConfig, configured_server_definitions};
 
 use super::{ApiError, ApiResult, WebState, api_error, bad_request, internal_error, not_found};
@@ -47,7 +47,7 @@ const MASK: &str = "********";
 /// Returns `500` when the config path cannot be determined.
 pub(super) async fn api_get_config(State(state): State<WebState>) -> ApiResult {
     let path = config_path(&state)?;
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     Ok(Json(config_payload(&snapshot, &path)))
 }
 
@@ -67,7 +67,7 @@ fn config_payload(snapshot: &ConfigSnapshot, path: &std::path::Path) -> Value {
         "sleep": sleep_payload(config),
         "pulse": {
             "tick_interval": format_duration(config.pulse.tick_interval_secs),
-            "default_tick_interval": format_duration(egopulse_runtime::config::PulseConfig::default().tick_interval_secs),
+            "default_tick_interval": format_duration(egopulse_core::config::PulseConfig::default().tick_interval_secs),
         },
         "webhooks": webhooks_payload(config),
         "backup": {
@@ -139,11 +139,11 @@ fn general_payload(config: &Config) -> Value {
     })
 }
 
-fn model_value_source_name(source: egopulse_runtime::config::ModelValueSource) -> &'static str {
+fn model_value_source_name(source: egopulse_core::config::ModelValueSource) -> &'static str {
     match source {
-        egopulse_runtime::config::ModelValueSource::Configured => "configured",
-        egopulse_runtime::config::ModelValueSource::Catalog => "catalog",
-        egopulse_runtime::config::ModelValueSource::Default => "default",
+        egopulse_core::config::ModelValueSource::Configured => "configured",
+        egopulse_core::config::ModelValueSource::Catalog => "catalog",
+        egopulse_core::config::ModelValueSource::Default => "default",
     }
 }
 
@@ -246,7 +246,7 @@ fn providers_payload(config: &Config) -> Vec<Value> {
                 "default_model": provider.default_model,
                 "models": models,
                 "api_key": secret_payload(provider.api_key.as_ref()),
-                "api_key_optional": egopulse_runtime::config::types::provider_allows_empty_api_key(id.as_str(), &provider.base_url),
+                "api_key_optional": egopulse_core::config::types::provider_allows_empty_api_key(id.as_str(), &provider.base_url),
                 "header_names": provider.headers.keys().collect::<Vec<_>>(),
                 "used_by": used_by,
             })
@@ -474,7 +474,7 @@ fn mcp_server_payload(name: &str, server: &McpServerConfig) -> Value {
 ///
 /// Returns `500` when the definitions could not be read.
 pub(super) async fn api_get_config_mcp(State(state): State<WebState>) -> ApiResult {
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     let payload = tokio::task::spawn_blocking(move || mcp_payload(&snapshot.config))
         .await
         .map_err(|_| internal_error())?;
@@ -528,7 +528,7 @@ fn format_duration(seconds: u64) -> String {
 /// Returns `500` when the file cannot be read or parsed.
 pub(super) async fn api_get_config_yaml(State(state): State<WebState>) -> ApiResult {
     let path = config_path(&state)?;
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     let raw = tokio::fs::read_to_string(&path).await.map_err(|error| {
         tracing::warn!(%error, "failed to read config file");
         internal_error()
@@ -679,7 +679,7 @@ pub(super) async fn api_patch_general(
                 .map(|(key, override_settings)| {
                     (
                         key,
-                        egopulse_runtime::config::CompactionModelOverride {
+                        egopulse_core::config::CompactionModelOverride {
                             reserve_tokens: override_settings.reserve_tokens,
                             keep_recent_tokens: override_settings.keep_recent_tokens,
                         },
@@ -954,7 +954,7 @@ fn apply(
     edit: impl FnOnce(&mut Config) -> Result<Vec<String>, ApiError>,
 ) -> ApiResult {
     let path = config_path(state)?;
-    let manager = &state.app_state.config_manager;
+    let manager = &state.turn.config_manager;
     let mut candidate = manager.current_blocking().config.clone();
     let removed_dotenv_keys = edit(&mut candidate)?;
     let updated = manager
@@ -1059,7 +1059,7 @@ fn config_path(state: &WebState) -> Result<PathBuf, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egopulse_runtime::test_util::EnvVarGuard;
+    use egopulse_core::test_support::EnvVarGuard;
     use serial_test::serial;
 
     #[test]
@@ -1089,7 +1089,7 @@ mod tests {
     #[serial]
     fn provider_key_env_name_uses_prefixed_name_when_default_is_overridden() {
         let _guard = EnvVarGuard::set("REVIEW_FALLBACK_PROVIDER_API_KEY", "from-process");
-        let config = egopulse_runtime::test_util::test_config("/tmp/review-fallback");
+        let config = egopulse_core::test_support::test_config("/tmp/review-fallback");
 
         let name =
             provider_api_key_env_name_for_write(&config, "review-fallback-provider").expect("name");
@@ -1104,7 +1104,7 @@ mod tests {
             "EGOPULSE_REVIEW_FALLBACK_PROVIDER_API_KEY",
             "also-from-process",
         );
-        let config = egopulse_runtime::test_util::test_config("/tmp/review-fallback-both");
+        let config = egopulse_core::test_support::test_config("/tmp/review-fallback-both");
 
         let error = provider_api_key_env_name_for_write(&config, "review-fallback-provider")
             .expect_err("both names are overridden");
@@ -1121,7 +1121,7 @@ mod tests {
     fn shared_provider_key_gets_a_dedicated_env_name() {
         let _guard = EnvVarGuard::set("REVIEW_SHARED_API_KEY", "")
             .also_set("REVIEW_SHARED_PROVIDER_API_KEY", "");
-        let mut config = egopulse_runtime::test_util::test_config("/tmp/review-shared");
+        let mut config = egopulse_core::test_support::test_config("/tmp/review-shared");
         let shared = env_resolved_value("REVIEW_SHARED_API_KEY", "old-secret");
         config
             .providers
@@ -1130,14 +1130,14 @@ mod tests {
             .api_key = Some(shared.clone());
         config.providers.insert(
             ProviderId::new("secondary"),
-            egopulse_runtime::config::ProviderConfig::new(
+            egopulse_core::config::ProviderConfig::new(
                 "Secondary".to_string(),
                 "https://api.example.com/v1".to_string(),
                 Some(shared),
                 "gpt-5".to_string(),
                 std::collections::HashMap::from([(
                     "gpt-5".to_string(),
-                    egopulse_runtime::config::ModelConfig::default(),
+                    egopulse_core::config::ModelConfig::default(),
                 )]),
             ),
         );
@@ -1159,7 +1159,7 @@ mod tests {
     #[serial]
     fn unshared_provider_key_reuses_its_env_name() {
         let _guard = EnvVarGuard::set("REVIEW_ONLY_API_KEY", "");
-        let mut config = egopulse_runtime::test_util::test_config("/tmp/review-only");
+        let mut config = egopulse_core::test_support::test_config("/tmp/review-only");
         config
             .providers
             .get_mut(&ProviderId::new("openai"))
@@ -1181,7 +1181,7 @@ mod tests {
     #[serial]
     fn provider_key_env_name_skips_a_name_already_referenced() {
         let _guard = EnvVarGuard::set("REVIEW_FALLBACK_PROVIDER_API_KEY", "");
-        let mut config = egopulse_runtime::test_util::test_config("/tmp/review-fallback-ref");
+        let mut config = egopulse_core::test_support::test_config("/tmp/review-fallback-ref");
         let existing = env_resolved_value("REVIEW_FALLBACK_PROVIDER_API_KEY", "existing");
         config
             .providers

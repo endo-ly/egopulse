@@ -1,17 +1,6 @@
 //! Sleep batch execution and scheduling.
 
-use std::sync::Arc;
-
 use thiserror::Error;
-
-use crate::agent_loop::TurnDependencies;
-use crate::assets::AssetStore;
-use crate::config::ConfigManager;
-use crate::llm::LlmProvider;
-use crate::memory::MemoryLoader;
-use crate::storage::Database;
-use crate::turn::ActiveTurnTracker;
-use crate::turn::TurnContext;
 
 pub mod scheduler;
 
@@ -28,7 +17,7 @@ pub enum SleepBatchError {
     #[error("already running for agent '{agent_id}'")]
     AlreadyRunning { agent_id: String },
     #[error(transparent)]
-    Storage(#[from] crate::error::StorageError),
+    Storage(#[from] egopulse_core::error::StorageError),
     #[error("internal error: {0}")]
     Internal(String),
     #[error("parse failed: {0}")]
@@ -66,90 +55,3 @@ pub enum SleepBatchError {
 
 pub use orchestrator::{SKIP_THRESHOLD, recover_memory_publication};
 pub use orchestrator::{run_events_extract, run_sleep_batch};
-
-/// Narrow dependency surface used by sleep orchestration and scheduling.
-pub trait SleepContext: Send + Sync {
-    fn db(&self) -> &Arc<Database>;
-    fn config_manager(&self) -> &Arc<ConfigManager>;
-    fn assets(&self) -> &Arc<AssetStore>;
-    fn memory_loader(&self) -> &Arc<MemoryLoader>;
-    fn llm_override(&self) -> Option<Arc<dyn LlmProvider>>;
-    fn turn_dependencies(&self) -> TurnDependencies;
-    fn active_turns(&self) -> &Arc<ActiveTurnTracker>;
-}
-
-/// Concrete context assembled by the composition root.
-pub struct SleepDeps {
-    turn: Arc<TurnContext>,
-}
-
-impl SleepDeps {
-    pub fn new(turn: Arc<TurnContext>) -> Self {
-        Self { turn }
-    }
-}
-
-impl SleepContext for SleepDeps {
-    fn db(&self) -> &Arc<Database> {
-        &self.turn.db
-    }
-
-    fn config_manager(&self) -> &Arc<ConfigManager> {
-        &self.turn.config_manager
-    }
-
-    fn assets(&self) -> &Arc<AssetStore> {
-        &self.turn.assets
-    }
-
-    fn memory_loader(&self) -> &Arc<MemoryLoader> {
-        &self.turn.memory_loader
-    }
-
-    fn llm_override(&self) -> Option<Arc<dyn LlmProvider>> {
-        self.turn.llm_override.clone()
-    }
-
-    fn turn_dependencies(&self) -> TurnDependencies {
-        self.turn.turn_dependencies()
-    }
-
-    fn active_turns(&self) -> &Arc<ActiveTurnTracker> {
-        &self.turn.active_turns
-    }
-}
-
-#[cfg(test)]
-mod test_support {
-    use super::*;
-
-    impl SleepContext for TurnContext {
-        fn db(&self) -> &Arc<Database> {
-            &self.db
-        }
-
-        fn config_manager(&self) -> &Arc<ConfigManager> {
-            &self.config_manager
-        }
-
-        fn assets(&self) -> &Arc<AssetStore> {
-            &self.assets
-        }
-
-        fn memory_loader(&self) -> &Arc<MemoryLoader> {
-            &self.memory_loader
-        }
-
-        fn llm_override(&self) -> Option<Arc<dyn LlmProvider>> {
-            self.llm_override.clone()
-        }
-
-        fn turn_dependencies(&self) -> TurnDependencies {
-            self.turn_dependencies()
-        }
-
-        fn active_turns(&self) -> &Arc<ActiveTurnTracker> {
-            &self.active_turns
-        }
-    }
-}

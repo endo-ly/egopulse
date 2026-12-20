@@ -5,13 +5,13 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
-use crate::conversation::ConversationScope;
-use crate::observability::metrics;
-use crate::storage::RecoveredOrigin;
-use crate::turn_contract::{
+use egopulse_core::conversation::ConversationScope;
+use egopulse_core::observability::metrics;
+use egopulse_core::turn_contract::{
     MAX_GLOBAL_QUEUED_TURNS, MAX_QUEUED_TURNS_PER_SESSION, MAX_TRACKED_ORIGINS, ORIGIN_TTL,
     RejectReason, ScheduleResult, ScheduledTurn, StopReason, evaluate_stop_conditions,
 };
+use egopulse_storage::storage::RecoveredOrigin;
 
 /// In-flight turn tracker used by the sleep scheduler to defer scheduled
 /// batches while an agent is actively processing a conversation turn.
@@ -315,7 +315,7 @@ impl TurnTracker {
     /// limit enforced instead of resetting to zero, and a chain that already
     /// terminated keeps its terminal stop reason so the dispatcher does not
     /// silently resume it. `accepted` / `input_committed` turns are not included
-    /// in the counts (see [`crate::storage::Database::recover_origin_tracker`]);
+    /// in the counts (see [`egopulse_storage::storage::Database::recover_origin_tracker`]);
     /// the dispatcher re-executes them after startup and they increment the
     /// count live via `TurnTracker::try_begin_execution`. A `tools_completed`
     /// turn is already included because its Tool phase consumed an execution
@@ -563,12 +563,30 @@ impl Default for TurnScheduler {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support {
+#[cfg(test)]
+impl TurnScheduler {
+    pub(crate) fn is_busy(&self, session_key: &str) -> bool {
+        let inner = self.inner.lock().expect("turn_scheduler lock");
+        inner.slots.get(session_key).is_some_and(|s| s.busy)
+    }
+
+    pub(crate) fn queue_len(&self, session_key: &str) -> usize {
+        let inner = self.inner.lock().expect("turn_scheduler lock");
+        inner.slots.get(session_key).map_or(0, |s| s.queue.len())
+    }
+
+    pub(crate) fn global_queued(&self) -> usize {
+        let inner = self.inner.lock().expect("turn_scheduler lock");
+        inner.global_queued
+    }
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
 
     impl TurnTracker {
-        pub fn executed_count(&self, origin_id: &str) -> usize {
+        fn executed_count(&self, origin_id: &str) -> usize {
             let origins = self.origins.lock().expect("turn_tracker lock");
             origins
                 .get(origin_id)
@@ -576,41 +594,19 @@ pub mod test_support {
                 .unwrap_or(0)
         }
 
-        pub fn new_with_clock(clock: Arc<dyn Clock>) -> Self {
+        fn new_with_clock(clock: Arc<dyn Clock>) -> Self {
             Self {
                 origins: Mutex::new(HashMap::new()),
                 clock,
             }
         }
 
-        pub fn tracked_len(&self) -> usize {
+        fn tracked_len(&self) -> usize {
             let origins = self.origins.lock().expect("turn_tracker lock");
             origins.len()
         }
     }
-
-    impl TurnScheduler {
-        pub fn is_busy(&self, session_key: &str) -> bool {
-            let inner = self.inner.lock().expect("turn_scheduler lock");
-            inner.slots.get(session_key).is_some_and(|s| s.busy)
-        }
-
-        pub fn queue_len(&self, session_key: &str) -> usize {
-            let inner = self.inner.lock().expect("turn_scheduler lock");
-            inner.slots.get(session_key).map_or(0, |s| s.queue.len())
-        }
-
-        pub fn global_queued(&self) -> usize {
-            let inner = self.inner.lock().expect("turn_scheduler lock");
-            inner.global_queued
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::conversation::SurfaceContext;
+    use egopulse_core::conversation::SurfaceContext;
     use std::time::Duration;
 
     fn test_context(agent_id: &str) -> SurfaceContext {
@@ -628,11 +624,11 @@ mod tests {
             turn_id: format!("turn-{agent_id}-{origin_id}"),
             context: test_context(agent_id),
             input: "hello".to_string(),
-            input_kind: crate::turn_contract::TurnInputKind::Direct,
+            input_kind: egopulse_core::turn_contract::TurnInputKind::Direct,
             origin_id: origin_id.to_string(),
             config_snapshot: None,
             received_at: None,
-            response_delivery: crate::turn_contract::ResponseDelivery::Channel,
+            response_delivery: egopulse_core::turn_contract::ResponseDelivery::Channel,
         }
     }
 

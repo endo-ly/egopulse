@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use std::collections::HashMap;
 
+use egopulse_core::conversation::{ConversationChanged, ConversationScope};
 use egopulse_runtime::agent_loop::message_format::{
     is_tool_preview_message, tool_preview_narration,
 };
-use egopulse_runtime::conversation::{ConversationChanged, ConversationScope};
-use egopulse_runtime::pulse_core;
-use egopulse_runtime::storage::{SenderKind, StoredMessage, ToolCall, ToolState, call_blocking};
+use egopulse_storage::pulse_core;
+use egopulse_storage::storage::{SenderKind, StoredMessage, ToolCall, ToolState, call_blocking};
 
 use super::{WebState, web_external_chat_id, web_session_key};
 
@@ -75,7 +75,7 @@ where
 pub(super) async fn list_sessions(
     State(state): State<WebState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let db = Arc::clone(&state.app_state.db);
+    let db = Arc::clone(&state.turn.db);
     let sessions = match call_blocking(db, |db| db.list_sessions()).await {
         Ok(sessions) => sessions,
         Err(error) => {
@@ -137,7 +137,7 @@ pub(super) async fn update_session(
         None => None,
     };
 
-    let db = Arc::clone(&state.app_state.db);
+    let db = Arc::clone(&state.turn.db);
     let updated = match call_blocking(db, move |db| {
         db.update_chat_display_meta(chat_id, name, request.archived, request.pinned)
     })
@@ -159,13 +159,10 @@ pub(super) async fn update_session(
         ));
     }
 
-    state
-        .app_state
-        .conversation_events
-        .publish(ConversationChanged {
-            scope: ConversationScope::Normal,
-            chat_id,
-        });
+    state.turn.conversation_events.publish(ConversationChanged {
+        scope: ConversationScope::Normal,
+        chat_id,
+    });
 
     Ok(Json(serde_json::json!({"ok": true})))
 }
@@ -192,7 +189,7 @@ pub(super) async fn get_history(
         .unwrap_or(DEFAULT_HISTORY_LIMIT)
         .clamp(1, MAX_LIMIT);
     let before_seq = query.before_seq;
-    let db = Arc::clone(&state.app_state.db);
+    let db = Arc::clone(&state.turn.db);
 
     let chat_id = match parsed_chat_id {
         Some(chat_id) => chat_id,
@@ -252,7 +249,7 @@ pub(super) async fn get_history(
             None => false,
         };
         let next_before_seq = if has_older { oldest_seq } else { None };
-        Ok::<_, egopulse_runtime::error::StorageError>(HistoryPage {
+        Ok::<_, egopulse_core::error::StorageError>(HistoryPage {
             messages,
             tool_calls,
             pulse_intentions,
@@ -459,10 +456,10 @@ mod tests {
     use axum::http::StatusCode;
 
     use crate::web::{RunHub, WebState};
-    use egopulse_runtime::error::LlmError;
+    use egopulse_core::error::LlmError;
     use egopulse_runtime::llm::{LlmProvider, Message, MessagesResponse};
-    use egopulse_runtime::storage::{MessageKind, StoredMessage};
     use egopulse_runtime::test_util::build_state_with_provider;
+    use egopulse_storage::storage::{MessageKind, StoredMessage};
     use std::sync::Arc;
 
     struct DummyLlm;
@@ -502,19 +499,50 @@ mod tests {
         let state_root = dir.path().to_string_lossy().to_string();
         let app_state = build_state_with_provider(&state_root, Box::new(DummyLlm));
         WebState {
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::new(app_state.clone()),
+            mcp_manager: None,
+            instance_lock_held: false,
             config_path: None,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn insert_tool_call_for_test(
+        db: &egopulse_storage::storage::Database,
+        id: &str,
+        chat_id: i64,
+        message_id: &str,
+        tool_name: &str,
+        tool_input: &str,
+        tool_output: Option<&str>,
+        timestamp: &str,
+    ) -> Result<(), egopulse_core::error::StorageError> {
+        let conn = egopulse_storage::test_support::connection(db)?;
+        conn.execute(
+            "INSERT INTO tool_calls
+                 (id, chat_id, message_id, tool_name, tool_input, tool_output, timestamp, state)
+              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'succeeded')",
+            rusqlite::params![
+                id,
+                chat_id,
+                message_id,
+                tool_name,
+                tool_input,
+                tool_output,
+                timestamp
+            ],
+        )?;
+        Ok(())
+    }
+
     fn insert_web_chat(
-        db: &egopulse_runtime::storage::Database,
+        db: &egopulse_storage::storage::Database,
         external_chat_id: &str,
         agent_id: &str,
     ) -> i64 {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute(
             "INSERT INTO chats (channel, external_chat_id, chat_type, agent_id, last_message_time)
              VALUES ('web', ?1, 'dm', ?2, '2024-01-01T00:00:00Z')",
@@ -533,7 +561,7 @@ mod tests {
     async fn api_sessions_returns_agent_id() {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
 
         insert_web_chat(&db, "web:session-1", "lyre");
         insert_web_chat(&db, "web:session-2", "ace");
@@ -558,7 +586,7 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
         let chat_id = insert_web_chat(&db, "web:session-1:agent:lyre", "lyre");
 
         // Act
@@ -578,7 +606,7 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
         let chat_id = insert_web_chat(&db, "web:session-1:agent:lyre", "lyre");
 
         // Act
@@ -621,7 +649,7 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
         let chat_id = insert_web_chat(&db, "web:session-1:agent:lyre", "lyre");
 
         // Act
@@ -666,9 +694,9 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
         let chat_id = insert_web_chat(&db, "web:session-1:agent:lyre", "lyre");
-        let mut events = web_state.app_state.conversation_events.subscribe();
+        let mut events = web_state.turn.conversation_events.subscribe();
 
         // Act
         let _ = update_session(
@@ -693,7 +721,7 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
         let chat_id = insert_web_chat(&db, "web:session-1:agent:lyre", "lyre");
 
         // Act / Assert: empty name
@@ -743,7 +771,7 @@ mod tests {
     async fn api_history_returns_message_kind() {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
 
         let chat_id = insert_web_chat(&db, "web:main", "default");
 
@@ -779,7 +807,7 @@ mod tests {
         // Arrange: one truncated answer next to a complete one.
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
         let chat_id = insert_web_chat(&db, "web:main", "default");
 
         let mut truncated =
@@ -819,7 +847,7 @@ mod tests {
         // Arrange: five committed messages and a page size of two.
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
         let chat_id = insert_web_chat(&db, "web:session-page:agent:lyre", "lyre");
         for index in 0..5 {
             let message = StoredMessage::user(
@@ -905,7 +933,7 @@ mod tests {
         // page and hide the rest of the history from a paginating client.
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
         let chat_id = insert_web_chat(&db, "web:session-zero:agent:lyre", "lyre");
         for index in 0..2 {
             db.store_message_only(&StoredMessage::user(
@@ -944,7 +972,7 @@ mod tests {
         // must still hand the client a cursor for the next page.
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
         let chat_id = insert_web_chat(&db, "web:session-previews:agent:lyre", "lyre");
         for index in 0..3 {
             db.store_message_only(&StoredMessage::user(
@@ -1010,7 +1038,7 @@ mod tests {
     async fn api_sessions_exposes_chat_id_key_regardless_of_external_id() {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
 
         let chat_id = insert_web_chat(&db, "web:session-1:agent:lyre", "lyre");
 
@@ -1025,7 +1053,7 @@ mod tests {
     async fn api_history_interleaves_tool_calls() {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
 
         let chat_id = insert_web_chat(&db, "web:session-tool:agent:lyre", "lyre");
 
@@ -1047,7 +1075,8 @@ mod tests {
         );
         db.store_message_only(&assistant_msg)
             .expect("store assistant message");
-        db.insert_tool_call_for_test(
+        insert_tool_call_for_test(
+            &db,
             "call-1",
             chat_id,
             &assistant_msg.id,
@@ -1090,14 +1119,14 @@ mod tests {
         // attachment metadata that the Web timeline renders as an audio card.
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
         let chat_id = insert_web_chat(&db, "web:session-attachment:agent:lyre", "lyre");
 
         let assistant_msg =
             StoredMessage::assistant(chat_id, "lyre".to_string(), "sending audio".to_string());
         db.store_message_only(&assistant_msg)
             .expect("store assistant message");
-        db.insert_tool_call_for_test(
+        insert_tool_call_for_test(&db,
             "call-audio",
             chat_id,
             &assistant_msg.id,
@@ -1147,7 +1176,7 @@ mod tests {
         // never as perpetually running ones.
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
 
         let chat_id = insert_web_chat(&db, "web:session-failed:agent:lyre", "lyre");
         let assistant_msg = StoredMessage::assistant(
@@ -1158,7 +1187,8 @@ mod tests {
         db.store_message_only(&assistant_msg)
             .expect("store assistant message");
 
-        db.insert_tool_call_for_test(
+        insert_tool_call_for_test(
+            &db,
             "call-failed",
             chat_id,
             &assistant_msg.id,
@@ -1168,7 +1198,8 @@ mod tests {
             "2024-01-01T00:00:01Z",
         )
         .expect("store failed tool call");
-        db.insert_tool_call_for_test(
+        insert_tool_call_for_test(
+            &db,
             "call-uncertain",
             chat_id,
             &assistant_msg.id,
@@ -1180,7 +1211,7 @@ mod tests {
         .expect("store uncertain tool call");
 
         let mark = |id: &str, sql: &str| {
-            db.get_conn()
+            egopulse_storage::test_support::connection(&db)
                 .expect("conn")
                 .execute(sql, rusqlite::params![id])
                 .expect("mark tool call");
@@ -1240,7 +1271,7 @@ mod tests {
         // malformed payload), the card stays success.
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
 
         let chat_id = insert_web_chat(&db, "web:session-status:agent:lyre", "lyre");
         let assistant_msg = StoredMessage::assistant(
@@ -1250,7 +1281,8 @@ mod tests {
         );
         db.store_message_only(&assistant_msg)
             .expect("store assistant message");
-        db.insert_tool_call_for_test(
+        insert_tool_call_for_test(
+            &db,
             "call-1",
             chat_id,
             &assistant_msg.id,
@@ -1284,7 +1316,7 @@ mod tests {
     async fn api_history_skips_tool_preview_messages() {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
 
         let chat_id = insert_web_chat(&db, "web:session-preview:agent:lyre", "lyre");
 
@@ -1298,7 +1330,8 @@ mod tests {
         let bare_id = bare_msg.id.clone();
         db.store_message_only(&bare_msg)
             .expect("store tool_call preview");
-        db.insert_tool_call_for_test(
+        insert_tool_call_for_test(
+            &db,
             "call-bare",
             chat_id,
             &bare_id,
@@ -1339,7 +1372,8 @@ mod tests {
         let narration_id = narration_msg.id.clone();
         db.store_message_only(&narration_msg)
             .expect("store tool_call narration");
-        db.insert_tool_call_for_test(
+        insert_tool_call_for_test(
+            &db,
             "call-narration",
             chat_id,
             &narration_id,
@@ -1402,7 +1436,7 @@ mod tests {
         // actually own tool calls.
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
 
         let chat_id = insert_web_chat(&db, "web:session-mention:agent:lyre", "lyre");
         db.store_message_only(&StoredMessage::assistant(
@@ -1444,7 +1478,7 @@ mod tests {
         // for result summaries), never by text alone.
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
 
         let chat_id = insert_web_chat(&db, "web:session-leading-marker:agent:lyre", "lyre");
         db.store_message_only(&StoredMessage::assistant(
@@ -1482,7 +1516,7 @@ mod tests {
     async fn api_history_anchors_tool_calls_to_parent_message() {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
 
         let chat_id = insert_web_chat(&db, "web:session-anchor:agent:lyre", "lyre");
 
@@ -1499,7 +1533,8 @@ mod tests {
 
         // Persist the tool call with a timestamp earlier than its parent to
         // model timestamp skew; the card must still land right after the parent.
-        db.insert_tool_call_for_test(
+        insert_tool_call_for_test(
+            &db,
             "call-1",
             chat_id,
             &assistant_msg.id,
@@ -1532,7 +1567,7 @@ mod tests {
         // activation (synthetic input, narrated tool phase, final output).
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
         let chat_id = insert_web_chat(&db, "web:session-pulse:agent:lyre", "lyre");
 
         let user_msg = StoredMessage::user(chat_id, "user:web".to_string(), "読んで".to_string());
@@ -1544,7 +1579,8 @@ mod tests {
         );
         db.store_message_only(&assistant_msg)
             .expect("store assistant");
-        db.insert_tool_call_for_test(
+        insert_tool_call_for_test(
+            &db,
             "call-user",
             chat_id,
             &assistant_msg.id,
@@ -1559,7 +1595,7 @@ mod tests {
         db.try_create_pulse_run(run_id, "lyre", "morning_review", "2026-10-30", "attention")
             .expect("create pulse run");
         let pulse_input = StoredMessage {
-            id: egopulse_runtime::pulse_core::message_id::input(run_id),
+            id: egopulse_storage::pulse_core::message_id::input(run_id),
             sender_id: "pulse".to_string(),
             message_kind: MessageKind::SystemEvent,
             ..StoredMessage::user(chat_id, "pulse".to_string(), "[Pulse: test]".to_string())
@@ -1567,7 +1603,7 @@ mod tests {
         db.store_message_only(&pulse_input)
             .expect("store pulse input");
         let pulse_step = StoredMessage {
-            id: egopulse_runtime::pulse_core::message_id::step(run_id),
+            id: egopulse_storage::pulse_core::message_id::step(run_id),
             ..StoredMessage::assistant(
                 chat_id,
                 "lyre".to_string(),
@@ -1576,7 +1612,8 @@ mod tests {
         };
         db.store_message_only(&pulse_step)
             .expect("store pulse step");
-        db.insert_tool_call_for_test(
+        insert_tool_call_for_test(
+            &db,
             "call-pulse",
             chat_id,
             &pulse_step.id,
@@ -1587,7 +1624,7 @@ mod tests {
         )
         .expect("store pulse tool call");
         let pulse_output = StoredMessage {
-            id: egopulse_runtime::pulse_core::message_id::output(run_id),
+            id: egopulse_storage::pulse_core::message_id::output(run_id),
             ..StoredMessage::assistant(chat_id, "lyre".to_string(), "お知らせです".to_string())
         };
         db.store_message_only(&pulse_output)
@@ -1633,7 +1670,7 @@ mod tests {
     async fn api_history_drops_tool_calls_outside_message_window() {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        let db = Arc::clone(&web_state.app_state.db);
+        let db = Arc::clone(&web_state.turn.db);
 
         let chat_id = insert_web_chat(&db, "web:session-window:agent:lyre", "lyre");
 
@@ -1646,7 +1683,8 @@ mod tests {
         );
         db.store_message_only(&old_assistant)
             .expect("store old assistant");
-        db.insert_tool_call_for_test(
+        insert_tool_call_for_test(
+            &db,
             "old-tool",
             chat_id,
             &old_assistant.id,
@@ -1702,7 +1740,7 @@ mod tests {
 
     #[test]
     fn api_messages_returns_sender_id() {
-        let message = egopulse_runtime::storage::StoredMessage::user(
+        let message = egopulse_storage::storage::StoredMessage::user(
             1,
             "user:discord:123".to_string(),
             "hello".to_string(),
@@ -1719,7 +1757,7 @@ mod tests {
 
     #[test]
     fn api_messages_returns_sender_kind() {
-        let message = egopulse_runtime::storage::StoredMessage::user(
+        let message = egopulse_storage::storage::StoredMessage::user(
             1,
             "user:discord:123".to_string(),
             "hello".to_string(),
@@ -1736,7 +1774,7 @@ mod tests {
 
     #[test]
     fn api_messages_excludes_sender_name() {
-        let message = egopulse_runtime::storage::StoredMessage::user(
+        let message = egopulse_storage::storage::StoredMessage::user(
             1,
             "user:discord:123".to_string(),
             "hello".to_string(),
@@ -1753,7 +1791,7 @@ mod tests {
 
     #[test]
     fn api_messages_excludes_is_from_bot() {
-        let message = egopulse_runtime::storage::StoredMessage::user(
+        let message = egopulse_storage::storage::StoredMessage::user(
             1,
             "user:discord:123".to_string(),
             "hello".to_string(),

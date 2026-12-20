@@ -1,9 +1,9 @@
 //! メッセージのフォーマット、サニタイズ、表示用テキスト変換。
 
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
-use crate::error::FailureClass;
 use crate::llm::{Message, MessageContent, MessageContentPart, ToolCall};
-use crate::storage::StoredMessage;
+use egopulse_core::error::FailureClass;
+use egopulse_storage::storage::StoredMessage;
 
 /// Formats a user input in the representation shared by initial turns and
 /// same-Turn follow-ups.
@@ -221,7 +221,7 @@ fn render_tool_message_text(message: &Message, truncate: bool) -> String {
 
 fn render_tool_body(payload: &str, truncate: bool) -> String {
     if truncate {
-        return crate::util::text::truncate_by_chars(
+        return egopulse_core::util::text::truncate_by_chars(
             &strip_thinking(&tool_result_body(payload)),
             MAX_TOOL_RESULT_TEXT_CHARS,
         );
@@ -413,7 +413,7 @@ mod tests {
             invalid_arguments: None,
         };
         let result = crate::tools::ToolResult::success("Attachment sent successfully".to_string())
-            .with_attachments(vec![crate::attachment::AttachmentInfo {
+            .with_attachments(vec![egopulse_core::attachment::AttachmentInfo {
                 id: "00000000-0000-4000-8000-000000000000.mp3".to_string(),
                 filename: "reply.mp3".to_string(),
                 content_type: "audio/mpeg".to_string(),

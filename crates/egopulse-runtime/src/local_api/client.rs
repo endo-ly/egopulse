@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines, ReadHalf};
 use tokio::net::UnixStream;
 use tokio::time::{Duration, timeout};
 
-use crate::error::EgoPulseError;
+use egopulse_core::error::EgoPulseError;
 
 use super::PROTOCOL_VERSION;
 use super::protocol::{

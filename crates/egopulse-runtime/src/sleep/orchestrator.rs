@@ -9,13 +9,13 @@ use chrono_tz::OffsetComponents;
 
 use tracing::{info, warn};
 
-use super::SleepContext;
 use crate::agent_loop::compaction::archive_conversation_blocking;
 use crate::agent_loop::session_snapshot::SessionContext;
-use crate::error::EgoPulseError;
 use crate::llm::{LlmProvider, Message};
-use crate::memory::{MemoryBundle, MemoryError};
-use crate::storage::{
+use crate::turn::TurnContext;
+use egopulse_core::error::EgoPulseError;
+use egopulse_storage::memory::{MemoryBundle, MemoryError};
+use egopulse_storage::storage::{
     AgentSessionInfo, CheckpointSourceKind, Database, EpisodeEvent, MemoryFile, MemorySnapshot,
     RollupGranularity, SleepRun, SleepRunStatus, SleepRunTrigger, SleepStepCheckpoint,
     SleepStepName, SleepStepResult, SleepStepStatus, call_blocking,
@@ -68,7 +68,7 @@ pub(crate) enum InputDecision {
 pub(crate) fn collect_sleep_input(
     db: &Database,
     agent_id: &str,
-) -> Result<InputDecision, crate::error::StorageError> {
+) -> Result<InputDecision, egopulse_core::error::StorageError> {
     let new_message_count = db.count_agent_pending_sleep_messages(agent_id)?;
     let has_pending_events = db.has_agent_pending_semantic_events(agent_id)?;
 
@@ -90,8 +90,8 @@ pub(crate) fn collect_sleep_input(
     } else {
         Vec::new()
     };
-    let source_chats_json =
-        serde_json::to_string(&sessions).map_err(crate::error::StorageError::SessionSerialize)?;
+    let source_chats_json = serde_json::to_string(&sessions)
+        .map_err(egopulse_core::error::StorageError::SessionSerialize)?;
 
     Ok(InputDecision::Proceed {
         sessions,
@@ -145,7 +145,7 @@ fn parse_hhmm_offset(s: &str) -> Option<i32> {
 }
 
 pub async fn run_sleep_batch(
-    state: &dyn SleepContext,
+    state: &TurnContext,
     agent_id: Option<&str>,
     trigger: SleepRunTrigger,
 ) -> Result<(), SleepBatchError> {
@@ -153,23 +153,23 @@ pub async fn run_sleep_batch(
         state,
         agent_id,
         trigger,
-        state.config_manager().current_blocking(),
+        state.config_manager.current_blocking(),
     )
     .await
 }
 
 pub(crate) async fn run_sleep_batch_with_snapshot(
-    state: &dyn SleepContext,
+    state: &TurnContext,
     agent_id: Option<&str>,
     trigger: SleepRunTrigger,
-    snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    snapshot: Arc<egopulse_core::config::manager::ConfigSnapshot>,
 ) -> Result<(), SleepBatchError> {
     let resolved_agent = match agent_id {
         Some(id) => id.to_string(),
         None => snapshot.config.default_agent.as_str().to_string(),
     };
 
-    let db = Arc::clone(state.db());
+    let db = Arc::clone(&state.db);
 
     let agent_for_collect = resolved_agent.clone();
     let decision = call_blocking(Arc::clone(&db), move |db| {
@@ -233,12 +233,12 @@ pub(crate) async fn run_sleep_batch_with_snapshot(
 /// # Panics
 /// None.
 pub async fn run_events_extract(
-    state: &dyn SleepContext,
+    state: &TurnContext,
     agent_id: Option<&str>,
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<(), SleepBatchError> {
-    let snapshot = state.config_manager().current_blocking();
+    let snapshot = state.config_manager.current_blocking();
     let resolved_agent = match agent_id {
         Some(id) => id.to_string(),
         None => snapshot.config.default_agent.as_str().to_string(),
@@ -247,7 +247,7 @@ pub async fn run_events_extract(
     let from_owned = from.map(str::to_string);
     let to_owned = to.map(str::to_string);
 
-    let db = Arc::clone(state.db());
+    let db = Arc::clone(&state.db);
 
     let agent_for_run = resolved_agent.clone();
     let run_id = call_blocking(Arc::clone(&db), move |db| {
@@ -271,16 +271,16 @@ pub async fn run_events_extract(
             .map_err(|e| SleepBatchError::Llm(e.to_string()))?;
 
         let provider: Arc<dyn LlmProvider> =
-            if let Some(override_provider) = state.llm_override().clone() {
+            if let Some(override_provider) = state.llm_override.clone() {
                 override_provider
             } else {
                 let revision = snapshot.revision;
                 let headers = state
-                    .turn_dependencies()
+                    .turn_services()
                     .header_context_for_agent(&resolved, &resolved_agent)
                     .map_err(|error| SleepBatchError::Internal(error.to_string()))?;
                 state
-                    .turn_dependencies()
+                    .turn_services()
                     .cached_provider(&resolved, revision, headers.as_ref())
                     .map_err(|e| SleepBatchError::Llm(e.to_string()))?
             };
@@ -288,7 +288,7 @@ pub async fn run_events_extract(
         let context_tokens = snapshot
             .config
             .resolve_model_metadata(
-                &crate::config::ProviderId::new(&resolved.provider),
+                &egopulse_core::config::ProviderId::new(&resolved.provider),
                 &resolved.model,
             )
             .context_window;
@@ -319,7 +319,7 @@ pub async fn run_events_extract(
                     messages,
                 });
             }
-            Ok::<_, crate::error::StorageError>((chats, sessions))
+            Ok::<_, egopulse_core::error::StorageError>((chats, sessions))
         })
         .await?;
 
@@ -643,8 +643,8 @@ struct BatchContext {
     /// finalize; never written to disk mid-run.
     candidate_memory: MemoryBundle,
     context_tokens: usize,
-    config: Arc<crate::config::Config>,
-    assets: Arc<crate::assets::AssetStore>,
+    config: Arc<egopulse_core::config::Config>,
+    assets: Arc<egopulse_core::assets::AssetStore>,
 }
 
 struct ExtractionInput {
@@ -710,13 +710,13 @@ fn load_extraction_input(
 }
 
 async fn execute_batch(
-    state: &dyn SleepContext,
+    state: &TurnContext,
     db: Arc<Database>,
     agent_id: &str,
     sessions: &[AgentSessionInfo],
     source_chats_json: &str,
     trigger: SleepRunTrigger,
-    snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    snapshot: Arc<egopulse_core::config::manager::ConfigSnapshot>,
 ) -> Result<(), SleepBatchError> {
     let run_id = create_sleep_run(&db, agent_id, trigger).await?;
 
@@ -785,40 +785,40 @@ async fn create_sleep_run(
 
 /// Prepares batch context: LLM provider, chunks, memory state.
 async fn prepare_batch_context(
-    state: &dyn SleepContext,
+    state: &TurnContext,
     agent_id: &str,
     sessions: &[AgentSessionInfo],
     run_id: &str,
-    snapshot: &Arc<crate::config::manager::ConfigSnapshot>,
+    snapshot: &Arc<egopulse_core::config::manager::ConfigSnapshot>,
 ) -> Result<BatchContext, SleepBatchError> {
     let config = Arc::new(snapshot.config.clone());
     let resolved = config
         .resolve_sleep_batch_llm()
         .map_err(|e| SleepBatchError::Llm(e.to_string()))?;
 
-    let provider: Arc<dyn LlmProvider> =
-        if let Some(override_provider) = state.llm_override().clone() {
-            override_provider
-        } else {
-            let revision = snapshot.revision;
-            let headers = state
-                .turn_dependencies()
-                .header_context_for_agent(&resolved, agent_id)
-                .map_err(|error| SleepBatchError::Internal(error.to_string()))?;
-            state
-                .turn_dependencies()
-                .cached_provider(&resolved, revision, headers.as_ref())
-                .map_err(|e| SleepBatchError::Llm(e.to_string()))?
-        };
+    let provider: Arc<dyn LlmProvider> = if let Some(override_provider) = state.llm_override.clone()
+    {
+        override_provider
+    } else {
+        let revision = snapshot.revision;
+        let headers = state
+            .turn_services()
+            .header_context_for_agent(&resolved, agent_id)
+            .map_err(|error| SleepBatchError::Internal(error.to_string()))?;
+        state
+            .turn_services()
+            .cached_provider(&resolved, revision, headers.as_ref())
+            .map_err(|e| SleepBatchError::Llm(e.to_string()))?
+    };
 
     let context_tokens = config
         .resolve_model_metadata(
-            &crate::config::ProviderId::new(&resolved.provider),
+            &egopulse_core::config::ProviderId::new(&resolved.provider),
             &resolved.model,
         )
         .context_window;
     let memory_before = state
-        .memory_loader()
+        .memory_loader
         .load_bundle(agent_id)
         .map_err(|e| SleepBatchError::Io(e.to_string()))?;
 
@@ -830,7 +830,7 @@ async fn prepare_batch_context(
         candidate_memory: (*memory_before).clone(),
         context_tokens,
         config,
-        assets: std::sync::Arc::clone(state.assets()),
+        assets: std::sync::Arc::clone(&state.assets),
     })
 }
 
@@ -1010,7 +1010,7 @@ async fn finish_step_skipped(db: &Arc<Database>, run_id: &str, step_name: SleepS
 /// Episodic Update — rollup generation and episodic.md rendering.
 async fn run_episodic_update_step(
     ctx: &mut BatchContext,
-    _state: &dyn SleepContext,
+    _state: &TurnContext,
     db: &Arc<Database>,
     agent_id: &str,
 ) -> Result<Option<String>, SleepBatchError> {
@@ -1284,7 +1284,7 @@ async fn run_rollup_logic(
             let source_fingerprint = week_events_map
                 .get(&rollup_output.period_key)
                 .map(|events| event_rollup::week_source_fingerprint(events));
-            let rollup = crate::storage::EpisodeRollup {
+            let rollup = egopulse_storage::storage::EpisodeRollup {
                 id: uuid::Uuid::new_v4().to_string(),
                 agent_id: agent_id.to_string(),
                 granularity: RollupGranularity::Week,
@@ -1418,7 +1418,7 @@ async fn run_rollup_logic(
             let source_fingerprint = week_rollups_map
                 .get(&rollup_output.period_key)
                 .map(|weeks| event_rollup::month_source_fingerprint(weeks));
-            let rollup = crate::storage::EpisodeRollup {
+            let rollup = egopulse_storage::storage::EpisodeRollup {
                 id: uuid::Uuid::new_v4().to_string(),
                 agent_id: agent_id.to_string(),
                 granularity: RollupGranularity::Month,
@@ -1625,7 +1625,7 @@ fn load_semantic_events(
 /// Finalizes batch: writes memory files, archives sessions, logs usage.
 async fn finalize_batch(
     ctx: &BatchContext,
-    state: &dyn SleepContext,
+    state: &TurnContext,
     db: &Arc<Database>,
     agent_id: &str,
 ) -> Result<(), SleepBatchError> {
@@ -1664,7 +1664,7 @@ async fn finalize_batch(
         .await?
         .ok_or_else(|| SleepBatchError::Internal(format!("sleep run vanished: {}", ctx.run_id)))?;
     let groups_dir = ctx.config.groups_dir();
-    let secrets = crate::config::secrets::collect_config_secrets(&ctx.config);
+    let secrets = egopulse_core::config::secrets::collect_config_secrets(&ctx.config);
     let provider_name = ctx.provider.provider_name().to_string();
     let db_for_finalize = Arc::clone(db);
     // The post-publication finalization (archive writes, truncation, run
@@ -1716,7 +1716,7 @@ async fn finalize_batch(
 /// already logged by each step's LLM call).
 fn finalize_published_run_blocking(
     db: &Database,
-    assets: &crate::assets::AssetStore,
+    assets: &egopulse_core::assets::AssetStore,
     groups_dir: &Path,
     secrets: &[(String, String)],
     run: &SleepRun,
@@ -1787,12 +1787,12 @@ fn finalize_published_run_blocking(
         if let Ok(Some(token_run)) = db.get_sleep_run(&run.id) {
             if token_run.input_tokens > 0 || token_run.output_tokens > 0 {
                 let provider_name = provider.to_string();
-                crate::observability::metrics::inc_llm_tokens_total(
+                egopulse_core::observability::metrics::inc_llm_tokens_total(
                     "input",
                     &provider_name,
                     token_run.input_tokens,
                 );
-                crate::observability::metrics::inc_llm_tokens_total(
+                egopulse_core::observability::metrics::inc_llm_tokens_total(
                     "output",
                     &provider_name,
                     token_run.output_tokens,
@@ -1822,7 +1822,7 @@ fn finalize_published_run_blocking(
 /// `running` on error so startup recovery can retry and the candidate is not
 /// lost; the current on-disk files are never overwritten on a conflict.
 async fn publish_memory_bundle(
-    state: &dyn SleepContext,
+    state: &TurnContext,
     db: &Arc<Database>,
     ctx: &BatchContext,
     agent_id: &str,
@@ -1847,7 +1847,7 @@ async fn publish_memory_bundle(
         call_blocking(Arc::clone(db), move |db| db.get_snapshots_for_run(&run_id)).await?;
 
     let Some((before, after)) = build_bundles_from_snapshots(&snapshots) else {
-        crate::observability::metrics::inc_memory_snapshot_incomplete();
+        egopulse_core::observability::metrics::inc_memory_snapshot_incomplete();
         return Err(SleepBatchError::Internal(format!(
             "incomplete memory snapshot set for run {}",
             ctx.run_id
@@ -1856,7 +1856,7 @@ async fn publish_memory_bundle(
 
     // Publication performs several fsyncs; run it on a blocking thread so the
     // async sleep batch never stalls the runtime on disk latency.
-    let memory_loader = Arc::clone(state.memory_loader());
+    let memory_loader = Arc::clone(&state.memory_loader);
     let agent_id_owned = agent_id.to_string();
     let run_id_owned = ctx.run_id.clone();
     let publish_result = tokio::task::spawn_blocking(move || {
@@ -1923,9 +1923,9 @@ fn build_bundles_from_snapshots(
 /// Returns [`EgoPulseError`] only when on-disk content is unclassifiable
 /// (startup must halt). Incomplete snapshots and failed publications are
 /// logged and marked failed without aborting startup.
-pub fn recover_memory_publication(state: &dyn SleepContext) -> Result<(), EgoPulseError> {
+pub fn recover_memory_publication(state: &TurnContext) -> Result<(), EgoPulseError> {
     let runs = state
-        .db()
+        .db
         .list_running_sleep_runs()
         .map_err(EgoPulseError::from)?;
     if runs.is_empty() {
@@ -1937,16 +1937,16 @@ pub fn recover_memory_publication(state: &dyn SleepContext) -> Result<(), EgoPul
     Ok(())
 }
 
-fn recover_run_publication(state: &dyn SleepContext, run: &SleepRun) -> Result<(), EgoPulseError> {
+fn recover_run_publication(state: &TurnContext, run: &SleepRun) -> Result<(), EgoPulseError> {
     let snapshots = state
-        .db()
+        .db
         .get_snapshots_for_run(&run.id)
         .map_err(EgoPulseError::from)?;
 
     match build_bundles_from_snapshots(&snapshots) {
         Some((before, after)) => {
             state
-                .memory_loader()
+                .memory_loader
                 .recover_publication(&run.agent_id, &run.id, &before, &after)
                 .map_err(|e| recovery_error(run, e))?;
             // Re-drive the same post-publication finalization the normal path
@@ -1954,12 +1954,12 @@ fn recover_run_publication(state: &dyn SleepContext, run: &SleepRun) -> Result<(
             // publication and finalization still converges to the on-success
             // state rather than leaving sessions un-archived. Idempotent: a
             // run the normal path already finalized is a no-op.
-            let config = state.config_manager().current_blocking();
+            let config = state.config_manager.current_blocking();
             let groups_dir = config.config.groups_dir();
-            let secrets = crate::config::secrets::collect_config_secrets(&config.config);
+            let secrets = egopulse_core::config::secrets::collect_config_secrets(&config.config);
             if let Err(e) = finalize_published_run_blocking(
-                state.db(),
-                state.assets(),
+                &state.db,
+                &state.assets,
                 &groups_dir,
                 &secrets,
                 run,
@@ -1990,10 +1990,10 @@ fn recover_run_publication(state: &dyn SleepContext, run: &SleepRun) -> Result<(
             );
         }
         None => {
-            crate::observability::metrics::inc_memory_snapshot_incomplete();
+            egopulse_core::observability::metrics::inc_memory_snapshot_incomplete();
             let run_id = run.id.clone();
             state
-                .db()
+                .db
                 .update_sleep_run_failed(
                     &run_id,
                     "memory snapshot set incomplete at startup recovery",
@@ -2031,7 +2031,7 @@ fn recovery_error(run: &SleepRun, e: MemoryError) -> EgoPulseError {
 
 fn archive_and_clear_session(
     db: &Database,
-    assets: &crate::assets::AssetStore,
+    assets: &egopulse_core::assets::AssetStore,
     groups_dir: &Path,
     run_id: &str,
     session: &AgentSessionInfo,
@@ -2105,7 +2105,7 @@ fn archive_and_clear_session(
 /// `tool_calls`, and clears the checkpoint and the usage anchor so the next
 /// turn starts from a clean context.
 fn truncate_session_json(
-    assets: &crate::assets::AssetStore,
+    assets: &egopulse_core::assets::AssetStore,
     messages_json: Option<&str>,
     keep: usize,
 ) -> Result<String, SleepBatchError> {
@@ -2128,17 +2128,17 @@ fn truncate_session_json(
     let snapshot = crate::agent_loop::session_snapshot::context_to_snapshot(assets, &truncated)
         .map_err(SleepBatchError::Storage)?;
     serde_json::to_string(&snapshot).map_err(|error| {
-        SleepBatchError::Storage(crate::error::StorageError::SessionSerialize(error))
+        SleepBatchError::Storage(egopulse_core::error::StorageError::SessionSerialize(error))
     })
 }
 
 fn parse_session_context(
-    assets: &crate::assets::AssetStore,
+    assets: &egopulse_core::assets::AssetStore,
     json: &str,
 ) -> Result<SessionContext, SleepBatchError> {
     let snapshot: crate::agent_loop::session_snapshot::ContextSnapshot = serde_json::from_str(json)
         .map_err(|error| {
-            SleepBatchError::Storage(crate::error::StorageError::SessionSerialize(error))
+            SleepBatchError::Storage(egopulse_core::error::StorageError::SessionSerialize(error))
         })?;
     crate::agent_loop::session_snapshot::context_from_snapshot(assets, snapshot)
         .map_err(SleepBatchError::Storage)
@@ -2150,12 +2150,28 @@ mod tests {
     use crate::llm::{LlmProvider, LlmUsage, Message, MessagesResponse, ToolDefinition};
     use crate::turn::TurnContext;
 
+    fn list_episode_events_by_run(
+        db: &egopulse_storage::storage::Database,
+        run_id: &str,
+    ) -> Result<Vec<egopulse_storage::storage::EpisodeEvent>, egopulse_core::error::StorageError>
+    {
+        let events = db.list_episode_events_in_range(
+            "test-agent",
+            "2000-01-01T00:00:00Z",
+            "2100-01-01T00:00:00Z",
+        )?;
+        Ok(events
+            .into_iter()
+            .filter(|event| event.sleep_run_id == run_id)
+            .collect())
+    }
+
     /// Wraps a legacy message-array JSON body in the snapshot envelope.
     fn session_envelope(messages: &str) -> String {
         format!(r#"{{"version":1,"messages":{messages}}}"#)
     }
-    use crate::storage::{Database, EpisodeEventKind, SleepRunStatus};
     use async_trait::async_trait;
+    use egopulse_storage::storage::{Database, EpisodeEventKind, SleepRunStatus};
     use std::sync::Arc;
 
     struct MockLlmProvider {
@@ -2198,7 +2214,7 @@ mod tests {
             _system: &str,
             _messages: Arc<Vec<Message>>,
             _tools: Option<Arc<Vec<ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             Ok(MessagesResponse {
                 content: self.response.clone(),
                 reasoning_content: None,
@@ -2221,7 +2237,7 @@ mod tests {
             messages: Arc<Vec<Message>>,
             tools: Option<Arc<Vec<ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }
@@ -2230,12 +2246,12 @@ mod tests {
     fn test_db() -> (Database, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("runtime").join("egopulse.db");
-        let db = Database::new(&db_path).expect("db");
+        let db = egopulse_storage::test_support::open_database(&db_path).expect("db");
         (db, dir)
     }
 
     fn store_msg(db: &Database, id: &str, chat_id: i64, content: &str, ts: &str) {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute(
             "INSERT OR REPLACE INTO messages (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind, seq)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE chat_id = ?2))",
@@ -2245,7 +2261,7 @@ mod tests {
     }
 
     fn insert_episode_event(db: &Database, agent_id: &str, id: &str, encoded_at: &str) {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute(
             "INSERT INTO episode_events
                 (id, agent_id, experienced_at, encoded_at, kind, title, body_md,
@@ -2273,9 +2289,10 @@ mod tests {
                 &format!("2025-01-01T00:00:{i:02}Z"),
             );
         }
-        db.save_session(
+        db.replace_session_snapshot(
             chat_id,
             &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
+            None,
         )
         .expect("save session");
         chat_id
@@ -2291,9 +2308,10 @@ mod tests {
             for j in 0..per_chat {
                 store_msg(db, &format!("m{i}-{j}"), cid, "hi", &ts);
             }
-            db.save_session(
+            db.replace_session_snapshot(
                 cid,
                 &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
+                None,
             )
             .expect("save session");
         }
@@ -2325,9 +2343,10 @@ mod tests {
                 &format!("2025-06-01T00:12:{j:02}Z"),
             );
         }
-        db.save_session(
+        db.replace_session_snapshot(
             cid,
             &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
+            None,
         )
         .expect("save session");
         cid
@@ -2342,7 +2361,7 @@ mod tests {
         dir: &std::path::Path,
         llm: Arc<dyn LlmProvider>,
     ) -> TurnContext {
-        let config = crate::test_util::test_config(&dir.to_string_lossy());
+        let config = egopulse_core::test_support::test_config(&dir.to_string_lossy());
         crate::test_util::build_state_with_config(config, Some(llm), None, Some(Arc::new(db)), None)
     }
 
@@ -2434,9 +2453,10 @@ mod tests {
                 let ts = format!("2025-06-01T00:{i:02}:{j:02}Z");
                 store_msg(&db, &format!("m{i}-{j}"), cid, "hi", &ts);
             }
-            db.save_session(
+            db.replace_session_snapshot(
                 cid,
                 &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
+                None,
             )
             .expect("save session");
             chat_ids.push(cid);
@@ -2501,7 +2521,8 @@ mod tests {
 
         state
             .db
-            .create_sleep_run("test-agent", SleepRunTrigger::Manual)
+            .try_create_sleep_run("test-agent", SleepRunTrigger::Manual)
+            .expect("try create running")
             .expect("create running");
 
         let err = run_sleep_batch(&state, Some("test-agent"), SleepRunTrigger::Manual)
@@ -2889,11 +2910,15 @@ mod tests {
             .join(",");
         state
             .db
-            .save_session(chat_id, &session_envelope(&format!("[{messages_json}]")))
+            .replace_session_snapshot(
+                chat_id,
+                &session_envelope(&format!("[{messages_json}]")),
+                None,
+            )
             .expect("save session");
 
         // Checkpoints at the last message so the session is archivable.
-        let conn = state.db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(&state.db).expect("pool");
         conn.execute(
             "INSERT INTO sleep_step_checkpoints
              (agent_id, step_name, source_kind, source_id, cursor_at, cursor_id, updated_at)
@@ -2982,7 +3007,7 @@ mod tests {
     }
 
     fn mark_all_steps_success(db: &Database, run_id: &str) {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         let now = chrono::Utc::now().to_rfc3339();
         for step in ["event_extraction", "episodic_update", "semantic_update"] {
             conn.execute(
@@ -3018,7 +3043,7 @@ mod tests {
         before: &str,
         after: &str,
     ) {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute(
             "INSERT INTO memory_snapshots (id, run_id, agent_id, file, content_before, content_after, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -3068,7 +3093,7 @@ mod tests {
             system: &str,
             messages: Arc<Vec<Message>>,
             tools: Option<Arc<Vec<ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let is_memory_step = system.contains("意味記憶（semantic.md）を更新する");
             if is_memory_step {
                 let mut edited = self.edited.lock().unwrap();
@@ -3086,7 +3111,7 @@ mod tests {
             messages: Arc<Vec<Message>>,
             tools: Option<Arc<Vec<ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }
@@ -3192,7 +3217,7 @@ mod tests {
             _system: &str,
             _messages: Arc<Vec<Message>>,
             _tools: Option<Arc<Vec<ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             // Pop the first response, fall back to empty if exhausted
             let mut responses = self.responses.lock().unwrap();
             let response = if responses.is_empty() {
@@ -3214,7 +3239,7 @@ mod tests {
             messages: Arc<Vec<Message>>,
             tools: Option<Arc<Vec<ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }
@@ -3240,7 +3265,7 @@ mod tests {
             messages: Arc<Vec<Message>>,
             tools: Option<Arc<Vec<ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             self.inner
                 .send_message_streaming(system, messages, tools, on_delta)
                 .await
@@ -3266,7 +3291,7 @@ mod tests {
             system: &str,
             _messages: Arc<Vec<Message>>,
             _tools: Option<Arc<Vec<ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let content = if system.contains("意味記憶（semantic.md）を更新する") {
                 serde_json::json!({
                     "semantic": "# Semantic\n\n- fact"
@@ -3291,7 +3316,7 @@ mod tests {
             messages: Arc<Vec<Message>>,
             tools: Option<Arc<Vec<ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }
@@ -3399,7 +3424,7 @@ mod tests {
             _system: &str,
             _messages: Arc<Vec<Message>>,
             _tools: Option<Arc<Vec<ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let mut responses = self.responses.lock().unwrap();
             let (content, input_tokens, output_tokens) = if responses.is_empty() {
                 (String::new(), 0_i64, 0_i64)
@@ -3424,7 +3449,7 @@ mod tests {
             messages: Arc<Vec<Message>>,
             tools: Option<Arc<Vec<ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }
@@ -3465,10 +3490,7 @@ mod tests {
             .expect("list");
         assert_eq!(runs[0].status, SleepRunStatus::Success);
 
-        let events = state
-            .db
-            .list_episode_events_by_run(&runs[0].id)
-            .expect("list events");
+        let events = list_episode_events_by_run(&state.db, &runs[0].id).expect("list events");
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].title, "test event");
         assert_eq!(events[0].kind, EpisodeEventKind::Decision);
@@ -3525,10 +3547,7 @@ mod tests {
             .db
             .list_sleep_runs("test-agent", &[], None, 10)
             .expect("list");
-        let events = state
-            .db
-            .list_episode_events_by_run(&runs[0].id)
-            .expect("events");
+        let events = list_episode_events_by_run(&state.db, &runs[0].id).expect("events");
         assert_eq!(events.len(), 2);
         let titles: Vec<&str> = events.iter().map(|e| e.title.as_str()).collect();
         assert!(titles.contains(&"learned rust"));
@@ -3571,10 +3590,7 @@ mod tests {
             .db
             .list_sleep_runs("test-agent", &[], None, 10)
             .expect("list");
-        let events = state
-            .db
-            .list_episode_events_by_run(&runs[0].id)
-            .expect("events");
+        let events = list_episode_events_by_run(&state.db, &runs[0].id).expect("events");
         assert_eq!(events.len(), 1);
         let expected = serde_json::json!([
             {"chat_id": chat_id, "message_id": "m-2"},
@@ -3621,10 +3637,7 @@ mod tests {
             .expect("list");
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].trigger, SleepRunTrigger::Backfill);
-        let events = state
-            .db
-            .list_episode_events_by_run(&runs[0].id)
-            .expect("events");
+        let events = list_episode_events_by_run(&state.db, &runs[0].id).expect("events");
         assert_eq!(events.len(), 1);
         let expected = serde_json::json!([
             {"chat_id": chat_id, "message_id": "m-1"}
@@ -3665,10 +3678,7 @@ mod tests {
             .expect("list");
         assert_eq!(runs[0].status, SleepRunStatus::Failed);
 
-        let events = state
-            .db
-            .list_episode_events_by_run(&runs[0].id)
-            .expect("events");
+        let events = list_episode_events_by_run(&state.db, &runs[0].id).expect("events");
         assert!(events.is_empty());
     }
 
@@ -3798,7 +3808,7 @@ mod tests {
             system: &str,
             _messages: Arc<Vec<Message>>,
             _tools: Option<Arc<Vec<ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let content = if system.contains("意味記憶（semantic.md）を更新する") {
                 self.semantic_calls
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -3832,7 +3842,7 @@ mod tests {
             messages: Arc<Vec<Message>>,
             tools: Option<Arc<Vec<ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }
@@ -3852,9 +3862,10 @@ mod tests {
                 &format!("2025-01-01T00:00:{:02}Z", i % 60),
             );
         }
-        db.save_session(
+        db.replace_session_snapshot(
             chat_id,
             &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
+            None,
         )
         .expect("save session");
         let provider = Arc::new(ScenarioProvider::new(
@@ -3957,10 +3968,7 @@ mod tests {
             .db
             .list_sleep_runs("test-agent", &[], None, 10)
             .expect("list");
-        let mut stored_events = state
-            .db
-            .list_episode_events_by_run(&runs[0].id)
-            .expect("events");
+        let mut stored_events = list_episode_events_by_run(&state.db, &runs[0].id).expect("events");
         stored_events.sort_by(|a, b| {
             (a.encoded_at.clone(), a.id.clone()).cmp(&(b.encoded_at.clone(), b.id.clone()))
         });
@@ -4142,10 +4150,10 @@ mod tests {
         assert_eq!(week_end, "2026-05-31");
     }
 
-    use crate::storage::SleepRunTrigger;
+    use egopulse_storage::storage::SleepRunTrigger;
 
     fn ensure_sleep_runs_table(db: &Database) {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS sleep_runs (
                 id TEXT PRIMARY KEY,
@@ -4168,7 +4176,8 @@ mod tests {
     fn create_completed_sleep_run(db: &Database, agent_id: &str) -> String {
         ensure_sleep_runs_table(db);
         let run_id = db
-            .create_sleep_run(agent_id, SleepRunTrigger::Manual)
+            .try_create_sleep_run(agent_id, SleepRunTrigger::Manual)
+            .expect("try create sleep run")
             .expect("create sleep run");
         db.update_sleep_run_success(&run_id, "[]", None, 10, 5)
             .expect("complete sleep run");
@@ -4296,9 +4305,10 @@ mod tests {
                 &format!("2025-01-01T00:00:{i:02}Z"),
             );
         }
-        db.save_session(
+        db.replace_session_snapshot(
             chat_id,
             &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
+            None,
         )
         .expect("save session");
 
@@ -4329,9 +4339,10 @@ mod tests {
         store_msg(&db, "old-2", chat_id, "old", "2020-01-01T00:00:02Z");
         store_msg(&db, "old-3", chat_id, "old", "2020-01-01T00:00:03Z");
 
-        db.save_session(
+        db.replace_session_snapshot(
             chat_id,
             &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
+            None,
         )
         .expect("save session");
 
@@ -4360,9 +4371,10 @@ mod tests {
                 &format!("2025-01-01T00:00:{i:02}Z"),
             );
         }
-        db.save_session(
+        db.replace_session_snapshot(
             chat_id,
             &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
+            None,
         )
         .expect("save session");
 
@@ -4400,9 +4412,10 @@ mod tests {
                 &format!("2025-01-01T00:00:{i:02}Z"),
             );
         }
-        db.save_session(
+        db.replace_session_snapshot(
             chat_id,
             &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
+            None,
         )
         .expect("save session");
 
@@ -4446,10 +4459,18 @@ mod tests {
         store_msg(&db, "1", c1, "hi", "2025-01-01T00:00:01Z");
         let c2 = create_chat(&db, "test-agent", "-2");
         store_msg(&db, "1", c2, "hi", "2025-01-01T00:00:02Z");
-        db.save_session(c1, &session_envelope(r#"[{"role":"user","content":"hi"}]"#))
-            .expect("save session");
-        db.save_session(c2, &session_envelope(r#"[{"role":"user","content":"hi"}]"#))
-            .expect("save session");
+        db.replace_session_snapshot(
+            c1,
+            &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
+            None,
+        )
+        .expect("save session");
+        db.replace_session_snapshot(
+            c2,
+            &session_envelope(r#"[{"role":"user","content":"hi"}]"#),
+            None,
+        )
+        .expect("save session");
 
         let count = db
             .count_agent_pending_sleep_messages("test-agent")
@@ -4574,7 +4595,7 @@ mod tests {
             r#"{"events":[]}"#.to_string(),
             vec![semantic_response("# Semantic second")],
         ));
-        let config = crate::test_util::test_config(&dir.path().to_string_lossy());
+        let config = egopulse_core::test_support::test_config(&dir.path().to_string_lossy());
         let state2 = crate::test_util::build_state_for_restart_simulation(
             config,
             Some(provider),
@@ -4598,7 +4619,7 @@ mod tests {
     #[test]
     fn truncate_session_json_preserves_filtering_and_tail_contract() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let assets = crate::assets::AssetStore::new(dir.path()).expect("assets");
+        let assets = egopulse_core::assets::AssetStore::new(dir.path()).expect("assets");
 
         let result = truncate_session_json(
             &assets,
@@ -4705,20 +4726,20 @@ mod tests {
     #[test]
     fn session_truncate_rejects_a_corrupt_snapshot() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let assets = crate::assets::AssetStore::new(dir.path()).expect("assets");
+        let assets = egopulse_core::assets::AssetStore::new(dir.path()).expect("assets");
 
         let error = truncate_session_json(&assets, Some("{not-json"), 4)
             .expect_err("a corrupt snapshot must not be treated as empty");
 
         assert!(matches!(
             error,
-            SleepBatchError::Storage(crate::error::StorageError::SessionSerialize(_))
+            SleepBatchError::Storage(egopulse_core::error::StorageError::SessionSerialize(_))
         ));
     }
 
     #[test]
     fn archive_failure_leaves_run_running_not_success() {
-        use crate::storage::SleepRunTrigger;
+        use egopulse_storage::storage::SleepRunTrigger;
 
         let (db, dir) = test_db();
         let run_id = db
@@ -4744,9 +4765,9 @@ mod tests {
 
         // Force every DB read inside finalization to fail (simulating an
         // archive/truncate I/O failure).
-        db.fault_inject_next_get_conn(u32::MAX);
+        egopulse_storage::test_support::fault_inject_next_get_conn(&db, u32::MAX);
 
-        let assets = crate::assets::AssetStore::new(dir.path()).expect("assets");
+        let assets = egopulse_core::assets::AssetStore::new(dir.path()).expect("assets");
         let result = finalize_published_run_blocking(
             &db,
             &assets,
@@ -4775,9 +4796,10 @@ mod tests {
         let chat_id = create_chat(&db, "test-agent", "-archive-io");
 
         // Save a session with messages so archive has content to write.
-        db.save_session(
+        db.replace_session_snapshot(
             chat_id,
             &session_envelope(r#"[{"role":"user","content":"hello"}]"#),
+            None,
         )
         .expect("save session");
 
@@ -4796,7 +4818,7 @@ mod tests {
         std::fs::write(&blocking_file, "not a directory").expect("write blocking file");
         let bad_groups_dir = blocking_file.join("groups");
 
-        let assets = crate::assets::AssetStore::new(dir.path()).expect("assets");
+        let assets = egopulse_core::assets::AssetStore::new(dir.path()).expect("assets");
         let result = archive_and_clear_session(
             &db,
             &assets,
@@ -4823,9 +4845,10 @@ mod tests {
         let (db, dir) = test_db();
         let chat_id = create_chat(&db, "test-agent", "-archive-det");
 
-        db.save_session(
+        db.replace_session_snapshot(
             chat_id,
             &session_envelope(r#"[{"role":"user","content":"hello"}]"#),
+            None,
         )
         .expect("save session");
 
@@ -4841,7 +4864,7 @@ mod tests {
         let groups_dir = dir.path().join("groups");
 
         // First call: archives successfully.
-        let assets = crate::assets::AssetStore::new(dir.path()).expect("assets");
+        let assets = egopulse_core::assets::AssetStore::new(dir.path()).expect("assets");
         archive_and_clear_session(&db, &assets, &groups_dir, "run-det", &session, &[])
             .expect("archive success");
 
@@ -4866,9 +4889,10 @@ mod tests {
         );
 
         // Simulate post-truncation: session now has different (shorter) content.
-        db.save_session(
+        db.replace_session_snapshot(
             chat_id,
             &session_envelope(r#"[{"role":"user","content":"truncated-only"}]"#),
+            None,
         )
         .expect("re-save truncated session");
         archive_and_clear_session(&db, &assets, &groups_dir, "run-det", &session, &[])

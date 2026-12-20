@@ -45,9 +45,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::runtime::InstanceGuard;
-use egopulse_runtime::error::EgoPulseError;
-use egopulse_runtime::observability::metrics;
-use egopulse_runtime::observability::status::RuntimeStatus;
+use egopulse_core::error::EgoPulseError;
+use egopulse_core::observability::metrics;
+use egopulse_core::observability::status::RuntimeStatus;
 
 /// Default deadline for draining in-flight turns during shutdown.
 const DEFAULT_TURN_DRAIN_SECS: u64 = 30;
@@ -465,7 +465,7 @@ fn record_task_failure(
 }
 
 #[async_trait::async_trait]
-impl egopulse_runtime::ports::TurnSupervisor for RuntimeSupervisor {
+impl egopulse_core::ports::TurnSupervisor for RuntimeSupervisor {
     fn is_shutting_down(&self) -> bool {
         RuntimeSupervisor::is_shutting_down(self)
     }

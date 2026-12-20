@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use thiserror::Error;
 use url::Url;
 
-use crate::config::web_fetch::WebFetchConfig;
+use egopulse_core::config::web_fetch::WebFetchConfig;
 
 /// Errors produced during URL validation.
 #[derive(Debug, Error)]
@@ -194,7 +194,7 @@ pub(crate) fn is_redirect_limit_exceeded(redirect_count: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::web_fetch::WebFetchContentValidationConfig;
+    use egopulse_core::config::web_fetch::WebFetchContentValidationConfig;
     use std::str::FromStr;
 
     fn default_config() -> WebFetchConfig {

@@ -27,7 +27,7 @@ use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Duration;
 
-use egopulse_runtime::error::{EgoPulseError, TuiError};
+use egopulse_core::error::{EgoPulseError, TuiError};
 use egopulse_runtime::local_api::LocalRuntimeClient;
 use egopulse_runtime::local_api::client::CommandResult;
 use egopulse_runtime::local_api::protocol::{

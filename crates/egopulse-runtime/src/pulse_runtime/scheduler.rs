@@ -7,13 +7,13 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
-use super::PulseContext;
-use crate::config::AgentId;
-use crate::error::EgoPulseError;
-use crate::pulse_core::definition::TemporalIntention;
 use crate::pulse_runtime::capsule::RecoveryContext;
 use crate::pulse_runtime::runner::{ActivationResult, ToolPhase};
-use crate::storage::{Database, PulseRun, Recovery};
+use crate::turn::TurnContext;
+use egopulse_core::config::AgentId;
+use egopulse_core::error::EgoPulseError;
+use egopulse_storage::pulse_core::definition::TemporalIntention;
+use egopulse_storage::storage::{Database, PulseRun, Recovery};
 
 const PULSE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
@@ -60,8 +60,8 @@ fn extract_panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///    output or record the failure
 /// 3. If parse error for one agent → warn and continue to next agent
 /// 4. If execution error for one intention → warn and continue to next intention
-pub(crate) async fn run_pulse_scan(state: &dyn PulseContext) {
-    let snapshot = state.config_manager().current_blocking();
+pub(crate) async fn run_pulse_scan(state: &TurnContext) {
+    let snapshot = state.config_manager.current_blocking();
 
     let timezone = snapshot.config.timezone.as_str();
 
@@ -83,25 +83,27 @@ pub(crate) async fn run_pulse_scan(state: &dyn PulseContext) {
 
 /// Scan a single agent's PULSE.yaml and process all due intentions.
 async fn scan_agent(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     state_root: &Path,
     agent_id: &AgentId,
     timezone: &str,
     now: chrono::DateTime<Utc>,
-    snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    snapshot: Arc<egopulse_core::config::manager::ConfigSnapshot>,
 ) {
-    let definition =
-        match crate::pulse_core::definition::load_pulse_definition(state_root, agent_id.as_str()) {
-            Ok(d) => d,
-            Err(e) => {
-                warn!(
-                    agent_id = %agent_id,
-                    error = %e,
-                    "pulse scan: failed to load PULSE.yaml, skipping agent"
-                );
-                return;
-            }
-        };
+    let definition = match egopulse_storage::pulse_core::definition::load_pulse_definition(
+        state_root,
+        agent_id.as_str(),
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            warn!(
+                agent_id = %agent_id,
+                error = %e,
+                "pulse scan: failed to load PULSE.yaml, skipping agent"
+            );
+            return;
+        }
+    };
 
     abandon_inactive_recoveries(state, agent_id.as_str(), &definition).await;
 
@@ -142,9 +144,9 @@ struct StartedRun {
 /// Abandons pending recoveries of intentions that will no longer run: every
 /// intention of a disabled definition, and removed or disabled intentions.
 async fn abandon_inactive_recoveries(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
-    definition: &crate::pulse_core::definition::PulseDefinition,
+    definition: &egopulse_storage::pulse_core::definition::PulseDefinition,
 ) {
     let (active, reason): (Vec<String>, &'static str) = if definition.enabled {
         (
@@ -159,7 +161,7 @@ async fn abandon_inactive_recoveries(
     } else {
         (Vec::new(), "pulse_disabled")
     };
-    let result = crate::storage::call_blocking(Arc::clone(state.db()), {
+    let result = egopulse_storage::storage::call_blocking(Arc::clone(&state.db), {
         let agent_id = agent_id.to_string();
         move |db| db.abandon_pulse_recoveries(&agent_id, &active, reason)
     })
@@ -183,14 +185,14 @@ async fn abandon_inactive_recoveries(
 /// not need to wait the full 45 minutes.
 #[allow(clippy::too_many_arguments)]
 async fn process_intention_with_activation_timeout(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &AgentId,
     intention: &TemporalIntention,
-    default_delivery: Option<&crate::pulse_core::definition::DeliverySpec>,
+    default_delivery: Option<&egopulse_storage::pulse_core::definition::DeliverySpec>,
     timezone: &str,
     now: chrono::DateTime<Utc>,
     activation_timeout: Duration,
-    snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    snapshot: Arc<egopulse_core::config::manager::ConfigSnapshot>,
 ) {
     let agent_id_str = agent_id.as_str();
 
@@ -201,7 +203,7 @@ async fn process_intention_with_activation_timeout(
 
     // 2. A pending recovery owns the intention until it runs, so the normal
     //    schedule never starts a second activation of the same intention.
-    let pending = match crate::storage::call_blocking(Arc::clone(state.db()), {
+    let pending = match egopulse_storage::storage::call_blocking(Arc::clone(&state.db), {
         let agent_id = agent_id_str.to_string();
         let intention_id = intention.id.clone();
         move |db| db.pending_pulse_recovery(&agent_id, &intention_id)
@@ -230,11 +232,11 @@ async fn process_intention_with_activation_timeout(
     };
 
     // 3. Resolve home surface
-    let channel_names = state.channels().names();
+    let channel_names = state.channels.names();
     let available_channels: Vec<&str> = channel_names.iter().map(String::as_str).collect();
     let explicit_delivery = run.intention.delivery.as_ref().or(default_delivery);
     let home_surface = match super::capsule::resolve_home_surface(
-        state.db(),
+        &state.db,
         agent_id_str,
         &available_channels,
         explicit_delivery,
@@ -265,7 +267,7 @@ async fn process_intention_with_activation_timeout(
     // 4. Build capsule
     // Long-term memory is already injected via build_system_prompt() in the
     // system prompt; the capsule does not repeat it.
-    let recent_messages = load_recent_messages(state.db(), home_surface.chat_id).await;
+    let recent_messages = load_recent_messages(&state.db, home_surface.chat_id).await;
     let now_rfc3339 = now.to_rfc3339();
     let capsule = match &run.recovery {
         Some(recovery) => super::capsule::build_recovery_capsule(
@@ -307,11 +309,11 @@ async fn process_intention_with_activation_timeout(
     //    a reschedule to tomorrow) survives.
     if matches!(
         intention.schedule,
-        crate::pulse_core::definition::TemporalSchedule::Once { .. }
+        egopulse_storage::pulse_core::definition::TemporalSchedule::Once { .. }
     ) {
         let state_root = snapshot.config.state_root.clone();
-        let _guard = crate::pulse_core::definition::pulse_file_lock();
-        match crate::pulse_core::definition::archive_intention(
+        let _guard = egopulse_storage::pulse_core::definition::pulse_file_lock();
+        match egopulse_storage::pulse_core::definition::archive_intention(
             std::path::Path::new(&state_root),
             agent_id_str,
             intention,
@@ -345,7 +347,7 @@ async fn process_intention_with_activation_timeout(
 /// Starts the run of a due intention, or returns `None` when it is not due,
 /// already ran for this due key, or must wait for an active Turn.
 async fn start_due_run(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
     intention: &TemporalIntention,
     timezone: &str,
@@ -356,9 +358,9 @@ async fn start_due_run(
     //    consult this value and must not be affected by a fetch failure.
     let last_success_at = if matches!(
         intention.schedule,
-        crate::pulse_core::definition::TemporalSchedule::Interval { .. }
+        egopulse_storage::pulse_core::definition::TemporalSchedule::Interval { .. }
     ) {
-        match load_last_success_started_at(state.db(), agent_id, &intention.id).await {
+        match load_last_success_started_at(&state.db, agent_id, &intention.id).await {
             Ok(dt) => dt,
             Err(e) => {
                 warn!(
@@ -373,7 +375,7 @@ async fn start_due_run(
     } else {
         None
     };
-    let due_check = crate::pulse_core::definition::check_due(
+    let due_check = egopulse_storage::pulse_core::definition::check_due(
         agent_id,
         intention,
         now,
@@ -384,9 +386,9 @@ async fn start_due_run(
         return None;
     }
 
-    let is_active = state.active_turns().is_active(agent_id);
+    let is_active = state.active_turns.is_active(agent_id);
     let decision = match super::capsule::evaluate_gate(
-        state.db(),
+        &state.db,
         agent_id,
         &intention.id,
         &due_check.due_key,
@@ -414,7 +416,7 @@ async fn start_due_run(
 
     let pulse_run_id = uuid::Uuid::new_v4().to_string();
     if let Err(e) = create_pulse_run(
-        state.db(),
+        &state.db,
         &pulse_run_id,
         agent_id,
         &intention.id,
@@ -441,14 +443,14 @@ async fn start_due_run(
 /// Starts the run of a pending recovery once it is due and the agent is idle.
 /// The recovery keeps the attention its failed run was activated with.
 async fn start_recovery_run(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
     intention: &TemporalIntention,
     now: DateTime<Utc>,
     recovery: Recovery,
     failed: PulseRun,
 ) -> Option<StartedRun> {
-    if !recovery.is_due(now) || state.active_turns().is_active(agent_id) {
+    if !recovery.is_due(now) || state.active_turns.is_active(agent_id) {
         return None;
     }
 
@@ -458,7 +460,7 @@ async fn start_recovery_run(
     }
     let pulse_run_id = uuid::Uuid::new_v4().to_string();
     let due_key = format!("{}:recovery:{}", failed.due_key, recovery.attempt);
-    let started = crate::storage::call_blocking(Arc::clone(state.db()), {
+    let started = egopulse_storage::storage::call_blocking(Arc::clone(&state.db), {
         let recovery_id = recovery.recovery_id.clone();
         let pulse_run_id = pulse_run_id.clone();
         let failed = failed.clone();
@@ -506,13 +508,13 @@ async fn start_recovery_run(
 /// successfully. A failed activation is recorded with the tool phases it
 /// completed, and its recovery is planned by the failure record.
 async fn run_activation(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
     run: &StartedRun,
     home_surface: &super::capsule::HomeSurface,
     capsule: &super::capsule::PulseCapsule,
     activation_timeout: Duration,
-    snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    snapshot: Arc<egopulse_core::config::manager::ConfigSnapshot>,
 ) -> bool {
     let intention = &run.intention;
     let pulse_run_id = run.pulse_run_id.as_str();
@@ -597,8 +599,8 @@ async fn run_activation(
     true
 }
 
-async fn mark_skipped(state: &dyn PulseContext, pulse_run_id: &str, reason: &str) {
-    if let Err(e) = update_run_skipped(state.db(), pulse_run_id, reason).await {
+async fn mark_skipped(state: &TurnContext, pulse_run_id: &str, reason: &str) {
+    if let Err(e) = update_run_skipped(&state.db, pulse_run_id, reason).await {
         warn!(
             pulse_run_id = %pulse_run_id,
             error = %e,
@@ -615,13 +617,13 @@ async fn create_pulse_run(
     intention_id: &str,
     due_key: &str,
     attention: &str,
-) -> Result<(), crate::error::StorageError> {
+) -> Result<(), egopulse_core::error::StorageError> {
     let id = id.to_string();
     let agent_id = agent_id.to_string();
     let intention_id = intention_id.to_string();
     let due_key = due_key.to_string();
     let attention = attention.to_string();
-    crate::storage::call_blocking(Arc::clone(db), move |db| {
+    egopulse_storage::storage::call_blocking(Arc::clone(db), move |db| {
         db.try_create_pulse_run(&id, &agent_id, &intention_id, &due_key, &attention)
     })
     .await
@@ -632,10 +634,10 @@ async fn update_run_skipped(
     db: &Arc<Database>,
     pulse_run_id: &str,
     reason: &str,
-) -> Result<(), crate::error::StorageError> {
+) -> Result<(), egopulse_core::error::StorageError> {
     let pulse_run_id = pulse_run_id.to_string();
     let reason = reason.to_string();
-    crate::storage::call_blocking(Arc::clone(db), move |db| {
+    egopulse_storage::storage::call_blocking(Arc::clone(db), move |db| {
         db.update_pulse_run_skipped(&pulse_run_id, &reason)
     })
     .await
@@ -645,7 +647,7 @@ async fn update_run_skipped(
 ///
 /// Uses the LLM-visible view, which includes runs that ended without a result.
 async fn load_recent_messages(db: &Arc<Database>, chat_id: i64) -> Vec<String> {
-    crate::storage::call_blocking(Arc::clone(db), move |db| {
+    egopulse_storage::storage::call_blocking(Arc::clone(db), move |db| {
         let messages = db.get_recent_context_messages(chat_id, 10)?;
         Ok(messages.into_iter().map(|m| m.content).collect())
     })
@@ -660,10 +662,10 @@ async fn load_last_success_started_at(
     db: &Arc<Database>,
     agent_id: &str,
     intention_id: &str,
-) -> Result<Option<chrono::DateTime<chrono::Utc>>, crate::error::StorageError> {
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, egopulse_core::error::StorageError> {
     let agent_id = agent_id.to_string();
     let intention_id = intention_id.to_string();
-    crate::storage::call_blocking(Arc::clone(db), move |db| {
+    egopulse_storage::storage::call_blocking(Arc::clone(db), move |db| {
         db.get_last_success_started_at(&agent_id, &intention_id)
     })
     .await
@@ -680,14 +682,14 @@ async fn load_last_success_started_at(
 /// same tick window. Runs until `shutdown` is cancelled, at which point it
 /// returns promptly.
 pub async fn run_pulse_scheduler(
-    state: Arc<dyn PulseContext>,
+    state: Arc<TurnContext>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
-    let mut changes = state.config_manager().subscribe();
+    let mut changes = state.config_manager.subscribe();
     info!("pulse scheduler started");
 
     loop {
-        let snapshot = state.config_manager().current_blocking();
+        let snapshot = state.config_manager.current_blocking();
         let pulse = snapshot.config.pulse();
         let tick_interval = Duration::from_secs(pulse.tick_interval_secs);
 
@@ -706,7 +708,7 @@ pub async fn run_pulse_scheduler(
                 }
                 continue;
             }
-            _ = crate::pulse_core::definition::pulse_changed().notified() => {}
+            _ = egopulse_storage::pulse_core::definition::pulse_changed().notified() => {}
             _ = tokio::time::sleep(delay) => {}
         }
         run_pulse_scan(state.as_ref()).await;
@@ -721,7 +723,7 @@ pub async fn run_pulse_scheduler(
 /// Disabled agents, disabled intentions, and unreadable definitions are
 /// ignored here; the scan itself reports parse failures.
 fn earliest_once_due(
-    snapshot: &crate::config::manager::ConfigSnapshot,
+    snapshot: &egopulse_core::config::manager::ConfigSnapshot,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
     let state_root = Path::new(&snapshot.config.state_root);
@@ -729,9 +731,10 @@ fn earliest_once_due(
     let mut earliest: Option<DateTime<Utc>> = None;
 
     for agent_id in snapshot.config.agents.keys() {
-        let Ok(definition) =
-            crate::pulse_core::definition::load_pulse_definition(state_root, agent_id.as_str())
-        else {
+        let Ok(definition) = egopulse_storage::pulse_core::definition::load_pulse_definition(
+            state_root,
+            agent_id.as_str(),
+        ) else {
             continue;
         };
         if !definition.enabled {
@@ -744,13 +747,13 @@ fn earliest_once_due(
             }
             if !matches!(
                 intention.schedule,
-                crate::pulse_core::definition::TemporalSchedule::Once { .. }
+                egopulse_storage::pulse_core::definition::TemporalSchedule::Once { .. }
             ) {
                 continue;
             }
-            let Some(due) =
-                crate::pulse_core::definition::estimate_next_due(intention, now, timezone, None)
-            else {
+            let Some(due) = egopulse_storage::pulse_core::definition::estimate_next_due(
+                intention, now, timezone, None,
+            ) else {
                 continue;
             };
             if due <= now {
@@ -784,9 +787,9 @@ fn next_scan_delay(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AgentConfig, AgentId, PulseConfig};
-    use crate::storage::PulseRunStatus;
     use crate::turn::TurnContext;
+    use egopulse_core::config::{AgentConfig, AgentId, PulseConfig};
+    use egopulse_storage::storage::PulseRunStatus;
     use std::fs;
 
     fn build_pulse_state(
@@ -804,7 +807,7 @@ mod tests {
         llm: Arc<dyn crate::llm::LlmProvider>,
     ) -> TurnContext {
         let state_root = dir.path().to_str().expect("utf8");
-        let mut config = crate::test_util::test_config(state_root);
+        let mut config = egopulse_core::test_support::test_config(state_root);
         config.pulse = pulse_config;
 
         config.agents.clear();
@@ -832,7 +835,9 @@ mod tests {
             config.clone(),
             Some(llm),
             None,
-            Some(Arc::new(Database::new(&config.db_path()).expect("db"))),
+            Some(Arc::new(
+                egopulse_storage::test_support::open_database(&config.db_path()).expect("db"),
+            )),
             Some(Arc::new(channels)),
         )
     }
@@ -863,7 +868,7 @@ mod tests {
             .resolve_or_create_chat_id("web", "web:pulse-context", "web", "lyre")
             .expect("chat");
         {
-            let conn = state.db.get_conn().expect("pool");
+            let conn = egopulse_storage::test_support::connection(&state.db).expect("pool");
             for (id, sender, content, kind) in [
                 ("msg-1", "user", "hello", "message"),
                 (
@@ -992,8 +997,8 @@ intentions:
         let earliest = earliest_once_due(&snapshot, now);
 
         // Assert: the 2999-01-02 once wins over 2999-01-03 and the daily is ignored
-        let expected = crate::pulse_core::definition::estimate_next_due(
-            &crate::pulse_core::definition::load_pulse_definition(
+        let expected = egopulse_storage::pulse_core::definition::estimate_next_due(
+            &egopulse_storage::pulse_core::definition::load_pulse_definition(
                 std::path::Path::new(&snapshot.config.state_root),
                 "agent-b",
             )
@@ -1101,7 +1106,7 @@ intentions:
         intention_id: &str,
         started_at: &str,
     ) {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute(
             "INSERT INTO pulse_runs
                  (id, agent_id, intention_id, due_key, chat_id, message_id,
@@ -1119,7 +1124,7 @@ intentions:
     }
 
     fn count_agent_runs(db: &Arc<Database>, agent_id: &str) -> usize {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         let count: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM pulse_runs WHERE agent_id = ?1",
@@ -1131,7 +1136,7 @@ intentions:
     }
 
     fn latest_run_status(db: &Arc<Database>, agent_id: &str) -> PulseRunStatus {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         let status_str: String = conn
             .query_row(
                 "SELECT status FROM pulse_runs WHERE agent_id = ?1 ORDER BY started_at DESC LIMIT 1",
@@ -1431,7 +1436,7 @@ intentions:
     struct MockChannelAdapter(&'static str);
 
     #[async_trait::async_trait]
-    impl crate::ports::channel::ChannelAdapter for MockChannelAdapter {
+    impl egopulse_core::ports::channel::ChannelAdapter for MockChannelAdapter {
         fn name(&self) -> &str {
             self.0
         }
@@ -1462,7 +1467,7 @@ intentions:
             _system: &str,
             _messages: std::sync::Arc<Vec<crate::llm::Message>>,
             _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
-        ) -> Result<crate::llm::MessagesResponse, crate::error::LlmError> {
+        ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             Ok(crate::llm::MessagesResponse {
                 content: "PULSE_OK".to_string(),
                 reasoning_content: None,
@@ -1481,7 +1486,7 @@ intentions:
             messages: std::sync::Arc<Vec<crate::llm::Message>>,
             tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<crate::llm::MessagesResponse, crate::error::LlmError> {
+        ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }
@@ -1562,7 +1567,7 @@ intentions:
         );
 
         // Verify it was the enabled one
-        let conn = state.db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(&state.db).expect("pool");
         let intention_id: String = conn
             .query_row(
                 "SELECT intention_id FROM pulse_runs WHERE agent_id = ?1",
@@ -1603,7 +1608,7 @@ intentions:
             PulseRunStatus::Success
         );
 
-        let definition = crate::pulse_core::definition::load_pulse_definition(
+        let definition = egopulse_storage::pulse_core::definition::load_pulse_definition(
             std::path::Path::new(dir.path().to_str().expect("utf8")),
             "default",
         )
@@ -1643,7 +1648,7 @@ intentions:
             PulseRunStatus::Skipped
         );
 
-        let definition = crate::pulse_core::definition::load_pulse_definition(
+        let definition = egopulse_storage::pulse_core::definition::load_pulse_definition(
             std::path::Path::new(dir.path().to_str().expect("utf8")),
             "default",
         )
@@ -1706,7 +1711,7 @@ intentions:
             _system: &str,
             _messages: std::sync::Arc<Vec<crate::llm::Message>>,
             _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
-        ) -> Result<crate::llm::MessagesResponse, crate::error::LlmError> {
+        ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             std::future::pending().await
         }
 
@@ -1716,7 +1721,7 @@ intentions:
             messages: std::sync::Arc<Vec<crate::llm::Message>>,
             tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<crate::llm::MessagesResponse, crate::error::LlmError> {
+        ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }
@@ -1739,7 +1744,7 @@ intentions:
             _system: &str,
             _messages: std::sync::Arc<Vec<crate::llm::Message>>,
             _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
-        ) -> Result<crate::llm::MessagesResponse, crate::error::LlmError> {
+        ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             panic!("panicking-mock-llm: boom from send_message")
         }
 
@@ -1749,7 +1754,7 @@ intentions:
             messages: std::sync::Arc<Vec<crate::llm::Message>>,
             tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<crate::llm::MessagesResponse, crate::error::LlmError> {
+        ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }
@@ -1772,7 +1777,7 @@ intentions:
             .resolve_or_create_chat_id("discord", "discord:123", "dm", "default")
             .expect("chat");
 
-        let definition = crate::pulse_core::definition::load_pulse_definition(
+        let definition = egopulse_storage::pulse_core::definition::load_pulse_definition(
             std::path::Path::new(&state.config.state_root),
             "default",
         )
@@ -1830,7 +1835,7 @@ intentions:
             .resolve_or_create_chat_id("discord", "discord:123", "dm", "default")
             .expect("chat");
 
-        let definition = crate::pulse_core::definition::load_pulse_definition(
+        let definition = egopulse_storage::pulse_core::definition::load_pulse_definition(
             std::path::Path::new(&state.config.state_root),
             "default",
         )
@@ -1870,7 +1875,7 @@ intentions:
             "pulse_run should be marked failed on activation panic"
         );
 
-        let conn = state.db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(&state.db).expect("pool");
         let error_msg: String = conn
             .query_row(
                 "SELECT error_message FROM pulse_runs WHERE agent_id = ?1 ORDER BY started_at DESC LIMIT 1",
@@ -1890,7 +1895,7 @@ intentions:
     fn failing_then_report() -> crate::agent_loop::test_support::RecordingProvider {
         let mut responses: Vec<_> = (0..crate::llm::MAX_ATTEMPTS)
             .map(|_| {
-                Err(crate::error::LlmError::ApiError {
+                Err(egopulse_core::error::LlmError::ApiError {
                     status: reqwest::StatusCode::TOO_MANY_REQUESTS,
                     body_preview: "rate limited".to_string(),
                     retry_after_secs: None,
@@ -1908,7 +1913,7 @@ intentions:
     }
 
     fn recovery_state(db: &Arc<Database>) -> (String, Option<String>) {
-        db.get_conn()
+        egopulse_storage::test_support::connection(db)
             .expect("conn")
             .query_row("SELECT state, recovery_run_id FROM recoveries", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -1925,7 +1930,7 @@ intentions:
         now: DateTime<Utc>,
         activation_timeout: Duration,
     ) {
-        let definition = crate::pulse_core::definition::load_pulse_definition(
+        let definition = egopulse_storage::pulse_core::definition::load_pulse_definition(
             std::path::Path::new(&state.config.state_root),
             "default",
         )
@@ -2064,9 +2069,7 @@ intentions:
         assert!(failure.content.contains("continue automatically"));
 
         // Assert: the interruption is planned for recovery.
-        let (class, attempt): (String, u32) = state
-            .db
-            .get_conn()
+        let (class, attempt): (String, u32) = egopulse_storage::test_support::connection(&state.db)
             .expect("conn")
             .query_row("SELECT failure_class, attempt FROM recoveries", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -2099,7 +2102,7 @@ intentions:
             .fail_pulse_run(
                 "run-1",
                 "llm_api_error: status=429",
-                crate::error::FailureClass::Transient,
+                egopulse_core::error::FailureClass::Transient,
                 None,
             )
             .expect("fail run")
@@ -2109,14 +2112,13 @@ intentions:
         run_pulse_scan(&state).await;
 
         // Assert
-        let (state_name, reason): (String, Option<String>) = state
-            .db
-            .get_conn()
-            .expect("conn")
-            .query_row("SELECT state, closed_reason FROM recoveries", [], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .expect("recovery");
+        let (state_name, reason): (String, Option<String>) =
+            egopulse_storage::test_support::connection(&state.db)
+                .expect("conn")
+                .query_row("SELECT state, closed_reason FROM recoveries", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .expect("recovery");
         assert_eq!(state_name, "abandoned");
         assert_eq!(reason.as_deref(), Some("intention_inactive"));
     }

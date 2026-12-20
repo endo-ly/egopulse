@@ -9,8 +9,8 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::media;
-use egopulse_runtime::attachment::AttachmentInfo;
-use egopulse_runtime::ports::channel::PreparedAttachment;
+use egopulse_core::attachment::AttachmentInfo;
+use egopulse_core::ports::channel::PreparedAttachment;
 
 use super::{ApiError, WebState, internal_error, not_found};
 
@@ -127,7 +127,7 @@ pub(super) async fn get_attachment(
     let (_, content_type) =
         parse_attachment_id(&id).ok_or_else(|| not_found("attachment_not_found"))?;
 
-    let path = state.app_state.config.attachments_dir().join(&id);
+    let path = state.turn.config.attachments_dir().join(&id);
     let file = match tokio::fs::File::open(&path).await {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {

@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 use super::{ApiError, ApiResult, WebState, api_error, bad_request, internal_error, not_found};
-use egopulse_runtime::config::AgentId;
+use egopulse_core::config::AgentId;
 
 type AvatarImageResponse = ([(HeaderName, String); 3], Vec<u8>);
 
@@ -27,12 +27,12 @@ const MAX_AVATAR_BYTES: usize = 1024 * 1024;
 const ALLOWED_AVATAR_CONTENT_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 
 pub(super) async fn list_agents(State(state): State<WebState>) -> ApiResult {
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     let config = &snapshot.config;
     let default_agent = &config.default_agent;
 
     let avatar_versions: HashMap<String, String> = state
-        .app_state
+        .turn
         .db
         .agent_avatar_versions()
         .map_err(|error| {
@@ -102,7 +102,7 @@ pub(super) async fn put_agent_avatar(
         ));
     }
 
-    let db = state.app_state.db.clone();
+    let db = state.turn.db.clone();
     let id = agent_id.as_str().to_string();
     let stored_type = content_type.clone();
     let version =
@@ -135,7 +135,7 @@ pub(super) async fn get_agent_avatar(
         None => return Err(not_found("agent_not_found")),
     };
 
-    let db = state.app_state.db.clone();
+    let db = state.turn.db.clone();
     let id = agent_id.as_str().to_string();
     let avatar = tokio::task::spawn_blocking(move || db.get_agent_avatar(&id))
         .await
@@ -171,7 +171,7 @@ pub(super) async fn delete_agent_avatar(
         None => return Err(not_found("agent_not_found")),
     };
 
-    let db = state.app_state.db.clone();
+    let db = state.turn.db.clone();
     let id = agent_id.as_str().to_string();
     tokio::task::spawn_blocking(move || db.delete_agent_avatar(&id))
         .await
@@ -191,7 +191,7 @@ pub(super) async fn delete_agent_avatar(
 /// Unknown (or unsafe, e.g. path traversal) ids yield `None`.
 pub(super) fn resolved_agent_id(state: &WebState, agent_id: &str) -> Option<AgentId> {
     let agent_id = AgentId::new(agent_id);
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     snapshot
         .config
         .agents
@@ -225,7 +225,7 @@ mod tests {
     use super::*;
 
     use crate::web::{RunHub, WebState};
-    use egopulse_runtime::error::LlmError;
+    use egopulse_core::error::LlmError;
     use egopulse_runtime::llm::{LlmProvider, Message, MessagesResponse};
     use egopulse_runtime::test_util::build_state_with_provider;
     use std::sync::Arc;
@@ -267,7 +267,9 @@ mod tests {
         let state_root = dir.path().to_string_lossy().to_string();
         let app_state = build_state_with_provider(&state_root, Box::new(DummyLlm));
         WebState {
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::new(app_state.clone()),
+            mcp_manager: None,
+            instance_lock_held: false,
             config_path: None,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

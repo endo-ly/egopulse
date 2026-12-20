@@ -1,7 +1,7 @@
 //! System prompt construction for agent turns.
 
-use crate::agent_loop::TurnDependencies;
-use crate::conversation::{ConversationScope, SurfaceContext};
+use crate::agent_loop::TurnServices;
+use egopulse_core::conversation::{ConversationScope, SurfaceContext};
 
 const CORE_INSTRUCTIONS: &str = include_str!("templates/core_instructions.md");
 
@@ -10,9 +10,9 @@ const CORE_INSTRUCTIONS: &str = include_str!("templates/core_instructions.md");
 /// Callers inside a Turn should use this so the entire Turn runs against a
 /// single fixed Config generation.
 pub(crate) fn build_system_prompt_with_config(
-    state: &TurnDependencies,
+    state: &TurnServices,
     context: &SurfaceContext,
-    config: &crate::config::Config,
+    config: &egopulse_core::config::Config,
 ) -> String {
     let mut prompt = String::new();
     if let Some(soul_section) = build_soul_prompt_section(state, context) {
@@ -52,18 +52,18 @@ pub(crate) fn build_system_prompt_with_config(
     prompt
 }
 
-fn build_soul_prompt_section(state: &TurnDependencies, context: &SurfaceContext) -> Option<String> {
+fn build_soul_prompt_section(state: &TurnServices, context: &SurfaceContext) -> Option<String> {
     let soul_content = state.soul_agents.load_soul(Some(&context.agent_id))?;
 
     Some(state.soul_agents.build_soul_section(&soul_content))
 }
 
 fn build_model_instructions_section(
-    state: &TurnDependencies,
+    state: &TurnServices,
     context: &SurfaceContext,
-    config: &crate::config::Config,
+    config: &egopulse_core::config::Config,
 ) -> Option<String> {
-    let agent_id = crate::config::AgentId::new(&context.agent_id);
+    let agent_id = egopulse_core::config::AgentId::new(&context.agent_id);
     let resolved = match config.resolve_llm_for_agent_channel(&agent_id, &context.channel) {
         Ok(r) => r,
         Err(e) => {
@@ -71,7 +71,7 @@ fn build_model_instructions_section(
             return None;
         }
     };
-    let provider_id = crate::config::ProviderId::new(&resolved.provider);
+    let provider_id = egopulse_core::config::ProviderId::new(&resolved.provider);
     let base_dir = state
         .config_path
         .as_ref()
@@ -92,19 +92,13 @@ fn build_model_instructions_section(
     ))
 }
 
-fn build_agents_prompt_section(
-    state: &TurnDependencies,
-    context: &SurfaceContext,
-) -> Option<String> {
+fn build_agents_prompt_section(state: &TurnServices, context: &SurfaceContext) -> Option<String> {
     state
         .soul_agents
         .build_agents_section(Some(&context.agent_id))
 }
 
-fn build_secret_prompt_section(
-    state: &TurnDependencies,
-    context: &SurfaceContext,
-) -> Option<String> {
+fn build_secret_prompt_section(state: &TurnServices, context: &SurfaceContext) -> Option<String> {
     if context.scope != ConversationScope::Secret {
         return None;
     }
@@ -112,7 +106,7 @@ fn build_secret_prompt_section(
     Some(format!("<secret>\n{content}\n</secret>"))
 }
 
-fn build_skills_prompt_section(state: &TurnDependencies) -> Option<String> {
+fn build_skills_prompt_section(state: &TurnServices) -> Option<String> {
     let skills_catalog = state.skills.build_skills_catalog();
     if skills_catalog.is_empty() {
         return None;
@@ -126,10 +120,7 @@ fn build_skills_prompt_section(state: &TurnDependencies) -> Option<String> {
     Some(section)
 }
 
-fn build_memory_prompt_section(
-    state: &TurnDependencies,
-    context: &SurfaceContext,
-) -> Option<String> {
+fn build_memory_prompt_section(state: &TurnServices, context: &SurfaceContext) -> Option<String> {
     let memory = match state.memory_loader.load_bundle(&context.agent_id) {
         Ok(memory) => memory,
         Err(error) => {
@@ -169,7 +160,7 @@ fn build_memory_prompt_section(
     Some(section)
 }
 
-fn build_base_prompt(context: &SurfaceContext, config: &crate::config::Config) -> String {
+fn build_base_prompt(context: &SurfaceContext, config: &egopulse_core::config::Config) -> String {
     let workspace = config
         .workspace_dir()
         .map(|dir| dir.to_string_lossy().into_owned())
@@ -225,7 +216,7 @@ mod tests {
 
     fn build_test_system_prompt(state: &TurnContext, context: &SurfaceContext) -> String {
         let snapshot = state.config_manager.current_blocking();
-        build_system_prompt_with_config(&state.turn_dependencies(), context, &snapshot.config)
+        build_system_prompt_with_config(&state.turn_services(), context, &snapshot.config)
     }
 
     fn test_context(agent_id: &str) -> SurfaceContext {
@@ -259,7 +250,7 @@ mod tests {
         let ctx = test_context("testagent");
 
         // Act
-        let result = build_memory_prompt_section(&state.turn_dependencies(), &ctx);
+        let result = build_memory_prompt_section(&state.turn_services(), &ctx);
 
         // Assert
         let section = result.expect("should return Some");
@@ -283,7 +274,7 @@ mod tests {
         let ctx = test_context("testagent");
 
         // Act
-        let result = build_memory_prompt_section(&state.turn_dependencies(), &ctx);
+        let result = build_memory_prompt_section(&state.turn_services(), &ctx);
 
         // Assert
         let section = result.expect("should return Some");
@@ -307,7 +298,7 @@ mod tests {
         let ctx = test_context("testagent");
 
         // Act
-        let result = build_memory_prompt_section(&state.turn_dependencies(), &ctx);
+        let result = build_memory_prompt_section(&state.turn_services(), &ctx);
 
         // Assert
         let section = result.expect("should return Some");
@@ -329,7 +320,7 @@ mod tests {
         let ctx = test_context("testagent");
 
         // Act
-        let result = build_memory_prompt_section(&state.turn_dependencies(), &ctx);
+        let result = build_memory_prompt_section(&state.turn_services(), &ctx);
 
         // Assert
         let section = result.expect("should return Some");
@@ -349,7 +340,7 @@ mod tests {
         let ctx = test_context("testagent");
 
         // Act
-        let result = build_memory_prompt_section(&state.turn_dependencies(), &ctx);
+        let result = build_memory_prompt_section(&state.turn_services(), &ctx);
 
         // Assert
         assert!(result.is_none(), "should return None when no memory files");
@@ -617,7 +608,7 @@ mod tests {
             "Alice soul content",
         );
         write_file(&dir.path().join("SOUL.md"), "Default soul content");
-        let config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let config = egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         let llm: std::sync::Arc<dyn crate::llm::LlmProvider> = std::sync::Arc::new(FakeProvider {
             responses: std::sync::Mutex::new(vec![]),
         });
@@ -668,10 +659,11 @@ mod tests {
         state_root: &std::path::Path,
         instructions: &str,
     ) -> TurnContext {
-        let mut config = test_util::test_config(state_root.to_str().expect("utf8"));
+        let mut config =
+            egopulse_core::test_support::test_config(state_root.to_str().expect("utf8"));
         config
             .providers
-            .get_mut(&crate::config::ProviderId::new("openai"))
+            .get_mut(&egopulse_core::config::ProviderId::new("openai"))
             .expect("openai provider")
             .models
             .get_mut("gpt-4o-mini")
@@ -747,10 +739,11 @@ mod tests {
     #[test]
     fn build_model_instructions_section_returns_none_on_io_error() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut config = test_util::test_config(dir.path().to_str().expect("utf8"));
+        let mut config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         config
             .providers
-            .get_mut(&crate::config::ProviderId::new("openai"))
+            .get_mut(&egopulse_core::config::ProviderId::new("openai"))
             .expect("openai provider")
             .models
             .get_mut("gpt-4o-mini")

@@ -8,15 +8,17 @@ use std::sync::Arc;
 
 use super::context::TurnContext;
 use crate::agent_loop::session::resolve_chat_id;
-use crate::conversation::{ConversationScope, SurfaceContext};
-use crate::error::EgoPulseError;
-use crate::observability::metrics;
-use crate::storage::{AcceptOutcome, AcceptTurnParams};
-use crate::storage::{
+use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+use egopulse_core::error::EgoPulseError;
+use egopulse_core::observability::metrics;
+use egopulse_core::turn_contract::RejectReason;
+use egopulse_core::turn_contract::{
+    ScheduledTurn, canonical_request_hash, serialize_scheduled_turn,
+};
+use egopulse_storage::storage::{AcceptOutcome, AcceptTurnParams};
+use egopulse_storage::storage::{
     MessageKind, SenderKind, StageToolFollowupOutcome, StoredMessage, call_blocking,
 };
-use crate::turn_contract::RejectReason;
-use crate::turn_contract::{ScheduledTurn, canonical_request_hash, serialize_scheduled_turn};
 
 /// Outcome of trying to attach ordinary human input to the current Tool phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +155,7 @@ pub async fn try_stage_tool_followup_with_turn_id(
     if context.request_key.is_empty() {
         context.request_key = uuid::Uuid::new_v4().to_string();
     }
-    let chat_id = resolve_chat_id(&state.turn_dependencies(), &context).await?;
+    let chat_id = resolve_chat_id(&state.turn_services(), &context).await?;
     let request_payload_hash = canonical_request_hash(&context, &input);
     let request_key = context.request_key;
     let sender_id = context.surface_user;
@@ -182,7 +184,7 @@ pub async fn session_has_unfinished_turn(
     state: &Arc<TurnContext>,
     context: &SurfaceContext,
 ) -> Result<bool, EgoPulseError> {
-    let chat_id = resolve_chat_id(&state.turn_dependencies(), context).await?;
+    let chat_id = resolve_chat_id(&state.turn_services(), context).await?;
     call_blocking(state.db_for(context.scope), move |db| {
         db.has_unfinished_turn(chat_id)
     })
@@ -246,8 +248,8 @@ pub(crate) async fn accept_scheduled_turn(
         Err(error) => {
             state.turn_tracker.release(&origin_id);
             let reason = match &error {
-                crate::error::EgoPulseError::Storage(
-                    crate::error::StorageError::TurnSessionQueueFull,
+                egopulse_core::error::EgoPulseError::Storage(
+                    egopulse_core::error::StorageError::TurnSessionQueueFull,
                 ) => {
                     tracing::info!(
                         chat_id = ?scheduled.context,
@@ -256,14 +258,16 @@ pub(crate) async fn accept_scheduled_turn(
                     metrics::inc_turn_queue_rejections("session_queue_full");
                     RejectReason::SessionQueueFull
                 }
-                crate::error::EgoPulseError::Storage(
-                    crate::error::StorageError::TurnGlobalQueueFull,
+                egopulse_core::error::EgoPulseError::Storage(
+                    egopulse_core::error::StorageError::TurnGlobalQueueFull,
                 ) => {
                     tracing::info!("turn rejected: global durable queue full");
                     metrics::inc_turn_queue_rejections("global_queue_full");
                     RejectReason::GlobalQueueFull
                 }
-                crate::error::EgoPulseError::Storage(crate::error::StorageError::Conflict(_)) => {
+                egopulse_core::error::EgoPulseError::Storage(
+                    egopulse_core::error::StorageError::Conflict(_),
+                ) => {
                     metrics::inc_turn_queue_rejections("request_conflict");
                     RejectReason::RequestConflict
                 }
@@ -278,10 +282,10 @@ pub(crate) async fn accept_scheduled_turn(
     };
 
     let run = match accepted {
-        crate::storage::AcceptOutcome::Created(run) => run,
+        egopulse_storage::storage::AcceptOutcome::Created(run) => run,
         // Same request already accepted elsewhere: do not start a second
         // execution. Release this reservation; the existing owner holds its own.
-        crate::storage::AcceptOutcome::Existing(run) => {
+        egopulse_storage::storage::AcceptOutcome::Existing(run) => {
             state.turn_tracker.release(&origin_id);
             return Ok(AcceptedScheduledTurn::Existing(Box::new(run)));
         }
@@ -299,7 +303,7 @@ pub(crate) async fn accept_scheduled_turn(
 
 pub(crate) enum AcceptedScheduledTurn {
     Created(Box<ScheduledTurn>),
-    Existing(Box<crate::storage::TurnRun>),
+    Existing(Box<egopulse_storage::storage::TurnRun>),
 }
 
 /// Persists the full request to `turn_runs` as `accepted` before scheduling.
@@ -314,7 +318,7 @@ async fn durably_accept_turn(
     scheduled: &ScheduledTurn,
 ) -> Result<AcceptOutcome, EgoPulseError> {
     let scope = scheduled.context.scope;
-    let chat_id = resolve_chat_id(&state.turn_dependencies(), &scheduled.context).await?;
+    let chat_id = resolve_chat_id(&state.turn_services(), &scheduled.context).await?;
     let request_hash = canonical_request_hash(&scheduled.context, &scheduled.input);
     let scheduled_json = serialize_scheduled_turn(scheduled)?;
     let snapshot = scheduled
@@ -351,7 +355,7 @@ mod tests {
     use crate::test_util::build_sleep_state;
 
     fn build_test_state(dir: &tempfile::TempDir) -> TurnContext {
-        let config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let config = egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         build_sleep_state(config, Some(dir.path().join("egopulse.config.yaml")))
     }
 

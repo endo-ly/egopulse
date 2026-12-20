@@ -12,11 +12,11 @@ use super::provider::{
     provider_label_for,
 };
 use super::slugify_agent_id;
-use egopulse_runtime::config::secret_ref::{
+use egopulse_core::config::secret_ref::{
     DISCORD_BOT_TOKEN_ENV_NAME, env_resolved_value, env_yaml_value, provider_api_key_env_name,
 };
-use egopulse_runtime::config::{Config, ProviderConfig, ProviderId, default_state_root};
-use egopulse_runtime::error::EgoPulseError;
+use egopulse_core::config::{Config, ProviderConfig, ProviderId, default_state_root};
+use egopulse_core::error::EgoPulseError;
 
 const CONFIG_BACKUP_DIR: &str = "egopulse.config.backups";
 const MAX_CONFIG_BACKUPS: usize = 50;
@@ -101,28 +101,25 @@ pub(crate) fn save_config(
     let preset_default_model = preset
         .map(|p| p.default_model.to_string())
         .unwrap_or_else(|| model.clone());
-    let mut preset_models: HashMap<String, egopulse_runtime::config::ModelConfig> = preset
+    let mut preset_models: HashMap<String, egopulse_core::config::ModelConfig> = preset
         .map(|p| {
             p.models
                 .iter()
                 .map(|m| {
                     (
                         (*m).to_string(),
-                        egopulse_runtime::config::ModelConfig::default(),
+                        egopulse_core::config::ModelConfig::default(),
                     )
                 })
                 .collect()
         })
         .unwrap_or_else(|| {
             let mut m = HashMap::new();
-            m.insert(
-                model.clone(),
-                egopulse_runtime::config::ModelConfig::default(),
-            );
+            m.insert(model.clone(), egopulse_core::config::ModelConfig::default());
             if !m.contains_key(&preset_default_model) {
                 m.insert(
                     preset_default_model.clone(),
-                    egopulse_runtime::config::ModelConfig::default(),
+                    egopulse_core::config::ModelConfig::default(),
                 );
             }
             m
@@ -159,12 +156,12 @@ pub(crate) fn save_config(
     );
 
     let discord_bots: Option<
-        HashMap<egopulse_runtime::config::BotId, egopulse_runtime::config::DiscordBotConfig>,
+        HashMap<egopulse_core::config::BotId, egopulse_core::config::DiscordBotConfig>,
     > = if discord_enabled && !discord_bot_token.is_empty() {
         let mut bots = HashMap::new();
         bots.insert(
-            egopulse_runtime::config::BotId::new("default"),
-            egopulse_runtime::config::DiscordBotConfig {
+            egopulse_core::config::BotId::new("default"),
+            egopulse_core::config::DiscordBotConfig {
                 token: Some(env_resolved_value(
                     DISCORD_BOT_TOKEN_ENV_NAME,
                     discord_bot_token,
@@ -190,7 +187,7 @@ pub(crate) fn save_config(
         .map(|c| c.channels.clone())
         .unwrap_or_default();
 
-    let web_key = egopulse_runtime::config::ChannelName::new("web");
+    let web_key = egopulse_core::config::ChannelName::new("web");
     if inputs.web_enabled {
         if let Some(web) = new_channels.get(&web_key) {
             channels.insert(web_key.clone(), web.clone());
@@ -199,7 +196,7 @@ pub(crate) fn save_config(
         channels.remove(&web_key);
     }
 
-    let discord_key = egopulse_runtime::config::ChannelName::new("discord");
+    let discord_key = egopulse_core::config::ChannelName::new("discord");
     if discord_enabled {
         if let Some(new_discord) = new_channels.get(&discord_key) {
             channels.insert(discord_key.clone(), new_discord.clone());
@@ -214,7 +211,7 @@ pub(crate) fn save_config(
         channels.remove(&discord_key);
     }
 
-    let telegram_key = egopulse_runtime::config::ChannelName::new("telegram");
+    let telegram_key = egopulse_core::config::ChannelName::new("telegram");
     if telegram_enabled {
         if let Some(telegram) = new_channels.get(&telegram_key) {
             channels.insert(telegram_key.clone(), telegram.clone());
@@ -227,7 +224,7 @@ pub(crate) fn save_config(
         .as_ref()
         .map(|c| c.agents.clone())
         .unwrap_or_default();
-    let agent_key = egopulse_runtime::config::AgentId::new(&agent_id);
+    let agent_key = egopulse_core::config::AgentId::new(&agent_id);
     let agent = agents.entry(agent_key).or_default();
     agent.label = inputs.agent_label.clone();
 
@@ -249,7 +246,7 @@ pub(crate) fn save_config(
             .map(|c| c.max_history_messages)
             .unwrap_or(50),
         channels,
-        default_agent: egopulse_runtime::config::AgentId::new(&agent_id),
+        default_agent: egopulse_core::config::AgentId::new(&agent_id),
         agents,
         timezone: existing_config
             .as_ref()
@@ -485,7 +482,7 @@ mod tests {
 
     use super::{mask_secret, parse_existing_config, save_config};
     use crate::setup::inputs::SetupInputs;
-    use egopulse_runtime::config::{AgentId, Config, ProviderId};
+    use egopulse_core::config::{AgentId, Config, ProviderId};
     use serial_test::serial;
 
     fn ollama_inputs(agent_label: &str) -> SetupInputs {
@@ -642,7 +639,7 @@ channels:
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let config_path = temp_dir.path().join("egopulse.config.yaml");
 
-        let web_token_env = egopulse_runtime::config::secret_ref::WEB_AUTH_TOKEN_ENV_NAME;
+        let web_token_env = egopulse_core::config::secret_ref::WEB_AUTH_TOKEN_ENV_NAME;
         let existing_yaml = format!(
             "default_provider: ollama\n\
              providers:\n\
@@ -864,7 +861,7 @@ channels:
                 .expect("ollama provider")
                 .headers
                 .get("x-opencode-session"),
-            Some(&egopulse_runtime::config::ProviderHeaderValue::Literal(
+            Some(&egopulse_core::config::ProviderHeaderValue::Literal(
                 "egopulse-session".to_string()
             ))
         );
@@ -942,8 +939,8 @@ channels:
         save_config(&inputs, Some(&parsed_yaml), &config_path).expect("save config");
 
         let loaded = Config::load_allow_missing_api_key(Some(&config_path)).expect("load config");
-        let discord_key = egopulse_runtime::config::ChannelName::new("discord");
-        let telegram_key = egopulse_runtime::config::ChannelName::new("telegram");
+        let discord_key = egopulse_core::config::ChannelName::new("discord");
+        let telegram_key = egopulse_core::config::ChannelName::new("telegram");
         assert!(
             !loaded.channels.contains_key(&discord_key),
             "disabled discord channel must be removed"

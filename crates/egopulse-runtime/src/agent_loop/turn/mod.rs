@@ -3,9 +3,9 @@
 //! Model、Tool、Persistence、Lifecycleの責務は各モジュールへ委譲し、
 //! このモジュールはTurn全体の境界と実行順序を管理する。
 
-pub(crate) mod dependencies;
 pub(crate) mod lifecycle;
 pub(crate) mod persistence;
+pub(crate) mod services;
 
 use crate::agent_loop::event::{AgentEvent, EventEmitter};
 use crate::agent_loop::message_format::{format_channel_log_message, format_direct_input};
@@ -15,17 +15,17 @@ use crate::agent_loop::turn::lifecycle::{
 };
 use crate::agent_loop::turn::persistence::TurnPersistence;
 
-use crate::agent_loop::TurnDependencies;
+use crate::agent_loop::TurnServices;
 use crate::agent_loop::loop_runner::AgentLoop;
 use crate::agent_loop::session::{load_messages_for_turn_with_limit, resolve_chat_id};
 use crate::agent_loop::session_snapshot::SessionContext;
-use crate::conversation::{ConversationScope, SurfaceContext, SystemEventKind};
-use crate::error::EgoPulseError;
 use crate::llm::{LlmProvider, Message, ToolDefinition};
-use crate::storage::{TurnRun, call_blocking};
 use crate::tools::ToolExecutionContext;
-use crate::turn_contract::{ScheduledTurn, TurnInputKind, serialize_scheduled_turn};
 use chrono::Utc;
+use egopulse_core::conversation::{ConversationScope, SurfaceContext, SystemEventKind};
+use egopulse_core::error::EgoPulseError;
+use egopulse_core::turn_contract::{ScheduledTurn, TurnInputKind, serialize_scheduled_turn};
+use egopulse_storage::storage::{TurnRun, call_blocking};
 use std::sync::Arc;
 use tracing::Instrument;
 use tracing::warn;
@@ -72,21 +72,21 @@ pub(crate) struct PreparedTurn {
     /// Immutable Config snapshot acquired at Turn start. All downstream
     /// processing must use this snapshot rather than re-reading ConfigManager,
     /// preventing generation-mixing when config changes mid-flight.
-    pub config_snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    pub config_snapshot: Arc<egopulse_core::config::manager::ConfigSnapshot>,
 }
 
 struct TurnExecutor<'a> {
-    state: &'a TurnDependencies,
+    state: &'a TurnServices,
     context: &'a SurfaceContext,
     input_kind: TurnInputKind,
     on_event: EventEmitter,
-    config_snapshot: Option<Arc<crate::config::manager::ConfigSnapshot>>,
+    config_snapshot: Option<Arc<egopulse_core::config::manager::ConfigSnapshot>>,
     received_at: Option<String>,
 }
 
 /// Processes one user turn against the persisted session state.
 pub async fn process_turn(
-    state: &TurnDependencies,
+    state: &TurnServices,
     context: &SurfaceContext,
     user_input: &str,
 ) -> Result<String, EgoPulseError> {
@@ -104,7 +104,7 @@ pub async fn process_turn(
 
 /// Processes one user turn and emits lifecycle events for streaming consumers.
 pub(crate) async fn process_turn_with_events<F>(
-    state: &TurnDependencies,
+    state: &TurnServices,
     context: &SurfaceContext,
     user_input: &str,
     on_event: F,
@@ -125,12 +125,12 @@ where
 }
 
 pub(crate) async fn process_turn_with_events_and_snapshot_and_received_at<F>(
-    state: &TurnDependencies,
+    state: &TurnServices,
     context: &SurfaceContext,
     user_input: &str,
     input_kind: TurnInputKind,
     on_event: F,
-    config_snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    config_snapshot: Arc<egopulse_core::config::manager::ConfigSnapshot>,
     received_at: Option<String>,
 ) -> Result<String, EgoPulseError>
 where
@@ -165,10 +165,10 @@ where
 /// fingerprint drift, missing input message) marks the turn `failed` so the
 /// dispatcher stops retrying it.
 pub(crate) async fn resume_input_committed_turn(
-    state: &TurnDependencies,
+    state: &TurnServices,
     scope: ConversationScope,
     turn_id: &str,
-    config_snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    config_snapshot: Arc<egopulse_core::config::manager::ConfigSnapshot>,
 ) -> Result<String, EgoPulseError> {
     let turn_id_owned = turn_id.to_string();
     let run = call_blocking(state.db_for(scope), move |db| {
@@ -209,10 +209,10 @@ pub(crate) async fn resume_input_committed_turn(
 /// model iteration; it never re-accepts the original input or re-executes
 /// completed Tools.
 pub(crate) async fn resume_tools_completed_turn(
-    state: &TurnDependencies,
+    state: &TurnServices,
     scope: ConversationScope,
     turn_id: &str,
-    config_snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    config_snapshot: Arc<egopulse_core::config::manager::ConfigSnapshot>,
 ) -> Result<String, EgoPulseError> {
     let turn_id_owned = turn_id.to_string();
     let run = call_blocking(state.db_for(scope), move |db| {
@@ -255,12 +255,12 @@ pub(crate) async fn resume_tools_completed_turn(
 }
 
 async fn process_turn_inner(
-    state: &TurnDependencies,
+    state: &TurnServices,
     context: &SurfaceContext,
     user_input: &str,
     input_kind: TurnInputKind,
     on_event: EventEmitter,
-    config_snapshot: Option<Arc<crate::config::manager::ConfigSnapshot>>,
+    config_snapshot: Option<Arc<egopulse_core::config::manager::ConfigSnapshot>>,
     received_at: Option<String>,
 ) -> Result<String, EgoPulseError> {
     let executor = TurnExecutor {
@@ -277,7 +277,7 @@ async fn process_turn_inner(
 
 impl TurnExecutor<'_> {
     async fn run(&self, user_input: &str) -> Result<String, EgoPulseError> {
-        crate::observability::metrics::inc_turns_total(
+        egopulse_core::observability::metrics::inc_turns_total(
             &self.context.agent_id,
             &self.context.channel,
         );
@@ -314,10 +314,10 @@ impl TurnExecutor<'_> {
                 origin_id: self.context.origin_id.clone(),
                 received_at: Some(received_at.clone()),
                 config_snapshot: Some(Arc::clone(&snapshot)),
-                response_delivery: crate::turn_contract::ResponseDelivery::Channel,
+                response_delivery: egopulse_core::turn_contract::ResponseDelivery::Channel,
             })?;
             let payload_hash =
-                crate::turn_contract::canonical_request_hash(self.context, user_input);
+                egopulse_core::turn_contract::canonical_request_hash(self.context, user_input);
             let acceptance = TurnLifecycle::accept(
                 self.state,
                 self.context.scope,
@@ -432,11 +432,11 @@ impl TurnExecutor<'_> {
         &self,
         user_input: &str,
         received_at: Option<&str>,
-        snapshot: &Arc<crate::config::manager::ConfigSnapshot>,
+        snapshot: &Arc<egopulse_core::config::manager::ConfigSnapshot>,
         turn_run: &TurnRun,
         resume_mode: ResumeMode,
     ) -> Result<String, EgoPulseError> {
-        crate::observability::metrics::inc_turns_total(
+        egopulse_core::observability::metrics::inc_turns_total(
             &self.context.agent_id,
             &self.context.channel,
         );
@@ -551,7 +551,7 @@ impl TurnExecutor<'_> {
         user_input: &str,
         turn_id: &str,
         request_key: &str,
-        snapshot: &Arc<crate::config::manager::ConfigSnapshot>,
+        snapshot: &Arc<egopulse_core::config::manager::ConfigSnapshot>,
         received_at: Option<&str>,
     ) -> Result<PreparedTurn, EgoPulseError> {
         let chat_id = resolve_chat_id(self.state, self.context)
@@ -701,10 +701,7 @@ impl TurnExecutor<'_> {
     }
 }
 
-async fn load_channel_context(
-    state: &TurnDependencies,
-    context: &SurfaceContext,
-) -> Option<Message> {
+async fn load_channel_context(state: &TurnServices, context: &SurfaceContext) -> Option<Message> {
     let log_chat_id = context.channel_log_chat_id?;
     let agent_id = context.agent_id.clone();
     let messages = call_blocking(state.db_for(context.scope), move |db| {
@@ -746,11 +743,13 @@ mod tests {
 
     use crate::agent_loop::event::AgentEvent;
     use crate::agent_loop::{process_turn, process_turn_with_events, resolve_chat_id};
-    use crate::conversation::{ConversationScope, SurfaceContext};
-    use crate::error::EgoPulseError;
     use crate::llm::{MessagesResponse, ToolCall};
-    use crate::storage::{AcceptOutcome, SenderKind, StoredMessage, TurnRunState, call_blocking};
-    use crate::turn_contract::{ScheduledTurn, serialize_scheduled_turn};
+    use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+    use egopulse_core::error::EgoPulseError;
+    use egopulse_core::turn_contract::{ScheduledTurn, serialize_scheduled_turn};
+    use egopulse_storage::storage::{
+        AcceptOutcome, SenderKind, StoredMessage, TurnRunState, call_blocking,
+    };
 
     // -----------------------------------------------------------------------
     // Core turn execution
@@ -794,7 +793,7 @@ mod tests {
         std::fs::write(&note_path, "hello from tool").expect("notes");
 
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("tool-flow"),
             "please read the note",
         )
@@ -835,18 +834,18 @@ mod tests {
         let mut context = cli_context("tools-completed-recovery");
         context.request_key = "recovery-request".to_string();
         context.origin_id = "recovery-origin".to_string();
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
         let chat_id = resolve_chat_id(&runtime, &context).await.expect("chat id");
         let config_snapshot = state.config_manager.current_blocking();
         let scheduled_json = serialize_scheduled_turn(&ScheduledTurn {
             turn_id: String::new(),
             context: context.clone(),
             input: "original input".to_string(),
-            input_kind: crate::turn_contract::TurnInputKind::Direct,
+            input_kind: egopulse_core::turn_contract::TurnInputKind::Direct,
             origin_id: context.origin_id.clone(),
             received_at: Some("2026-08-29T12:00:00Z".to_string()),
             config_snapshot: None,
-            response_delivery: crate::turn_contract::ResponseDelivery::Channel,
+            response_delivery: egopulse_core::turn_contract::ResponseDelivery::Channel,
         })
         .expect("scheduled payload");
         let run = match call_blocking(Arc::clone(&state.db), {
@@ -854,7 +853,7 @@ mod tests {
             let fingerprint = config_snapshot.fingerprint.clone();
             let config_revision = config_snapshot.revision as i64;
             move |db| {
-                db.accept_or_get_turn(crate::storage::AcceptTurnParams {
+                db.accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                     chat_id,
                     request_key: "recovery-request",
                     config_revision,
@@ -998,8 +997,9 @@ mod tests {
             state.db.recover_interrupted_turns().expect("recover"),
             Vec::new()
         );
-        let mut scheduled = crate::turn_contract::deserialize_scheduled_turn(&scheduled_json)
-            .expect("deserialize scheduled payload");
+        let mut scheduled =
+            egopulse_core::turn_contract::deserialize_scheduled_turn(&scheduled_json)
+                .expect("deserialize scheduled payload");
         scheduled.turn_id = run.turn_id.clone();
 
         // Act: the dispatcher path resumes the next model iteration.
@@ -1079,7 +1079,7 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = RecordingProvider::new(
-            vec![Err(crate::error::LlmError::InvalidResponse(
+            vec![Err(egopulse_core::error::LlmError::InvalidResponse(
                 "boom".to_string(),
             ))],
             vec![0],
@@ -1091,7 +1091,7 @@ mod tests {
         let context = cli_context("failure");
 
         // Act
-        let error = process_turn(&state.turn_dependencies(), &context, "hello")
+        let error = process_turn(&state.turn_services(), &context, "hello")
             .await
             .expect_err("should fail");
 
@@ -1102,16 +1102,15 @@ mod tests {
         })
         .await
         .expect("chat id");
-        let (state_str, scheduled_json): (String, Option<String>) = state
-            .db
-            .get_conn()
-            .expect("conn")
-            .query_row(
-                "SELECT state, scheduled_request_json FROM turn_runs WHERE chat_id = ?1",
-                rusqlite::params![chat_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("turn_run state");
+        let (state_str, scheduled_json): (String, Option<String>) =
+            egopulse_storage::test_support::connection(&state.db)
+                .expect("conn")
+                .query_row(
+                    "SELECT state, scheduled_request_json FROM turn_runs WHERE chat_id = ?1",
+                    rusqlite::params![chat_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("turn_run state");
         assert_eq!(state_str, "failed");
         let scheduled: serde_json::Value =
             serde_json::from_str(&scheduled_json.expect("scheduled request payload"))
@@ -1136,7 +1135,7 @@ mod tests {
         let collected: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let collector = Arc::clone(&collected);
         let reply = process_turn_with_events(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("delta-stream"),
             "hello",
             move |event| {
@@ -1215,7 +1214,7 @@ mod tests {
 
     /// Inserts a message into the given chat_id directly via the DB connection.
     fn insert_channel_log_message(
-        db: &crate::storage::Database,
+        db: &egopulse_storage::storage::Database,
         chat_id: i64,
         id: &str,
         sender_id: &str,
@@ -1234,7 +1233,7 @@ mod tests {
     }
 
     fn insert_channel_log_message_with_recipient(
-        db: &crate::storage::Database,
+        db: &egopulse_storage::storage::Database,
         chat_id: i64,
         id: &str,
         sender_id: &str,
@@ -1242,7 +1241,7 @@ mod tests {
         sender_kind: SenderKind,
         recipient_agent_id: Option<&str>,
     ) {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         let timestamp = "2025-01-01T00:00:00Z";
         conn.execute(
             "INSERT OR REPLACE INTO messages
@@ -1308,7 +1307,7 @@ mod tests {
         let context = multi_agent_context("ctx-loaded", log_chat_id);
 
         // Act
-        let reply = process_turn(&state.turn_dependencies(), &context, "test input")
+        let reply = process_turn(&state.turn_services(), &context, "test input")
             .await
             .expect("turn");
         assert_eq!(reply, "ok");
@@ -1401,7 +1400,7 @@ mod tests {
         );
 
         let context = multi_agent_context_for_agent("ctx-projection", log_chat_id, "default");
-        process_turn(&state.turn_dependencies(), &context, "current input")
+        process_turn(&state.turn_services(), &context, "current input")
             .await
             .expect("turn");
 
@@ -1454,7 +1453,7 @@ mod tests {
         let context = multi_agent_context("ctx-limit-30", log_chat_id);
 
         // Act
-        let _reply = process_turn(&state.turn_dependencies(), &context, "test input")
+        let _reply = process_turn(&state.turn_services(), &context, "test input")
             .await
             .expect("turn");
 
@@ -1513,7 +1512,7 @@ mod tests {
         let context = multi_agent_context("ctx-direct-input", log_chat_id);
 
         // Act
-        let _reply = process_turn(&state.turn_dependencies(), &context, "my direct question")
+        let _reply = process_turn(&state.turn_services(), &context, "my direct question")
             .await
             .expect("turn");
 
@@ -1585,7 +1584,7 @@ mod tests {
                 Box::new(provider.clone()),
             );
 
-            let reply = process_turn(&state.turn_dependencies(), &context, "hello")
+            let reply = process_turn(&state.turn_services(), &context, "hello")
                 .await
                 .expect("turn");
             assert_eq!(reply, "ok");
@@ -1643,7 +1642,7 @@ mod tests {
         let context = multi_agent_context("ctx-no-persist", log_chat_id);
 
         // Act
-        let _reply = process_turn(&state.turn_dependencies(), &context, "hello")
+        let _reply = process_turn(&state.turn_services(), &context, "hello")
             .await
             .expect("turn");
 
@@ -1726,7 +1725,7 @@ mod tests {
 
         // First turn with channel context
         let context = multi_agent_context("int-full-flow", log_chat_id);
-        let reply1 = process_turn(&state.turn_dependencies(), &context, "first question")
+        let reply1 = process_turn(&state.turn_services(), &context, "first question")
             .await
             .expect("turn 1");
         assert_eq!(reply1, "First answer.");
@@ -1743,7 +1742,7 @@ mod tests {
         );
 
         // Second turn — verify session continuity
-        let reply2 = process_turn(&state.turn_dependencies(), &context, "follow up")
+        let reply2 = process_turn(&state.turn_services(), &context, "follow up")
             .await
             .expect("turn 2");
         assert_eq!(reply2, "Following up.");
@@ -1895,7 +1894,7 @@ mod tests {
         let capture = SpanCapture::new();
         let _guard = install_capture_subscriber(&capture);
 
-        let reply = process_turn(&state.turn_dependencies(), &context, "trace me")
+        let reply = process_turn(&state.turn_services(), &context, "trace me")
             .await
             .expect("turn");
 
@@ -1936,7 +1935,7 @@ mod tests {
         let capture = SpanCapture::new();
         let _guard = install_capture_subscriber(&capture);
 
-        let reply = process_turn(&state.turn_dependencies(), &context, "auto trace me")
+        let reply = process_turn(&state.turn_services(), &context, "auto trace me")
             .await
             .expect("turn");
 
@@ -1972,7 +1971,7 @@ mod tests {
         );
         let secret_path = dir.path().join("runtime").join("secret.db");
         state.secret_db = Some(Arc::new(
-            crate::storage::Database::new_secret(&secret_path).expect("secret db"),
+            egopulse_storage::test_support::open_secret_database(&secret_path).expect("secret db"),
         ));
 
         let mut context = cli_context("secret-span-test");
@@ -1982,7 +1981,7 @@ mod tests {
         let capture = SpanCapture::new();
         let _guard = install_capture_subscriber(&capture);
 
-        let reply = process_turn(&state.turn_dependencies(), &context, "top secret input")
+        let reply = process_turn(&state.turn_services(), &context, "top secret input")
             .await
             .expect("turn");
 
@@ -2019,7 +2018,7 @@ mod tests {
         let capture = SpanCapture::new();
         let _guard = install_capture_subscriber(&capture);
 
-        let reply = process_turn(&state.turn_dependencies(), &context, "normal input")
+        let reply = process_turn(&state.turn_services(), &context, "normal input")
             .await
             .expect("turn");
 
@@ -2062,18 +2061,19 @@ mod tests {
         );
         let secret_path = dir.path().join("runtime").join("secret.db");
         state.secret_db = Some(Arc::new(
-            crate::storage::Database::new_secret(&secret_path).expect("secret db"),
+            egopulse_storage::test_support::open_secret_database(&secret_path).expect("secret db"),
         ));
 
         let mut context = cli_context("secret-db-isolation");
         context.scope = ConversationScope::Secret;
 
-        let reply = process_turn(&state.turn_dependencies(), &context, "top secret")
+        let reply = process_turn(&state.turn_services(), &context, "top secret")
             .await
             .expect("process turn");
         assert_eq!(reply, "secret reply");
 
-        let ego_conn = state.db.get_conn().expect("egopulse conn");
+        let ego_conn =
+            egopulse_storage::test_support::connection(&state.db).expect("egopulse conn");
         for table in [
             "chats",
             "messages",
@@ -2088,12 +2088,10 @@ mod tests {
             );
         }
 
-        let secret_conn = state
-            .secret_db
-            .as_ref()
-            .expect("secret db")
-            .get_conn()
-            .expect("secret conn");
+        let secret_conn = egopulse_storage::test_support::connection(
+            state.secret_db.as_ref().expect("secret db"),
+        )
+        .expect("secret conn");
         for table in ["chats", "messages", "sessions"] {
             assert!(
                 count_rows(&secret_conn, table) > 0,

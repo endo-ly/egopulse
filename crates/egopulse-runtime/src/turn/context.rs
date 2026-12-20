@@ -3,20 +3,20 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use crate::agent_loop::TurnDependencies;
+use crate::agent_loop::TurnServices;
 use crate::agent_loop::prompt::SoulAgentsLoader;
-use crate::assets::AssetStore;
-use crate::config::{Config, ConfigManager};
-use crate::conversation::{ConversationEventBus, ConversationScope};
 use crate::llm::LlmProvider;
 use crate::llm::calibration::UsageCalibrator;
-use crate::memory::MemoryLoader;
-use crate::observability::status::RuntimeStatus;
-use crate::ports::TurnSupervisor;
-use crate::ports::channel::ChannelDirectory;
-use crate::skills::SkillManager;
-use crate::storage::Database;
 use crate::tools::ToolRegistry;
+use egopulse_core::assets::AssetStore;
+use egopulse_core::config::{Config, ConfigManager};
+use egopulse_core::conversation::{ConversationEventBus, ConversationScope};
+use egopulse_core::observability::status::RuntimeStatus;
+use egopulse_core::ports::TurnSupervisor;
+use egopulse_core::ports::channel::ChannelDirectory;
+use egopulse_core::skills::SkillManager;
+use egopulse_storage::memory::MemoryLoader;
+use egopulse_storage::storage::Database;
 
 use super::observer::TurnObserverRegistry;
 use super::scheduler::{ActiveTurnTracker, TurnScheduler, TurnTracker};
@@ -87,8 +87,8 @@ impl TurnContext {
     }
 
     /// Builds the narrow dependency bundle consumed by agent-loop turns.
-    pub fn turn_dependencies(&self) -> TurnDependencies {
-        TurnDependencies {
+    pub fn turn_services(&self) -> TurnServices {
+        TurnServices {
             db: Arc::clone(&self.db),
             secret_db: self.secret_db.clone(),
             config_manager: Arc::clone(&self.config_manager),

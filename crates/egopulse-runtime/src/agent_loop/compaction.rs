@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 
-use crate::agent_loop::TurnDependencies;
+use crate::agent_loop::TurnServices;
 use crate::agent_loop::message_format::{
     is_tool_error_message, is_tool_result_success, message_to_archive_text, strip_thinking,
     tool_result_body,
@@ -33,8 +33,6 @@ use crate::agent_loop::message_format::{
 use crate::agent_loop::session_snapshot::{
     CompactionCheckpoint, ContextUsageAnchor, SessionContext, checkpoint_message,
 };
-use crate::conversation::SurfaceContext;
-use crate::error::{EgoPulseError, LlmError};
 use crate::llm::calibration::CalibrationKey;
 use crate::llm::tokens::{
     CHARS_PER_TOKEN_ESTIMATE, estimate_message_tokens, estimate_messages_tokens,
@@ -43,6 +41,8 @@ use crate::llm::tokens::{
 use crate::llm::{LlmProvider, Message, MessageContent, MessageContentPart, MessagesResponse};
 use crate::llm::{RetryPolicy, complete_response};
 use crate::tools::sanitize_output_string;
+use egopulse_core::conversation::SurfaceContext;
+use egopulse_core::error::{EgoPulseError, LlmError};
 
 const TOOL_RESULT_MAX_CHARS: usize = 2_000;
 
@@ -182,14 +182,14 @@ impl MeasuredUsage {
     }
 }
 
-/// Request shape and dependencies shared by every compaction entry point.
+/// Request shape and services shared by every compaction entry point.
 pub(crate) struct CompactionRequest<'a> {
-    pub state: &'a TurnDependencies,
+    pub state: &'a TurnServices,
     pub context: &'a SurfaceContext,
     pub chat_id: i64,
     pub(crate) llm: &'a Arc<dyn LlmProvider>,
     pub(crate) prompt: PromptContext<'a>,
-    pub config: &'a crate::config::Config,
+    pub config: &'a egopulse_core::config::Config,
     /// Messages added only to the current request (channel context, runtime
     /// guards). They count toward the projection but are never summarized or
     /// persisted into the checkpoint.
@@ -689,7 +689,7 @@ fn summary_calibration_key(request: &CompactionRequest<'_>) -> CalibrationKey {
 
 async fn summary_input_budget(request: &CompactionRequest<'_>) -> usize {
     let metadata = request.config.resolve_model_metadata(
-        &crate::config::ProviderId::new(request.llm.provider_name()),
+        &egopulse_core::config::ProviderId::new(request.llm.provider_name()),
         request.llm.model_name(),
     );
     let output_reserve = metadata.max_output_tokens.min(metadata.context_window / 2);
@@ -878,7 +878,7 @@ fn validate_summary(response: &MessagesResponse) -> Result<String, EgoPulseError
 }
 
 async fn log_summarizer_usage(
-    state: &TurnDependencies,
+    state: &TurnServices,
     context: &SurfaceContext,
     chat_id: i64,
     llm: &Arc<dyn LlmProvider>,
@@ -897,10 +897,10 @@ async fn log_summarizer_usage(
     let output_tokens = usage.output_tokens;
     let cached_input_tokens = usage.cached_input_tokens;
     let estimated_tokens: i64 = estimated_tokens.try_into().unwrap_or(0);
-    crate::observability::metrics::inc_llm_tokens_total("input", &provider, input_tokens);
-    crate::observability::metrics::inc_llm_tokens_total("output", &provider, output_tokens);
-    let _ = crate::storage::call_blocking(db, move |db| {
-        db.log_llm_usage(&crate::storage::LlmUsageLogEntry {
+    egopulse_core::observability::metrics::inc_llm_tokens_total("input", &provider, input_tokens);
+    egopulse_core::observability::metrics::inc_llm_tokens_total("output", &provider, output_tokens);
+    let _ = egopulse_storage::storage::call_blocking(db, move |db| {
+        db.log_llm_usage(&egopulse_storage::storage::LlmUsageLogEntry {
             chat_id,
             caller_channel: &channel,
             provider: &provider,
@@ -1176,7 +1176,7 @@ pub(crate) async fn compact(
     let context_window = request
         .config
         .resolve_model_metadata(
-            &crate::config::ProviderId::new(request.llm.provider_name()),
+            &egopulse_core::config::ProviderId::new(request.llm.provider_name()),
             request.llm.model_name(),
         )
         .context_window;
@@ -1325,13 +1325,13 @@ async fn build_summary(
     Ok(format!("{history}{SPLIT_TURN_SEPARATOR}{turn_prefix}"))
 }
 
-fn redact_summary_text(text: &str, config: &crate::config::Config) -> String {
-    let secrets = crate::config::secrets::collect_config_secrets(config);
+fn redact_summary_text(text: &str, config: &egopulse_core::config::Config) -> String {
+    let secrets = egopulse_core::config::secrets::collect_config_secrets(config);
     sanitize_output_string(text, &secrets)
 }
 
-fn redact_paths(paths: Vec<String>, config: &crate::config::Config) -> Vec<String> {
-    let secrets = crate::config::secrets::collect_config_secrets(config);
+fn redact_paths(paths: Vec<String>, config: &egopulse_core::config::Config) -> Vec<String> {
+    let secrets = egopulse_core::config::secrets::collect_config_secrets(config);
     paths
         .into_iter()
         .map(|path| sanitize_output_string(&path, &secrets))
@@ -1351,7 +1351,7 @@ async fn archive_before_compaction(request: &CompactionRequest<'_>, session: &Se
     messages.extend(session.messages.iter().cloned());
 
     let storage = request.state.storage_for(request.context.scope);
-    let secrets = crate::config::secrets::collect_config_secrets(request.config);
+    let secrets = egopulse_core::config::secrets::collect_config_secrets(request.config);
     let now = chrono::Utc::now().format("%Y%m%d-%H%M%S");
     let unique_suffix = uuid::Uuid::new_v4().simple();
     if let Err(error) = archive_conversation(
@@ -1938,7 +1938,7 @@ mod tests {
     }
 
     async fn chat_id_for(state: &crate::turn::TurnContext, context: &SurfaceContext) -> i64 {
-        crate::agent_loop::session::resolve_chat_id(&state.turn_dependencies(), context)
+        crate::agent_loop::session::resolve_chat_id(&state.turn_services(), context)
             .await
             .expect("chat id")
     }
@@ -1946,14 +1946,14 @@ mod tests {
     struct CompactionFixture {
         state: crate::turn::TurnContext,
         context: SurfaceContext,
-        runtime: TurnDependencies,
+        runtime: TurnServices,
         llm: Arc<dyn LlmProvider>,
         chat_id: i64,
     }
 
     impl CompactionFixture {
         async fn new(
-            config: crate::config::Config,
+            config: egopulse_core::config::Config,
             provider: &RecordingProvider,
             session_id: &str,
         ) -> Self {
@@ -1961,7 +1961,7 @@ mod tests {
                 crate::agent_loop::test_support::build_state(config, Box::new(provider.clone()));
             let context = crate::agent_loop::test_support::cli_context(session_id);
             let chat_id = chat_id_for(&state, &context).await;
-            let runtime = state.turn_dependencies();
+            let runtime = state.turn_services();
             let llm: Arc<dyn LlmProvider> = Arc::new(provider.clone());
             Self {
                 state,
@@ -2012,9 +2012,9 @@ mod tests {
         let secret = "cfg-secret-4f9d2a7c";
         config
             .providers
-            .get_mut(&crate::config::ProviderId::new("openai"))
+            .get_mut(&egopulse_core::config::ProviderId::new("openai"))
             .expect("openai provider")
-            .api_key = Some(crate::config::secret_ref::ResolvedValue::Literal(
+            .api_key = Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
             secret.to_string(),
         ));
         // This history is far larger than the test model's 9,000-token window,

@@ -11,12 +11,12 @@ use serde::{Deserialize, Serialize};
 
 use super::agents::resolved_agent_id;
 use super::{ApiError, ApiResult, WebState, api_error, bad_request, internal_error, not_found};
+use egopulse_core::config::{AgentId, Config, LlmSettingSource};
+use egopulse_core::skills::{
+    SkillFileError, SkillManager, SkillMetadata, list_skill_files, read_skill_file,
+};
 use egopulse_runtime::agent_loop::prompt::{
     PromptFileKind, PromptFileLayer, PromptFileScope, PromptFileWriteError, prompt_content_hash,
-};
-use egopulse_runtime::config::{AgentId, Config, LlmSettingSource};
-use egopulse_runtime::skills::{
-    SkillFileError, SkillManager, SkillMetadata, list_skill_files, read_skill_file,
 };
 
 const DEFAULT_HISTORY_LIMIT: usize = 20;
@@ -97,7 +97,7 @@ pub(super) async fn get_agent_profile(
 ) -> ApiResult {
     let agent_id =
         resolved_agent_id(&state, &agent_id).ok_or_else(|| not_found("agent_not_found"))?;
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     let config = &snapshot.config;
     let agent = config
         .agents
@@ -111,7 +111,7 @@ pub(super) async fn get_agent_profile(
         llm.push(resolve_llm_row(config, &agent_id, Some(channel))?);
     }
 
-    let app_state = Arc::clone(&state.app_state);
+    let app_state = Arc::clone(&state.turn);
     let id = agent_id.as_str().to_string();
     let prompt_sources = blocking(move || -> Result<serde_json::Value, ApiError> {
         let state_root = Path::new(&app_state.config.state_root);
@@ -193,7 +193,7 @@ pub(super) async fn get_agent_prompt_file(
     let kind =
         parse_prompt_file_kind(&kind).ok_or_else(|| bad_request("invalid_prompt_file_kind"))?;
 
-    let app_state = Arc::clone(&state.app_state);
+    let app_state = Arc::clone(&state.turn);
     let layers = blocking(move || {
         app_state
             .soul_agents
@@ -238,7 +238,7 @@ pub(super) async fn put_agent_prompt_file(
         return Err(bad_request("invalid_expected_hash"));
     }
 
-    let app_state = Arc::clone(&state.app_state);
+    let app_state = Arc::clone(&state.turn);
     let id = agent_id.as_str().to_string();
     let content = update.content;
     let expected_hash = update.expected_hash;
@@ -271,7 +271,7 @@ pub(super) async fn get_agent_memory_history(
         .unwrap_or(DEFAULT_HISTORY_LIMIT)
         .clamp(1, MAX_HISTORY_LIMIT);
 
-    let db = Arc::clone(&state.app_state.db);
+    let db = Arc::clone(&state.turn.db);
     let changes = blocking(move || db.list_memory_changes(agent_id.as_str(), limit))
         .await?
         .map_err(|error| {
@@ -296,7 +296,7 @@ pub(super) async fn get_agent_memory_history(
 
 /// Lists the skills available to every agent.
 pub(super) async fn list_skills(State(state): State<WebState>) -> ApiResult {
-    let skills = Arc::clone(&state.app_state.skills);
+    let skills = Arc::clone(&state.turn.skills);
     let summaries = blocking(move || {
         skills
             .discover_skills()
@@ -313,7 +313,7 @@ pub(super) async fn get_skill(
     State(state): State<WebState>,
     UrlPath(name): UrlPath<String>,
 ) -> ApiResult {
-    let app_state = Arc::clone(&state.app_state);
+    let app_state = Arc::clone(&state.turn);
     let skill = blocking(move || -> Result<SkillDetail, ApiError> {
         let skills = &app_state.skills;
         let loaded = skills.load_skill_checked(&name).map_err(|error| {
@@ -351,7 +351,7 @@ pub(super) async fn get_skill_file(
     State(state): State<WebState>,
     UrlPath((name, file)): UrlPath<(String, String)>,
 ) -> ApiResult {
-    let skills = Arc::clone(&state.app_state.skills);
+    let skills = Arc::clone(&state.turn.skills);
     let content = blocking(move || -> Result<String, ApiError> {
         let meta = skills
             .discover_skills()
@@ -499,12 +499,12 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    use egopulse_runtime::config::{AgentConfig, AgentProfileConfig};
-    use egopulse_runtime::storage::Database;
+    use egopulse_core::config::{AgentConfig, AgentProfileConfig};
+    use egopulse_storage::storage::Database;
 
     fn web_state(dir: &tempfile::TempDir) -> WebState {
         let state_root = dir.path().to_string_lossy().to_string();
-        let mut config = egopulse_runtime::test_util::test_config(&state_root);
+        let mut config = egopulse_core::test_support::test_config(&state_root);
         config.agents.insert(
             AgentId::new("lyre"),
             AgentConfig {
@@ -525,7 +525,9 @@ mod tests {
         let app_state =
             egopulse_runtime::test_util::build_state_with_config(config, None, None, None, None);
         WebState {
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::new(app_state.clone()),
+            mcp_manager: None,
+            instance_lock_held: false,
             config_path: None,
             run_hub: super::super::RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -539,7 +541,7 @@ mod tests {
     }
 
     fn insert_change(db: &Database, run_id: &str, status: &str, before: &str, after: &str) {
-        let conn = db.get_conn().expect("conn");
+        let conn = egopulse_storage::test_support::connection(db).expect("conn");
         conn.execute(
             "INSERT INTO sleep_runs (id, agent_id, status, trigger_type, started_at)
              VALUES (?1, 'lyre', ?2, 'scheduled', '2026-10-30T03:00:00+00:00')",
@@ -916,8 +918,8 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let state = web_state(&dir);
-        insert_change(&state.app_state.db, "published", "success", "a", "b");
-        insert_change(&state.app_state.db, "pending", "running", "b", "c");
+        insert_change(&state.turn.db, "published", "success", "a", "b");
+        insert_change(&state.turn.db, "pending", "running", "b", "c");
 
         // Act
         let body = get_agent_memory_history(

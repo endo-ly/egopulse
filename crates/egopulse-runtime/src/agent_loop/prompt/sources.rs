@@ -78,7 +78,7 @@ pub struct SoulAgentsLoader {
 }
 
 impl SoulAgentsLoader {
-    pub fn new(config: &crate::config::Config) -> Self {
+    pub fn new(config: &egopulse_core::config::Config) -> Self {
         Self {
             state_root: PathBuf::from(&config.state_root),
             soul_path: config.soul_path(),

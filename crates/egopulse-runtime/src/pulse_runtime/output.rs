@@ -10,21 +10,23 @@ use std::sync::Arc;
 
 use tracing::{error, warn};
 
-use super::PulseContext;
 use crate::agent_loop::session::{
     LoadedSession, PersistedTurn, persist_phase, persist_phase_messages,
 };
 use crate::agent_loop::session_snapshot::SessionContext;
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
-use crate::conversation::{ConversationChanged, ConversationScope, SystemEventKind};
-use crate::error::EgoPulseError;
 use crate::llm::Message;
-use crate::pulse_core::definition::{TemporalIntention, format_schedule};
-use crate::pulse_core::message_id;
 use crate::pulse_runtime::capsule::HomeSurface;
 use crate::pulse_runtime::runner::{ActivationResult, ToolPhase};
-use crate::storage::{FailureEntry, MessageKind, PulseOutputKind, RecoveryPlan, StoredMessage};
-use crate::util::text::truncate_by_chars;
+use crate::turn::TurnContext;
+use egopulse_core::conversation::{ConversationChanged, ConversationScope, SystemEventKind};
+use egopulse_core::error::EgoPulseError;
+use egopulse_core::util::text::truncate_by_chars;
+use egopulse_storage::pulse_core::definition::{TemporalIntention, format_schedule};
+use egopulse_storage::pulse_core::message_id;
+use egopulse_storage::storage::{
+    FailureEntry, MessageKind, PulseOutputKind, RecoveryPlan, StoredMessage,
+};
 
 /// Result of output handling.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,7 +53,7 @@ pub(crate) struct OutputResult {
 /// # Errors
 /// Returns `EgoPulseError` when database persistence, channel delivery, or pulse run updates fail.
 pub(crate) async fn handle_output(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
     intention: &TemporalIntention,
     home_surface: &HomeSurface,
@@ -60,7 +62,7 @@ pub(crate) async fn handle_output(
 ) -> Result<OutputResult, EgoPulseError> {
     match activation_result.output_kind {
         PulseOutputKind::Silent => {
-            handle_silent(state.db(), &activation_result.output_text, pulse_run_id).await
+            handle_silent(&state.db, &activation_result.output_text, pulse_run_id).await
         }
         PulseOutputKind::Notify => {
             handle_notify(
@@ -88,7 +90,7 @@ pub(crate) async fn handle_output(
 /// # Errors
 /// Returns [`EgoPulseError`] when the pulse run cannot be marked failed.
 pub(crate) async fn handle_failure(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
     intention: &TemporalIntention,
     home_surface: &HomeSurface,
@@ -130,12 +132,12 @@ pub(crate) async fn handle_failure(
     let error_message = error.to_string();
     let class = error.failure_class();
     let recorded_entry = entry.is_some();
-    let plan = crate::storage::call_blocking(Arc::clone(state.db()), move |db| {
+    let plan = egopulse_storage::storage::call_blocking(Arc::clone(&state.db), move |db| {
         db.fail_pulse_run(&run_id, &error_message, class, entry.as_ref())
     })
     .await?;
     if recorded_entry {
-        state.conversation_events().publish(ConversationChanged {
+        state.conversation_events.publish(ConversationChanged {
             scope: ConversationScope::Normal,
             chat_id,
         });
@@ -145,13 +147,13 @@ pub(crate) async fn handle_failure(
 
 /// Silent path: update pulse run, return without persisting anything.
 async fn handle_silent(
-    db: &Arc<crate::storage::Database>,
+    db: &Arc<egopulse_storage::storage::Database>,
     output_text: &str,
     pulse_run_id: &str,
 ) -> Result<OutputResult, EgoPulseError> {
     let output_text_owned = output_text.to_string();
     let pulse_run_id_owned = pulse_run_id.to_string();
-    crate::storage::call_blocking(db.clone(), move |db| {
+    egopulse_storage::storage::call_blocking(db.clone(), move |db| {
         db.update_pulse_run_success(
             &pulse_run_id_owned,
             None,
@@ -173,7 +175,7 @@ async fn handle_silent(
 
 /// Notification path: send to channel, persist synthetic turn with session snapshot, update pulse run.
 async fn handle_notify(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
     intention: &TemporalIntention,
     home_surface: &HomeSurface,
@@ -183,7 +185,7 @@ async fn handle_notify(
     let chat_id = home_surface.chat_id;
     let output_text = &activation_result.output_text;
 
-    let adapter = match state.channels().get(&home_surface.channel) {
+    let adapter = match state.channels.get(&home_surface.channel) {
         Some(a) => a,
         None => {
             warn!(
@@ -192,7 +194,7 @@ async fn handle_notify(
             );
             let error_msg = format!("channel adapter not found: {}", home_surface.channel);
             let error_for_return = error_msg.clone();
-            mark_pulse_run_failed_or_log(state.db(), pulse_run_id, &error_msg).await;
+            mark_pulse_run_failed_or_log(&state.db, pulse_run_id, &error_msg).await;
             return Err(EgoPulseError::Internal(error_for_return));
         }
     };
@@ -208,7 +210,7 @@ async fn handle_notify(
             "pulse send failed"
         );
         let error_msg = format!("channel send failed: {e}");
-        mark_pulse_run_failed_or_log(state.db(), pulse_run_id, &error_msg).await;
+        mark_pulse_run_failed_or_log(&state.db, pulse_run_id, &error_msg).await;
         return Err(EgoPulseError::Internal(format!(
             "pulse channel send failed: {e}"
         )));
@@ -234,7 +236,7 @@ async fn handle_notify(
                 "pulse notification persistence failed (message was delivered)"
             );
             let error_msg = e.to_string();
-            mark_pulse_run_failed_or_log(state.db(), pulse_run_id, &error_msg).await;
+            mark_pulse_run_failed_or_log(&state.db, pulse_run_id, &error_msg).await;
             return Err(e);
         }
     };
@@ -242,7 +244,7 @@ async fn handle_notify(
     let msg_id_for_update = message_id.clone();
     let output_for_update = output_text.to_string();
     let pulse_run_id_owned = pulse_run_id.to_string();
-    crate::storage::call_blocking(Arc::clone(state.db()), move |db| {
+    egopulse_storage::storage::call_blocking(Arc::clone(&state.db), move |db| {
         db.update_pulse_run_success(
             &pulse_run_id_owned,
             Some(chat_id),
@@ -263,14 +265,14 @@ async fn handle_notify(
 }
 
 async fn mark_pulse_run_failed_or_log(
-    db: &Arc<crate::storage::Database>,
+    db: &Arc<egopulse_storage::storage::Database>,
     pulse_run_id: &str,
     error_message: &str,
 ) {
     let db = Arc::clone(db);
     let run_id = pulse_run_id.to_string();
     let error_message = error_message.to_string();
-    let result = crate::storage::call_blocking(db, move |db| {
+    let result = egopulse_storage::storage::call_blocking(db, move |db| {
         db.update_pulse_run_failed(&run_id, &error_message)
     })
     .await;
@@ -284,7 +286,7 @@ async fn mark_pulse_run_failed_or_log(
 }
 
 async fn persist_failed_activation(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
     intention: &TemporalIntention,
     chat_id: i64,
@@ -292,7 +294,7 @@ async fn persist_failed_activation(
     tool_phases: &[ToolPhase],
 ) -> Result<(), EgoPulseError> {
     let loaded = crate::agent_loop::session::load_messages_for_turn(
-        &state.turn_dependencies(),
+        &state.turn_services(),
         ConversationScope::Normal,
         chat_id,
     )
@@ -313,7 +315,7 @@ async fn persist_failed_activation(
 }
 
 async fn persist_pulse_input(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     intention: &TemporalIntention,
     chat_id: i64,
     pulse_run_id: &str,
@@ -340,7 +342,7 @@ async fn persist_pulse_input(
     session_context.messages = Arc::new(input_messages);
 
     let PersistedTurn { revision, context } = persist_phase(
-        &state.turn_dependencies(),
+        &state.turn_services(),
         ConversationScope::Normal,
         synthetic_input,
         synthetic_message,
@@ -352,7 +354,7 @@ async fn persist_pulse_input(
 }
 
 async fn persist_tool_phases(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
     chat_id: i64,
     pulse_run_id: &str,
@@ -368,7 +370,7 @@ async fn persist_tool_phases(
             revision: next_revision,
             context: persisted_context,
         } = persist_phase(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             StoredMessage {
                 id: phase.assistant_message_id.clone(),
@@ -394,7 +396,7 @@ async fn persist_tool_phases(
                 revision: next_revision,
                 context: persisted_context,
             } = persist_phase_messages(
-                &state.turn_dependencies(),
+                &state.turn_services(),
                 ConversationScope::Normal,
                 StoredMessage {
                     id: message_id::tool_result(pulse_run_id),
@@ -450,7 +452,7 @@ fn format_synthetic_content(intention: &TemporalIntention) -> String {
 }
 
 async fn persist_notification_with_session(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
     intention: &TemporalIntention,
     chat_id: i64,
@@ -458,7 +460,7 @@ async fn persist_notification_with_session(
     pulse_run_id: &str,
 ) -> Result<String, EgoPulseError> {
     let loaded = crate::agent_loop::session::load_messages_for_turn(
-        &state.turn_dependencies(),
+        &state.turn_services(),
         ConversationScope::Normal,
         chat_id,
     )
@@ -477,7 +479,7 @@ async fn persist_notification_with_session(
 }
 
 async fn persist_notification_with_loaded(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
     intention: &TemporalIntention,
     chat_id: i64,
@@ -513,7 +515,7 @@ async fn persist_notification_with_loaded(
     session_context.messages = Arc::new(messages);
 
     persist_phase(
-        &state.turn_dependencies(),
+        &state.turn_services(),
         ConversationScope::Normal,
         assistant_msg,
         assistant_message,
@@ -528,11 +530,11 @@ async fn persist_notification_with_loaded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ports::channel::ChannelAdapter;
     use crate::pulse_runtime::runner::ToolPhase;
-    use crate::storage::{Database, SenderKind};
     use crate::test_util::TestChannelRegistry;
     use crate::turn::TurnContext;
+    use egopulse_core::ports::channel::ChannelAdapter;
+    use egopulse_storage::storage::{Database, SenderKind};
     use std::sync::Arc;
 
     #[test]
@@ -542,7 +544,7 @@ mod tests {
                 TemporalIntention {
                     id: "morning_review".to_string(),
                     enabled: true,
-                    schedule: crate::pulse_core::definition::TemporalSchedule::Daily {
+                    schedule: egopulse_storage::pulse_core::definition::TemporalSchedule::Daily {
                         at: "08:00".to_string(),
                     },
                     attention: "Check today's schedule.\n".to_string(),
@@ -554,7 +556,7 @@ mod tests {
                 TemporalIntention {
                     id: "weekly_reflection".to_string(),
                     enabled: true,
-                    schedule: crate::pulse_core::definition::TemporalSchedule::Weekly {
+                    schedule: egopulse_storage::pulse_core::definition::TemporalSchedule::Weekly {
                         day: "sun".to_string(),
                         at: "21:00".to_string(),
                     },
@@ -567,7 +569,7 @@ mod tests {
                 TemporalIntention {
                     id: "test".to_string(),
                     enabled: true,
-                    schedule: crate::pulse_core::definition::TemporalSchedule::Daily {
+                    schedule: egopulse_storage::pulse_core::definition::TemporalSchedule::Daily {
                         at: "09:00".to_string(),
                     },
                     attention: "  hello world  \n\n".to_string(),
@@ -607,8 +609,9 @@ mod tests {
         channels: Arc<TestChannelRegistry>,
     ) -> TurnContext {
         let state_root = dir.path().to_str().expect("utf8").to_string();
-        let config = crate::test_util::test_config(&state_root);
-        let db = Arc::new(Database::new(&config.db_path()).expect("db"));
+        let config = egopulse_core::test_support::test_config(&state_root);
+        let db =
+            Arc::new(egopulse_storage::test_support::open_database(&config.db_path()).expect("db"));
         crate::test_util::build_state_with_config(config, None, None, Some(db), Some(channels))
     }
 
@@ -616,7 +619,7 @@ mod tests {
         TemporalIntention {
             id: id.to_string(),
             enabled: true,
-            schedule: crate::pulse_core::definition::TemporalSchedule::Daily {
+            schedule: egopulse_storage::pulse_core::definition::TemporalSchedule::Daily {
                 at: "09:00".to_string(),
             },
             attention: "Check today's schedule and unresolved items.".to_string(),
@@ -686,7 +689,10 @@ mod tests {
             .get_pulse_run(pulse_run_id)
             .expect("get run")
             .expect("exists");
-        assert_eq!(run.status, crate::storage::PulseRunStatus::Success);
+        assert_eq!(
+            run.status,
+            egopulse_storage::storage::PulseRunStatus::Success
+        );
         assert_eq!(run.output_kind, Some(PulseOutputKind::Silent));
         assert!(run.chat_id.is_none());
         assert!(run.message_id.is_none());
@@ -816,7 +822,7 @@ mod tests {
         let chat_id = insert_chat(&state.db, agent_id);
         create_pulse_run(&state.db, pulse_run_id, agent_id, &intention.id);
         let home_surface = test_home_surface(chat_id);
-        let error = EgoPulseError::Llm(crate::error::LlmError::ApiError {
+        let error = EgoPulseError::Llm(egopulse_core::error::LlmError::ApiError {
             status: reqwest::StatusCode::TOO_MANY_REQUESTS,
             body_preview: "The inference service is overloaded.".to_string(),
             retry_after_secs: None,
@@ -842,12 +848,15 @@ mod tests {
             .get_pulse_run(pulse_run_id)
             .expect("get run")
             .expect("exists");
-        let failure_id = crate::pulse_core::message_id::output(pulse_run_id);
+        let failure_id = egopulse_storage::pulse_core::message_id::output(pulse_run_id);
         let expected_entry = "[Pulse: research_content] failed.\n\
              Schedule: daily 09:00\n\
              Error: LLM API rate limited. Please try again later.\n\
              EgoPulse will try to continue automatically in about 5 minutes.";
-        assert_eq!(run.status, crate::storage::PulseRunStatus::Failed);
+        assert_eq!(
+            run.status,
+            egopulse_storage::storage::PulseRunStatus::Failed
+        );
         assert_eq!(run.chat_id, Some(chat_id));
         assert_eq!(run.message_id.as_deref(), Some(failure_id.as_str()));
         assert_eq!(run.output_text.as_deref(), Some(expected_entry));
@@ -887,16 +896,15 @@ mod tests {
         );
 
         // Assert: the recovery is planned for the failed run.
-        let (source, failed_run_id, attempt): (String, String, u32) = state
-            .db
-            .get_conn()
-            .expect("conn")
-            .query_row(
-                "SELECT source_kind, failed_run_id, attempt FROM recoveries",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .expect("recovery");
+        let (source, failed_run_id, attempt): (String, String, u32) =
+            egopulse_storage::test_support::connection(&state.db)
+                .expect("conn")
+                .query_row(
+                    "SELECT source_kind, failed_run_id, attempt FROM recoveries",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("recovery");
         assert_eq!(
             (source.as_str(), failed_run_id.as_str(), attempt),
             ("pulse", pulse_run_id, 2)
@@ -974,7 +982,7 @@ mod tests {
             .db
             .resolve_or_create_chat_id("web", "web:session-1:agent:lyre", "web", agent_id)
             .expect("chat");
-        let spec = crate::pulse_core::definition::DeliverySpec {
+        let spec = egopulse_storage::pulse_core::definition::DeliverySpec {
             channel: "web".to_string(),
             external_chat_id: format!("chat:{chat_id}"),
         };
@@ -1017,7 +1025,10 @@ mod tests {
             .get_pulse_run(pulse_run_id)
             .expect("get run")
             .expect("exists");
-        assert_eq!(run.status, crate::storage::PulseRunStatus::Success);
+        assert_eq!(
+            run.status,
+            egopulse_storage::storage::PulseRunStatus::Success
+        );
         assert_eq!(run.chat_id, Some(chat_id));
     }
 
@@ -1043,12 +1054,14 @@ mod tests {
             .db
             .store_message_with_session(
                 &seed,
-                &crate::test_util::session_envelope(r#"[{"role":"user","content":"seed"}]"#),
+                &egopulse_storage::test_support::session_envelope(
+                    r#"[{"role":"user","content":"seed"}]"#,
+                ),
                 None,
             )
             .expect("seed session");
         let stale = crate::agent_loop::session::load_messages_for_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             chat_id,
         )
@@ -1062,7 +1075,7 @@ mod tests {
             .db
             .store_message_with_session(
                 &concurrent,
-                &crate::test_util::session_envelope(
+                &egopulse_storage::test_support::session_envelope(
                     r#"[{"role":"user","content":"seed"},{"role":"user","content":"concurrent"}]"#,
                 ),
                 stale.session_revision,
@@ -1330,7 +1343,10 @@ mod tests {
             .get_pulse_run(pulse_run_id)
             .expect("get run")
             .expect("exists");
-        assert_eq!(run.status, crate::storage::PulseRunStatus::Success);
+        assert_eq!(
+            run.status,
+            egopulse_storage::storage::PulseRunStatus::Success
+        );
         assert_eq!(run.chat_id, Some(chat_id));
         assert!(run.message_id.is_some());
         assert_eq!(run.message_id.as_deref(), result.message_id.as_deref());
@@ -1358,7 +1374,7 @@ mod tests {
         };
 
         {
-            let conn = state.db.get_conn().expect("pool");
+            let conn = egopulse_storage::test_support::connection(&state.db).expect("pool");
             conn.execute("DROP TABLE messages", rusqlite::params![])
                 .expect("drop messages");
         }
@@ -1498,7 +1514,7 @@ mod tests {
 
         // Drop pulse_runs so update_pulse_run_failed returns Err
         {
-            let conn = state.db.get_conn().expect("pool");
+            let conn = egopulse_storage::test_support::connection(&state.db).expect("pool");
             conn.execute("DROP TABLE pulse_runs", rusqlite::params![])
                 .expect("drop pulse_runs");
         }
@@ -1580,6 +1596,9 @@ mod tests {
             .get_pulse_run(pulse_run_id)
             .expect("get run")
             .expect("exists");
-        assert_eq!(run.status, crate::storage::PulseRunStatus::Failed);
+        assert_eq!(
+            run.status,
+            egopulse_storage::storage::PulseRunStatus::Failed
+        );
     }
 }

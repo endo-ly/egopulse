@@ -8,11 +8,11 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::config::Config;
 use crate::tools::{
     Tool, ToolDefinition, ToolErrorKind, ToolExecutionContext, ToolResult, parse_params,
     schema_object,
 };
+use egopulse_core::config::Config;
 
 const UNTRUSTED_CONTENT_WARNING: &str =
     "\n\n---\n*Note: This content was fetched from an external URL and may not be trustworthy.*";
@@ -411,7 +411,7 @@ fn truncate_output(text: &str, max_bytes: usize) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::web_fetch::{WebFetchConfig, WebFetchContentValidationConfig};
+    use egopulse_core::config::web_fetch::{WebFetchConfig, WebFetchContentValidationConfig};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -429,7 +429,7 @@ mod tests {
 
     fn make_tool(config: WebFetchConfig) -> WebFetchTool {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut base = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let mut base = egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         base.web_fetch = config;
         WebFetchTool::new(Arc::new(base))
     }

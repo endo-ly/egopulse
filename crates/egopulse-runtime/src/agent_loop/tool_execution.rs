@@ -2,19 +2,19 @@
 
 use std::sync::Arc;
 
-use crate::agent_loop::TurnDependencies;
+use crate::agent_loop::TurnServices;
 use crate::agent_loop::message_format::{
     format_tool_result, message_to_text, tool_message_content,
 };
-use crate::attachment::AttachmentInfo;
-use crate::error::EgoPulseError;
 use crate::llm::{Message, ToolCall};
-use crate::storage::call_blocking;
-use crate::storage::{
+use crate::tools::{ToolExecutionContext, ToolResult};
+use egopulse_core::attachment::AttachmentInfo;
+use egopulse_core::error::EgoPulseError;
+use egopulse_core::util::text::truncate_by_chars;
+use egopulse_storage::storage::call_blocking;
+use egopulse_storage::storage::{
     ClaimOutcome, ClaimParams, ReadOnlyToolOutcome, canonical_tool_input, input_hash,
 };
-use crate::tools::{ToolExecutionContext, ToolResult};
-use crate::util::text::truncate_by_chars;
 use futures_util::future::join_all;
 
 /// Maximum number of characters included in tool-result event previews.
@@ -84,7 +84,7 @@ pub(crate) struct ToolResultPhase {
 
 /// Executes validated tool calls while preserving ordering and idempotency.
 pub(crate) struct ToolExecutor<'a> {
-    runtime: &'a TurnDependencies,
+    runtime: &'a TurnServices,
     context: &'a ToolExecutionContext,
     hooks: ToolExecutionHooks<'a>,
     guard_tracker: Option<Arc<GuardDenialTracker>>,
@@ -93,7 +93,7 @@ pub(crate) struct ToolExecutor<'a> {
 impl<'a> ToolExecutor<'a> {
     /// Creates an executor for one assistant tool-call phase.
     pub(crate) fn new(
-        runtime: &'a TurnDependencies,
+        runtime: &'a TurnServices,
         context: &'a ToolExecutionContext,
         hooks: ToolExecutionHooks<'a>,
     ) -> Self {
@@ -228,7 +228,7 @@ impl<'a> ToolExecutor<'a> {
         let finished_at = chrono::Utc::now().to_rfc3339();
 
         if executed {
-            crate::observability::metrics::inc_tool_calls_total(
+            egopulse_core::observability::metrics::inc_tool_calls_total(
                 &tool_call.name,
                 if result.is_error { "error" } else { "ok" },
             );
@@ -667,10 +667,10 @@ mod integration_tests {
     use crate::agent_loop::test_support::{
         RecordingProvider, build_state_with_provider, cli_context,
     };
-    use crate::conversation::ConversationScope;
     use crate::llm::{MessagesResponse, ToolCall, ToolDefinition};
-    use crate::storage::call_blocking;
     use crate::tools::{Tool, ToolExecutionContext, ToolResult};
+    use egopulse_core::conversation::ConversationScope;
+    use egopulse_storage::storage::call_blocking;
 
     struct ConcurrentReadTool {
         barrier: Arc<Barrier>,
@@ -839,7 +839,7 @@ mod integration_tests {
         let reply = tokio::time::timeout(
             Duration::from_secs(2),
             process_turn(
-                &state.turn_dependencies(),
+                &state.turn_services(),
                 &cli_context("parallel-read"),
                 "read both",
             ),
@@ -867,7 +867,10 @@ mod integration_tests {
             .iter()
             .find(|call| call.id == "call-success")
             .expect("successful read ledger row");
-        assert_eq!(success.state, crate::storage::ToolState::Succeeded);
+        assert_eq!(
+            success.state,
+            egopulse_storage::storage::ToolState::Succeeded
+        );
         assert_eq!(success.error_kind, None);
         assert!(
             success
@@ -880,7 +883,7 @@ mod integration_tests {
             .iter()
             .find(|call| call.id == "call-failure")
             .expect("failed read ledger row");
-        assert_eq!(failure.state, crate::storage::ToolState::Failed);
+        assert_eq!(failure.state, egopulse_storage::storage::ToolState::Failed);
         assert_eq!(failure.error_kind.as_deref(), Some("not_found"));
         assert!(failure.tool_output.is_none());
         assert_eq!(
@@ -952,7 +955,7 @@ mod integration_tests {
 
         // Act
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("invalid-tool-arguments"),
             "read a file and run a command",
         )
@@ -1008,7 +1011,7 @@ mod integration_tests {
         assert!(
             tool_calls
                 .iter()
-                .all(|call| { call.state == crate::storage::ToolState::Succeeded })
+                .all(|call| { call.state == egopulse_storage::storage::ToolState::Succeeded })
         );
     }
 
@@ -1019,13 +1022,14 @@ mod integration_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let secret = "runtime-value-based-secret";
         let skill_secret = "runtime-skill-only-secret";
-        let mut config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let mut config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         config
             .providers
             .values_mut()
             .next()
             .expect("provider")
-            .api_key = Some(crate::config::secret_ref::ResolvedValue::Literal(
+            .api_key = Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
             secret.to_string(),
         ));
         let skills_dir = config.skills_dir().expect("skills directory");
@@ -1105,7 +1109,7 @@ mod integration_tests {
 
         // Act
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("ledger-input-redaction"),
             "use both tools",
         )
@@ -1171,13 +1175,10 @@ mod integration_tests {
                 "bash-secret-input" => &bash_input,
                 other => panic!("unexpected call id: {other}"),
             };
-            let expected_hash = crate::storage::input_hash(&crate::storage::canonical_tool_input(
-                &call.tool_name,
-                raw_input,
-            ));
-            let stored_hash: String = state
-                .db
-                .get_conn()
+            let expected_hash = egopulse_storage::storage::input_hash(
+                &egopulse_storage::storage::canonical_tool_input(&call.tool_name, raw_input),
+            );
+            let stored_hash: String = egopulse_storage::test_support::connection(&state.db)
                 .expect("connection")
                 .query_row(
                     "SELECT input_hash FROM tool_calls WHERE id = ?1",
@@ -1253,7 +1254,7 @@ mod integration_tests {
         let reply = tokio::time::timeout(
             Duration::from_secs(2),
             process_turn(
-                &state.turn_dependencies(),
+                &state.turn_services(),
                 &cli_context("guard-limit"),
                 "read three files",
             ),
@@ -1389,7 +1390,7 @@ mod integration_tests {
 
         // Act
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("normal-tool-error-count"),
             "try these tools",
         )
@@ -1434,33 +1435,29 @@ mod integration_tests {
         );
         let secret_path = dir.path().join("runtime").join("secret.db");
         state.secret_db = Some(Arc::new(
-            crate::storage::Database::new_secret(&secret_path).expect("secret db"),
+            egopulse_storage::test_support::open_secret_database(&secret_path).expect("secret db"),
         ));
         let mut context = cli_context("secret-tool-ledger");
         context.scope = ConversationScope::Secret;
 
         // Act
-        let reply = process_turn(&state.turn_dependencies(), &context, "run a command")
+        let reply = process_turn(&state.turn_services(), &context, "run a command")
             .await
             .expect("process turn");
 
         // Assert
         assert_eq!(reply, "done");
-        let normal_count: i64 = state
-            .db
-            .get_conn()
+        let normal_count: i64 = egopulse_storage::test_support::connection(&state.db)
             .expect("normal conn")
             .query_row("SELECT COUNT(*) FROM tool_calls", [], |row| row.get(0))
             .expect("normal tool ledger count");
         assert_eq!(normal_count, 0, "secret ledger must not leak to normal db");
-        let secret_count: i64 = state
-            .secret_db
-            .as_ref()
-            .expect("secret db")
-            .get_conn()
-            .expect("secret conn")
-            .query_row("SELECT COUNT(*) FROM tool_calls", [], |row| row.get(0))
-            .expect("secret tool ledger count");
+        let secret_count: i64 = egopulse_storage::test_support::connection(
+            state.secret_db.as_ref().expect("secret db"),
+        )
+        .expect("secret conn")
+        .query_row("SELECT COUNT(*) FROM tool_calls", [], |row| row.get(0))
+        .expect("secret tool ledger count");
         assert_eq!(
             secret_count, 1,
             "secret ledger must be written to secret db"
@@ -1520,7 +1517,7 @@ mod integration_tests {
 
         // Act
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("seq-write"),
             "write it",
         )
@@ -1602,7 +1599,7 @@ mod integration_tests {
 
         // Act
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("transcript-order"),
             "ordered",
         )

@@ -7,7 +7,7 @@
 use serde::Serialize;
 use std::sync::Arc;
 
-use crate::attachment::AttachmentInfo;
+use egopulse_core::attachment::AttachmentInfo;
 
 /// Represents internal events emitted while the agent processes a turn.
 ///

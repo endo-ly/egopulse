@@ -18,8 +18,8 @@ pub(crate) mod tool_execution;
 pub(crate) mod turn;
 
 pub use session::{load_transcript_history, resolve_chat_id};
-pub use turn::dependencies::TurnDependencies;
 pub use turn::process_turn;
+pub use turn::services::TurnServices;
 pub(crate) use turn::{
     process_turn_with_events, process_turn_with_events_and_snapshot_and_received_at,
     resume_input_committed_turn, resume_tools_completed_turn,

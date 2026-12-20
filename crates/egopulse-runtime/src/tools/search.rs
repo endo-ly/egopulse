@@ -894,8 +894,8 @@ fn grep_line_separator(numbered_line: &str) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::conversation::ConversationScope;
     use crate::test_util::test_policy;
+    use egopulse_core::conversation::ConversationScope;
     use serde_json::json;
 
     fn unsandboxed() -> Arc<BashSandbox> {

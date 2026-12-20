@@ -14,9 +14,9 @@ use chrono::Datelike;
 use chrono::TimeZone;
 use clap::error::ErrorKind;
 use clap::{CommandFactory, Parser, Subcommand};
-use egopulse_runtime::config::{Config, default_config_path};
-use egopulse_runtime::error::{ConfigError, EgoPulseError};
-use egopulse_runtime::observability::init_logging;
+use egopulse_core::config::{Config, default_config_path};
+use egopulse_core::error::{ConfigError, EgoPulseError};
+use egopulse_core::observability::init_logging;
 use thiserror::Error;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -237,7 +237,7 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
             match runtime::run_sleep_batch(
                 &state,
                 agent.as_deref(),
-                egopulse_runtime::storage::SleepRunTrigger::Manual,
+                egopulse_storage::storage::SleepRunTrigger::Manual,
             )
             .await
             {

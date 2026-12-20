@@ -1,12 +1,12 @@
 //! Durable Turn acceptance, state transitions, resume validation, and failure.
 
-use crate::agent_loop::TurnDependencies;
-use crate::conversation::{ConversationScope, SurfaceContext};
-use crate::error::EgoPulseError;
-use crate::storage::{AcceptOutcome, TurnFailure, TurnRun, TurnRunState, call_blocking};
-use crate::turn_contract::StopReason;
-use crate::turn_contract::{ScheduledTurn, deserialize_scheduled_turn};
-use crate::util::text::truncate_by_chars;
+use crate::agent_loop::TurnServices;
+use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+use egopulse_core::error::EgoPulseError;
+use egopulse_core::turn_contract::StopReason;
+use egopulse_core::turn_contract::{ScheduledTurn, deserialize_scheduled_turn};
+use egopulse_core::util::text::truncate_by_chars;
+use egopulse_storage::storage::{AcceptOutcome, TurnFailure, TurnRun, TurnRunState, call_blocking};
 use tracing::warn;
 
 /// Outcome of idempotent Turn acceptance.
@@ -42,7 +42,7 @@ pub(super) struct TurnAcceptanceRequest<'a> {
     pub request_key: &'a str,
     pub(super) payload_hash: &'a str,
     pub origin_id: &'a str,
-    pub(super) snapshot: &'a crate::config::manager::ConfigSnapshot,
+    pub(super) snapshot: &'a egopulse_core::config::manager::ConfigSnapshot,
     pub scheduled_request_json: Option<&'a str>,
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn resolve_request_key(context: &SurfaceContext) -> String {
 
 /// Owns durable state transitions for one Turn.
 pub(crate) struct TurnLifecycle<'a> {
-    runtime: &'a TurnDependencies,
+    runtime: &'a TurnServices,
     scope: ConversationScope,
     turn_id: String,
     origin_id: String,
@@ -66,7 +66,7 @@ pub(crate) struct TurnLifecycle<'a> {
 impl<'a> TurnLifecycle<'a> {
     /// Creates a lifecycle boundary for one durable Turn.
     pub(crate) fn new(
-        runtime: &'a TurnDependencies,
+        runtime: &'a TurnServices,
         scope: ConversationScope,
         turn_id: &str,
         origin_id: &str,
@@ -81,7 +81,7 @@ impl<'a> TurnLifecycle<'a> {
 
     /// Accepts a request idempotently or returns the existing Turn outcome.
     pub(super) async fn accept(
-        runtime: &TurnDependencies,
+        runtime: &TurnServices,
         scope: ConversationScope,
         request: TurnAcceptanceRequest<'_>,
     ) -> Result<TurnAcceptance, EgoPulseError> {
@@ -100,7 +100,7 @@ impl<'a> TurnLifecycle<'a> {
         let origin_id = origin_id.to_string();
         let scheduled_request_json = scheduled_request_json.map(ToOwned::to_owned);
         let run = call_blocking(runtime.db_for(scope), move |db| {
-            db.accept_or_get_turn(crate::storage::AcceptTurnParams {
+            db.accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                 chat_id,
                 request_key: &request_key,
                 config_revision,
@@ -159,7 +159,10 @@ impl<'a> TurnLifecycle<'a> {
 
     async fn transition<F>(&self, apply: F) -> Result<(), EgoPulseError>
     where
-        F: FnOnce(&crate::storage::Database, &str) -> Result<(), crate::error::StorageError>
+        F: FnOnce(
+                &egopulse_storage::storage::Database,
+                &str,
+            ) -> Result<(), egopulse_core::error::StorageError>
             + Send
             + 'static,
     {
@@ -241,7 +244,7 @@ impl<'a> TurnLifecycle<'a> {
             TurnFailure::with_public(
                 error_kind,
                 &error_message,
-                crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE,
+                egopulse_core::error::TURN_UNCERTAIN_PUBLIC_MESSAGE,
             )
         } else {
             TurnFailure::shared(error_kind, &error_message)
@@ -287,7 +290,7 @@ impl<'a> TurnLifecycle<'a> {
 /// its Tools, so failing the resume cannot rule out side effects; recording it
 /// as `failed` would invite a retry that repeats them.
 pub(crate) async fn fail_resume_permanently(
-    runtime: &TurnDependencies,
+    runtime: &TurnServices,
     scope: ConversationScope,
     turn_id: &str,
     resume_target: TurnRunState,
@@ -296,12 +299,12 @@ pub(crate) async fn fail_resume_permanently(
     let (target, public) = if resume_target == TurnRunState::ToolsCompleted {
         (
             TurnRunState::Uncertain,
-            crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE,
+            egopulse_core::error::TURN_UNCERTAIN_PUBLIC_MESSAGE,
         )
     } else {
         (
             TurnRunState::Failed,
-            crate::error::TURN_INTERRUPTED_PUBLIC_MESSAGE,
+            egopulse_core::error::TURN_INTERRUPTED_PUBLIC_MESSAGE,
         )
     };
     let turn_id_owned = turn_id.to_string();
@@ -323,11 +326,11 @@ pub(crate) async fn fail_resume_permanently(
 
 /// Validates and decodes a durable `input_committed` resume target.
 pub(crate) async fn validate_resume(
-    runtime: &TurnDependencies,
+    runtime: &TurnServices,
     scope: ConversationScope,
     turn_id: &str,
     run: &TurnRun,
-    snapshot: &crate::config::manager::ConfigSnapshot,
+    snapshot: &egopulse_core::config::manager::ConfigSnapshot,
 ) -> Result<ScheduledTurn, EgoPulseError> {
     validate_resume_target(
         runtime,
@@ -348,11 +351,11 @@ pub(crate) async fn validate_resume(
 /// drains those rows before starting only the next model iteration; it never
 /// accepts the request again or re-runs the completed Tools.
 pub(crate) async fn validate_tools_completed_resume(
-    runtime: &TurnDependencies,
+    runtime: &TurnServices,
     scope: ConversationScope,
     turn_id: &str,
     run: &TurnRun,
-    snapshot: &crate::config::manager::ConfigSnapshot,
+    snapshot: &egopulse_core::config::manager::ConfigSnapshot,
 ) -> Result<ScheduledTurn, EgoPulseError> {
     validate_resume_target(
         runtime,
@@ -367,11 +370,11 @@ pub(crate) async fn validate_tools_completed_resume(
 }
 
 async fn validate_resume_target(
-    runtime: &TurnDependencies,
+    runtime: &TurnServices,
     scope: ConversationScope,
     turn_id: &str,
     run: &TurnRun,
-    snapshot: &crate::config::manager::ConfigSnapshot,
+    snapshot: &egopulse_core::config::manager::ConfigSnapshot,
     expected_state: TurnRunState,
     reject_published_output: bool,
 ) -> Result<ScheduledTurn, EgoPulseError> {
@@ -491,11 +494,13 @@ mod tests {
         RecordingProvider, build_state_with_provider, cli_context,
     };
     use crate::agent_loop::{process_turn, process_turn_with_events, resolve_chat_id};
-    use crate::conversation::{ConversationScope, SurfaceContext};
     use crate::llm::MessagesResponse;
-    use crate::storage::{AcceptOutcome, StoredMessage, TurnRun, TurnRunState, call_blocking};
     use crate::turn::TurnContext;
-    use crate::turn_contract::{ScheduledTurn, serialize_scheduled_turn};
+    use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+    use egopulse_core::turn_contract::{ScheduledTurn, serialize_scheduled_turn};
+    use egopulse_storage::storage::{
+        AcceptOutcome, StoredMessage, TurnRun, TurnRunState, call_blocking,
+    };
     use serial_test::serial;
     use std::sync::{Arc, Mutex};
 
@@ -506,7 +511,7 @@ mod tests {
     }
 
     fn turn_run_count(state: &TurnContext, chat_id: i64) -> i64 {
-        let conn = state.db.get_conn().expect("conn");
+        let conn = egopulse_storage::test_support::connection(&state.db).expect("conn");
         conn.query_row(
             "SELECT COUNT(*) FROM turn_runs WHERE chat_id = ?1",
             rusqlite::params![chat_id],
@@ -516,7 +521,7 @@ mod tests {
     }
 
     fn user_message_count(state: &TurnContext, chat_id: i64) -> i64 {
-        let conn = state.db.get_conn().expect("conn");
+        let conn = egopulse_storage::test_support::connection(&state.db).expect("conn");
         conn.query_row(
             "SELECT COUNT(*) FROM messages WHERE chat_id = ?1 AND sender_kind = 'user'",
             rusqlite::params![chat_id],
@@ -530,11 +535,11 @@ mod tests {
             turn_id: String::new(),
             context: context.clone(),
             input: input.to_string(),
-            input_kind: crate::turn_contract::TurnInputKind::Direct,
+            input_kind: egopulse_core::turn_contract::TurnInputKind::Direct,
             origin_id: context.origin_id.clone(),
             config_snapshot: None,
             received_at: None,
-            response_delivery: crate::turn_contract::ResponseDelivery::Channel,
+            response_delivery: egopulse_core::turn_contract::ResponseDelivery::Channel,
         })
         .expect("serialize scheduled turn")
     }
@@ -547,7 +552,7 @@ mod tests {
         output_published: bool,
         keep_input: bool,
     ) -> TurnRun {
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
         let chat_id = resolve_chat_id(&runtime, context).await.expect("chat id");
         let snapshot = state.config_manager.current_blocking();
         let config_revision = snapshot.revision as i64;
@@ -556,7 +561,7 @@ mod tests {
         let request_key = context.request_key.clone();
         let scheduled_request_json = scheduled_request_json.map(str::to_string);
         let accepted = call_blocking(state.db_for(context.scope), move |db| {
-            db.accept_or_get_turn(crate::storage::AcceptTurnParams {
+            db.accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                 chat_id,
                 request_key: &request_key,
                 config_revision,
@@ -598,7 +603,7 @@ mod tests {
         if !keep_input {
             let input_id = message.id.clone();
             call_blocking(state.db_for(context.scope), move |db| {
-                db.get_conn()?.execute(
+                egopulse_storage::test_support::connection(db)?.execute(
                     "DELETE FROM messages WHERE id = ?1",
                     rusqlite::params![input_id],
                 )?;
@@ -630,7 +635,7 @@ mod tests {
 
     /// Returns the conversation text recorded for the seeded Turn's failure.
     async fn failure_entry(state: &TurnContext, turn_id: &str) -> String {
-        let message_id = crate::storage::turn_failure_message_id(turn_id);
+        let message_id = egopulse_storage::storage::turn_failure_message_id(turn_id);
         call_blocking(state.db_for(ConversationScope::Normal), move |db| {
             db.get_message_content(&message_id)
         })
@@ -660,10 +665,10 @@ mod tests {
         let context = context_with_request_key("dup-accept", "cli:duplicate:1");
 
         // Act: accept the same request_key twice.
-        let first = process_turn(&state.turn_dependencies(), &context, "hi")
+        let first = process_turn(&state.turn_services(), &context, "hi")
             .await
             .expect("first turn");
-        let second = process_turn(&state.turn_dependencies(), &context, "hi")
+        let second = process_turn(&state.turn_services(), &context, "hi")
             .await
             .expect("second turn");
 
@@ -716,9 +721,9 @@ mod tests {
         })
         .await
         .expect("chat id");
-        let payload_hash = crate::turn_contract::canonical_request_hash(&context, "hello");
+        let payload_hash = egopulse_core::turn_contract::canonical_request_hash(&context, "hello");
         {
-            let conn = state.db.get_conn().expect("conn");
+            let conn = egopulse_storage::test_support::connection(&state.db).expect("conn");
             conn.execute(
                 "INSERT INTO turn_runs
                      (turn_id, chat_id, request_key, state, config_revision,
@@ -738,7 +743,7 @@ mod tests {
         let collected: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let collector = Arc::clone(&collected);
         let reply =
-            process_turn_with_events(&state.turn_dependencies(), &context, "hello", move |ev| {
+            process_turn_with_events(&state.turn_services(), &context, "hello", move |ev| {
                 collector.lock().expect("collector").push(ev);
             })
             .await
@@ -805,9 +810,9 @@ mod tests {
         })
         .await
         .expect("chat id");
-        let payload_hash = crate::turn_contract::canonical_request_hash(&context, "hello");
+        let payload_hash = egopulse_core::turn_contract::canonical_request_hash(&context, "hello");
         {
-            let conn = state.db.get_conn().expect("conn");
+            let conn = egopulse_storage::test_support::connection(&state.db).expect("conn");
             conn.execute(
                 "INSERT INTO turn_runs
                      (turn_id, chat_id, request_key, state, config_revision,
@@ -827,7 +832,7 @@ mod tests {
         let collected: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let collector = Arc::clone(&collected);
         let reply =
-            process_turn_with_events(&state.turn_dependencies(), &context, "hello", move |ev| {
+            process_turn_with_events(&state.turn_services(), &context, "hello", move |ev| {
                 collector.lock().expect("collector").push(ev);
             })
             .await
@@ -872,7 +877,7 @@ mod tests {
 
         // Act
         let error = validate_resume(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             context.scope,
             &run.turn_id,
             &run,
@@ -915,7 +920,7 @@ mod tests {
 
         // Act
         let error = validate_resume(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             context.scope,
             &run.turn_id,
             &run,
@@ -957,7 +962,7 @@ mod tests {
 
         // Act
         let error = validate_resume(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             context.scope,
             &run.turn_id,
             &run,
@@ -1004,7 +1009,7 @@ mod tests {
 
         // Act
         let error = validate_resume(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             context.scope,
             &run.turn_id,
             &run,
@@ -1023,7 +1028,7 @@ mod tests {
         );
         assert_eq!(
             failure_entry(&state, &run.turn_id).await,
-            crate::error::TURN_INTERRUPTED_PUBLIC_MESSAGE
+            egopulse_core::error::TURN_INTERRUPTED_PUBLIC_MESSAGE
         );
     }
 
@@ -1050,13 +1055,19 @@ mod tests {
         )
         .await;
         for transition in [
-            |db: &crate::storage::Database, turn_id: &str| {
+            |db: &egopulse_storage::storage::Database, turn_id: &str| {
                 db.begin_turn_model_iteration(turn_id, 1, "hash")
                     .map(|_| ())
             },
-            |db: &crate::storage::Database, turn_id: &str| db.complete_turn_model(turn_id),
-            |db: &crate::storage::Database, turn_id: &str| db.begin_turn_tools(turn_id).map(|_| ()),
-            |db: &crate::storage::Database, turn_id: &str| db.complete_turn_tools(turn_id),
+            |db: &egopulse_storage::storage::Database, turn_id: &str| {
+                db.complete_turn_model(turn_id)
+            },
+            |db: &egopulse_storage::storage::Database, turn_id: &str| {
+                db.begin_turn_tools(turn_id).map(|_| ())
+            },
+            |db: &egopulse_storage::storage::Database, turn_id: &str| {
+                db.complete_turn_tools(turn_id)
+            },
         ] {
             let turn_id = run.turn_id.clone();
             call_blocking(state.db_for(context.scope), move |db| {
@@ -1068,7 +1079,7 @@ mod tests {
 
         // Act
         let error = validate_tools_completed_resume(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             context.scope,
             &run.turn_id,
             &state.db.get_turn_run(&run.turn_id).expect("reload"),
@@ -1085,7 +1096,7 @@ mod tests {
         assert_eq!(failed.error_kind.as_deref(), Some("validation"));
         assert_eq!(
             failure_entry(&state, &run.turn_id).await,
-            crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE
+            egopulse_core::error::TURN_UNCERTAIN_PUBLIC_MESSAGE
         );
     }
 
@@ -1113,7 +1124,7 @@ mod tests {
 
         // Act
         let error = validate_resume(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             context.scope,
             &run.turn_id,
             &run,
@@ -1156,7 +1167,7 @@ mod tests {
 
         // Act
         let persisted = validate_resume(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             context.scope,
             &run.turn_id,
             &run,

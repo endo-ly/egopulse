@@ -7,17 +7,17 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::config::ConfigManager;
-use crate::conversation::ConversationScope;
-use crate::error::StorageError;
 use crate::llm::ToolDefinition;
-use crate::recall::{
-    EventContextMode, RecallEngine, RecallError, RecallSearchRequest, RecallSort, RecallSource,
-};
-use crate::storage::{Database, EpisodeEventCertainty, EpisodeEventKind};
 use crate::tools::{
     Tool, ToolErrorKind, ToolExecutionContext, ToolResult, parse_params, schema_object,
 };
+use egopulse_core::config::ConfigManager;
+use egopulse_core::conversation::ConversationScope;
+use egopulse_core::error::StorageError;
+use egopulse_storage::recall::{
+    EventContextMode, RecallEngine, RecallError, RecallSearchRequest, RecallSort, RecallSource,
+};
+use egopulse_storage::storage::{Database, EpisodeEventCertainty, EpisodeEventKind};
 
 mod render;
 mod tracker;
@@ -497,10 +497,10 @@ where
 mod tests {
     use super::render::{FRAME, MAX_RESPONSE_BYTES, TRUNCATION_HINT};
     use super::*;
-    use crate::config::ConfigManager;
-    use crate::conversation::ConversationScope;
-    use crate::storage::{RollupGranularity, SenderKind};
-    use crate::test_util::recall_fixture::{
+    use egopulse_core::config::ConfigManager;
+    use egopulse_core::conversation::ConversationScope;
+    use egopulse_storage::storage::{RollupGranularity, SenderKind};
+    use egopulse_storage::test_support::recall_fixture::{
         EventRow, MessageRow, RollupRow, insert_chat, insert_event, insert_message, insert_rollup,
     };
     use rusqlite::params;
@@ -528,11 +528,17 @@ mod tests {
         fn build(timezone: &str, with_secret: bool) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let state_root = dir.path().to_str().expect("utf8 state root").to_string();
-            let mut config = crate::test_util::test_config(&state_root);
+            let mut config = egopulse_core::test_support::test_config(&state_root);
             config.timezone = timezone.to_string();
-            let normal_db = Arc::new(Database::new(&config.db_path()).expect("normal db"));
+            let normal_db = Arc::new(
+                egopulse_storage::test_support::open_database(&config.db_path())
+                    .expect("normal db"),
+            );
             let secret_db = with_secret.then(|| {
-                Arc::new(Database::new_secret(&config.secret_db_path()).expect("secret db"))
+                Arc::new(
+                    egopulse_storage::test_support::open_secret_database(&config.secret_db_path())
+                        .expect("secret db"),
+                )
             });
             let config_manager = Arc::new(ConfigManager::new(config, None));
             Self {
@@ -564,7 +570,7 @@ mod tests {
     }
 
     fn recall_state(db: &Database, event_id: &str) -> (i64, Option<String>) {
-        let conn = db.get_conn().expect("conn");
+        let conn = egopulse_storage::test_support::connection(db).expect("conn");
         conn.query_row(
             "SELECT recall_count, last_recalled_at FROM episode_events WHERE id = ?1",
             params![event_id],
@@ -1668,7 +1674,7 @@ mod tests {
         let ids = vec!["evt-retry".to_string()];
 
         // Act
-        fixture.normal_db.fault_inject_next_get_conn(1);
+        egopulse_storage::test_support::fault_inject_next_get_conn(&fixture.normal_db, 1);
         tool.record_recalls(&context, &ids).await;
         let after_failure = recall_state(&fixture.normal_db, "evt-retry");
         tool.record_recalls(&context, &ids).await;
@@ -1768,7 +1774,7 @@ mod tests {
         snapshot_config.timezone = "UTC".to_string();
         let mut snapshot_context = context.clone();
         snapshot_context.config_snapshot = Some(Arc::new(
-            crate::config::manager::ConfigSnapshot::new(1, snapshot_config, None),
+            egopulse_core::config::manager::ConfigSnapshot::new(1, snapshot_config, None),
         ));
 
         // Act

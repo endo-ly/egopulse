@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::assets::AssetStore;
-use crate::error::StorageError;
 use crate::llm::{Message, MessageContent, MessageContentPart, ToolCall};
+use egopulse_core::assets::AssetStore;
+use egopulse_core::error::StorageError;
 
-use crate::storage::SESSION_SNAPSHOT_VERSION;
+use egopulse_storage::storage::SESSION_SNAPSHOT_VERSION;
 
 /// Header prepended to a compaction checkpoint when it is projected into an
 /// LLM request. The checkpoint is history, not a new instruction.
@@ -385,8 +385,8 @@ fn missing_image_text_part(image_ref: &str, error: StorageError) -> MessageConte
 #[cfg(test)]
 mod tests {
     use super::{SnapshotContent, SnapshotContentPart, SnapshotMessage, messages_from_snapshot};
-    use crate::assets::AssetStore;
     use crate::llm::{MessageContent, MessageContentPart};
+    use egopulse_core::assets::AssetStore;
 
     #[test]
     fn snapshot_requires_version() {

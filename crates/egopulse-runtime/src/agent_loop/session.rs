@@ -6,15 +6,15 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::agent_loop::TurnDependencies;
+use crate::agent_loop::TurnServices;
 use crate::agent_loop::session_snapshot::{
     ContextSnapshot, SessionContext, context_from_snapshot, context_to_snapshot,
 };
-use crate::assets::AssetStore;
-use crate::conversation::{ConversationChanged, ConversationScope, SurfaceContext};
-use crate::error::{EgoPulseError, StorageError};
 use crate::llm::{Message, MessageContent, ToolCall};
-use crate::storage::{
+use egopulse_core::assets::AssetStore;
+use egopulse_core::conversation::{ConversationChanged, ConversationScope, SurfaceContext};
+use egopulse_core::error::{EgoPulseError, StorageError};
+use egopulse_storage::storage::{
     SenderKind, SessionSnapshot, StoredMessage, ToolCall as StoredToolCall, ToolState,
     call_blocking,
 };
@@ -35,7 +35,7 @@ pub(crate) struct PersistedTurn {
 
 /// Resolves or creates the internal chat ID for a conversation surface.
 pub async fn resolve_chat_id(
-    state: &TurnDependencies,
+    state: &TurnServices,
     context: &SurfaceContext,
 ) -> Result<i64, EgoPulseError> {
     call_blocking(state.db_for(context.scope), {
@@ -55,7 +55,7 @@ pub async fn resolve_chat_id(
 /// used to build the next LLM request. Compaction summaries and an intentional
 /// session clear therefore never replace or remove the visible transcript.
 pub async fn load_transcript_history(
-    state: &TurnDependencies,
+    state: &TurnServices,
     context: &SurfaceContext,
 ) -> Result<Vec<Message>, EgoPulseError> {
     let chat_id = resolve_chat_id(state, context).await?;
@@ -319,7 +319,7 @@ fn strip_tool_call_preview(content: &str) -> String {
 
 /// Loads the trimmed session snapshot used as input for the next agent turn.
 pub(crate) async fn load_messages_for_turn(
-    state: &TurnDependencies,
+    state: &TurnServices,
     scope: ConversationScope,
     chat_id: i64,
 ) -> Result<LoadedSession, EgoPulseError> {
@@ -335,7 +335,7 @@ pub(crate) async fn load_messages_for_turn(
 /// Like [`load_messages_for_turn`], but uses an explicit `max_history_messages`
 /// so the Turn can stick to the Config generation it started with.
 pub(crate) async fn load_messages_for_turn_with_limit(
-    state: &TurnDependencies,
+    state: &TurnServices,
     scope: ConversationScope,
     chat_id: i64,
     max_history_messages: usize,
@@ -361,13 +361,13 @@ pub(crate) async fn load_messages_for_turn_with_limit(
 ///
 /// Returns [`EgoPulseError::Storage`] when the combined commit fails.
 pub(crate) async fn commit_user_turn_input(
-    state: &TurnDependencies,
+    state: &TurnServices,
     scope: ConversationScope,
     message: StoredMessage,
     context: SessionContext,
     session_revision: Option<i64>,
     turn_id: &str,
-    config_snapshot: &crate::config::manager::ConfigSnapshot,
+    config_snapshot: &egopulse_core::config::manager::ConfigSnapshot,
 ) -> Result<PersistedTurn, EgoPulseError> {
     store_phase_snapshot_with_turn_input(
         state,
@@ -384,7 +384,7 @@ pub(crate) async fn commit_user_turn_input(
 
 /// Persists one turn phase with optimistic concurrency and a single conflict retry.
 pub(crate) async fn persist_phase(
-    state: &TurnDependencies,
+    state: &TurnServices,
     scope: ConversationScope,
     message: StoredMessage,
     phase_message: Message,
@@ -408,7 +408,7 @@ pub(crate) async fn persist_phase(
 /// appended to the refreshed conversation. The usage anchor is dropped in that
 /// case because its message index no longer describes the refreshed context.
 pub(crate) async fn persist_phase_messages(
-    state: &TurnDependencies,
+    state: &TurnServices,
     scope: ConversationScope,
     message: StoredMessage,
     phase_messages: Vec<Message>,
@@ -583,7 +583,7 @@ fn loaded_from_recent(snapshot: &SessionSnapshot) -> LoadedSession {
 ///
 /// Returns [`EgoPulseError::Storage`] when serialization or the update fails.
 pub(crate) async fn persist_compacted_context(
-    state: &TurnDependencies,
+    state: &TurnServices,
     scope: ConversationScope,
     chat_id: i64,
     context: SessionContext,
@@ -619,7 +619,7 @@ pub(crate) async fn serialize_snapshot(
 #[cfg(test)]
 pub(crate) fn save_test_session(
     assets: &AssetStore,
-    db: &crate::storage::Database,
+    db: &egopulse_storage::storage::Database,
     chat_id: i64,
     messages: Vec<Message>,
 ) {
@@ -629,8 +629,12 @@ pub(crate) fn save_test_session(
         last_usage: None,
     };
     let snapshot = context_to_snapshot(assets, &context).expect("snapshot");
-    db.save_session(chat_id, &serde_json::to_string(&snapshot).expect("json"))
-        .expect("save session");
+    db.replace_session_snapshot(
+        chat_id,
+        &serde_json::to_string(&snapshot).expect("json"),
+        None,
+    )
+    .expect("save session");
 }
 
 /// Deserialize snapshot JSON and hydrate image references for LLM input.
@@ -645,7 +649,7 @@ fn restore_snapshot_messages(
 }
 
 async fn store_phase_snapshot(
-    state: &TurnDependencies,
+    state: &TurnServices,
     scope: ConversationScope,
     message: StoredMessage,
     context: SessionContext,
@@ -669,13 +673,13 @@ async fn store_phase_snapshot(
 }
 
 async fn store_phase_snapshot_with_turn_input(
-    state: &TurnDependencies,
+    state: &TurnServices,
     scope: ConversationScope,
     message: StoredMessage,
     context: SessionContext,
     session_revision: Option<i64>,
     turn_id: &str,
-    config_snapshot: &crate::config::manager::ConfigSnapshot,
+    config_snapshot: &egopulse_core::config::manager::ConfigSnapshot,
 ) -> Result<PersistedTurn, StorageError> {
     let session_json = serialize_snapshot(Arc::clone(&state.assets), context.clone())
         .await
@@ -723,17 +727,17 @@ mod tests {
             last_usage: None,
         }
     }
-    use crate::config::Config;
-    use crate::conversation::{ConversationScope, SurfaceContext};
-    use crate::error::LlmError;
     use crate::llm::{
         LlmProvider, Message, MessageContent, MessageContentPart, MessagesResponse, ToolCall,
     };
-    use crate::storage::{
+    use crate::turn::TurnContext;
+    use egopulse_core::config::Config;
+    use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+    use egopulse_core::error::LlmError;
+    use egopulse_storage::storage::{
         MessageKind, SenderKind, StoredMessage, ToolCall as StoredToolCall, ToolState,
         call_blocking,
     };
-    use crate::turn::TurnContext;
 
     struct FakeProvider {
         response: String,
@@ -781,11 +785,11 @@ mod tests {
     }
 
     fn test_config(state_root: String) -> Config {
-        crate::test_util::test_config(&state_root)
+        egopulse_core::test_support::test_config(&state_root)
     }
 
     fn cli_context(session: &str) -> SurfaceContext {
-        crate::test_util::cli_context(session)
+        egopulse_core::test_support::cli_context(session)
     }
 
     fn build_state_with_provider(state_root: String, llm: Box<dyn LlmProvider>) -> TurnContext {
@@ -1058,7 +1062,7 @@ mod tests {
             }),
         );
         let context = cli_context("display-history");
-        let chat_id = resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("chat id");
         let mut user = StoredMessage::user(
@@ -1075,7 +1079,7 @@ mod tests {
             move |db| {
                 db.store_message_with_session(
                     &user,
-                    &crate::test_util::session_envelope("[]"),
+                    &egopulse_storage::test_support::session_envelope("[]"),
                     None,
                 )
                 .map(|_| ())
@@ -1088,7 +1092,7 @@ mod tests {
             move |db| {
                 db.store_message_with_session(
                     &assistant,
-                    &crate::test_util::session_envelope("[]"),
+                    &egopulse_storage::test_support::session_envelope("[]"),
                     Some(1),
                 )
                 .map(|_| ())
@@ -1098,7 +1102,7 @@ mod tests {
         .expect("append history");
 
         // Act
-        let history = load_transcript_history(&state.turn_dependencies(), &context)
+        let history = load_transcript_history(&state.turn_services(), &context)
             .await
             .expect("display history");
 
@@ -1125,19 +1129,20 @@ mod tests {
         );
         let secret_path = dir.path().join("runtime").join("secret.db");
         state.secret_db = Some(Arc::new(
-            crate::storage::Database::new_secret(&secret_path).expect("secret db"),
+            egopulse_storage::test_support::open_secret_database(&secret_path).expect("secret db"),
         ));
         let mut context = cli_context("secret-routing");
         context.scope = ConversationScope::Secret;
 
         // Act
-        let chat_id = resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("resolve chat id");
 
         // Assert
         assert!(chat_id > 0, "secret chat should resolve to a positive id");
-        let ego_conn = state.db.get_conn().expect("egopulse conn");
+        let ego_conn =
+            egopulse_storage::test_support::connection(&state.db).expect("egopulse conn");
         for table in [
             "chats",
             "messages",
@@ -1151,12 +1156,10 @@ mod tests {
                 "egopulse.db.{table} must be empty when the turn is secret"
             );
         }
-        let secret_conn = state
-            .secret_db
-            .as_ref()
-            .expect("secret db")
-            .get_conn()
-            .expect("secret conn");
+        let secret_conn = egopulse_storage::test_support::connection(
+            state.secret_db.as_ref().expect("secret db"),
+        )
+        .expect("secret conn");
         assert_eq!(count_rows(&secret_conn, "chats"), 1);
     }
 
@@ -1200,7 +1203,9 @@ mod tests {
             move |db| {
                 db.store_message_with_session(
                     &message,
-                    &crate::test_util::session_envelope(r#"[{"role":"user","content":"hello"}]"#),
+                    &egopulse_storage::test_support::session_envelope(
+                        r#"[{"role":"user","content":"hello"}]"#,
+                    ),
                     None,
                 )
                 .map(|_| ())
@@ -1236,7 +1241,7 @@ mod tests {
             move |db| {
                 db.store_message_with_session(
                     &message,
-                    &crate::test_util::session_envelope(
+                    &egopulse_storage::test_support::session_envelope(
                         r#"[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"}]"#,
                     ),
                     Some(expected_revision),
@@ -1248,7 +1253,7 @@ mod tests {
         .expect("advance session");
 
         let persisted = persist_phase(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             StoredMessage {
                 id: "new-user".to_string(),
@@ -1289,7 +1294,7 @@ mod tests {
             }),
         );
         let context = cli_context("images");
-        let chat_id = super::resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = super::resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("chat id");
         let data_url = "data:image/png;base64,AAAA";
@@ -1312,7 +1317,7 @@ mod tests {
         }];
 
         persist_phase(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             StoredMessage {
                 id: "tool-msg".to_string(),
@@ -1348,13 +1353,10 @@ mod tests {
         assert!(!session_json.contains("data:image/png;base64"));
         assert!(session_json.contains("\"type\":\"input_image_ref\""));
 
-        let loaded = load_messages_for_turn(
-            &state.turn_dependencies(),
-            ConversationScope::Normal,
-            chat_id,
-        )
-        .await
-        .expect("load messages");
+        let loaded =
+            load_messages_for_turn(&state.turn_services(), ConversationScope::Normal, chat_id)
+                .await
+                .expect("load messages");
         match &loaded.context.messages[0].content {
             MessageContent::Parts(parts) => {
                 assert!(matches!(
@@ -1376,28 +1378,26 @@ mod tests {
             }),
         );
         let context = cli_context("missing-image");
-        let chat_id = super::resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = super::resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("chat id");
 
         call_blocking(Arc::clone(&state.db), move |db| {
-            db.save_session(
+            db.replace_session_snapshot(
                 chat_id,
-                &crate::test_util::session_envelope(
+                &egopulse_storage::test_support::session_envelope(
                     r#"[{"role":"tool","content":[{"type":"input_text","text":"Read image file [image/png]"},{"type":"input_image_ref","image_ref":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mime_type":"image/png","detail":"auto"}],"tool_call_id":"call_1"}]"#,
                 ),
+                None,
             )
         })
         .await
         .expect("save snapshot");
 
-        let loaded = load_messages_for_turn(
-            &state.turn_dependencies(),
-            ConversationScope::Normal,
-            chat_id,
-        )
-        .await
-        .expect("load messages");
+        let loaded =
+            load_messages_for_turn(&state.turn_services(), ConversationScope::Normal, chat_id)
+                .await
+                .expect("load messages");
         match &loaded.context.messages[0].content {
             MessageContent::Parts(parts) => {
                 assert!(matches!(
@@ -1420,7 +1420,7 @@ mod tests {
             }),
         );
         let context = cli_context("orphan-tool-output");
-        let chat_id = super::resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = super::resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("chat id");
         let snapshot = vec![
@@ -1442,13 +1442,10 @@ mod tests {
         ];
         super::save_test_session(&state.assets, &state.db, chat_id, snapshot);
 
-        let loaded = load_messages_for_turn(
-            &state.turn_dependencies(),
-            ConversationScope::Normal,
-            chat_id,
-        )
-        .await
-        .expect("load messages");
+        let loaded =
+            load_messages_for_turn(&state.turn_services(), ConversationScope::Normal, chat_id)
+                .await
+                .expect("load messages");
 
         assert_eq!(loaded.context.messages.len(), 4);
         assert_eq!(loaded.context.messages[2].role, "tool");
@@ -1478,7 +1475,7 @@ mod tests {
             }),
         );
         let context = cli_context("full-snapshot");
-        let chat_id = super::resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = super::resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("chat id");
         let snapshot = (0..55)
@@ -1491,13 +1488,10 @@ mod tests {
             .collect::<Vec<_>>();
         super::save_test_session(&state.assets, &state.db, chat_id, snapshot);
 
-        let loaded = load_messages_for_turn(
-            &state.turn_dependencies(),
-            ConversationScope::Normal,
-            chat_id,
-        )
-        .await
-        .expect("load messages");
+        let loaded =
+            load_messages_for_turn(&state.turn_services(), ConversationScope::Normal, chat_id)
+                .await
+                .expect("load messages");
         assert_eq!(loaded.context.messages.len(), 55);
         assert_eq!(
             loaded.context.messages[0].content.as_text_lossy(),
@@ -1519,7 +1513,7 @@ mod tests {
             }),
         );
         let context = cli_context("conflict-full");
-        let chat_id = super::resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = super::resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("chat id");
         let seed_messages = (0..51)
@@ -1555,7 +1549,7 @@ mod tests {
         };
         let mut latest_messages = seed_messages.clone();
         latest_messages.push(Message::text("assistant", "concurrent"));
-        let latest_json = crate::test_util::session_envelope(
+        let latest_json = egopulse_storage::test_support::session_envelope(
             &serde_json::to_string(&latest_messages).expect("latest json"),
         );
 
@@ -1574,7 +1568,7 @@ mod tests {
         let mut stale_messages = seed_messages.clone();
         stale_messages.push(Message::text("user", "next"));
         let persisted = persist_phase(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             StoredMessage {
                 id: "new-user-full".to_string(),
@@ -1674,10 +1668,10 @@ mod tests {
             request_key: String::new(),
         };
 
-        let chat_a = super::resolve_chat_id(&state.turn_dependencies(), &ctx_a)
+        let chat_a = super::resolve_chat_id(&state.turn_services(), &ctx_a)
             .await
             .expect("chat_a");
-        let chat_b = super::resolve_chat_id(&state.turn_dependencies(), &ctx_b)
+        let chat_b = super::resolve_chat_id(&state.turn_services(), &ctx_b)
             .await
             .expect("chat_b");
 
@@ -1712,10 +1706,10 @@ mod tests {
             request_key: String::new(),
         };
 
-        let chat_first = super::resolve_chat_id(&state.turn_dependencies(), &ctx)
+        let chat_first = super::resolve_chat_id(&state.turn_services(), &ctx)
             .await
             .expect("first");
-        let chat_second = super::resolve_chat_id(&state.turn_dependencies(), &ctx)
+        let chat_second = super::resolve_chat_id(&state.turn_services(), &ctx)
             .await
             .expect("second");
 
@@ -1782,10 +1776,10 @@ mod tests {
             request_key: String::new(),
         };
 
-        let first = super::resolve_chat_id(&state.turn_dependencies(), &ctx)
+        let first = super::resolve_chat_id(&state.turn_services(), &ctx)
             .await
             .expect("first");
-        let second = super::resolve_chat_id(&state.turn_dependencies(), &ctx)
+        let second = super::resolve_chat_id(&state.turn_services(), &ctx)
             .await
             .expect("second");
 
@@ -1857,7 +1851,7 @@ mod tests {
             }),
         );
         let context = cli_context("sender-kind");
-        let chat_id = super::resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = super::resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("chat id");
 
@@ -1903,13 +1897,10 @@ mod tests {
         .await
         .expect("store assistant message");
 
-        let loaded = load_messages_for_turn(
-            &state.turn_dependencies(),
-            ConversationScope::Normal,
-            chat_id,
-        )
-        .await
-        .expect("load messages");
+        let loaded =
+            load_messages_for_turn(&state.turn_services(), ConversationScope::Normal, chat_id)
+                .await
+                .expect("load messages");
 
         assert_eq!(loaded.context.messages.len(), 2);
         assert_eq!(loaded.context.messages[0].role, "user");
@@ -1933,7 +1924,7 @@ mod tests {
             }),
         );
         let context = cli_context("borrow-test");
-        let chat_id = super::resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = super::resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("chat id");
 
@@ -1943,7 +1934,7 @@ mod tests {
         ]);
 
         let _persisted = persist_phase(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             StoredMessage {
                 id: "borrow-msg".to_string(),
@@ -1983,14 +1974,14 @@ mod tests {
         );
         let mut events = state.conversation_events.subscribe();
         let context = cli_context("conversation-events");
-        let chat_id = resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("chat id");
         let stored = StoredMessage::assistant(chat_id, "default".to_string(), "hello".to_string());
 
         // Act
         persist_phase(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             stored,
             Message::text("assistant", "hello"),

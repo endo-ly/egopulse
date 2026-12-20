@@ -2,7 +2,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::PulseContext;
 use crate::agent_loop::loop_runner::{
     MAX_TOOL_ITERATIONS, append_guard_denial_wrap, apply_guard_denial_state, messages_for_iteration,
 };
@@ -10,15 +9,16 @@ use crate::agent_loop::model_step::{ModelRunner, ModelStep, ModelStepRequest, ig
 use crate::agent_loop::tool_execution::{
     GuardDenialTracker, ToolExecutionHooks, ToolExecutor, build_tool_result_phase,
 };
-use crate::conversation::ConversationScope;
-use crate::conversation::SurfaceContext;
-use crate::error::EgoPulseError;
-use crate::error::LlmError;
 use crate::llm::Message;
 use crate::pulse_runtime::capsule::HomeSurface;
 use crate::pulse_runtime::capsule::PulseCapsule;
-use crate::storage::PulseOutputKind;
 use crate::tools::ToolExecutionContext;
+use crate::turn::TurnContext;
+use egopulse_core::conversation::ConversationScope;
+use egopulse_core::conversation::SurfaceContext;
+use egopulse_core::error::EgoPulseError;
+use egopulse_core::error::LlmError;
+use egopulse_storage::storage::PulseOutputKind;
 use tracing::warn;
 
 /// Longest backoff a Pulse activation waits before retrying an LLM call.
@@ -91,17 +91,17 @@ fn pulse_surface_context(home_surface: &HomeSurface, agent_id: &str) -> SurfaceC
 /// Returns [`EgoPulseError`] when LLM resolution, LLM calls, or tool execution
 /// fails. Usage-recording failures are logged and do not fail the activation.
 pub(crate) async fn run_activation_with_snapshot(
-    state: &dyn PulseContext,
+    state: &TurnContext,
     agent_id: &str,
     capsule: &PulseCapsule,
     home_surface: &HomeSurface,
     pulse_run_id: &str,
-    config_snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    config_snapshot: Arc<egopulse_core::config::manager::ConfigSnapshot>,
     tool_phase_sink: Option<&Arc<Mutex<Vec<ToolPhase>>>>,
 ) -> Result<ActivationResult, EgoPulseError> {
-    state.active_turns().begin_turn(agent_id);
+    state.active_turns.begin_turn(agent_id);
     let _guard = PulseTurnGuard {
-        tracker: state.active_turns(),
+        tracker: &state.active_turns,
         agent_id: agent_id.to_string(),
     };
 
@@ -135,20 +135,22 @@ pub(crate) async fn run_activation_with_snapshot(
     };
     if let Some(key) = channel_log_key {
         context.channel_log_chat_id = Some(
-            crate::storage::call_blocking(state.db_for(context.scope), move |db| match key {
-                crate::turn::intake::ChannelLogKey::Discord(channel_id) => {
-                    db.resolve_channel_log_chat_id(channel_id)
-                }
-                crate::turn::intake::ChannelLogKey::Telegram(chat_id) => {
-                    db.resolve_telegram_channel_log_chat_id(chat_id)
+            egopulse_storage::storage::call_blocking(state.db_for(context.scope), move |db| {
+                match key {
+                    crate::turn::intake::ChannelLogKey::Discord(channel_id) => {
+                        db.resolve_channel_log_chat_id(channel_id)
+                    }
+                    crate::turn::intake::ChannelLogKey::Telegram(chat_id) => {
+                        db.resolve_telegram_channel_log_chat_id(chat_id)
+                    }
                 }
             })
             .await?,
         );
     }
 
-    let turn_dependencies = state.turn_dependencies();
-    let channel_llm = turn_dependencies
+    let turn_services = state.turn_services();
+    let channel_llm = turn_services
         .llm_for_context_with_snapshot(&context, &config_snapshot)
         .inspect_err(|e| {
             warn!(
@@ -177,12 +179,12 @@ pub(crate) async fn run_activation_with_snapshot(
     };
 
     let system_prompt = crate::agent_loop::prompt::build_system_prompt_with_config(
-        &turn_dependencies,
+        &turn_services,
         &context,
         &config_snapshot.config,
     );
     let mcp_scope = crate::tools::mcp::McpScope::for_agent(&config_snapshot.config, agent_id);
-    let tool_defs = state.tools().definitions_async(&mcp_scope).await;
+    let tool_defs = state.tools.definitions_async(&mcp_scope).await;
     let mut messages = Arc::new(vec![Message::text("user", &capsule.prompt)]);
     let mut tool_phases = Vec::new();
     let guard_tracker = Arc::new(GuardDenialTracker::new());
@@ -191,7 +193,7 @@ pub(crate) async fn run_activation_with_snapshot(
         let request_messages =
             append_guard_denial_wrap(messages_for_iteration(&messages, iteration), &guard_tracker);
         let model_runner = ModelRunner::new(ModelStepRequest {
-            state: &turn_dependencies,
+            state: &turn_services,
             llm: channel_llm.as_ref(),
             system_prompt: &system_prompt,
             messages: Arc::clone(&request_messages),
@@ -234,7 +236,7 @@ pub(crate) async fn run_activation_with_snapshot(
                     // Malformed tool calls are a provider format fault, not a
                     // silent Pulse. Preserve the guard-denial fallback when the
                     // security limit was reached.
-                    if let Err(error) = turn_dependencies
+                    if let Err(error) = turn_services
                         .rotate_upstream_session(&context, home_surface.chat_id, &config_snapshot)
                         .await
                     {
@@ -259,24 +261,21 @@ pub(crate) async fn run_activation_with_snapshot(
             }
             ModelStep::ToolCalls(assistant_phase) => assistant_phase,
             ModelStep::Truncated { reason, .. } => {
-                return Err(crate::error::EgoPulseError::Llm(
-                    crate::error::LlmError::IncompleteResponse(format!(
+                return Err(egopulse_core::error::EgoPulseError::Llm(
+                    egopulse_core::error::LlmError::IncompleteResponse(format!(
                         "pulse output was truncated at the output limit ({})",
                         reason.as_str()
                     )),
                 ));
             }
         };
-        let assistant_message_id = crate::pulse_core::message_id::step(pulse_run_id);
+        let assistant_message_id = egopulse_storage::pulse_core::message_id::step(pulse_run_id);
 
-        let tool_outcomes = ToolExecutor::new(
-            &turn_dependencies,
-            &tool_context,
-            ToolExecutionHooks::none(),
-        )
-        .with_guard_denial_tracker(Arc::clone(&guard_tracker))
-        .execute(&assistant_message_id, assistant_phase.tool_calls.clone())
-        .await?;
+        let tool_outcomes =
+            ToolExecutor::new(&turn_services, &tool_context, ToolExecutionHooks::none())
+                .with_guard_denial_tracker(Arc::clone(&guard_tracker))
+                .execute(&assistant_message_id, assistant_phase.tool_calls.clone())
+                .await?;
         let tool_result_phase = build_tool_result_phase(tool_outcomes);
 
         {
@@ -345,10 +344,10 @@ fn classify_output(text: &str) -> PulseOutputKind {
 mod tests {
     use super::*;
     use crate::llm::ToolDefinition;
-    use crate::pulse_core::definition::{TemporalIntention, TemporalSchedule};
     use crate::pulse_runtime::capsule::HomeSurface;
     use crate::pulse_runtime::capsule::build_capsule;
     use crate::tools::{Tool, ToolExecutionContext, ToolResult};
+    use egopulse_storage::pulse_core::definition::{TemporalIntention, TemporalSchedule};
     use serial_test::serial;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -486,7 +485,7 @@ mod tests {
         // Arrange: build a state with tools and verify tool defs load
         let dir = tempfile::tempdir().expect("tempdir");
         let state_root = dir.path().to_str().expect("utf8").to_string();
-        let config = crate::test_util::test_config(&state_root);
+        let config = egopulse_core::test_support::test_config(&state_root);
         let state = crate::test_util::build_state_with_config(config, None, None, None, None);
 
         // Act: tool definitions should be loadable
@@ -556,14 +555,14 @@ mod tests {
                 }],
                 usage: None,
             }),
-            Err(crate::error::LlmError::RequestConstructionFailed(
+            Err(egopulse_core::error::LlmError::RequestConstructionFailed(
                 "report generation failed".to_string(),
             )),
         ];
         let provider =
             crate::agent_loop::test_support::RecordingProvider::new(responses, vec![0; 5]);
         let observer = provider.clone();
-        let config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let config = egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         let mut state = crate::test_util::build_state_with_config(
             config,
             Some(std::sync::Arc::new(provider)),
@@ -576,7 +575,7 @@ mod tests {
             .register_tool(Box::new(SideEffectProbeTool {
                 calls: Arc::clone(&write_calls),
             }));
-        let chat_id = crate::storage::call_blocking(Arc::clone(&state.db), move |db| {
+        let chat_id = egopulse_storage::storage::call_blocking(Arc::clone(&state.db), move |db| {
             db.resolve_or_create_chat_id("cli", "cli:guard-pulse:agent:default", "cli", "default")
         })
         .await
@@ -683,7 +682,7 @@ mod tests {
             vec![0; crate::agent_loop::loop_runner::FINAL_RESPONSE_WARNING_ITERATION + 2],
         );
         let observer = provider.clone();
-        let config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let config = egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         let state = crate::test_util::build_state_with_config(
             config,
             Some(std::sync::Arc::new(provider)),
@@ -691,7 +690,7 @@ mod tests {
             None,
             None,
         );
-        let chat_id = crate::storage::call_blocking(Arc::clone(&state.db), move |db| {
+        let chat_id = egopulse_storage::storage::call_blocking(Arc::clone(&state.db), move |db| {
             db.resolve_or_create_chat_id("cli", "cli:late-pulse:agent:default", "cli", "default")
         })
         .await
@@ -768,7 +767,7 @@ mod tests {
             vec![0],
         );
 
-        let config = crate::test_util::test_config(&state_root);
+        let config = egopulse_core::test_support::test_config(&state_root);
         let state = crate::test_util::build_state_with_config(
             config,
             Some(std::sync::Arc::new(provider)),
@@ -808,7 +807,7 @@ mod tests {
 
         for _ in 0..20 {
             let row: Option<(String, i64, i64)> = {
-                let conn = state.db.get_conn().expect("pool");
+                let conn = egopulse_storage::test_support::connection(&state.db).expect("pool");
                 conn.query_row(
                     "SELECT request_kind, input_tokens, output_tokens FROM llm_usage_logs",
                     [],
@@ -836,7 +835,7 @@ mod tests {
         let state_root = dir.path().to_str().expect("utf8").to_string();
         let provider = crate::agent_loop::test_support::RecordingProvider::new(
             vec![
-                Err(crate::error::LlmError::InvalidResponse(
+                Err(egopulse_core::error::LlmError::InvalidResponse(
                     "assistant content was empty (output_items=1)".to_string(),
                 )),
                 Ok(crate::llm::MessagesResponse {
@@ -849,7 +848,7 @@ mod tests {
             vec![0, 0],
         );
         let observer = provider.clone();
-        let config = crate::test_util::test_config(&state_root);
+        let config = egopulse_core::test_support::test_config(&state_root);
         let state = crate::test_util::build_state_with_config(
             config,
             Some(std::sync::Arc::new(provider)),
@@ -896,7 +895,7 @@ mod tests {
         );
     }
 
-    fn pulse_ok_response() -> Result<crate::llm::MessagesResponse, crate::error::LlmError> {
+    fn pulse_ok_response() -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
         Ok(crate::llm::MessagesResponse {
             content: "PULSE_OK".to_string(),
             reasoning_content: None,
@@ -908,16 +907,16 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn activation_agent_send_uses_shared_log_and_target_session() {
-        use crate::config::{
+        use egopulse_core::config::{
             AgentConfig, AgentId, ChannelConfig, ChannelName, DiscordChannelConfig,
         };
-        use crate::turn_contract::{ResponseDelivery, ScheduleResult, ScheduledTurn};
+        use egopulse_core::turn_contract::{ResponseDelivery, ScheduleResult, ScheduledTurn};
 
         for (multi_agent, existing_log) in [(true, true), (true, false), (false, false)] {
             // Arrange: a real tool, durable intake and DB, with the recipient
             // queued until the activation has completed its model loop.
             let dir = tempfile::tempdir().expect("tempdir");
-            let mut config = crate::test_util::test_config(dir.path().to_str().unwrap());
+            let mut config = egopulse_core::test_support::test_config(dir.path().to_str().unwrap());
             config
                 .agents
                 .insert(AgentId::new("vega"), AgentConfig::default());
@@ -955,8 +954,9 @@ mod tests {
                 None,
             );
             let intake = Arc::new(crate::test_util::TestTurnIntake::new());
-            let channels: Arc<dyn crate::ports::channel::ChannelDirectory> = state.channels.clone();
-            let submitter: Arc<dyn crate::turn_contract::TurnSubmitter> = intake.clone();
+            let channels: Arc<dyn egopulse_core::ports::channel::ChannelDirectory> =
+                state.channels.clone();
+            let submitter: Arc<dyn egopulse_core::turn_contract::TurnSubmitter> = intake.clone();
             let tool = crate::tools::AgentSendTool::new_with_manager(
                 Arc::clone(&state.db),
                 None,
@@ -985,7 +985,7 @@ mod tests {
                 &state.db,
                 "default",
                 &["discord"],
-                Some(&crate::pulse_core::definition::DeliverySpec {
+                Some(&egopulse_storage::pulse_core::definition::DeliverySpec {
                     channel: "discord".to_string(),
                     external_chat_id: "123".to_string(),
                 }),
@@ -1007,7 +1007,7 @@ mod tests {
                     origin_id: "blocker".to_string(),
                     context: target_context,
                     input: "blocker".to_string(),
-                    input_kind: crate::turn_contract::TurnInputKind::Direct,
+                    input_kind: egopulse_core::turn_contract::TurnInputKind::Direct,
                     config_snapshot: Some(state.config_manager.current_blocking()),
                     received_at: None,
                     response_delivery: ResponseDelivery::Channel,
@@ -1050,16 +1050,15 @@ mod tests {
 
             assert_eq!(target.context.channel_log_chat_id, expected_log);
             assert_eq!(target.context.session_key(), "discord:123:agent:vega");
-            let (stored_chat, count): (i64, i64) = state
-                .db
-                .get_conn()
-                .unwrap()
-                .query_row(
-                    "SELECT chat_id, COUNT(*) FROM messages WHERE message_kind = 'agent_send'",
-                    [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
+            let (stored_chat, count): (i64, i64) =
+                egopulse_storage::test_support::connection(&state.db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT chat_id, COUNT(*) FROM messages WHERE message_kind = 'agent_send'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
             assert_eq!(count, 1);
             assert_eq!(stored_chat, expected_log.unwrap_or(sender_id));
             crate::turn::dispatch::execute_scheduled_turn(&state.shared(), target).await;
@@ -1076,9 +1075,7 @@ mod tests {
                     .messages_json
                     .is_some()
             );
-            let chat_count: i64 = state
-                .db
-                .get_conn()
+            let chat_count: i64 = egopulse_storage::test_support::connection(&state.db)
                 .unwrap()
                 .query_row("SELECT COUNT(*) FROM chats", [], |row| row.get(0))
                 .unwrap();
@@ -1091,8 +1088,8 @@ mod tests {
         }
     }
 
-    fn api_error(status: u16, retry_after_secs: Option<u64>) -> crate::error::LlmError {
-        crate::error::LlmError::ApiError {
+    fn api_error(status: u16, retry_after_secs: Option<u64>) -> egopulse_core::error::LlmError {
+        egopulse_core::error::LlmError::ApiError {
             status: reqwest::StatusCode::from_u16(status).expect("status"),
             body_preview: "provider error".to_string(),
             retry_after_secs,
@@ -1101,7 +1098,7 @@ mod tests {
 
     async fn activate_with_responses(
         state_root: &str,
-        responses: Vec<Result<crate::llm::MessagesResponse, crate::error::LlmError>>,
+        responses: Vec<Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError>>,
     ) -> (
         Result<ActivationResult, EgoPulseError>,
         crate::agent_loop::test_support::RecordingProvider,
@@ -1111,7 +1108,7 @@ mod tests {
             .with_streaming_delta("partial, unpublished text");
         let observer = provider.clone();
         let state = crate::test_util::build_state_with_config(
-            crate::test_util::test_config(state_root),
+            egopulse_core::test_support::test_config(state_root),
             Some(std::sync::Arc::new(provider)),
             None,
             None,
@@ -1220,15 +1217,15 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let state_root = dir.path().to_str().expect("utf8").to_string();
-        let mut config = crate::test_util::test_config(&state_root);
+        let mut config = egopulse_core::test_support::test_config(&state_root);
         config
             .providers
-            .get_mut(&crate::config::ProviderId::new("openai"))
+            .get_mut(&egopulse_core::config::ProviderId::new("openai"))
             .expect("test provider")
             .headers
             .insert(
                 "x-session".to_string(),
-                crate::config::ProviderHeaderValue::Generated,
+                egopulse_core::config::ProviderHeaderValue::Generated,
             );
         let provider = crate::agent_loop::test_support::FakeProvider {
             responses: std::sync::Mutex::new(vec![crate::llm::MessagesResponse {

@@ -3,13 +3,17 @@
 //! 受信ファイルの保存および添付テキスト整形を提供する。
 //! Discord / Telegram 等のチャネルハンドラから共通して利用される。
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
+use std::path::PathBuf;
 
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use chrono::Utc;
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use thiserror::Error;
-use tracing;
 
 /// メディア処理に関するエラー型。
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 #[derive(Error, Debug)]
 pub(crate) enum MediaError {
     /// I/O 操作に失敗した。
@@ -36,6 +40,7 @@ pub(crate) enum MediaError {
 /// - `filename` に `..` が含まれる場合 → [`MediaError::PathTraversal`]
 /// - `filename` に `/` または `\` が含まれる場合 → [`MediaError::InvalidFilename`]
 /// - ディレクトリ作成やファイル書き込みに失敗した場合 → [`MediaError::Io`]
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 pub(crate) fn save_inbound_file(
     workspace_dir: &Path,
     filename: &str,
@@ -64,6 +69,7 @@ pub(crate) fn save_inbound_file(
 ///
 /// 各パスについて `[attachment: {full_path}]` 行を先頭に並べ、
 /// `user_text` が空でなければ末尾に追加する。
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 pub(crate) fn format_attachment_text(paths: &[PathBuf], user_text: &str) -> String {
     if paths.is_empty() && user_text.is_empty() {
         return String::new();
@@ -145,6 +151,7 @@ pub(crate) fn attachment_content_type(extension: &str) -> Option<&'static str> {
 /// - `..` を拒否（パストラバーサル）
 /// - `/` および `\` を拒否
 /// - 先頭のドットを除去（隠しファイル化防止）
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 fn sanitize_filename(filename: &str) -> Result<String, MediaError> {
     if filename.is_empty() {
         return Err(MediaError::InvalidFilename(
@@ -175,7 +182,7 @@ fn sanitize_filename(filename: &str) -> Result<String, MediaError> {
     Ok(stripped.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "channel-discord", feature = "channel-telegram")))]
 mod tests {
     use super::*;
     use std::fs;

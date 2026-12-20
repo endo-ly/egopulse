@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing::warn;
 
 use crate::llm::{LlmProvider, Message};
-use crate::storage::EpisodeEvent;
+use egopulse_storage::storage::EpisodeEvent;
 
 use super::SleepBatchError;
 use super::prompt::{
@@ -234,7 +234,7 @@ fn estimate_text_tokens(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{EpisodeEventCertainty, EpisodeEventKind};
+    use egopulse_storage::storage::{EpisodeEventCertainty, EpisodeEventKind};
 
     fn event(id: &str, title: &str, body_md: &str) -> EpisodeEvent {
         EpisodeEvent {

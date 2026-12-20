@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::config::{ProviderHeaderValue, ResolvedLlmConfig};
-use crate::conversation::SurfaceContext;
+use egopulse_core::config::{ProviderHeaderValue, ResolvedLlmConfig};
+use egopulse_core::conversation::SurfaceContext;
 
 /// Scope identity used to derive valueless header values, with an optional
 /// per-conversation override.
@@ -126,7 +126,7 @@ pub fn rendered_config(config: &ResolvedLlmConfig, context: &HeaderContext) -> R
 #[cfg(test)]
 mod tests {
     use super::{HeaderContext, render_headers, rendered_config};
-    use crate::config::{ProviderHeaderValue, ResolvedLlmConfig};
+    use egopulse_core::config::{ProviderHeaderValue, ResolvedLlmConfig};
     use std::collections::BTreeMap;
 
     fn headers(entries: &[(&str, Option<&str>)]) -> BTreeMap<String, ProviderHeaderValue> {
@@ -149,7 +149,7 @@ mod tests {
             base_url: "https://example.com/v1".to_string(),
             api_key: None,
             model: "model".to_string(),
-            model_metadata: crate::config::ModelMetadata::default(),
+            model_metadata: egopulse_core::config::ModelMetadata::default(),
             reasoning_effort: None,
             headers,
         }
@@ -179,7 +179,7 @@ mod tests {
         // Arrange
         let context = HeaderContext::for_surface_with_override(
             INSTALLATION,
-            &crate::test_util::cli_context("uuid"),
+            &egopulse_core::test_support::cli_context("uuid"),
             None,
         );
 
@@ -195,7 +195,7 @@ mod tests {
         // Arrange
         let context = HeaderContext::for_surface_with_override(
             INSTALLATION,
-            &crate::test_util::cli_context("stable"),
+            &egopulse_core::test_support::cli_context("stable"),
             None,
         );
 
@@ -213,7 +213,7 @@ mod tests {
         let override_value = "11111111-2222-4333-8444-555555555555";
         let context = HeaderContext::for_surface_with_override(
             INSTALLATION,
-            &crate::test_util::cli_context("rotated"),
+            &egopulse_core::test_support::cli_context("rotated"),
             Some(override_value),
         );
 
@@ -233,7 +233,7 @@ mod tests {
         // Arrange
         let context = HeaderContext::for_surface_with_override(
             INSTALLATION,
-            &crate::test_util::cli_context("blank-override"),
+            &egopulse_core::test_support::cli_context("blank-override"),
             Some("   "),
         );
 
@@ -247,8 +247,8 @@ mod tests {
     #[test]
     fn different_conversations_of_one_agent_render_different_values() {
         // Arrange: same agent, different threads.
-        let first = crate::test_util::cli_context("thread-a");
-        let second = crate::test_util::cli_context("thread-b");
+        let first = egopulse_core::test_support::cli_context("thread-a");
+        let second = egopulse_core::test_support::cli_context("thread-b");
         assert_eq!(first.agent_id, second.agent_id);
 
         // Act
@@ -268,7 +268,7 @@ mod tests {
     #[test]
     fn different_agents_of_one_thread_render_different_values() {
         // Arrange: same thread, different agents.
-        let mut first = crate::test_util::cli_context("thread");
+        let mut first = egopulse_core::test_support::cli_context("thread");
         let mut second = first.clone();
         first.agent_id = "musa".to_string();
         second.agent_id = "lyre".to_string();
@@ -304,10 +304,10 @@ mod tests {
     #[test]
     fn storage_scopes_render_different_values() {
         // Arrange
-        let mut normal = crate::test_util::cli_context("scope");
-        normal.scope = crate::conversation::ConversationScope::Normal;
+        let mut normal = egopulse_core::test_support::cli_context("scope");
+        normal.scope = egopulse_core::conversation::ConversationScope::Normal;
         let mut secret = normal.clone();
-        secret.scope = crate::conversation::ConversationScope::Secret;
+        secret.scope = egopulse_core::conversation::ConversationScope::Secret;
 
         // Act
         let normal = HeaderContext::for_surface_with_override(INSTALLATION, &normal, None);

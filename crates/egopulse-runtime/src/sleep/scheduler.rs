@@ -7,10 +7,10 @@ use chrono::{DateTime, Duration, NaiveTime, Utc};
 use chrono_tz::Tz;
 use tracing::{info, warn};
 
-use super::SleepContext;
-use crate::config::{AgentConfig, AgentId, SleepBatchConfig};
-use crate::storage::SleepRunTrigger;
-use crate::util::try_date;
+use crate::turn::TurnContext;
+use egopulse_core::config::{AgentConfig, AgentId, SleepBatchConfig};
+use egopulse_core::util::try_date;
+use egopulse_storage::storage::SleepRunTrigger;
 
 use super::{SleepBatchError, recover_memory_publication};
 
@@ -62,8 +62,8 @@ pub fn resolve_target_agents(
     }
 }
 
-pub(crate) async fn run_scheduled_cycle(state: Arc<dyn SleepContext>) {
-    let snapshot = state.config_manager().current_blocking();
+pub(crate) async fn run_scheduled_cycle(state: Arc<TurnContext>) {
+    let snapshot = state.config_manager.current_blocking();
     let config = &snapshot.config.sleep_batch;
     if !config.scheduler_enabled() {
         return;
@@ -98,17 +98,18 @@ pub(crate) async fn run_scheduled_cycle(state: Arc<dyn SleepContext>) {
     }
 
     for agent_id in &agents {
-        if state.active_turns().is_active(agent_id.as_str()) {
+        if state.active_turns.is_active(agent_id.as_str()) {
             info!(agent_id = %agent_id, "scheduled cycle: agent active, deferring");
             let agent = agent_id.to_string();
-            let recorded = crate::storage::call_blocking(Arc::clone(state.db()), move |db| {
-                db.record_skipped_sleep_run(
-                    &agent,
-                    SleepRunTrigger::Scheduled,
-                    ACTIVE_AGENT_SKIP_REASON,
-                )
-            })
-            .await;
+            let recorded =
+                egopulse_storage::storage::call_blocking(Arc::clone(&state.db), move |db| {
+                    db.record_skipped_sleep_run(
+                        &agent,
+                        SleepRunTrigger::Scheduled,
+                        ACTIVE_AGENT_SKIP_REASON,
+                    )
+                })
+                .await;
             if let Err(e) = recorded {
                 warn!(agent_id = %agent_id, error = %e, "scheduled cycle: failed to record deferral");
             }
@@ -128,9 +129,9 @@ pub(crate) async fn run_scheduled_cycle(state: Arc<dyn SleepContext>) {
 }
 
 async fn run_agent_with_retry(
-    state: &dyn SleepContext,
+    state: &TurnContext,
     agent_id: &AgentId,
-    snapshot: Arc<crate::config::manager::ConfigSnapshot>,
+    snapshot: Arc<egopulse_core::config::manager::ConfigSnapshot>,
 ) -> Result<(), SleepBatchError> {
     let max_attempts = snapshot.config.sleep_batch.retry_max_attempts;
     let interval = snapshot.config.sleep_batch.retry_interval_minutes;
@@ -179,12 +180,12 @@ async fn run_agent_with_retry(
 /// and executes `run_scheduled_cycle`. A disabled schedule waits for a
 /// configuration notification so it can become active without a restart.
 pub async fn run_scheduler_loop(
-    state: Arc<dyn SleepContext>,
+    state: Arc<TurnContext>,
     shutdown: tokio_util::sync::CancellationToken,
-) -> Result<(), crate::error::EgoPulseError> {
-    let mut changes = state.config_manager().subscribe();
+) -> Result<(), egopulse_core::error::EgoPulseError> {
+    let mut changes = state.config_manager.subscribe();
     loop {
-        let snapshot = state.config_manager().current_blocking();
+        let snapshot = state.config_manager.current_blocking();
         let now = Utc::now();
         let Some(next) =
             next_scheduled_run(&snapshot.config.sleep_batch, &snapshot.config.timezone, now)
@@ -226,8 +227,8 @@ pub async fn run_scheduler_loop(
         }
 
         {
-            let deps: Arc<dyn SleepContext> = state.clone();
-            run_scheduled_cycle(deps).await;
+            let cycle_state = state.clone();
+            run_scheduled_cycle(cycle_state).await;
         }
     }
 }
@@ -490,7 +491,7 @@ mod tests {
     #[tokio::test]
     async fn scheduler_runs_configured_agents() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_util::test_config(dir.path().to_str().unwrap());
+        let config = egopulse_core::test_support::test_config(dir.path().to_str().unwrap());
         let mut config = config;
         config.sleep_batch = scheduler_config_with_agents(true, Some(vec!["default"]));
         config.agents.insert(
@@ -510,7 +511,7 @@ mod tests {
     #[tokio::test]
     async fn scheduler_runs_all_agents_when_agents_unset() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_util::test_config(dir.path().to_str().unwrap());
+        let config = egopulse_core::test_support::test_config(dir.path().to_str().unwrap());
         let mut config = config;
         config.sleep_batch = scheduler_config_with_agents(true, None);
         config.agents.insert(
@@ -530,7 +531,7 @@ mod tests {
 
     /// Builds a state whose sleep scheduler is enabled for the default agent.
     fn scheduler_state(dir: &tempfile::TempDir) -> Arc<TurnContext> {
-        let mut config = test_util::test_config(dir.path().to_str().unwrap());
+        let mut config = egopulse_core::test_support::test_config(dir.path().to_str().unwrap());
         config.sleep_batch = scheduler_config_with_agents(true, Some(vec!["default"]));
         Arc::new(test_util::build_state_with_config(
             config,
@@ -549,8 +550,8 @@ mod tests {
 
         // Act
         {
-            let deps: Arc<dyn SleepContext> = state.clone();
-            run_scheduled_cycle(deps).await;
+            let cycle_state = state.clone();
+            run_scheduled_cycle(cycle_state).await;
         }
 
         // Assert
@@ -560,7 +561,10 @@ mod tests {
             .expect("list runs");
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].trigger, SleepRunTrigger::Scheduled);
-        assert_eq!(runs[0].status, crate::storage::SleepRunStatus::Skipped);
+        assert_eq!(
+            runs[0].status,
+            egopulse_storage::storage::SleepRunStatus::Skipped
+        );
         assert!(
             runs[0]
                 .error_message
@@ -580,8 +584,8 @@ mod tests {
 
         // Act
         {
-            let deps: Arc<dyn SleepContext> = state.clone();
-            run_scheduled_cycle(deps).await;
+            let cycle_state = state.clone();
+            run_scheduled_cycle(cycle_state).await;
         }
         state.active_turns.end_turn("default");
 
@@ -591,7 +595,10 @@ mod tests {
             .list_sleep_runs("default", &[], None, 10)
             .expect("list runs");
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].status, crate::storage::SleepRunStatus::Skipped);
+        assert_eq!(
+            runs[0].status,
+            egopulse_storage::storage::SleepRunStatus::Skipped
+        );
         assert_eq!(
             runs[0].error_message.as_deref(),
             Some(ACTIVE_AGENT_SKIP_REASON)
@@ -613,8 +620,8 @@ mod tests {
             .expect("run id");
 
         {
-            let deps: Arc<dyn SleepContext> = state.clone();
-            run_scheduled_cycle(deps).await;
+            let cycle_state = state.clone();
+            run_scheduled_cycle(cycle_state).await;
         }
 
         let runs = state
@@ -674,7 +681,7 @@ mod tests {
             _system: &str,
             _messages: std::sync::Arc<Vec<crate::llm::Message>>,
             _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
-        ) -> Result<crate::llm::MessagesResponse, crate::error::LlmError> {
+        ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             Ok(crate::llm::MessagesResponse {
                 content: self.response.clone(),
                 reasoning_content: None,
@@ -693,7 +700,7 @@ mod tests {
             messages: std::sync::Arc<Vec<crate::llm::Message>>,
             tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<crate::llm::MessagesResponse, crate::error::LlmError> {
+        ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }

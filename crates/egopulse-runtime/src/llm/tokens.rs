@@ -9,8 +9,8 @@
 //! Both the compaction trigger and the request output limit use these
 //! functions so that one request is never sized by two different estimators.
 
-use crate::error::OutputCapacityError;
 use crate::llm::{Message, MessageContent, MessageContentPart};
+use egopulse_core::error::OutputCapacityError;
 
 /// Characters per token used by the raw estimate.
 pub(crate) const CHARS_PER_TOKEN_ESTIMATE: usize = 4;

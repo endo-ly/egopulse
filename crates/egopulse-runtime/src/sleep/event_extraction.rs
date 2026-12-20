@@ -11,11 +11,11 @@ use tracing::warn;
 use crate::agent_loop::message_format::strip_thinking;
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
 use crate::llm::{LlmProvider, Message};
-use crate::storage::{
+use egopulse_core::util::text::truncate_by_chars;
+use egopulse_storage::storage::{
     EpisodeEvent, EpisodeEventCertainty, EpisodeEventKind, EpisodeSourceRef, SenderKind,
     StoredMessage,
 };
-use crate::util::text::truncate_by_chars;
 
 use super::SleepBatchError;
 use super::prompt::{escape_xml_attr, escape_xml_content, normalize_llm_response};
@@ -664,7 +664,7 @@ mod tests {
             content: content.to_string(),
             sender_kind,
             timestamp: timestamp.to_string(),
-            message_kind: crate::storage::MessageKind::Message,
+            message_kind: egopulse_storage::storage::MessageKind::Message,
             recipient_agent_id: None,
             seq: None,
             turn_id: None,
@@ -714,7 +714,7 @@ mod tests {
             _system: &str,
             _messages: Arc<Vec<Message>>,
             _tools: Option<Arc<Vec<ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             Ok(MessagesResponse {
                 content: self.response.clone(),
                 reasoning_content: None,
@@ -729,7 +729,7 @@ mod tests {
             messages: Arc<Vec<Message>>,
             tools: Option<Arc<Vec<ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }

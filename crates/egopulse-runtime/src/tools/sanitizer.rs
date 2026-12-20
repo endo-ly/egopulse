@@ -215,12 +215,12 @@ pub(crate) fn sanitize_tool_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
-    use crate::config::secret_ref::ResolvedValue;
-    use crate::config::secrets::collect_config_secrets;
-    use crate::config::{ChannelConfig, ChannelName, ProviderConfig, ProviderId};
     use crate::llm::{MessageContent, MessageContentPart};
-    use crate::test_util::EnvVarGuard;
+    use egopulse_core::config::Config;
+    use egopulse_core::config::secret_ref::ResolvedValue;
+    use egopulse_core::config::secrets::collect_config_secrets;
+    use egopulse_core::config::{ChannelConfig, ChannelName, ProviderConfig, ProviderId};
+    use egopulse_core::test_support::EnvVarGuard;
     use serde_json::json;
 
     /// Build a Config with no providers/channels/webhooks secrets, for tests that
@@ -232,17 +232,17 @@ mod tests {
             providers: std::collections::HashMap::new(),
             state_root: state_root.to_string(),
             log_level: "info".to_string(),
-            compaction: crate::config::CompactionConfig::default(),
+            compaction: egopulse_core::config::CompactionConfig::default(),
             max_history_messages: 50,
             channels: std::collections::HashMap::new(),
-            default_agent: crate::config::AgentId::new("default"),
+            default_agent: egopulse_core::config::AgentId::new("default"),
             agents: std::collections::HashMap::new(),
             timezone: "UTC".to_string(),
-            sleep_batch: crate::config::SleepBatchConfig::default(),
-            pulse: crate::config::PulseConfig::default(),
-            db: crate::config::DatabaseConfig::default(),
-            web_fetch: crate::config::web_fetch::WebFetchConfig::default(),
-            webhooks: crate::config::WebhooksConfig::default(),
+            sleep_batch: egopulse_core::config::SleepBatchConfig::default(),
+            pulse: egopulse_core::config::PulseConfig::default(),
+            db: egopulse_core::config::DatabaseConfig::default(),
+            web_fetch: egopulse_core::config::web_fetch::WebFetchConfig::default(),
+            webhooks: egopulse_core::config::WebhooksConfig::default(),
         }
     }
 
@@ -420,7 +420,7 @@ mod tests {
             content: "contains leaked-key here".to_string(),
             is_error: false,
             details: Some(json!({"trace": "leaked-key in trace"})),
-            attachments: vec![crate::attachment::AttachmentInfo {
+            attachments: vec![egopulse_core::attachment::AttachmentInfo {
                 id: "00000000-0000-4000-8000-000000000000.mp3".to_string(),
                 filename: "leaked-key.mp3".to_string(),
                 content_type: "audio/mpeg".to_string(),
@@ -502,16 +502,16 @@ mod tests {
 
         let mut discord_bots = std::collections::HashMap::new();
         discord_bots.insert(
-            crate::config::BotId::new("main"),
-            crate::config::DiscordBotConfig {
+            egopulse_core::config::BotId::new("main"),
+            egopulse_core::config::DiscordBotConfig {
                 token: Some(ResolvedValue::Literal("discord-bot-tok".to_string())),
                 file_token: None,
             },
         );
         let mut telegram_bots = std::collections::HashMap::new();
         telegram_bots.insert(
-            crate::config::BotId::new("main"),
-            crate::config::TelegramBotConfig {
+            egopulse_core::config::BotId::new("main"),
+            egopulse_core::config::TelegramBotConfig {
                 token: Some(ResolvedValue::Literal("tg-bot-tok".to_string())),
                 file_token: None,
             },
@@ -543,11 +543,11 @@ mod tests {
             },
         );
         config.webhooks.receivers.insert(
-            crate::config::WebhookReceiverId::new("egograph"),
-            crate::config::WebhookReceiverConfig {
+            egopulse_core::config::WebhookReceiverId::new("egograph"),
+            egopulse_core::config::WebhookReceiverConfig {
                 token: Some(ResolvedValue::Literal("wh-receiver-tok".to_string())),
                 file_token: None,
-                target: crate::config::WebhookTargetConfig {
+                target: egopulse_core::config::WebhookTargetConfig {
                     channel: ChannelName::new("web"),
                     thread: "main".to_string(),
                     agent: None,

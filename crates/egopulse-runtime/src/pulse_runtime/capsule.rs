@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use crate::agent_loop::message_format::RECOVERY_INSTRUCTIONS;
-use crate::storage::Database;
+use egopulse_storage::storage::Database;
 
 // ---------------------------------------------------------------------------
 // Gate
@@ -39,12 +39,12 @@ pub(crate) async fn evaluate_gate(
     intention_id: &str,
     due_key: &str,
     is_active: bool,
-) -> Result<GateDecision, crate::error::StorageError> {
+) -> Result<GateDecision, egopulse_core::error::StorageError> {
     let agent_id = agent_id.to_string();
     let intention_id = intention_id.to_string();
     let due_key = due_key.to_string();
 
-    let has_run = crate::storage::call_blocking(db.clone(), move |db| {
+    let has_run = egopulse_storage::storage::call_blocking(db.clone(), move |db| {
         db.has_pulse_due_run(&agent_id, &intention_id, &due_key)
     })
     .await?;
@@ -73,7 +73,9 @@ pub struct HomeSurface {
     pub chat_type: String,
 }
 
-use crate::pulse_core::definition::{DeliverySpec, VALID_DELIVERY_CHANNELS, parse_web_chat_id};
+use egopulse_storage::pulse_core::definition::{
+    DeliverySpec, VALID_DELIVERY_CHANNELS, parse_web_chat_id,
+};
 
 /// Resolve the home surface for an agent.
 ///
@@ -92,7 +94,7 @@ pub async fn resolve_home_surface(
     agent_id: &str,
     available_channels: &[&str],
     explicit_delivery: Option<&DeliverySpec>,
-) -> Result<Option<HomeSurface>, crate::error::StorageError> {
+) -> Result<Option<HomeSurface>, egopulse_core::error::StorageError> {
     if let Some(spec) = explicit_delivery {
         return resolve_explicit(db, agent_id, spec, available_channels).await;
     }
@@ -105,7 +107,7 @@ async fn resolve_explicit(
     agent_id: &str,
     spec: &DeliverySpec,
     available_channels: &[&str],
-) -> Result<Option<HomeSurface>, crate::error::StorageError> {
+) -> Result<Option<HomeSurface>, egopulse_core::error::StorageError> {
     if !available_channels.contains(&spec.channel.as_str()) {
         return Ok(None);
     }
@@ -117,8 +119,10 @@ async fn resolve_explicit(
         let Some(chat_id) = parse_web_chat_id(&spec.external_chat_id) else {
             return Ok(None);
         };
-        let chat =
-            crate::storage::call_blocking(db.clone(), move |db| db.get_chat_by_id(chat_id)).await?;
+        let chat = egopulse_storage::storage::call_blocking(db.clone(), move |db| {
+            db.get_chat_by_id(chat_id)
+        })
+        .await?;
         return Ok(chat
             .filter(|info| info.channel == "web" && info.agent_id == agent_id)
             .map(home_surface_from_chat));
@@ -134,7 +138,7 @@ async fn resolve_explicit(
     );
     let agent_id = agent_id.to_string();
 
-    let chat = crate::storage::call_blocking(db.clone(), move |db| {
+    let chat = egopulse_storage::storage::call_blocking(db.clone(), move |db| {
         db.get_chat_by_channel_external_and_agent(&channel, &external_chat_id, &agent_id)
     })
     .await?;
@@ -142,7 +146,7 @@ async fn resolve_explicit(
     Ok(chat.map(home_surface_from_chat))
 }
 
-fn home_surface_from_chat(chat: crate::storage::ChatInfo) -> HomeSurface {
+fn home_surface_from_chat(chat: egopulse_storage::storage::ChatInfo) -> HomeSurface {
     HomeSurface {
         chat_id: chat.chat_id,
         channel: chat.channel,
@@ -155,7 +159,7 @@ async fn resolve_auto(
     db: &Arc<Database>,
     agent_id: &str,
     available_channels: &[&str],
-) -> Result<Option<HomeSurface>, crate::error::StorageError> {
+) -> Result<Option<HomeSurface>, egopulse_core::error::StorageError> {
     let sendable_channels = VALID_DELIVERY_CHANNELS
         .iter()
         .copied()
@@ -167,7 +171,7 @@ async fn resolve_auto(
 
     let agent_id = agent_id.to_string();
 
-    let chats = crate::storage::call_blocking(db.clone(), move |db| {
+    let chats = egopulse_storage::storage::call_blocking(db.clone(), move |db| {
         db.get_agent_chats_by_recent(&agent_id, &sendable_channels)
     })
     .await?;
@@ -188,9 +192,9 @@ async fn resolve_auto(
 // Capsule
 // ---------------------------------------------------------------------------
 
-use crate::pulse_core::definition::TemporalIntention;
+use egopulse_storage::pulse_core::definition::TemporalIntention;
 
-const CORE_CONTRACT: &str = include_str!("../pulse_core/pulse_core_contract.md");
+const CORE_CONTRACT: &str = egopulse_storage::pulse_core::PULSE_CORE_CONTRACT;
 
 /// Constructed Pulse Capsule ready to send to LLM.
 #[derive(Clone, Debug)]
@@ -251,7 +255,7 @@ pub(crate) fn build_recovery_capsule(
     }
     prompt.push_str(&format!(
         "error: {}\n",
-        crate::util::text::truncate_by_chars(&recovery.error, MAX_ERROR_CHARS)
+        egopulse_core::util::text::truncate_by_chars(&recovery.error, MAX_ERROR_CHARS)
     ));
     if let Some(record) = &recovery.failure_record {
         prompt.push_str(&format!("failure_record: {record}\n"));
@@ -321,14 +325,14 @@ pub(crate) fn build_capsule(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pulse_core::definition::TemporalSchedule;
+    use egopulse_storage::pulse_core::definition::TemporalSchedule;
 
     // --- Gate tests ---
 
     fn test_db() -> (Arc<Database>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("runtime").join("egopulse.db");
-        let db = Database::new(&db_path).expect("db");
+        let db = egopulse_storage::test_support::open_database(&db_path).expect("db");
         (Arc::new(db), dir)
     }
 
@@ -389,7 +393,7 @@ mod tests {
         let chat_id = db
             .resolve_or_create_chat_id(channel, external_chat_id, chat_type, agent_id)
             .expect("create chat");
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute(
             "UPDATE chats SET last_message_time = ?1 WHERE chat_id = ?2",
             rusqlite::params![last_message_time, chat_id],
