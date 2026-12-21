@@ -1371,7 +1371,7 @@ mod tests {
         child
             .args([
                 "--exact",
-                "runtime::tests::sigterm_drains_runtime_and_closes_mcp_process_groups",
+                "app::tests::sigterm_drains_runtime_and_closes_mcp_process_groups",
                 "--nocapture",
             ])
             .env(CHILD_ROOT, dir.path())

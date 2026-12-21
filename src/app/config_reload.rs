@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::runtime::AppState;
+use crate::app::AppState;
 use egopulse_core::error::{ConfigError, EgoPulseError};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);

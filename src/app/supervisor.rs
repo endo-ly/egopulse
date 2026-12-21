@@ -44,7 +44,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::runtime::InstanceGuard;
+use crate::app::InstanceGuard;
 use egopulse_core::error::EgoPulseError;
 use egopulse_core::observability::metrics;
 use egopulse_core::observability::status::RuntimeStatus;

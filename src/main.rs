@@ -4,12 +4,12 @@
 //! `setup` は初期設定ウィザード、`gateway` は systemd 管理、`update` は自己更新、
 //! `sleep` は手動 sleep batch 実行を担当する。
 
-mod runtime;
+mod app;
 mod setup;
 
 use std::io::{self, IsTerminal, Read, Write};
 
-use crate::runtime::gateway::{self, GatewayAction};
+use crate::app::gateway::{self, GatewayAction};
 use chrono::Datelike;
 use chrono::TimeZone;
 use clap::error::ErrorKind;
@@ -176,8 +176,8 @@ async fn run_foreground() -> Result<(), EgoPulseError> {
     let resolved_config_path = Config::resolve_config_path().map_err(EgoPulseError::Config)?;
     let config = Config::load_allow_missing_api_key(resolved_config_path.as_deref())?;
     init_logging(config.log_level())?;
-    let state = runtime::build_app_state_with_path(config, resolved_config_path).await?;
-    runtime::start_channels(state).await
+    let state = app::build_app_state_with_path(config, resolved_config_path).await?;
+    app::start_channels(state).await
 }
 
 async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
@@ -207,7 +207,7 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
     };
 
     if prompt.is_none() && cli.command.is_none() {
-        let socket_path = runtime::resolve_runtime_socket_path(resolved_config_path.as_deref())
+        let socket_path = app::resolve_runtime_socket_path(resolved_config_path.as_deref())
             .map_err(|error| CliError::Runtime(EgoPulseError::Config(error)))?;
         return egopulse_channels::run_tui(socket_path, cli.session.as_deref())
             .await
@@ -232,9 +232,9 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
 
     match &cli.command {
         Some(Command::Sleep { agent }) => {
-            let state = runtime::build_sleep_app_state_with_path(config, resolved_config_path)
+            let state = app::build_sleep_app_state_with_path(config, resolved_config_path)
                 .map_err(CliError::Runtime)?;
-            match runtime::run_sleep_batch(
+            match app::run_sleep_batch(
                 &state,
                 agent.as_deref(),
                 egopulse_storage::storage::SleepRunTrigger::Manual,
@@ -252,7 +252,7 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
         Some(Command::Events { action }) => match action {
             EventsAction::Extract { agent, from, to } => {
                 let tz: chrono_tz::Tz = config.timezone.parse().unwrap_or(chrono_tz::Tz::UTC);
-                let state = runtime::build_sleep_app_state_with_path(config, resolved_config_path)
+                let state = app::build_sleep_app_state_with_path(config, resolved_config_path)
                     .map_err(CliError::Runtime)?;
                 let from = from
                     .as_deref()
@@ -262,7 +262,7 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
                     .as_deref()
                     .map(|d| normalize_date_input_to(d, tz))
                     .transpose()?;
-                match runtime::run_events_extract(
+                match app::run_events_extract(
                     &state,
                     agent.as_deref(),
                     from.as_deref(),
@@ -355,10 +355,10 @@ async fn run_headless(
     prompt: &str,
 ) -> Result<(), CliError> {
     let (target, existing_state) = if continue_ {
-        let state = runtime::build_app_state_with_path(config.clone(), config_path.clone())
+        let state = app::build_app_state_with_path(config.clone(), config_path.clone())
             .await
             .map_err(CliError::Runtime)?;
-        let session_names = runtime::list_session_names(&state)
+        let session_names = app::list_session_names(&state)
             .await
             .map_err(CliError::Runtime)?;
         (
@@ -373,17 +373,15 @@ async fn run_headless(
         AskTarget::Session(session) => {
             let state = match existing_state {
                 Some(state) => state,
-                None => runtime::build_app_state_with_path(config, config_path)
+                None => app::build_app_state_with_path(config, config_path)
                     .await
                     .map_err(CliError::Runtime)?,
             };
-            runtime::ask_in_session_with_state(&state, &session, prompt)
+            app::ask_in_session_with_state(&state, &session, prompt)
                 .await
                 .map_err(CliError::Runtime)
         }
-        AskTarget::OneShot => runtime::ask(config, prompt)
-            .await
-            .map_err(CliError::Runtime),
+        AskTarget::OneShot => app::ask(config, prompt).await.map_err(CliError::Runtime),
     };
 
     match response {
