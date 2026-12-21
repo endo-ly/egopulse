@@ -101,7 +101,7 @@ pub(crate) fn blocked_fd_exclude_patterns() -> Vec<String> {
 
 /// ランタイムの隔離境界。構築時にパスを正規化して保持する。
 #[derive(Debug, Clone)]
-pub struct RuntimePathPolicy {
+pub(crate) struct RuntimePathPolicy {
     runtime_dir: PathBuf,
     agents_dir: PathBuf,
     workspace_dir: PathBuf,
@@ -114,7 +114,7 @@ pub(crate) enum PathAccessMode {
 }
 
 impl RuntimePathPolicy {
-    pub fn new(runtime_dir: PathBuf, agents_dir: PathBuf, workspace_dir: PathBuf) -> Self {
+    pub(crate) fn new(runtime_dir: PathBuf, agents_dir: PathBuf, workspace_dir: PathBuf) -> Self {
         Self {
             runtime_dir: canonicalize_with_nonexistent_tail(&runtime_dir),
             agents_dir: canonicalize_with_nonexistent_tail(&agents_dir),

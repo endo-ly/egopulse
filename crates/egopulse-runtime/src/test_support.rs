@@ -128,11 +128,10 @@ impl TurnSupervisor for TestSupervisor {
     }
 }
 
-use std::path::Path;
-
 /// テスト用のワークスペースと `RuntimePathPolicy` を生成する。
-pub fn test_policy(
-    state_root: &Path,
+#[cfg(test)]
+pub(crate) fn test_policy(
+    state_root: &std::path::Path,
 ) -> (
     crate::tools::path_guard::RuntimePathPolicy,
     std::path::PathBuf,

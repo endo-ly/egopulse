@@ -57,3 +57,6 @@ serial_test = "3.4"
 tempfile = "3.27"
 tokio = { version = "1.52", features = ["test-util"] }
 wiremock = "0.6"
+
+[lints]
+workspace = true
