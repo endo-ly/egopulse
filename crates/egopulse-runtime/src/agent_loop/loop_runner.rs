@@ -12,6 +12,9 @@ use crate::agent_loop::compaction::{
     request_shape_hash,
 };
 use crate::agent_loop::event::{AgentEvent, EventEmitter};
+use crate::agent_loop::execution::PreparedTurn;
+use crate::agent_loop::execution::lifecycle::TurnLifecycle;
+use crate::agent_loop::execution::persistence::TurnPersistence;
 use crate::agent_loop::message_format::strip_thinking;
 use crate::agent_loop::model_step::{
     ModelRunner, ModelStep, ModelStepRequest, build_assistant_tool_phase,
@@ -22,9 +25,6 @@ use crate::agent_loop::tool_execution::{
     ExecutedToolCall, GuardDenialTracker, MAX_TOOL_RESULT_TEXT_CHARS, ToolExecutionHooks,
     ToolExecutor, build_tool_result_phase,
 };
-use crate::agent_loop::turn::PreparedTurn;
-use crate::agent_loop::turn::lifecycle::TurnLifecycle;
-use crate::agent_loop::turn::persistence::TurnPersistence;
 use crate::llm::{Message, ToolCall, ToolDefinition, TruncationReason};
 use egopulse_core::conversation::SurfaceContext;
 use egopulse_core::error::{EgoPulseError, LlmError};
@@ -178,8 +178,10 @@ impl<'a> AgentLoop<'a> {
             // The assistant message id is fixed before the model call, so
             // the streamed deltas, a tool preview, and the final row all
             // share one identity from the start.
-            let message_id =
-                crate::agent_loop::turn::assistant_message_id(&self.prepared.turn_id, iteration);
+            let message_id = crate::agent_loop::execution::assistant_message_id(
+                &self.prepared.turn_id,
+                iteration,
+            );
 
             // Tools and request-only messages are fixed for the whole
             // iteration, so the compaction decision, the request itself, and

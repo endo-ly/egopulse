@@ -894,12 +894,12 @@ fn grep_line_separator(numbered_line: &str) -> char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::test_policy;
+    use crate::test_support::test_policy;
     use egopulse_core::conversation::ConversationScope;
     use serde_json::json;
 
     fn unsandboxed() -> Arc<BashSandbox> {
-        Arc::new(crate::test_util::unisolated_bash())
+        Arc::new(crate::test_support::unisolated_bash())
     }
 
     #[tokio::test]
@@ -914,7 +914,7 @@ mod tests {
         let other_agent = root.join("agents/other");
         std::fs::create_dir_all(other_agent.join("memory")).expect("other agent");
         std::fs::write(other_agent.join("SOUL.md"), "other-soul").expect("other soul");
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
         let find = FindTool::new(workspace.clone(), policy.clone(), unsandboxed());
         let ls = LsTool::new(workspace, policy);
@@ -983,7 +983,7 @@ mod tests {
             "visible-runtime-marker",
         )
         .expect("visible");
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
         let find = FindTool::new(workspace.clone(), policy.clone(), unsandboxed());
         let ls = LsTool::new(workspace, policy);
@@ -1034,8 +1034,8 @@ mod tests {
             .join("\n");
         std::fs::write(agent_dir.join("SECRET.md"), format!("{secret_lines}\n")).expect("secret");
         let agent_path = agent_dir.to_string_lossy().into_owned();
-        let normal_context = crate::test_util::test_tool_context();
-        let mut secret_context = crate::test_util::test_tool_context();
+        let normal_context = crate::test_support::test_tool_context();
+        let mut secret_context = crate::test_support::test_tool_context();
         secret_context.scope = ConversationScope::Secret;
         let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
         let find = FindTool::new(workspace.clone(), policy.clone(), unsandboxed());
@@ -1107,7 +1107,7 @@ mod tests {
         std::fs::write(workspace.join("public.txt"), "public-glob-marker").expect("public");
         let policy =
             RuntimePathPolicy::new(root.join("runtime"), root.join("agents"), workspace.clone());
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
         let find = FindTool::new(workspace.clone(), policy, unsandboxed());
         let search_root = dir.path().to_string_lossy().into_owned();
@@ -1161,7 +1161,7 @@ mod tests {
             link_root.join("agents"),
             workspace.clone(),
         );
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
         let find = FindTool::new(workspace.clone(), policy, unsandboxed());
         let search_root = link_root.to_string_lossy().into_owned();
@@ -1249,7 +1249,7 @@ mod tests {
             "before1\nneedle-one\nafter1\ngap-one\ngap-two\ngap-three\nbefore2\nneedle-two\nafter2\n",
         )
         .expect("target file");
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let grep = GrepTool::new(workspace, policy, unsandboxed());
 
         // Act

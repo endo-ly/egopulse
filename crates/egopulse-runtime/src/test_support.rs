@@ -1,6 +1,6 @@
 //! テスト全体で共有されるヘルパー関数。
 //!
-//! 各モジュールの `#[cfg(test)]` ブロックから `crate::test_util::*` で利用する。
+//! 各モジュールの `#[cfg(test)]` ブロックから `crate::test_support::*` で利用する。
 
 use std::collections::HashMap;
 use std::future::Future;

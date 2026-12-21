@@ -1759,7 +1759,7 @@ mod tests {
             .collect();
         let provider = RecordingProvider::new(responses, vec![0, 0]);
         let provider_observer = provider.clone();
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
         ));
@@ -2014,7 +2014,7 @@ mod tests {
     async fn execute_scheduled_turn_generates_trace_id() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         );
@@ -2118,7 +2118,7 @@ mod tests {
         // the failure path is important because it must also close the event
         // stream.
         let success_dir = tempfile::tempdir().expect("tempdir");
-        let success_state = crate::test_util::build_state_with_provider(
+        let success_state = crate::test_support::build_state_with_provider(
             success_dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         );
@@ -2146,7 +2146,7 @@ mod tests {
             ))],
             vec![0],
         );
-        let failure_state = crate::test_util::build_state_with_provider(
+        let failure_state = crate::test_support::build_state_with_provider(
             failure_dir.path().to_str().expect("utf8"),
             Box::new(failure_provider),
         );
@@ -2186,7 +2186,7 @@ mod tests {
             vec![0; retry_count],
         );
         let retry_observer = retry_provider.clone();
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(retry_provider),
         );
@@ -2281,7 +2281,7 @@ mod tests {
         } else {
             provider
         };
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
         );
@@ -2357,7 +2357,7 @@ mod tests {
     async fn delivery_text_prefers_the_entry_and_falls_back_neutral() {
         // Arrange: a failed Turn whose conversation entry already exists.
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         );
@@ -2453,7 +2453,7 @@ mod tests {
             })],
             vec![0],
         );
-        let mut state = crate::test_util::build_state_with_provider(
+        let mut state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
         );
@@ -2516,7 +2516,7 @@ mod tests {
         use egopulse_core::conversation::ConversationScope;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         ));
@@ -2540,7 +2540,7 @@ mod tests {
         use egopulse_core::conversation::ConversationScope;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         );
@@ -2619,7 +2619,7 @@ mod tests {
         use egopulse_core::conversation::ConversationScope;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         );
@@ -2669,7 +2669,7 @@ mod tests {
             ],
             vec![0, 0],
         );
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider.clone()),
         ));
@@ -2743,7 +2743,7 @@ mod tests {
         use egopulse_storage::storage::call_blocking;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         ));
@@ -2849,7 +2849,7 @@ mod tests {
         use egopulse_core::turn_contract::StopReason;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         ));
@@ -2887,7 +2887,7 @@ mod tests {
             })],
             vec![0],
         );
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider.clone()),
         );
@@ -2967,7 +2967,7 @@ mod tests {
             })],
             vec![0],
         );
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider.clone()),
         ));
@@ -3045,7 +3045,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = final_provider_for(2);
         let provider_observer = provider.clone();
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
         ));
@@ -3324,7 +3324,7 @@ mod tests {
     async fn staged_follow_up_read_failure_keeps_client_observer_for_retry() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         ));
@@ -3365,7 +3365,7 @@ mod tests {
 
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         ));
@@ -3437,7 +3437,7 @@ mod tests {
             })],
             vec![0],
         );
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
         );
@@ -3612,7 +3612,7 @@ mod tests {
             // Arrange: a root Turn fails on a transient provider error.
             let dir = tempfile::tempdir().expect("tempdir");
             let provider = failing_then(&["recovered answer"]);
-            let state = Arc::new(crate::test_util::build_state_with_provider(
+            let state = Arc::new(crate::test_support::build_state_with_provider(
                 dir.path().to_str().expect("utf8"),
                 Box::new(provider.clone()),
             ));
@@ -3676,7 +3676,7 @@ mod tests {
             // Arrange: the user sends another message after the failure.
             let dir = tempfile::tempdir().expect("tempdir");
             let provider = failing_then(&["answer to the next message"]);
-            let state = Arc::new(crate::test_util::build_state_with_provider(
+            let state = Arc::new(crate::test_support::build_state_with_provider(
                 dir.path().to_str().expect("utf8"),
                 Box::new(provider),
             ));
@@ -3717,7 +3717,7 @@ mod tests {
         async fn recovery_waits_until_it_is_due() {
             // Arrange
             let dir = tempfile::tempdir().expect("tempdir");
-            let state = Arc::new(crate::test_util::build_state_with_provider(
+            let state = Arc::new(crate::test_support::build_state_with_provider(
                 dir.path().to_str().expect("utf8"),
                 Box::new(failing_then(&[])),
             ));

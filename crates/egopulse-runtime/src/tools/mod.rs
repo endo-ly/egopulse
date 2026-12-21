@@ -751,7 +751,7 @@ mod tests {
     }
 
     fn test_context() -> ToolExecutionContext {
-        crate::test_util::test_tool_context()
+        crate::test_support::test_tool_context()
     }
 
     fn test_registry(config: &Config) -> ToolRegistry {
@@ -759,8 +759,8 @@ mod tests {
         ToolRegistry::new(
             config,
             Arc::new(SkillManager::from_dirs(skills_dir.clone(), skills_dir)),
-            crate::test_util::state_root_dotenv(config),
-            crate::test_util::unisolated_bash(),
+            crate::test_support::state_root_dotenv(config),
+            crate::test_support::unisolated_bash(),
         )
     }
 
@@ -1239,8 +1239,8 @@ mod tests {
         let mut registry = ToolRegistry::new(
             &initial,
             skills,
-            crate::test_util::state_root_dotenv(&initial),
-            crate::test_util::unisolated_bash(),
+            crate::test_support::state_root_dotenv(&initial),
+            crate::test_support::unisolated_bash(),
         );
         registry.set_config_manager(manager);
         registry.register_tool(Box::new(StaticTool {
@@ -1892,7 +1892,7 @@ mod tests {
         .expect("write mcp.json");
         let manager = crate::tools::mcp::McpManager::new(
             &workspace,
-            crate::test_util::state_root_dotenv(&config),
+            crate::test_support::state_root_dotenv(&config),
         )
         .await
         .expect("manager");

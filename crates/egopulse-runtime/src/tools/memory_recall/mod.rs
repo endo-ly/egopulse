@@ -558,7 +558,7 @@ mod tests {
         }
 
         fn context(&self, agent_id: &str) -> ToolExecutionContext {
-            let mut context = crate::test_util::test_tool_context();
+            let mut context = crate::test_support::test_tool_context();
             context.agent_id = agent_id.to_string();
             context.turn_id = "turn-1".to_string();
             context

@@ -795,7 +795,7 @@ mod tests {
     fn build_env() -> TestEnv {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = test_config(dir.path().to_str().expect("utf8"));
-        let state = Arc::new(crate::test_util::build_sleep_state(config.clone(), None));
+        let state = Arc::new(crate::test_support::build_sleep_state(config.clone(), None));
         let tool = Arc::new(PulseTool::new(
             Arc::clone(&state.config_manager),
             Arc::clone(&state.db),
@@ -1045,7 +1045,7 @@ mod tests {
         assert_eq!(delivery.external_chat_id, format!("chat:{chat_id}"));
 
         // The stored address must resolve back to the same conversation.
-        let surface = crate::pulse_runtime::capsule::resolve_home_surface(
+        let surface = crate::pulse::capsule::resolve_home_surface(
             &env._state.db,
             "lyre",
             &["web"],

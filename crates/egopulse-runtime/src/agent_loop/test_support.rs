@@ -345,7 +345,13 @@ pub fn build_state_for_config_file(
     llm: Box<dyn crate::llm::LlmProvider>,
     config_path: Option<std::path::PathBuf>,
 ) -> TurnContext {
-    crate::test_util::build_state_with_config(config, Some(Arc::from(llm)), config_path, None, None)
+    crate::test_support::build_state_with_config(
+        config,
+        Some(Arc::from(llm)),
+        config_path,
+        None,
+        None,
+    )
 }
 
 pub fn build_state_with_provider(

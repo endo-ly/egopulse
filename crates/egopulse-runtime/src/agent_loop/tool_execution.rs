@@ -1091,7 +1091,7 @@ mod integration_tests {
             vec![0, 0],
         );
         let received_inputs = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut state = crate::test_util::build_state_with_config(
+        let mut state = crate::test_support::build_state_with_config(
             config,
             Some(Arc::new(provider)),
             None,

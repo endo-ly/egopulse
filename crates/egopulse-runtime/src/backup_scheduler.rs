@@ -160,7 +160,7 @@ async fn run_periodic_backup_once_with_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::build_state_with_config;
+    use crate::test_support::build_state_with_config;
     use crate::turn::TurnContext;
     use chrono::TimeZone;
     use egopulse_core::config::{BackupConfig, DatabaseConfig};

@@ -10,8 +10,8 @@ use crate::agent_loop::tool_execution::{
     GuardDenialTracker, ToolExecutionHooks, ToolExecutor, build_tool_result_phase,
 };
 use crate::llm::Message;
-use crate::pulse_runtime::capsule::HomeSurface;
-use crate::pulse_runtime::capsule::PulseCapsule;
+use crate::pulse::capsule::HomeSurface;
+use crate::pulse::capsule::PulseCapsule;
 use crate::tools::ToolExecutionContext;
 use crate::turn::TurnContext;
 use egopulse_core::conversation::ConversationScope;
@@ -344,8 +344,8 @@ fn classify_output(text: &str) -> PulseOutputKind {
 mod tests {
     use super::*;
     use crate::llm::ToolDefinition;
-    use crate::pulse_runtime::capsule::HomeSurface;
-    use crate::pulse_runtime::capsule::build_capsule;
+    use crate::pulse::capsule::HomeSurface;
+    use crate::pulse::capsule::build_capsule;
     use crate::tools::{Tool, ToolExecutionContext, ToolResult};
     use egopulse_storage::pulse_core::definition::{TemporalIntention, TemporalSchedule};
     use serial_test::serial;
@@ -486,7 +486,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state_root = dir.path().to_str().expect("utf8").to_string();
         let config = egopulse_core::test_support::test_config(&state_root);
-        let state = crate::test_util::build_state_with_config(config, None, None, None, None);
+        let state = crate::test_support::build_state_with_config(config, None, None, None, None);
 
         // Act: tool definitions should be loadable
         let tool_defs = state
@@ -563,7 +563,7 @@ mod tests {
             crate::agent_loop::test_support::RecordingProvider::new(responses, vec![0; 5]);
         let observer = provider.clone();
         let config = egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
-        let mut state = crate::test_util::build_state_with_config(
+        let mut state = crate::test_support::build_state_with_config(
             config,
             Some(std::sync::Arc::new(provider)),
             None,
@@ -683,7 +683,7 @@ mod tests {
         );
         let observer = provider.clone();
         let config = egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
-        let state = crate::test_util::build_state_with_config(
+        let state = crate::test_support::build_state_with_config(
             config,
             Some(std::sync::Arc::new(provider)),
             None,
@@ -768,7 +768,7 @@ mod tests {
         );
 
         let config = egopulse_core::test_support::test_config(&state_root);
-        let state = crate::test_util::build_state_with_config(
+        let state = crate::test_support::build_state_with_config(
             config,
             Some(std::sync::Arc::new(provider)),
             None,
@@ -849,7 +849,7 @@ mod tests {
         );
         let observer = provider.clone();
         let config = egopulse_core::test_support::test_config(&state_root);
-        let state = crate::test_util::build_state_with_config(
+        let state = crate::test_support::build_state_with_config(
             config,
             Some(std::sync::Arc::new(provider)),
             None,
@@ -946,14 +946,14 @@ mod tests {
                 vec![Ok(send_response), pulse_ok_response(), pulse_ok_response()],
                 vec![0; 3],
             );
-            let mut state = crate::test_util::build_state_with_config(
+            let mut state = crate::test_support::build_state_with_config(
                 config,
                 Some(Arc::new(provider)),
                 None,
                 None,
                 None,
             );
-            let intake = Arc::new(crate::test_util::TestTurnIntake::new());
+            let intake = Arc::new(crate::test_support::TestTurnIntake::new());
             let channels: Arc<dyn egopulse_core::ports::channel::ChannelDirectory> =
                 state.channels.clone();
             let submitter: Arc<dyn egopulse_core::turn_contract::TurnSubmitter> = intake.clone();
@@ -981,7 +981,7 @@ mod tests {
                 .unwrap();
             let preexisting_log_id =
                 existing_log.then(|| state.db.resolve_channel_log_chat_id(123).unwrap());
-            let surface = crate::pulse_runtime::capsule::resolve_home_surface(
+            let surface = crate::pulse::capsule::resolve_home_surface(
                 &state.db,
                 "default",
                 &["discord"],
@@ -1107,7 +1107,7 @@ mod tests {
         let provider = crate::agent_loop::test_support::RecordingProvider::new(responses, delays)
             .with_streaming_delta("partial, unpublished text");
         let observer = provider.clone();
-        let state = crate::test_util::build_state_with_config(
+        let state = crate::test_support::build_state_with_config(
             egopulse_core::test_support::test_config(state_root),
             Some(std::sync::Arc::new(provider)),
             None,
@@ -1240,7 +1240,7 @@ mod tests {
                 usage: None,
             }]),
         };
-        let state = crate::test_util::build_state_with_config(
+        let state = crate::test_support::build_state_with_config(
             config,
             Some(std::sync::Arc::new(provider)),
             None,

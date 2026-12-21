@@ -319,8 +319,8 @@ impl Tool for AgentSendTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::TestChannelRegistry;
-    use crate::test_util::build_sleep_state;
+    use crate::test_support::TestChannelRegistry;
+    use crate::test_support::build_sleep_state;
     use crate::tools::Tool;
     use crate::tools::ToolExecutionContext;
     use crate::turn::TurnContext;
@@ -361,7 +361,7 @@ mod tests {
             db,
             None,
             channels,
-            Arc::new(crate::test_util::TestTurnIntake::new()),
+            Arc::new(crate::test_support::TestTurnIntake::new()),
             Arc::new(egopulse_core::config::ConfigManager::new(config, None)),
         )
     }
@@ -378,7 +378,7 @@ mod tests {
         // Mirrors `start_channels`, which flips intake on before serving input.
         state.supervisor.start_accepting();
         let state_arc = Arc::new(state);
-        let intake = Arc::new(crate::test_util::TestTurnIntake::new());
+        let intake = Arc::new(crate::test_support::TestTurnIntake::new());
         let tool = AgentSendTool::new_with_manager(
             Arc::clone(&state_arc.db),
             None,
@@ -704,7 +704,7 @@ mod tests {
             Arc::clone(&db),
             None,
             channels,
-            Arc::new(crate::test_util::TestTurnIntake::new()),
+            Arc::new(crate::test_support::TestTurnIntake::new()),
             Arc::new(egopulse_core::config::ConfigManager::new(config, None)),
         );
         let ctx = ToolExecutionContext {
@@ -764,7 +764,7 @@ mod tests {
             Arc::clone(&db),
             None,
             channels,
-            Arc::new(crate::test_util::TestTurnIntake::new()),
+            Arc::new(crate::test_support::TestTurnIntake::new()),
             Arc::new(egopulse_core::config::ConfigManager::new(config, None)),
         );
         let ctx = ToolExecutionContext {
@@ -803,8 +803,8 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use crate::test_util::TestChannelRegistry;
-    use crate::test_util::build_sleep_state;
+    use crate::test_support::TestChannelRegistry;
+    use crate::test_support::build_sleep_state;
     use crate::tools::Tool;
     use crate::turn::TurnContext;
     use egopulse_core::config::{AgentConfig, AgentId};
@@ -853,7 +853,7 @@ mod integration_tests {
             Arc::clone(&db),
             None,
             channels,
-            Arc::new(crate::test_util::TestTurnIntake::new()),
+            Arc::new(crate::test_support::TestTurnIntake::new()),
             Arc::new(egopulse_core::config::ConfigManager::new(
                 config.clone(),
                 None,
@@ -869,7 +869,7 @@ mod integration_tests {
         let state = build_sleep_state(config.clone(), None);
         state.supervisor.start_accepting();
         let state_arc = Arc::new(state);
-        let intake = Arc::new(crate::test_util::TestTurnIntake::new());
+        let intake = Arc::new(crate::test_support::TestTurnIntake::new());
         let tool = AgentSendTool::new_with_manager(
             Arc::clone(&state_arc.db),
             None,
@@ -950,7 +950,7 @@ mod integration_tests {
             })],
             vec![0],
         );
-        let state = crate::test_util::build_state_with_config(
+        let state = crate::test_support::build_state_with_config(
             config.clone(),
             Some(Arc::new(provider.clone())),
             Some(config_path.clone()),
@@ -959,7 +959,7 @@ mod integration_tests {
         );
         state.supervisor.start_accepting();
         let state = Arc::new(state);
-        let intake = Arc::new(crate::test_util::TestTurnIntake::new());
+        let intake = Arc::new(crate::test_support::TestTurnIntake::new());
         let tool = AgentSendTool::new_with_manager(
             Arc::clone(&state.db),
             None,
@@ -1213,8 +1213,8 @@ mod integration_tests {
         let registry = crate::tools::ToolRegistry::new(
             &config,
             skills,
-            crate::test_util::state_root_dotenv(&config),
-            crate::test_util::unisolated_bash(),
+            crate::test_support::state_root_dotenv(&config),
+            crate::test_support::unisolated_bash(),
         );
 
         assert!(registry.is_read_only("read").await);

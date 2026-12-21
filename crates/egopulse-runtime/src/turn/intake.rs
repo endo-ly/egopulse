@@ -352,7 +352,7 @@ async fn durably_accept_turn(
 mod tests {
     use super::*;
 
-    use crate::test_util::build_sleep_state;
+    use crate::test_support::build_sleep_state;
 
     fn build_test_state(dir: &tempfile::TempDir) -> TurnContext {
         let config = egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));

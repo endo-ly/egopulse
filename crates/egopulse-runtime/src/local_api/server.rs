@@ -205,7 +205,7 @@ mod tests {
         let mut config =
             egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         config.channels.clear();
-        let state = Arc::new(crate::test_util::build_state_with_config(
+        let state = Arc::new(crate::test_support::build_state_with_config(
             config, None, None, None, None,
         ));
         super::start_local_api_for_test(&state).expect("start local API");

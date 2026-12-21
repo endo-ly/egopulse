@@ -435,7 +435,7 @@ mod tests {
     }
 
     fn context() -> ToolExecutionContext {
-        crate::test_util::test_tool_context()
+        crate::test_support::test_tool_context()
     }
 
     async fn execute(tool: &WebFetchTool, params: serde_json::Value) -> ToolResult {

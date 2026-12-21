@@ -179,7 +179,7 @@ use crate::turn::TurnContext;
 mod tests {
     use super::*;
     use crate::agent_loop::test_support::FakeProvider;
-    use crate::test_util;
+    use crate::test_support;
     use std::fs;
 
     fn write_memory_file(
@@ -206,7 +206,7 @@ mod tests {
     }
 
     fn build_test_state(state_root: &std::path::Path) -> TurnContext {
-        test_util::build_state_with_provider(
+        test_support::build_state_with_provider(
             state_root.to_str().expect("utf8"),
             Box::new(FakeProvider {
                 responses: std::sync::Mutex::new(vec![]),
@@ -612,7 +612,8 @@ mod tests {
         let llm: std::sync::Arc<dyn crate::llm::LlmProvider> = std::sync::Arc::new(FakeProvider {
             responses: std::sync::Mutex::new(vec![]),
         });
-        let state = crate::test_util::build_state_with_config(config, Some(llm), None, None, None);
+        let state =
+            crate::test_support::build_state_with_config(config, Some(llm), None, None, None);
         let prompt = build_test_system_prompt(&state, &web_context_with_agent("s1", "alice"));
 
         assert!(
@@ -669,7 +670,7 @@ mod tests {
             .get_mut("gpt-4o-mini")
             .expect("gpt-4o-mini")
             .model_instructions = Some(instructions.to_string());
-        test_util::build_state_with_config(
+        test_support::build_state_with_config(
             config,
             Some(std::sync::Arc::from(Box::new(FakeProvider {
                 responses: std::sync::Mutex::new(vec![]),
@@ -749,7 +750,7 @@ mod tests {
             .get_mut("gpt-4o-mini")
             .expect("gpt-4o-mini")
             .model_instructions_file = Some("missing.txt".to_string());
-        let state = test_util::build_state_with_config(
+        let state = test_support::build_state_with_config(
             config,
             Some(std::sync::Arc::from(Box::new(FakeProvider {
                 responses: std::sync::Mutex::new(vec![]),

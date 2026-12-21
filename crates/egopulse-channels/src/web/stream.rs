@@ -855,7 +855,7 @@ mod tests {
             },
         );
         let app_state =
-            egopulse_runtime::test_util::build_state_with_config(config, None, None, None, None);
+            egopulse_runtime::test_support::build_state_with_config(config, None, None, None, None);
         WebState {
             turn: Arc::new(app_state.clone()),
             mcp_manager: None,

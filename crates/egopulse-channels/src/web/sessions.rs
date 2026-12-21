@@ -458,7 +458,7 @@ mod tests {
     use crate::web::{RunHub, WebState};
     use egopulse_core::error::LlmError;
     use egopulse_runtime::llm::{LlmProvider, Message, MessagesResponse};
-    use egopulse_runtime::test_util::build_state_with_provider;
+    use egopulse_runtime::test_support::build_state_with_provider;
     use egopulse_storage::storage::{MessageKind, StoredMessage};
     use std::sync::Arc;
 

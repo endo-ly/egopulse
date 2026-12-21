@@ -657,7 +657,7 @@ mod tests {
     use egopulse_core::test_support::test_config;
     use egopulse_runtime::agent_loop::test_support::FakeProvider;
     use egopulse_runtime::llm::MessagesResponse;
-    use egopulse_runtime::test_util::build_state_with_config;
+    use egopulse_runtime::test_support::build_state_with_config;
 
     #[test]
     fn parse_before_reads_the_run_the_cursor_points_at() {
@@ -2081,7 +2081,7 @@ mod attachment_api_tests {
     use super::*;
     use egopulse_core::config::secret_ref::ResolvedValue;
     use egopulse_core::test_support::test_config;
-    use egopulse_runtime::test_util::build_state_with_config;
+    use egopulse_runtime::test_support::build_state_with_config;
 
     const ATTACHMENT_ID: &str = "00000000-0000-4000-8000-000000000000.mp3";
 

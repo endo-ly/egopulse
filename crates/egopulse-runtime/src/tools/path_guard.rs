@@ -831,7 +831,7 @@ mod tests {
             ),
         ];
 
-        let mut context = crate::test_util::test_tool_context();
+        let mut context = crate::test_support::test_tool_context();
 
         // Act
         let mut results = Vec::new();
@@ -869,7 +869,7 @@ mod tests {
             link_root.join("agents"),
             link_root.join("workspace"),
         );
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
 
         // Act
         let allowed = policy.check(
@@ -916,7 +916,7 @@ mod tests {
         )
         .expect("broken link");
         let policy = new_policy(root);
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let targets = [
             (
                 "runtime link",
@@ -956,7 +956,7 @@ mod tests {
         std::fs::create_dir_all(state_root.join("workspace")).expect("workspace");
         let policy = new_policy(&state_root);
 
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
 
         // Act
         let from_parent = policy.search_exclude_patterns(dir.path(), &context);
@@ -996,7 +996,7 @@ mod tests {
         let policy = new_policy(&state_root);
         let link_root = dir.path().join("link");
         symlink(&state_root, &link_root).expect("symlink");
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let mut secret_context = context.clone();
         secret_context.scope = ConversationScope::Secret;
 

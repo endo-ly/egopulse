@@ -966,7 +966,7 @@ async fn spawn_runtime_services(state: &Arc<AppState>) {
         ),
         async move {
             let context = pulse_state.turn_context();
-            egopulse_runtime::pulse_runtime::scheduler::run_pulse_scheduler(context, token).await;
+            egopulse_runtime::pulse::scheduler::run_pulse_scheduler(context, token).await;
             Ok(())
         },
     );
@@ -1715,7 +1715,7 @@ mod tests {
         let expected_provider = "override";
         let expected_model = "model-x";
 
-        let state = egopulse_runtime::test_util::build_state_with_provider(
+        let state = egopulse_runtime::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             egopulse_runtime::llm::create_provider(
                 &resolved_config(expected_provider, expected_model, "https://example.com/v1"),

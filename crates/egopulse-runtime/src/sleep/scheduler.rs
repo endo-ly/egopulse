@@ -456,7 +456,7 @@ mod tests {
         assert!(result.is_empty());
     }
 
-    use crate::test_util;
+    use crate::test_support;
 
     fn scheduler_config_with_agents(
         enabled: bool,
@@ -473,7 +473,7 @@ mod tests {
     #[tokio::test]
     async fn scheduler_skips_when_disabled() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = std::sync::Arc::new(test_util::build_state_with_provider(
+        let state = std::sync::Arc::new(test_support::build_state_with_provider(
             dir.path().to_str().unwrap(),
             Box::new(MockLlm::new()),
         ));
@@ -533,7 +533,7 @@ mod tests {
     fn scheduler_state(dir: &tempfile::TempDir) -> Arc<TurnContext> {
         let mut config = egopulse_core::test_support::test_config(dir.path().to_str().unwrap());
         config.sleep_batch = scheduler_config_with_agents(true, Some(vec!["default"]));
-        Arc::new(test_util::build_state_with_config(
+        Arc::new(test_support::build_state_with_config(
             config,
             Some(Arc::new(MockLlm::new())),
             None,
@@ -608,7 +608,7 @@ mod tests {
     #[tokio::test]
     async fn scheduler_logs_already_running_as_skip() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = std::sync::Arc::new(test_util::build_state_with_provider(
+        let state = std::sync::Arc::new(test_support::build_state_with_provider(
             dir.path().to_str().unwrap(),
             Box::new(MockLlm::new()),
         ));
@@ -640,7 +640,7 @@ mod tests {
     #[tokio::test]
     async fn scheduler_retries_failed_agent() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = std::sync::Arc::new(test_util::build_state_with_provider(
+        let state = std::sync::Arc::new(test_support::build_state_with_provider(
             dir.path().to_str().unwrap(),
             Box::new(MockLlm::new()),
         ));
@@ -709,7 +709,7 @@ mod tests {
     #[tokio::test]
     async fn scheduler_loop_waits_for_change_when_disabled() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = std::sync::Arc::new(test_util::build_state_with_provider(
+        let state = std::sync::Arc::new(test_support::build_state_with_provider(
             dir.path().to_str().unwrap(),
             Box::new(MockLlm::new()),
         ));

@@ -338,8 +338,10 @@ mod tests {
 
     fn test_web_state(dir: &tempfile::TempDir) -> WebState {
         let state_root = dir.path().to_string_lossy().to_string();
-        let app_state =
-            egopulse_runtime::test_util::build_state_with_provider(&state_root, Box::new(DummyLlm));
+        let app_state = egopulse_runtime::test_support::build_state_with_provider(
+            &state_root,
+            Box::new(DummyLlm),
+        );
         WebState {
             turn: Arc::new(app_state.clone()),
             mcp_manager: None,

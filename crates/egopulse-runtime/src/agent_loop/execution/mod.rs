@@ -8,12 +8,12 @@ pub(crate) mod persistence;
 pub(crate) mod services;
 
 use crate::agent_loop::event::{AgentEvent, EventEmitter};
-use crate::agent_loop::message_format::{format_channel_log_message, format_direct_input};
-use crate::agent_loop::turn::lifecycle::{
+use crate::agent_loop::execution::lifecycle::{
     TurnAcceptance, TurnAcceptanceRequest, TurnLifecycle, resolve_request_key, validate_resume,
     validate_tools_completed_resume,
 };
-use crate::agent_loop::turn::persistence::TurnPersistence;
+use crate::agent_loop::execution::persistence::TurnPersistence;
+use crate::agent_loop::message_format::{format_channel_log_message, format_direct_input};
 
 use crate::agent_loop::TurnServices;
 use crate::agent_loop::loop_runner::AgentLoop;

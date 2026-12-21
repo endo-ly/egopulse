@@ -2362,7 +2362,13 @@ mod tests {
         llm: Arc<dyn LlmProvider>,
     ) -> TurnContext {
         let config = egopulse_core::test_support::test_config(&dir.to_string_lossy());
-        crate::test_util::build_state_with_config(config, Some(llm), None, Some(Arc::new(db)), None)
+        crate::test_support::build_state_with_config(
+            config,
+            Some(llm),
+            None,
+            Some(Arc::new(db)),
+            None,
+        )
     }
 
     fn event_response(title: &str) -> String {
@@ -4596,7 +4602,7 @@ mod tests {
             vec![semantic_response("# Semantic second")],
         ));
         let config = egopulse_core::test_support::test_config(&dir.path().to_string_lossy());
-        let state2 = crate::test_util::build_state_for_restart_simulation(
+        let state2 = crate::test_support::build_state_for_restart_simulation(
             config,
             Some(provider),
             None,

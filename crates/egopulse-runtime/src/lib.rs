@@ -6,11 +6,11 @@ pub mod agent_loop;
 pub mod backup_scheduler;
 pub mod llm;
 pub mod local_api;
-pub mod pulse_runtime;
+pub mod pulse;
 pub mod slash_commands;
 pub mod sleep;
 pub mod tools;
 pub mod turn;
 
 #[cfg(any(test, feature = "test-support"))]
-pub mod test_util;
+pub mod test_support;

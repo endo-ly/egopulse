@@ -16,8 +16,8 @@ use crate::agent_loop::session::{
 use crate::agent_loop::session_snapshot::SessionContext;
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
 use crate::llm::Message;
-use crate::pulse_runtime::capsule::HomeSurface;
-use crate::pulse_runtime::runner::{ActivationResult, ToolPhase};
+use crate::pulse::capsule::HomeSurface;
+use crate::pulse::runner::{ActivationResult, ToolPhase};
 use crate::turn::TurnContext;
 use egopulse_core::conversation::{ConversationChanged, ConversationScope, SystemEventKind};
 use egopulse_core::error::EgoPulseError;
@@ -530,8 +530,8 @@ async fn persist_notification_with_loaded(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pulse_runtime::runner::ToolPhase;
-    use crate::test_util::TestChannelRegistry;
+    use crate::pulse::runner::ToolPhase;
+    use crate::test_support::TestChannelRegistry;
     use crate::turn::TurnContext;
     use egopulse_core::ports::channel::ChannelAdapter;
     use egopulse_storage::storage::{Database, SenderKind};
@@ -612,7 +612,7 @@ mod tests {
         let config = egopulse_core::test_support::test_config(&state_root);
         let db =
             Arc::new(egopulse_storage::test_support::open_database(&config.db_path()).expect("db"));
-        crate::test_util::build_state_with_config(config, None, None, Some(db), Some(channels))
+        crate::test_support::build_state_with_config(config, None, None, Some(db), Some(channels))
     }
 
     fn test_intention(id: &str) -> TemporalIntention {
@@ -986,15 +986,11 @@ mod tests {
             channel: "web".to_string(),
             external_chat_id: format!("chat:{chat_id}"),
         };
-        let home_surface = crate::pulse_runtime::capsule::resolve_home_surface(
-            &state.db,
-            agent_id,
-            &["web"],
-            Some(&spec),
-        )
-        .await
-        .expect("resolve")
-        .expect("web surface");
+        let home_surface =
+            crate::pulse::capsule::resolve_home_surface(&state.db, agent_id, &["web"], Some(&spec))
+                .await
+                .expect("resolve")
+                .expect("web surface");
         create_pulse_run(&state.db, pulse_run_id, agent_id, &intention.id);
         let activation = ActivationResult {
             output_text: notification_text.to_string(),

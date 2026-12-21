@@ -453,9 +453,9 @@ mod tests {
             workspace,
             skills,
             DotenvFile::for_config(Some(&dir.path().join("egopulse.config.yaml"))),
-            Arc::new(crate::test_util::unisolated_bash()),
+            Arc::new(crate::test_support::unisolated_bash()),
         );
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
 
         // Act
         let result = tool
@@ -494,7 +494,7 @@ mod tests {
             workspace,
             skills,
             DotenvFile::default(),
-            Arc::new(crate::test_util::unisolated_bash()),
+            Arc::new(crate::test_support::unisolated_bash()),
         );
 
         // Act
@@ -503,7 +503,7 @@ mod tests {
                 serde_json::json!({
                     "command": "printf 'SERVICE_API_KEY=%s PORT=8080' Zk3pQ9vLm2XrT8wYb4NcHd6Fs1Jg"
                 }),
-                &crate::test_util::test_tool_context(),
+                &crate::test_support::test_tool_context(),
             )
             .await;
 
@@ -560,7 +560,7 @@ mod tests {
             workspace.clone(),
             skills,
             DotenvFile::default(),
-            Arc::new(crate::test_util::unisolated_bash()),
+            Arc::new(crate::test_support::unisolated_bash()),
         );
         let output_path = dir.path().join("bash-output.txt");
         let command = concat!(
@@ -611,11 +611,11 @@ mod tests {
             workspace,
             skills,
             DotenvFile::default(),
-            Arc::new(crate::test_util::unisolated_bash()),
+            Arc::new(crate::test_support::unisolated_bash()),
         );
         let marker = dir.path().join("orphan-process-ran");
         let command = format!("( sleep 2; touch '{}' ) & wait", marker.display());
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
 
         // Act
         let result = tool

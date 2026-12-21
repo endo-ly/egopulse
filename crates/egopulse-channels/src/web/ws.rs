@@ -1000,7 +1000,7 @@ mod tests {
     use crate::web::stream::resolve_send_request;
     use egopulse_core::error::LlmError;
     use egopulse_runtime::llm::{LlmProvider, Message as LlmMessage, MessagesResponse};
-    use egopulse_runtime::test_util::build_state_with_provider;
+    use egopulse_runtime::test_support::build_state_with_provider;
 
     fn collect_text_messages(rx: &mut mpsc::UnboundedReceiver<Message>) -> Vec<String> {
         let mut result = Vec::new();

@@ -793,7 +793,7 @@ mod tests {
     }
 
     fn build_state_with_provider(state_root: String, llm: Box<dyn LlmProvider>) -> TurnContext {
-        crate::test_util::build_state_with_provider(&state_root, llm)
+        crate::test_support::build_state_with_provider(&state_root, llm)
     }
 
     fn count_rows(conn: &rusqlite::Connection, table: &str) -> i64 {

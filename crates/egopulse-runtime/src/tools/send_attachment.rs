@@ -235,7 +235,7 @@ impl Tool for SendAttachmentTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::TestChannelRegistry;
+    use crate::test_support::TestChannelRegistry;
     use async_trait::async_trait;
     use serde_json::json;
     use std::sync::Mutex;
@@ -313,7 +313,7 @@ mod tests {
     async fn execute_requires_attachment_path_even_with_text() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tool = test_tool(dir.path());
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
 
         let missing_path = tool.execute(json!({}), &context).await;
         assert!(missing_path.is_error);
@@ -366,7 +366,7 @@ mod tests {
             Arc::clone(&db),
             None,
         );
-        let mut context = crate::test_util::test_tool_context();
+        let mut context = crate::test_support::test_tool_context();
         context.chat_id = chat_id;
 
         let result = tool
@@ -422,7 +422,7 @@ mod tests {
             Arc::clone(&db),
             None,
         );
-        let mut context = crate::test_util::test_tool_context();
+        let mut context = crate::test_support::test_tool_context();
         context.chat_id = chat_id;
 
         // Act

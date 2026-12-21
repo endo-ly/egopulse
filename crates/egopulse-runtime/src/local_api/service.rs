@@ -474,7 +474,7 @@ mod tests {
     use crate::local_api::protocol::{
         CommandOutcome, Response, ResponseEnvelope, SessionReference, TranscriptEntry, TurnEvent,
     };
-    use crate::test_util::TestChannelRegistry;
+    use crate::test_support::TestChannelRegistry;
     use egopulse_core::config::{AgentConfig, AgentId, AgentProfileConfig};
     use egopulse_core::ports::channel::ChannelAdapter;
     use egopulse_storage::storage::{MessageKind, SenderKind, StoredMessage};
@@ -609,7 +609,7 @@ mod tests {
 
     fn runtime_state(dir: &tempfile::TempDir) -> Arc<crate::turn::TurnContext> {
         let config = runtime_config(dir);
-        Arc::new(crate::test_util::build_state_with_config(
+        Arc::new(crate::test_support::build_state_with_config(
             config, None, None, None, None,
         ))
     }
@@ -811,7 +811,7 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let (provider, stats) = CountingProvider::new(vec![Duration::from_millis(100)]);
-        let state = Arc::new(crate::test_util::build_state_with_config(
+        let state = Arc::new(crate::test_support::build_state_with_config(
             runtime_config(&dir),
             Some(Arc::new(provider)),
             None,
@@ -863,7 +863,7 @@ mod tests {
                 chunks: vec!["one".to_string(), " two".to_string()],
                 final_response: "one two".to_string(),
             });
-        let state = Arc::new(crate::test_util::build_state_with_config(
+        let state = Arc::new(crate::test_support::build_state_with_config(
             config,
             Some(provider),
             None,
@@ -911,7 +911,7 @@ mod tests {
         let (provider, stats) =
             CountingProvider::new(vec![Duration::from_millis(80), Duration::from_millis(20)]);
         let config = runtime_config(&dir);
-        let state = Arc::new(crate::test_util::build_state_with_config(
+        let state = Arc::new(crate::test_support::build_state_with_config(
             config,
             Some(Arc::new(provider)),
             None,
@@ -975,7 +975,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (provider, stats) =
             CountingProvider::new(vec![Duration::from_millis(80), Duration::from_millis(20)]);
-        let state = Arc::new(crate::test_util::build_state_with_config(
+        let state = Arc::new(crate::test_support::build_state_with_config(
             runtime_config(&dir),
             Some(Arc::new(provider)),
             None,
@@ -1054,7 +1054,7 @@ mod tests {
         channels.register(Arc::new(RecordingAdapter {
             sends: Arc::clone(&sends),
         }));
-        let state = Arc::new(crate::test_util::build_state_with_config(
+        let state = Arc::new(crate::test_support::build_state_with_config(
             runtime_config(&dir),
             Some(Arc::new(provider)),
             None,
@@ -1119,7 +1119,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let (provider, stats) =
             CountingProvider::new(vec![Duration::from_secs(6), Duration::from_millis(20)]);
-        let state = Arc::new(crate::test_util::build_state_with_config(
+        let state = Arc::new(crate::test_support::build_state_with_config(
             runtime_config(&dir),
             Some(Arc::new(provider)),
             None,

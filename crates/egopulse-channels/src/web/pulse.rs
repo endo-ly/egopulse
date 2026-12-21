@@ -14,7 +14,7 @@ use super::{
     ApiError, ApiResult, DEFAULT_RUN_LIMIT, MAX_RUN_LIMIT, WebState, internal_error, not_found,
     parse_before, parse_statuses,
 };
-use egopulse_runtime::pulse_runtime::capsule::{HomeSurface, resolve_home_surface};
+use egopulse_runtime::pulse::capsule::{HomeSurface, resolve_home_surface};
 use egopulse_storage::pulse_core::definition::{
     DeliverySpec, TemporalIntention, TemporalSchedule, load_pulse_definition,
 };
@@ -360,7 +360,7 @@ mod tests {
         let mut channels = ChannelRegistry::new();
         channels.register(Arc::new(StubAdapter("discord")));
         channels.register(Arc::new(StubAdapter("web")));
-        let app_state = egopulse_runtime::test_util::build_state_with_config(
+        let app_state = egopulse_runtime::test_support::build_state_with_config(
             config,
             None,
             None,

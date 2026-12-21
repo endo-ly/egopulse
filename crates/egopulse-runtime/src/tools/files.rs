@@ -535,7 +535,7 @@ fn parse_edit_spec(edit: &serde_json::Value) -> Result<EditSpec, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::test_policy;
+    use crate::test_support::test_policy;
     use egopulse_core::conversation::ConversationScope;
     use serde_json::json;
 
@@ -579,7 +579,7 @@ mod tests {
         std::fs::create_dir_all(root.join("runtime")).expect("runtime");
         let runtime_file = root.join("runtime/egopulse.db");
         std::fs::write(&runtime_file, "secret-runtime-content").expect("runtime file");
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let read = ReadTool::new(workspace.clone(), policy.clone());
         let write = WriteTool::new(workspace.clone(), policy.clone());
         let edit = EditTool::new(workspace, policy);
@@ -642,7 +642,7 @@ mod tests {
         std::fs::create_dir_all(pulse_file.parent().expect("pulse parent")).expect("pulse dir");
         std::fs::write(&memory_file, "original-memory").expect("memory file");
         std::fs::write(&pulse_file, "original-pulse").expect("pulse file");
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let write = WriteTool::new(workspace.clone(), policy.clone());
         let edit = EditTool::new(workspace, policy);
         let targets = [memory_file.clone(), pulse_file.clone()];
@@ -698,7 +698,7 @@ mod tests {
         std::fs::create_dir_all(other_soul.parent().expect("soul parent")).expect("agent dir");
         std::fs::write(&other_soul, "other-soul").expect("other soul");
         std::fs::write(&other_memory, "other-memory").expect("other memory");
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let read = ReadTool::new(workspace.clone(), policy.clone());
         let write = WriteTool::new(workspace.clone(), policy.clone());
         let edit = EditTool::new(workspace, policy);
@@ -760,8 +760,8 @@ mod tests {
         let target = secret_file.to_string_lossy().into_owned();
         let read = ReadTool::new(workspace.clone(), policy.clone());
         let write = WriteTool::new(workspace, policy);
-        let normal_context = crate::test_util::test_tool_context();
-        let mut secret_context = crate::test_util::test_tool_context();
+        let normal_context = crate::test_support::test_tool_context();
+        let mut secret_context = crate::test_support::test_tool_context();
         secret_context.scope = ConversationScope::Secret;
 
         // Act
@@ -803,7 +803,7 @@ mod tests {
             workspace.join("broken-link"),
         )
         .expect("broken link");
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let write = WriteTool::new(workspace.clone(), policy);
         let cases = [
             ("nope/../runtime-link/new.db", root.join("runtime/new.db")),
@@ -857,7 +857,7 @@ mod tests {
             link_root.join("agents"),
             workspace.clone(),
         );
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
         let read = ReadTool::new(workspace.clone(), policy.clone());
         let write = WriteTool::new(workspace, policy);
         symlink(

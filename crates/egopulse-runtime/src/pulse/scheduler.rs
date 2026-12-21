@@ -7,8 +7,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
-use crate::pulse_runtime::capsule::RecoveryContext;
-use crate::pulse_runtime::runner::{ActivationResult, ToolPhase};
+use crate::pulse::capsule::RecoveryContext;
+use crate::pulse::runner::{ActivationResult, ToolPhase};
 use crate::turn::TurnContext;
 use egopulse_core::config::AgentId;
 use egopulse_core::error::EgoPulseError;
@@ -827,11 +827,11 @@ mod tests {
             }
         }
 
-        let mut channels = crate::test_util::TestChannelRegistry::new();
+        let mut channels = crate::test_support::TestChannelRegistry::new();
         channels.register(Arc::new(MockChannelAdapter("discord")));
         channels.register(Arc::new(MockChannelAdapter("telegram")));
 
-        crate::test_util::build_state_with_config(
+        crate::test_support::build_state_with_config(
             config.clone(),
             Some(llm),
             None,

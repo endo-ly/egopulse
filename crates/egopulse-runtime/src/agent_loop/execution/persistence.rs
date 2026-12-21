@@ -399,11 +399,11 @@ impl<'a> TurnPersistence<'a> {
 mod tests {
     use super::FinalAnswer;
     use crate::agent_loop::event::{AgentEvent, EventEmitter};
+    use crate::agent_loop::execution::lifecycle::TurnLifecycle;
     use crate::agent_loop::process_turn;
     use crate::agent_loop::test_support::{
         RecordingProvider, build_state_with_provider, cli_context,
     };
-    use crate::agent_loop::turn::lifecycle::TurnLifecycle;
     use crate::llm::{Message, MessagesResponse, ToolCall};
     use crate::turn::TurnContext;
     use egopulse_core::conversation::{ConversationScope, SurfaceContext};

@@ -264,7 +264,7 @@ mod tests {
     fn test_state() -> WebState {
         let dir = tempfile::TempDir::new().unwrap();
         let state_root = dir.path().to_string_lossy().to_string();
-        let app_state = egopulse_runtime::test_util::build_state_with_config(
+        let app_state = egopulse_runtime::test_support::build_state_with_config(
             egopulse_core::test_support::test_config(&state_root),
             None,
             None,
