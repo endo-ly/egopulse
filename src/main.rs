@@ -9,7 +9,7 @@ mod setup;
 
 use std::io::{self, IsTerminal, Read, Write};
 
-use crate::app::gateway::{self, GatewayAction};
+use crate::app::gateway::{self, GatewayAction, GatewayError};
 use chrono::Datelike;
 use chrono::TimeZone;
 use clap::error::ErrorKind;
@@ -121,6 +121,7 @@ enum HeadlessError {
 enum CliError {
     Headless(HeadlessError),
     Runtime(EgoPulseError),
+    Gateway(GatewayError),
 }
 
 impl From<HeadlessError> for CliError {
@@ -132,6 +133,12 @@ impl From<HeadlessError> for CliError {
 impl From<EgoPulseError> for CliError {
     fn from(error: EgoPulseError) -> Self {
         Self::Runtime(error)
+    }
+}
+
+impl From<GatewayError> for CliError {
+    fn from(error: GatewayError) -> Self {
+        Self::Gateway(error)
     }
 }
 
@@ -149,6 +156,7 @@ impl egopulse_core::error::ClassifiedError for CliError {
         match self {
             Self::Headless(error) => error.error_code(),
             Self::Runtime(error) => error.error_code(),
+            Self::Gateway(error) => error.error_code(),
         }
     }
 }
@@ -167,6 +175,10 @@ async fn main() {
                 std::process::exit(exit_code);
             }
             CliError::Runtime(error) => {
+                eprintln!("error: {error}");
+                std::process::exit(1);
+            }
+            CliError::Gateway(error) => {
                 eprintln!("error: {error}");
                 std::process::exit(1);
             }

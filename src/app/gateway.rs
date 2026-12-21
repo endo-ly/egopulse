@@ -9,7 +9,7 @@ use std::process::Command;
 
 use clap::Subcommand;
 use egopulse_core::config::Config;
-use egopulse_core::error::EgoPulseError;
+use egopulse_core::error::{ClassifiedError, ConfigError};
 use sha2::{Digest, Sha256};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -27,6 +27,251 @@ const SERVICE_START_TIMEOUT_SECS: u64 = 10;
 const SERVICE_START_POLL_INTERVAL_MS: u64 = 500;
 /// Number of journal log lines to show on startup failure.
 const SERVICE_FAILURE_LOG_LINES: usize = 10;
+
+/// Failures while managing the systemd gateway or updating the binary.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum GatewayError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("gateway_home_directory_unavailable")]
+    HomeDirectoryUnavailable,
+    #[error(
+        "gateway_setup_required: no configuration found; run 'egopulse setup' first, then retry"
+    )]
+    SetupRequired,
+    #[error(
+        "gateway_config_not_found: config not found at {path}; run 'egopulse setup' first, then retry"
+    )]
+    ConfigNotFound { path: PathBuf },
+    #[error(
+        "gateway_systemd_not_installed: systemctl is not available; systemd user services are required"
+    )]
+    SystemdNotInstalled,
+    #[error("gateway_systemd_unavailable: systemctl --user unavailable: {detail}")]
+    SystemdUnavailable { detail: String },
+    #[error("gateway_command_spawn_failed: failed to run {command}: {source}")]
+    CommandSpawnFailed {
+        command: &'static str,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("gateway_uid_resolve_failed: failed to resolve uid: {stderr}")]
+    UidResolveFailed { stderr: String },
+    #[error("gateway_uid_parse_failed: failed to parse uid: {source}")]
+    UidParseFailed {
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("gateway_command_failed: {command} failed: {stderr}")]
+    CommandFailed {
+        command: &'static str,
+        stderr: String,
+    },
+    #[error("gateway_command_not_found: '{command}' not found in PATH")]
+    CommandNotFound { command: String },
+    #[error("gateway_service_command_failed: {action} failed: {stderr} {stdout}")]
+    ServiceCommandFailed {
+        action: String,
+        stderr: String,
+        stdout: String,
+    },
+    #[error("gateway_service_start_failed: egopulse service failed to start{logs_suffix}", logs_suffix = format_service_start_logs(.logs))]
+    ServiceStartFailed { logs: Option<String> },
+    #[error("gateway_current_exe_unavailable: failed to get current exe: {source}")]
+    CurrentExeUnavailable {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("gateway_invalid_path: {context}: no parent directory ({path})")]
+    InvalidPath {
+        context: &'static str,
+        path: PathBuf,
+    },
+    #[error("gateway_io_failed: failed to {action} ({path}): {source}")]
+    Io {
+        action: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("gateway_http_client_build_failed: {source}")]
+    HttpClientBuild {
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error(
+        "gateway_release_asset_missing: no binary found for {target} in the latest release ({release_tag})"
+    )]
+    ReleaseAssetMissing { target: String, release_tag: String },
+    #[error(
+        "gateway_checksum_manifest_missing: no SHA256SUMS.txt found in the latest release ({release_tag})"
+    )]
+    ChecksumManifestMissing { release_tag: String },
+    #[error(
+        "gateway_self_update_install_missing: self-update requires a user-local install at {expected}: {source}"
+    )]
+    SelfUpdateInstallMissing {
+        expected: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "gateway_self_update_symlink: self-update requires {expected} to be a regular file, not a symlink. Reinstall EgoPulse with:\n  install -m 0755 target/release/egopulse \"$HOME/.local/bin/egopulse\""
+    )]
+    SelfUpdateSymlink { expected: PathBuf },
+    #[error(
+        "gateway_self_update_wrong_install: self-update requires a user-local install at {expected}. Current binary is {current}. Reinstall EgoPulse with:\n  mkdir -p \"$HOME/.local/bin\"\n  curl -fsSL https://raw.githubusercontent.com/endo-ly/egopulse/main/scripts/install.sh | bash\nThen refresh the systemd user service with:\n  egopulse gateway install"
+    )]
+    SelfUpdateWrongInstall { expected: PathBuf, current: PathBuf },
+    #[error("gateway_release_fetch_failed: failed to fetch latest release: {source}")]
+    ReleaseFetchFailed {
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("gateway_release_http_failed: GitHub API error: {source}")]
+    ReleaseHttpFailed {
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("gateway_release_parse_failed: failed to parse release JSON: {source}")]
+    ReleaseParseFailed {
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("gateway_release_field_missing: missing '{field}' in release response")]
+    ReleaseFieldMissing { field: &'static str },
+    #[error("gateway_download_failed: download failed: {source}")]
+    DownloadFailed {
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("gateway_download_http_failed: download error: {source}")]
+    DownloadHttpFailed {
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("gateway_temp_dir_failed: failed to create temp dir: {source}")]
+    TempDirFailed {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("gateway_archive_read_failed: failed to read archive: {source}")]
+    ArchiveReadFailed {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("gateway_archive_entry_path_failed: failed to resolve entry path: {source}")]
+    ArchiveEntryPathFailed {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("gateway_archive_unpack_failed: failed to extract binary: {source}")]
+    ArchiveUnpackFailed {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "gateway_archive_binary_missing: could not find 'egopulse' binary in downloaded archive"
+    )]
+    ArchiveBinaryMissing,
+    #[error("gateway_checksum_fetch_failed: failed to fetch SHA256SUMS.txt: {source}")]
+    ChecksumFetchFailed {
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("gateway_checksum_http_failed: SHA256SUMS.txt download error: {source}")]
+    ChecksumHttpFailed {
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("gateway_checksum_read_failed: failed to read SHA256SUMS.txt: {source}")]
+    ChecksumReadFailed {
+        #[source]
+        source: reqwest::Error,
+    },
+    #[error("gateway_archive_name_missing: failed to derive archive filename from {url}")]
+    ArchiveNameMissing { url: String },
+    #[error(
+        "gateway_checksum_entry_missing: SHA256SUMS.txt does not contain checksum for {archive_name}"
+    )]
+    ChecksumEntryMissing { archive_name: String },
+    #[error(
+        "gateway_checksum_mismatch: checksum mismatch for {archive_name}: expected {expected}, got {actual}"
+    )]
+    ChecksumMismatch {
+        archive_name: String,
+        expected: String,
+        actual: String,
+    },
+    #[error(
+        "gateway_binary_install_rolled_back: failed to install new binary (rolled back): {source}"
+    )]
+    BinaryInstallRolledBack {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "gateway_binary_install_rollback_failed: failed to install new binary and rollback failed: install error: {install}; rollback error: {rollback}"
+    )]
+    BinaryInstallRollbackFailed {
+        install: std::io::Error,
+        rollback: std::io::Error,
+    },
+}
+
+fn format_service_start_logs(logs: &Option<String>) -> String {
+    logs.as_deref()
+        .map(|logs| format!("\n\nRecent logs:\n{logs}"))
+        .unwrap_or_default()
+}
+
+impl ClassifiedError for GatewayError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::Config(error) => error.error_code(),
+            Self::HomeDirectoryUnavailable => "gateway_home_directory_unavailable",
+            Self::SetupRequired => "gateway_setup_required",
+            Self::ConfigNotFound { .. } => "gateway_config_not_found",
+            Self::SystemdNotInstalled => "gateway_systemd_not_installed",
+            Self::SystemdUnavailable { .. } => "gateway_systemd_unavailable",
+            Self::CommandSpawnFailed { .. } => "gateway_command_spawn_failed",
+            Self::UidResolveFailed { .. } => "gateway_uid_resolve_failed",
+            Self::UidParseFailed { .. } => "gateway_uid_parse_failed",
+            Self::CommandFailed { .. } => "gateway_command_failed",
+            Self::CommandNotFound { .. } => "gateway_command_not_found",
+            Self::ServiceCommandFailed { .. } => "gateway_service_command_failed",
+            Self::ServiceStartFailed { .. } => "gateway_service_start_failed",
+            Self::CurrentExeUnavailable { .. } => "gateway_current_exe_unavailable",
+            Self::InvalidPath { .. } => "gateway_invalid_path",
+            Self::Io { .. } => "gateway_io_failed",
+            Self::HttpClientBuild { .. } => "gateway_http_client_build_failed",
+            Self::ReleaseAssetMissing { .. } => "gateway_release_asset_missing",
+            Self::ChecksumManifestMissing { .. } => "gateway_checksum_manifest_missing",
+            Self::SelfUpdateInstallMissing { .. } => "gateway_self_update_install_missing",
+            Self::SelfUpdateSymlink { .. } => "gateway_self_update_symlink",
+            Self::SelfUpdateWrongInstall { .. } => "gateway_self_update_wrong_install",
+            Self::ReleaseFetchFailed { .. } => "gateway_release_fetch_failed",
+            Self::ReleaseHttpFailed { .. } => "gateway_release_http_failed",
+            Self::ReleaseParseFailed { .. } => "gateway_release_parse_failed",
+            Self::ReleaseFieldMissing { .. } => "gateway_release_field_missing",
+            Self::DownloadFailed { .. } => "gateway_download_failed",
+            Self::DownloadHttpFailed { .. } => "gateway_download_http_failed",
+            Self::TempDirFailed { .. } => "gateway_temp_dir_failed",
+            Self::ArchiveReadFailed { .. } => "gateway_archive_read_failed",
+            Self::ArchiveEntryPathFailed { .. } => "gateway_archive_entry_path_failed",
+            Self::ArchiveUnpackFailed { .. } => "gateway_archive_unpack_failed",
+            Self::ArchiveBinaryMissing => "gateway_archive_binary_missing",
+            Self::ChecksumFetchFailed { .. } => "gateway_checksum_fetch_failed",
+            Self::ChecksumHttpFailed { .. } => "gateway_checksum_http_failed",
+            Self::ChecksumReadFailed { .. } => "gateway_checksum_read_failed",
+            Self::ArchiveNameMissing { .. } => "gateway_archive_name_missing",
+            Self::ChecksumEntryMissing { .. } => "gateway_checksum_entry_missing",
+            Self::ChecksumMismatch { .. } => "gateway_checksum_mismatch",
+            Self::BinaryInstallRolledBack { .. } => "gateway_binary_install_rolled_back",
+            Self::BinaryInstallRollbackFailed { .. } => "gateway_binary_install_rollback_failed",
+        }
+    }
+}
 
 struct ExtractedBinary {
     _tmp_dir: tempfile::TempDir,
@@ -46,9 +291,8 @@ struct LiveGatewayStatus {
 // systemd service context and lifecycle
 // ---------------------------------------------------------------------------
 
-fn unit_path() -> Result<PathBuf, EgoPulseError> {
-    let home = dirs::home_dir()
-        .ok_or_else(|| EgoPulseError::Internal("HOME directory could not be resolved".into()))?;
+fn unit_path() -> Result<PathBuf, GatewayError> {
+    let home = dirs::home_dir().ok_or(GatewayError::HomeDirectoryUnavailable)?;
     Ok(home
         .join(".config")
         .join("systemd")
@@ -91,7 +335,7 @@ fn build_service_env() -> BTreeMap<String, String> {
 ///
 /// `systemctl --user status` が成功するか確認し、失敗時は
 /// 原因を含むエラーメッセージを返す。
-fn assert_systemd_user_available(runtime_dir: Option<&str>) -> Result<(), EgoPulseError> {
+fn assert_systemd_user_available(runtime_dir: Option<&str>) -> Result<(), GatewayError> {
     assert_command_exists("systemctl")?;
 
     let output = systemctl_cmd(&["status"], runtime_dir)?;
@@ -108,39 +352,35 @@ fn assert_systemd_user_available(runtime_dir: Option<&str>) -> Result<(), EgoPul
     .to_string();
 
     if detail.to_lowercase().contains("not found") {
-        return Err(EgoPulseError::Internal(
-            "systemctl is not available; systemd user services are required".into(),
-        ));
+        return Err(GatewayError::SystemdNotInstalled);
     }
 
-    Err(EgoPulseError::Internal(format!(
-        "systemctl --user unavailable: {detail}"
-    )))
+    Err(GatewayError::SystemdUnavailable { detail })
 }
 
-fn ensure_user_session() -> Result<Option<String>, EgoPulseError> {
+fn ensure_user_session() -> Result<Option<String>, GatewayError> {
     if let Ok(output) = systemctl_cmd(&["status"], None) {
         if output.status.success() {
             return Ok(None);
         }
     }
 
-    let uid_output = Command::new("id")
-        .arg("-u")
-        .output()
-        .map_err(|e| EgoPulseError::Internal(format!("failed to run id -u: {e}")))?;
+    let uid_output = Command::new("id").arg("-u").output().map_err(|source| {
+        GatewayError::CommandSpawnFailed {
+            command: "id -u",
+            source,
+        }
+    })?;
     if !uid_output.status.success() {
         let stderr = String::from_utf8_lossy(&uid_output.stderr)
             .trim()
             .to_string();
-        return Err(EgoPulseError::Internal(format!(
-            "failed to resolve uid: {stderr}"
-        )));
+        return Err(GatewayError::UidResolveFailed { stderr });
     }
     let uid = String::from_utf8_lossy(&uid_output.stdout)
         .trim()
         .parse::<u32>()
-        .map_err(|e| EgoPulseError::Internal(format!("failed to parse uid: {e}")))?;
+        .map_err(|source| GatewayError::UidParseFailed { source })?;
 
     if std::env::var("XDG_RUNTIME_DIR").is_err() {
         let runtime_dir = format!("/run/user/{uid}");
@@ -148,16 +388,18 @@ fn ensure_user_session() -> Result<Option<String>, EgoPulseError> {
             let linger_output = Command::new("loginctl")
                 .args(["enable-linger", &uid.to_string()])
                 .output()
-                .map_err(|e| {
-                    EgoPulseError::Internal(format!("failed to run loginctl enable-linger: {e}"))
+                .map_err(|source| GatewayError::CommandSpawnFailed {
+                    command: "loginctl enable-linger",
+                    source,
                 })?;
             if !linger_output.status.success() {
                 let stderr = String::from_utf8_lossy(&linger_output.stderr)
                     .trim()
                     .to_string();
-                return Err(EgoPulseError::Internal(format!(
-                    "loginctl enable-linger failed: {stderr}"
-                )));
+                return Err(GatewayError::CommandFailed {
+                    command: "loginctl enable-linger",
+                    stderr,
+                });
             }
             println!("Enabled lingering for uid {uid}");
         }
@@ -169,15 +411,17 @@ fn ensure_user_session() -> Result<Option<String>, EgoPulseError> {
     Ok(None)
 }
 
-fn assert_command_exists(cmd: &str) -> Result<(), EgoPulseError> {
-    let output = Command::new("which")
-        .arg(cmd)
-        .output()
-        .map_err(|e| EgoPulseError::Internal(format!("failed to run which: {e}")))?;
+fn assert_command_exists(cmd: &str) -> Result<(), GatewayError> {
+    let output = Command::new("which").arg(cmd).output().map_err(|source| {
+        GatewayError::CommandSpawnFailed {
+            command: "which",
+            source,
+        }
+    })?;
     if !output.status.success() {
-        return Err(EgoPulseError::Internal(format!(
-            "'{cmd}' not found in PATH"
-        )));
+        return Err(GatewayError::CommandNotFound {
+            command: cmd.to_string(),
+        });
     }
     Ok(())
 }
@@ -202,14 +446,8 @@ pub(crate) enum GatewayAction {
     Restart,
 }
 
-fn resolve_config_for_service() -> Result<PathBuf, EgoPulseError> {
-    Config::resolve_config_path()
-        .map_err(EgoPulseError::Config)?
-        .ok_or_else(|| {
-            EgoPulseError::Internal(
-                "No configuration found. Run 'egopulse setup' first, then retry.".into(),
-            )
-        })
+fn resolve_config_for_service() -> Result<PathBuf, GatewayError> {
+    Config::resolve_config_path()?.ok_or(GatewayError::SetupRequired)
 }
 
 fn systemd_escape_env(value: &str) -> String {
@@ -278,10 +516,13 @@ fn build_systemctl_command(args: &[&str], runtime_dir: Option<&str>) -> Command 
 fn systemctl_cmd(
     args: &[&str],
     runtime_dir: Option<&str>,
-) -> Result<std::process::Output, EgoPulseError> {
+) -> Result<std::process::Output, GatewayError> {
     build_systemctl_command(args, runtime_dir)
         .output()
-        .map_err(|e| EgoPulseError::Internal(format!("failed to run systemctl --user: {e}")))
+        .map_err(|source| GatewayError::CommandSpawnFailed {
+            command: "systemctl --user",
+            source,
+        })
 }
 
 struct SystemdUserService {
@@ -289,7 +530,7 @@ struct SystemdUserService {
 }
 
 impl SystemdUserService {
-    fn connect() -> Result<Self, EgoPulseError> {
+    fn connect() -> Result<Self, GatewayError> {
         Ok(Self {
             runtime_dir: ensure_user_session()?,
         })
@@ -301,23 +542,25 @@ impl SystemdUserService {
         }
     }
 
-    fn command(&self, args: &[&str]) -> Result<std::process::Output, EgoPulseError> {
+    fn command(&self, args: &[&str]) -> Result<std::process::Output, GatewayError> {
         systemctl_cmd(args, self.runtime_dir.as_deref())
     }
 
-    fn ensure_success(&self, args: &[&str], action: &str) -> Result<(), EgoPulseError> {
+    fn ensure_success(&self, args: &[&str], action: &str) -> Result<(), GatewayError> {
         let output = self.command(args)?;
         if output.status.success() {
             return Ok(());
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        Err(EgoPulseError::Internal(format!(
-            "{action} failed: {stderr} {stdout}"
-        )))
+        Err(GatewayError::ServiceCommandFailed {
+            action: action.to_string(),
+            stderr,
+            stdout,
+        })
     }
 
-    fn verify_started(&self) -> Result<(), EgoPulseError> {
+    fn verify_started(&self) -> Result<(), GatewayError> {
         let start = std::time::Instant::now();
         let min_observe = std::time::Duration::from_secs(SERVICE_START_MIN_OBSERVE_SECS);
         let timeout = std::time::Duration::from_secs(SERVICE_START_TIMEOUT_SECS);
@@ -338,13 +581,10 @@ impl SystemdUserService {
         }
     }
 
-    fn start_failure(&self) -> EgoPulseError {
-        let mut msg = "egopulse service failed to start".to_string();
-        if let Some(logs) = self.recent_logs() {
-            msg.push_str("\n\nRecent logs:\n");
-            msg.push_str(&logs);
+    fn start_failure(&self) -> GatewayError {
+        GatewayError::ServiceStartFailed {
+            logs: self.recent_logs(),
         }
-        EgoPulseError::Internal(msg)
     }
 
     fn recent_logs(&self) -> Option<String> {
@@ -368,12 +608,12 @@ impl SystemdUserService {
         (!stdout.is_empty()).then_some(stdout)
     }
 
-    fn restart_and_verify(&self) -> Result<(), EgoPulseError> {
+    fn restart_and_verify(&self) -> Result<(), GatewayError> {
         self.ensure_success(&["restart", SERVICE_NAME], "restart egopulse service")?;
         self.verify_started()
     }
 
-    fn show_systemctl_status(&self) -> Result<(), EgoPulseError> {
+    fn show_systemctl_status(&self) -> Result<(), GatewayError> {
         let output = self.command(&["status", SERVICE_NAME, "--no-pager"])?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -382,7 +622,7 @@ impl SystemdUserService {
     }
 }
 
-fn restart_installed_service() -> Result<(), EgoPulseError> {
+fn restart_installed_service() -> Result<(), GatewayError> {
     let unit = unit_path()?;
     if !unit.exists() {
         println!("Service not installed, skipping restart");
@@ -792,36 +1032,43 @@ ACTIONS:
 // Gateway command dispatch
 // ---------------------------------------------------------------------------
 
-fn install_service() -> Result<(), EgoPulseError> {
+fn install_service() -> Result<(), GatewayError> {
     let systemd = SystemdUserService::connect()?;
-    let exe_path = std::env::current_exe()
-        .map_err(|e| EgoPulseError::Internal(format!("failed to resolve binary path: {e}")))?;
+    let exe_path =
+        std::env::current_exe().map_err(|source| GatewayError::CurrentExeUnavailable { source })?;
     let config_path = resolve_config_for_service()?;
     if !config_path.exists() {
-        return Err(EgoPulseError::Internal(format!(
-            "Config not found at: {}. Run 'egopulse setup' first, then retry.",
-            config_path.display()
-        )));
+        return Err(GatewayError::ConfigNotFound { path: config_path });
     }
 
     let unit = unit_path()?;
-    let unit_dir = unit
-        .parent()
-        .ok_or_else(|| EgoPulseError::Internal("invalid unit file path".into()))?;
-    std::fs::create_dir_all(unit_dir)
-        .map_err(|e| EgoPulseError::Internal(format!("failed to create unit directory: {e}")))?;
+    let unit_dir = unit.parent().ok_or_else(|| GatewayError::InvalidPath {
+        context: "unit file",
+        path: unit.clone(),
+    })?;
+    std::fs::create_dir_all(unit_dir).map_err(|source| GatewayError::Io {
+        action: "create unit directory",
+        path: unit_dir.to_path_buf(),
+        source,
+    })?;
 
     let already_installed = unit.exists();
     let working_dir = config_path
         .parent()
-        .ok_or_else(|| EgoPulseError::Internal("invalid config file path".into()))?;
+        .ok_or_else(|| GatewayError::InvalidPath {
+            context: "config file",
+            path: config_path.clone(),
+        })?;
     let unit_content = render_systemd_unit(
         &exe_path.to_string_lossy(),
         working_dir,
         &build_service_env(),
     );
-    std::fs::write(&unit, unit_content)
-        .map_err(|e| EgoPulseError::Internal(format!("failed to write unit file: {e}")))?;
+    std::fs::write(&unit, unit_content).map_err(|source| GatewayError::Io {
+        action: "write unit file",
+        path: unit.clone(),
+        source,
+    })?;
 
     systemd.ensure_success(&["daemon-reload"], "daemon-reload")?;
 
@@ -837,7 +1084,7 @@ fn install_service() -> Result<(), EgoPulseError> {
     Ok(())
 }
 
-fn start_service() -> Result<(), EgoPulseError> {
+fn start_service() -> Result<(), GatewayError> {
     let systemd = SystemdUserService::connect()?;
     systemd.ensure_success(&["start", SERVICE_NAME], "start service")?;
     systemd.verify_started()?;
@@ -845,21 +1092,24 @@ fn start_service() -> Result<(), EgoPulseError> {
     Ok(())
 }
 
-fn stop_service() -> Result<(), EgoPulseError> {
+fn stop_service() -> Result<(), GatewayError> {
     let systemd = SystemdUserService::connect()?;
     systemd.ensure_success(&["stop", SERVICE_NAME], "stop service")?;
     println!("egopulse service stopped");
     Ok(())
 }
 
-fn uninstall_service() -> Result<(), EgoPulseError> {
+fn uninstall_service() -> Result<(), GatewayError> {
     let systemd = SystemdUserService::connect()?;
     let _ = systemd.command(&["disable", "--now", SERVICE_NAME]);
 
     let unit = unit_path()?;
     if unit.exists() {
-        std::fs::remove_file(&unit)
-            .map_err(|e| EgoPulseError::Internal(format!("failed to remove unit file: {e}")))?;
+        std::fs::remove_file(&unit).map_err(|source| GatewayError::Io {
+            action: "remove unit file",
+            path: unit.clone(),
+            source,
+        })?;
     }
     systemd.ensure_success(&["daemon-reload"], "daemon-reload")?;
 
@@ -867,7 +1117,7 @@ fn uninstall_service() -> Result<(), EgoPulseError> {
     Ok(())
 }
 
-async fn show_gateway_status(json: bool) -> Result<(), EgoPulseError> {
+async fn show_gateway_status(json: bool) -> Result<(), GatewayError> {
     let systemd = SystemdUserService::connect()?;
     let is_active_output = systemd.command(&["is-active", SERVICE_NAME])?;
     let state = String::from_utf8_lossy(&is_active_output.stdout)
@@ -914,7 +1164,7 @@ fn print_gateway_status_json(systemd: &SystemdUserService, state: &str) {
     );
 }
 
-fn restart_service_action() -> Result<(), EgoPulseError> {
+fn restart_service_action() -> Result<(), GatewayError> {
     SystemdUserService::connect()?.restart_and_verify()?;
     println!("egopulse service restarted");
     Ok(())
@@ -925,7 +1175,7 @@ fn restart_service_action() -> Result<(), EgoPulseError> {
 /// # Errors
 ///
 /// Returns an error when systemd operations or configuration resolution fail.
-pub(crate) async fn run_gateway(action: Option<GatewayAction>) -> Result<(), EgoPulseError> {
+pub(crate) async fn run_gateway(action: Option<GatewayAction>) -> Result<(), GatewayError> {
     let Some(action) = action else {
         print_gateway_help();
         return Ok(());
@@ -946,7 +1196,7 @@ pub(crate) async fn run_gateway(action: Option<GatewayAction>) -> Result<(), Ego
 // ---------------------------------------------------------------------------
 
 /// Updates the installed EgoPulse binary from the latest GitHub release.
-pub(crate) async fn run_update() -> Result<(), EgoPulseError> {
+pub(crate) async fn run_update() -> Result<(), GatewayError> {
     println!("Current version: {VERSION}");
     if let Some(release_tag) = RELEASE_TAG {
         println!("Current release: {release_tag}");
@@ -956,7 +1206,7 @@ pub(crate) async fn run_update() -> Result<(), EgoPulseError> {
         .user_agent(format!("egopulse/{VERSION}"))
         .timeout(std::time::Duration::from_secs(120))
         .build()
-        .map_err(|e| EgoPulseError::Internal(format!("failed to create HTTP client: {e}")))?;
+        .map_err(|source| GatewayError::HttpClientBuild { source })?;
 
     ensure_user_updatable_install()?;
 
@@ -969,16 +1219,15 @@ pub(crate) async fn run_update() -> Result<(), EgoPulseError> {
     println!("found {tag_name}");
 
     let target = detect_target_triple();
-    let asset_url = resolve_asset_url(&assets, &target).ok_or_else(|| {
-        EgoPulseError::Internal(format!(
-            "no binary found for {target} in the latest release ({tag_name})"
-        ))
-    })?;
-    let checksum_url = resolve_checksum_url(&assets).ok_or_else(|| {
-        EgoPulseError::Internal(format!(
-            "no SHA256SUMS.txt found in the latest release ({tag_name})"
-        ))
-    })?;
+    let asset_url =
+        resolve_asset_url(&assets, &target).ok_or_else(|| GatewayError::ReleaseAssetMissing {
+            target: target.clone(),
+            release_tag: tag_name.clone(),
+        })?;
+    let checksum_url =
+        resolve_checksum_url(&assets).ok_or_else(|| GatewayError::ChecksumManifestMissing {
+            release_tag: tag_name.clone(),
+        })?;
 
     let new_binary = download_and_extract(&client, &asset_url, &checksum_url).await?;
     replace_binary(&new_binary.path)?;
@@ -1015,9 +1264,8 @@ fn detect_target_triple() -> String {
     }
 }
 
-fn user_binary_path() -> Result<PathBuf, EgoPulseError> {
-    let home = dirs::home_dir()
-        .ok_or_else(|| EgoPulseError::Internal("HOME directory could not be resolved".into()))?;
+fn user_binary_path() -> Result<PathBuf, GatewayError> {
+    let home = dirs::home_dir().ok_or(GatewayError::HomeDirectoryUnavailable)?;
     Ok(home.join(USER_BIN_DIR).join(BINARY_NAME))
 }
 
@@ -1025,27 +1273,25 @@ fn normalize_existing_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn ensure_user_updatable_install() -> Result<(), EgoPulseError> {
+fn ensure_user_updatable_install() -> Result<(), GatewayError> {
     let expected = user_binary_path()?;
 
-    let expected_metadata = std::fs::symlink_metadata(&expected).map_err(|e| {
-        EgoPulseError::Internal(format!(
-            "self-update requires a user-local install at {}: {e}",
-            expected.display()
-        ))
+    let expected_metadata = std::fs::symlink_metadata(&expected).map_err(|source| {
+        GatewayError::SelfUpdateInstallMissing {
+            expected: expected.clone(),
+            source,
+        }
     })?;
     if expected_metadata.file_type().is_symlink() {
-        return Err(EgoPulseError::Internal(format!(
-            "self-update requires {} to be a regular file, not a symlink. Reinstall EgoPulse with:\n  install -m 0755 target/release/egopulse \"$HOME/.local/bin/egopulse\"",
-            expected.display()
-        )));
+        return Err(GatewayError::SelfUpdateSymlink { expected });
     }
 
-    let current = std::env::current_exe()
-        .map_err(|e| EgoPulseError::Internal(format!("failed to get current exe: {e}")))?;
+    let current =
+        std::env::current_exe().map_err(|source| GatewayError::CurrentExeUnavailable { source })?;
     let current = normalize_existing_path(&current);
-    let expected_dir = expected.parent().ok_or_else(|| {
-        EgoPulseError::Internal("could not determine user binary directory".into())
+    let expected_dir = expected.parent().ok_or_else(|| GatewayError::InvalidPath {
+        context: "user binary",
+        path: expected.clone(),
     })?;
 
     if current.file_name() == Some(std::ffi::OsStr::new(BINARY_NAME))
@@ -1054,17 +1300,13 @@ fn ensure_user_updatable_install() -> Result<(), EgoPulseError> {
         return Ok(());
     }
 
-    Err(EgoPulseError::Internal(format!(
-        "self-update requires a user-local install at {}. Current binary is {}. Reinstall EgoPulse with:\n  mkdir -p \"$HOME/.local/bin\"\n  curl -fsSL https://raw.githubusercontent.com/endo-ly/egopulse/main/scripts/install.sh | bash\nThen refresh the systemd user service with:\n  egopulse gateway install",
-        expected.display(),
-        current.display()
-    )))
+    Err(GatewayError::SelfUpdateWrongInstall { expected, current })
 }
 
 /// Fetches tag_name and assets array from the GitHub Releases API.
 async fn fetch_latest_release(
     client: &reqwest::Client,
-) -> Result<(String, Vec<serde_json::Value>), EgoPulseError> {
+) -> Result<(String, Vec<serde_json::Value>), GatewayError> {
     let url = format!(
         "https://api.github.com/repos/{}/releases/latest",
         repo_api_path()
@@ -1073,23 +1315,23 @@ async fn fetch_latest_release(
         .get(&url)
         .send()
         .await
-        .map_err(|e| EgoPulseError::Internal(format!("failed to fetch latest release: {e}")))?
+        .map_err(|source| GatewayError::ReleaseFetchFailed { source })?
         .error_for_status()
-        .map_err(|e| EgoPulseError::Internal(format!("GitHub API error: {e}")))?;
+        .map_err(|source| GatewayError::ReleaseHttpFailed { source })?;
 
     let json: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| EgoPulseError::Internal(format!("failed to parse release JSON: {e}")))?;
+        .map_err(|source| GatewayError::ReleaseParseFailed { source })?;
 
     let tag_name = json["tag_name"]
         .as_str()
-        .ok_or_else(|| EgoPulseError::Internal("missing 'tag_name' in release response".into()))?
+        .ok_or(GatewayError::ReleaseFieldMissing { field: "tag_name" })?
         .to_string();
 
     let assets = json["assets"]
         .as_array()
-        .ok_or_else(|| EgoPulseError::Internal("missing 'assets' in release response".into()))?
+        .ok_or(GatewayError::ReleaseFieldMissing { field: "assets" })?
         .clone();
 
     Ok((tag_name, assets))
@@ -1124,7 +1366,7 @@ async fn download_and_extract(
     client: &reqwest::Client,
     url: &str,
     checksum_url: &str,
-) -> Result<ExtractedBinary, EgoPulseError> {
+) -> Result<ExtractedBinary, GatewayError> {
     let bytes = download_archive(client, url).await?;
 
     eprint!("  Verifying checksum... ");
@@ -1134,14 +1376,14 @@ async fn download_and_extract(
     extract_binary(&bytes)
 }
 
-async fn download_archive(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, EgoPulseError> {
+async fn download_archive(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, GatewayError> {
     let mut resp = client
         .get(url)
         .send()
         .await
-        .map_err(|e| EgoPulseError::Internal(format!("download failed: {e}")))?
+        .map_err(|source| GatewayError::DownloadFailed { source })?
         .error_for_status()
-        .map_err(|e| EgoPulseError::Internal(format!("download error: {e}")))?;
+        .map_err(|source| GatewayError::DownloadHttpFailed { source })?;
 
     let total_size = resp.content_length();
     let mut bytes = Vec::new();
@@ -1151,7 +1393,7 @@ async fn download_archive(client: &reqwest::Client, url: &str) -> Result<Vec<u8>
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| EgoPulseError::Internal(format!("download error: {e}")))?
+        .map_err(|source| GatewayError::DownloadFailed { source })?
     {
         bytes.extend_from_slice(&chunk);
         downloaded += chunk.len() as u64;
@@ -1178,46 +1420,41 @@ async fn download_archive(client: &reqwest::Client, url: &str) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-fn extract_binary(bytes: &[u8]) -> Result<ExtractedBinary, EgoPulseError> {
+fn extract_binary(bytes: &[u8]) -> Result<ExtractedBinary, GatewayError> {
     eprint!("  Extracting binary... ");
     let gz = flate2::read::GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(gz);
 
-    let tmp_dir = tempfile::tempdir()
-        .map_err(|e| EgoPulseError::Internal(format!("failed to create temp dir: {e}")))?;
+    let tmp_dir = tempfile::tempdir().map_err(|source| GatewayError::TempDirFailed { source })?;
 
     let mut entries = archive
         .entries()
-        .map_err(|e| EgoPulseError::Internal(format!("failed to read archive entries: {e}")))?;
+        .map_err(|source| GatewayError::ArchiveReadFailed { source })?;
 
     let mut found = false;
     loop {
         let mut entry = match entries.next() {
             None => break,
             Some(Ok(entry)) => entry,
-            Some(Err(e)) => {
-                return Err(EgoPulseError::Internal(format!(
-                    "error reading archive entry: {e}"
-                )));
+            Some(Err(source)) => {
+                return Err(GatewayError::ArchiveReadFailed { source });
             }
         };
 
         let path = entry
             .path()
-            .map_err(|e| EgoPulseError::Internal(format!("failed to resolve entry path: {e}")))?;
+            .map_err(|source| GatewayError::ArchiveEntryPathFailed { source })?;
 
         if path.file_name().and_then(|n| n.to_str()) == Some(BINARY_NAME) {
             entry
                 .unpack_in(tmp_dir.path())
-                .map_err(|e| EgoPulseError::Internal(format!("failed to extract binary: {e}")))?;
+                .map_err(|source| GatewayError::ArchiveUnpackFailed { source })?;
             found = true;
         }
     }
 
     if !found {
-        return Err(EgoPulseError::Internal(
-            "could not find 'egopulse' binary in downloaded archive".into(),
-        ));
+        return Err(GatewayError::ArchiveBinaryMissing);
     }
 
     let bin_path = tmp_dir.path().join(BINARY_NAME);
@@ -1227,11 +1464,7 @@ fn extract_binary(bytes: &[u8]) -> Result<ExtractedBinary, EgoPulseError> {
             .filter_map(|e| e.ok())
             .find(|e| e.file_name() == BINARY_NAME)
             .map(|e| e.path().to_path_buf())
-            .ok_or_else(|| {
-                EgoPulseError::Internal(
-                    "could not find 'egopulse' binary in downloaded archive".into(),
-                )
-            })?;
+            .ok_or(GatewayError::ArchiveBinaryMissing)?;
         eprintln!("done");
         return Ok(ExtractedBinary {
             _tmp_dir: tmp_dir,
@@ -1251,39 +1484,41 @@ async fn verify_archive_checksum(
     archive_url: &str,
     checksum_url: &str,
     bytes: &[u8],
-) -> Result<(), EgoPulseError> {
+) -> Result<(), GatewayError> {
     let manifest = client
         .get(checksum_url)
         .send()
         .await
-        .map_err(|e| EgoPulseError::Internal(format!("failed to fetch SHA256SUMS.txt: {e}")))?
+        .map_err(|source| GatewayError::ChecksumFetchFailed { source })?
         .error_for_status()
-        .map_err(|e| EgoPulseError::Internal(format!("SHA256SUMS.txt download error: {e}")))?
+        .map_err(|source| GatewayError::ChecksumHttpFailed { source })?
         .text()
         .await
-        .map_err(|e| EgoPulseError::Internal(format!("failed to read SHA256SUMS.txt: {e}")))?;
+        .map_err(|source| GatewayError::ChecksumReadFailed { source })?;
 
     let archive_name = archive_url
         .rsplit('/')
         .next()
         .filter(|name| !name.is_empty())
-        .ok_or_else(|| EgoPulseError::Internal("failed to derive archive filename".into()))?;
+        .ok_or_else(|| GatewayError::ArchiveNameMissing {
+            url: archive_url.to_string(),
+        })?;
 
     let expected = manifest
         .lines()
         .filter_map(parse_sha256sum_line)
         .find_map(|(digest, filename)| (filename == archive_name).then_some(digest))
-        .ok_or_else(|| {
-            EgoPulseError::Internal(format!(
-                "SHA256SUMS.txt does not contain checksum for {archive_name}"
-            ))
+        .ok_or_else(|| GatewayError::ChecksumEntryMissing {
+            archive_name: archive_name.to_string(),
         })?;
 
     let actual = format!("{:x}", Sha256::digest(bytes));
     if actual != expected {
-        return Err(EgoPulseError::Internal(format!(
-            "checksum mismatch for {archive_name}: expected {expected}, got {actual}"
-        )));
+        return Err(GatewayError::ChecksumMismatch {
+            archive_name: archive_name.to_string(),
+            expected: expected.to_string(),
+            actual,
+        });
     }
 
     Ok(())
@@ -1305,41 +1540,53 @@ fn parse_sha256sum_line(line: &str) -> Option<(&str, &str)> {
 ///
 /// On success the old binary is kept as `.egopulse.old` in the same directory.
 /// On failure the original binary is restored.
-fn replace_binary(new_binary: &Path) -> Result<(), EgoPulseError> {
-    let current_exe = std::env::current_exe()
-        .map_err(|e| EgoPulseError::Internal(format!("failed to get current exe: {e}")))?;
+fn replace_binary(new_binary: &Path) -> Result<(), GatewayError> {
+    let current_exe =
+        std::env::current_exe().map_err(|source| GatewayError::CurrentExeUnavailable { source })?;
     let current_exe = current_exe
         .canonicalize()
         .unwrap_or_else(|_| current_exe.clone());
 
     let exe_dir = current_exe
         .parent()
-        .ok_or_else(|| EgoPulseError::Internal("could not determine binary directory".into()))?;
+        .ok_or_else(|| GatewayError::InvalidPath {
+            context: "current binary",
+            path: current_exe.clone(),
+        })?;
 
     let staged = exe_dir.join(".egopulse.new");
-    std::fs::copy(new_binary, &staged)
-        .map_err(|e| EgoPulseError::Internal(format!("failed to copy new binary: {e}")))?;
+    std::fs::copy(new_binary, &staged).map_err(|source| GatewayError::Io {
+        action: "copy new binary",
+        path: staged.clone(),
+        source,
+    })?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| EgoPulseError::Internal(format!("failed to set permissions: {e}")))?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).map_err(
+            |source| GatewayError::Io {
+                action: "set permissions",
+                path: staged.clone(),
+                source,
+            },
+        )?;
     }
 
     let backup = exe_dir.join(".egopulse.old");
-    std::fs::rename(&current_exe, &backup).map_err(|e| {
-        EgoPulseError::Internal(format!("failed to move current binary aside: {e}"))
+    std::fs::rename(&current_exe, &backup).map_err(|source| GatewayError::Io {
+        action: "move current binary aside",
+        path: current_exe.clone(),
+        source,
     })?;
 
-    if let Err(e) = std::fs::rename(&staged, &current_exe) {
+    if let Err(source) = std::fs::rename(&staged, &current_exe) {
         return match std::fs::rename(&backup, &current_exe) {
-            Ok(()) => Err(EgoPulseError::Internal(format!(
-                "failed to install new binary (rolled back): {e}"
-            ))),
-            Err(rollback_error) => Err(EgoPulseError::Internal(format!(
-                "failed to install new binary and rollback failed: install error: {e}; rollback error: {rollback_error}"
-            ))),
+            Ok(()) => Err(GatewayError::BinaryInstallRolledBack { source }),
+            Err(rollback) => Err(GatewayError::BinaryInstallRollbackFailed {
+                install: source,
+                rollback,
+            }),
         };
     }
 
@@ -1365,6 +1612,23 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_codes_and_start_failure_logs_are_structured() {
+        assert_eq!(
+            GatewayError::SetupRequired.error_code(),
+            "gateway_setup_required"
+        );
+        assert_eq!(
+            GatewayError::ArchiveBinaryMissing.error_code(),
+            "gateway_archive_binary_missing"
+        );
+
+        let with_logs = GatewayError::ServiceStartFailed {
+            logs: Some("unit failed".to_string()),
+        };
+        assert!(with_logs.to_string().contains("Recent logs:\nunit failed"));
+    }
     use std::ffi::OsStr;
     use std::path::PathBuf;
 
