@@ -17,6 +17,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 use egopulse_core::config::{Config, default_config_path};
 use egopulse_core::error::{ConfigError, EgoPulseError};
 use egopulse_core::observability::init_logging;
+use egopulse_runtime::sleep::SleepBatchError;
 use thiserror::Error;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -117,11 +118,60 @@ enum HeadlessError {
     NoSessions,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Error)]
+enum CliArgumentError {
+    #[error("invalid {flag} date '{input}': {source}")]
+    InvalidDate {
+        flag: &'static str,
+        input: String,
+        #[source]
+        source: chrono::ParseError,
+    },
+    #[error("invalid {flag} datetime '{input}': {source}")]
+    InvalidDateTime {
+        flag: &'static str,
+        input: String,
+        #[source]
+        source: chrono::ParseError,
+    },
+    #[error(
+        "ambiguous or non-existent local time for {flag} date '{input}' in timezone {timezone}"
+    )]
+    AmbiguousLocalTime {
+        flag: &'static str,
+        input: String,
+        timezone: chrono_tz::Tz,
+    },
+}
+
+impl egopulse_core::error::ClassifiedError for CliArgumentError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidDate { .. } => "cli_invalid_date",
+            Self::InvalidDateTime { .. } => "cli_invalid_datetime",
+            Self::AmbiguousLocalTime { .. } => "cli_ambiguous_local_time",
+        }
+    }
+}
+
+#[derive(Debug, Error)]
 enum CliError {
+    #[error(transparent)]
     Headless(HeadlessError),
+    #[error(transparent)]
     Runtime(EgoPulseError),
+    #[error(transparent)]
     Gateway(GatewayError),
+    #[error(transparent)]
+    Argument(CliArgumentError),
+    #[error(transparent)]
+    Sleep(SleepBatchError),
+    #[error("cli_io_failed: failed to {operation}: {source}")]
+    Io {
+        operation: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 impl From<HeadlessError> for CliError {
@@ -142,6 +192,18 @@ impl From<GatewayError> for CliError {
     }
 }
 
+impl From<CliArgumentError> for CliError {
+    fn from(error: CliArgumentError) -> Self {
+        Self::Argument(error)
+    }
+}
+
+impl From<SleepBatchError> for CliError {
+    fn from(error: SleepBatchError) -> Self {
+        Self::Sleep(error)
+    }
+}
+
 impl egopulse_core::error::ClassifiedError for HeadlessError {
     fn error_code(&self) -> &'static str {
         match self {
@@ -157,6 +219,9 @@ impl egopulse_core::error::ClassifiedError for CliError {
             Self::Headless(error) => error.error_code(),
             Self::Runtime(error) => error.error_code(),
             Self::Gateway(error) => error.error_code(),
+            Self::Argument(error) => error.error_code(),
+            Self::Sleep(error) => error.error_code(),
+            Self::Io { .. } => "cli_io_failed",
         }
     }
 }
@@ -174,11 +239,11 @@ async fn main() {
                 eprintln!("error: {error}");
                 std::process::exit(exit_code);
             }
-            CliError::Runtime(error) => {
-                eprintln!("error: {error}");
+            CliError::Sleep(SleepBatchError::AlreadyRunning { agent_id }) => {
+                eprintln!("sleep batch already running for agent '{agent_id}'");
                 std::process::exit(1);
             }
-            CliError::Gateway(error) => {
+            error => {
                 eprintln!("error: {error}");
                 std::process::exit(1);
             }
@@ -212,7 +277,7 @@ async fn run_foreground() -> Result<(), EgoPulseError> {
 
 async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
     let prompt = if cli.print {
-        let stdin_text = read_piped_stdin().map_err(CliError::Runtime)?;
+        let stdin_text = read_piped_stdin()?;
         Some(resolve_prompt(cli.prompt.clone(), stdin_text)?)
     } else {
         None
@@ -264,20 +329,13 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
         Some(Command::Sleep { agent }) => {
             let state = app::build_sleep_app_state_with_path(config, resolved_config_path)
                 .map_err(CliError::Runtime)?;
-            match app::run_sleep_batch(
+            app::run_sleep_batch(
                 &state,
                 agent.as_deref(),
                 egopulse_storage::storage::SleepRunTrigger::Manual,
             )
-            .await
-            {
-                Ok(()) => Ok(()),
-                Err(egopulse_runtime::sleep::SleepBatchError::AlreadyRunning { agent_id }) => {
-                    eprintln!("sleep batch already running for agent '{agent_id}'");
-                    std::process::exit(1);
-                }
-                Err(error) => Err(EgoPulseError::Internal(error.to_string()).into()),
-            }
+            .await?;
+            Ok(())
         }
         Some(Command::Events { action }) => match action {
             EventsAction::Extract { agent, from, to } => {
@@ -292,21 +350,9 @@ async fn run_with_config(cli: &Cli) -> Result<(), CliError> {
                     .as_deref()
                     .map(|d| normalize_date_input_to(d, tz))
                     .transpose()?;
-                match app::run_events_extract(
-                    &state,
-                    agent.as_deref(),
-                    from.as_deref(),
-                    to.as_deref(),
-                )
-                .await
-                {
-                    Ok(()) => Ok(()),
-                    Err(egopulse_runtime::sleep::SleepBatchError::AlreadyRunning { agent_id }) => {
-                        eprintln!("sleep batch already running for agent '{agent_id}'");
-                        std::process::exit(1);
-                    }
-                    Err(error) => Err(EgoPulseError::Internal(error.to_string()).into()),
-                }
+                app::run_events_extract(&state, agent.as_deref(), from.as_deref(), to.as_deref())
+                    .await?;
+                Ok(())
             }
         },
         Some(Command::Run) => unreachable!("handled without standard config flow"),
@@ -322,7 +368,7 @@ fn is_tui_launch(cli: &Cli) -> bool {
     !cli.print && cli.command.is_none()
 }
 
-fn read_piped_stdin() -> Result<Option<String>, EgoPulseError> {
+fn read_piped_stdin() -> Result<Option<String>, CliError> {
     let stdin = io::stdin();
     if stdin.is_terminal() {
         return Ok(None);
@@ -332,7 +378,10 @@ fn read_piped_stdin() -> Result<Option<String>, EgoPulseError> {
     stdin
         .lock()
         .read_to_string(&mut text)
-        .map_err(|error| EgoPulseError::Internal(format!("failed to read stdin: {error}")))?;
+        .map_err(|source| CliError::Io {
+            operation: "read stdin",
+            source,
+        })?;
     if text.is_empty() {
         Ok(None)
     } else {
@@ -415,61 +464,81 @@ async fn run_headless(
     };
 
     match response {
-        Ok(response) => write_headless_response(&response).map_err(CliError::Runtime),
+        Ok(response) => write_headless_response(&response),
         Err(CliError::Runtime(EgoPulseError::ShutdownRequested)) => Ok(()),
         Err(error) => Err(error),
     }
 }
 
-fn write_headless_response(response: &str) -> Result<(), EgoPulseError> {
+fn write_headless_response(response: &str) -> Result<(), CliError> {
     let stdout = io::stdout();
     let mut stdout = stdout.lock();
-    writeln!(stdout, "{response}")
-        .map_err(|error| EgoPulseError::Internal(format!("failed to write stdout: {error}")))
+    writeln!(stdout, "{response}").map_err(|source| CliError::Io {
+        operation: "write stdout",
+        source,
+    })
 }
 
 /// Normalizes a `--from` date input to UTC RFC3339.
 ///
 /// Date-only (`YYYY-MM-DD`) is interpreted in the given timezone as 00:00:00
 /// local time, then converted to UTC. RFC3339 inputs are also normalized to UTC.
-fn normalize_date_input_from(input: &str, tz: chrono_tz::Tz) -> Result<String, EgoPulseError> {
+fn normalize_date_input_from(input: &str, tz: chrono_tz::Tz) -> Result<String, CliArgumentError> {
     if is_date_only(input) {
-        let date = chrono::NaiveDate::parse_from_str(input, "%Y-%m-%d")
-            .map_err(|e| EgoPulseError::Internal(format!("invalid --from date '{input}': {e}")))?;
+        let date = chrono::NaiveDate::parse_from_str(input, "%Y-%m-%d").map_err(|source| {
+            CliArgumentError::InvalidDate {
+                flag: "--from",
+                input: input.to_string(),
+                source,
+            }
+        })?;
         let local = tz
             .with_ymd_and_hms(date.year(), date.month(), date.day(), 0, 0, 0)
             .single()
-            .ok_or_else(|| {
-                EgoPulseError::Internal(format!(
-                    "ambiguous or non-existent local time for --from date '{input}' in timezone {tz}"
-                ))
+            .ok_or_else(|| CliArgumentError::AmbiguousLocalTime {
+                flag: "--from",
+                input: input.to_string(),
+                timezone: tz,
             })?;
         Ok(local.naive_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
     } else {
-        let dt = chrono::DateTime::parse_from_rfc3339(input).map_err(|e| {
-            EgoPulseError::Internal(format!("invalid --from datetime '{input}': {e}"))
+        let dt = chrono::DateTime::parse_from_rfc3339(input).map_err(|source| {
+            CliArgumentError::InvalidDateTime {
+                flag: "--from",
+                input: input.to_string(),
+                source,
+            }
         })?;
         Ok(dt.naive_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
     }
 }
 
-fn normalize_date_input_to(input: &str, tz: chrono_tz::Tz) -> Result<String, EgoPulseError> {
+fn normalize_date_input_to(input: &str, tz: chrono_tz::Tz) -> Result<String, CliArgumentError> {
     if is_date_only(input) {
-        let date = chrono::NaiveDate::parse_from_str(input, "%Y-%m-%d")
-            .map_err(|e| EgoPulseError::Internal(format!("invalid --to date '{input}': {e}")))?;
+        let date = chrono::NaiveDate::parse_from_str(input, "%Y-%m-%d").map_err(|source| {
+            CliArgumentError::InvalidDate {
+                flag: "--to",
+                input: input.to_string(),
+                source,
+            }
+        })?;
         let next = date + chrono::Duration::days(1);
         let local = tz
             .with_ymd_and_hms(next.year(), next.month(), next.day(), 0, 0, 0)
             .single()
-            .ok_or_else(|| {
-                EgoPulseError::Internal(format!(
-                    "ambiguous or non-existent local time for --to date '{input}' in timezone {tz}"
-                ))
+            .ok_or_else(|| CliArgumentError::AmbiguousLocalTime {
+                flag: "--to",
+                input: input.to_string(),
+                timezone: tz,
             })?;
         Ok(local.naive_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
     } else {
-        let dt = chrono::DateTime::parse_from_rfc3339(input).map_err(|e| {
-            EgoPulseError::Internal(format!("invalid --to datetime '{input}': {e}"))
+        let dt = chrono::DateTime::parse_from_rfc3339(input).map_err(|source| {
+            CliArgumentError::InvalidDateTime {
+                flag: "--to",
+                input: input.to_string(),
+                source,
+            }
         })?;
         Ok(dt.naive_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
     }
