@@ -136,10 +136,9 @@ pub(super) async fn send_semantic_request(
     batch_index: usize,
     total_batches: usize,
 ) -> Result<(String, i64, i64), SleepBatchError> {
-    let user_message = Message::text(
-        "user",
-        format!("Please process semantic update batch {batch_index} of {total_batches}."),
-    );
+    let user_message = Message::user(format!(
+        "Please process semantic update batch {batch_index} of {total_batches}."
+    ));
     let response = super::llm_call::send(
         provider,
         agent_id,
@@ -165,8 +164,8 @@ pub(super) async fn send_semantic_request(
 
             let retry_messages = vec![
                 user_message,
-                Message::text("assistant", &response.content),
-                Message::text("user", SEMANTIC_RETRY_GUARD),
+                Message::assistant(&response.content),
+                Message::user(SEMANTIC_RETRY_GUARD),
             ];
             let retry_response = super::llm_call::send(
                 provider,

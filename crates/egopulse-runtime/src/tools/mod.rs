@@ -860,7 +860,7 @@ mod tests {
                 assert_eq!(parts.len(), 2);
                 assert!(matches!(
                     &parts[1],
-                    egopulse_core::messages::MessageContentPart::InputImage { .. }
+                    egopulse_core::messages::MessageContentPart::Image { .. }
                 ));
             }
             other => panic!("expected multimodal llm_content, got {other:?}"),
@@ -1316,10 +1316,10 @@ mod tests {
             result: ToolResult::success_with_llm_content(
                 "ok".to_string(),
                 MessageContent::parts(vec![
-                    MessageContentPart::InputText {
+                    MessageContentPart::Text {
                         text: "payload sk-multimodal-secret".to_string(),
                     },
-                    MessageContentPart::InputImage {
+                    MessageContentPart::Image {
                         image_url: "https://example.com/image?token=sk-multimodal-secret"
                             .to_string(),
                         detail: Some("sk-multimodal-secret".to_string()),
@@ -1337,13 +1337,13 @@ mod tests {
             MessageContent::Parts(parts) => {
                 assert_eq!(parts.len(), 2);
                 match &parts[0] {
-                    MessageContentPart::InputText { text } => {
+                    MessageContentPart::Text { text } => {
                         assert!(!text.contains("sk-multimodal-secret"));
                     }
-                    _ => panic!("expected InputText"),
+                    _ => panic!("expected Text"),
                 }
                 match &parts[1] {
-                    MessageContentPart::InputImage { image_url, detail } => {
+                    MessageContentPart::Image { image_url, detail } => {
                         assert!(!image_url.contains("sk-multimodal-secret"));
                         assert!(
                             detail
@@ -1351,7 +1351,7 @@ mod tests {
                                 .is_some_and(|value| !value.contains("sk-multimodal-secret"))
                         );
                     }
-                    _ => panic!("expected InputImage"),
+                    _ => panic!("expected Image"),
                 }
             }
             other => panic!("expected parts llm content, got {other:?}"),

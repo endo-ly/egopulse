@@ -1,4 +1,5 @@
 use super::*;
+use egopulse_core::messages::MessageRole;
 use std::collections::HashSet;
 
 /// Builds a streaming Chat Completions request body.
@@ -61,17 +62,19 @@ fn translate_messages_to_responses(messages: &[Message]) -> Vec<serde_json::Valu
     let mut input = Vec::new();
 
     for message in messages {
-        match message.role.as_str() {
-            "assistant" if !message.tool_calls.is_empty() => {
+        match message.role {
+            MessageRole::Assistant if !message.tool_calls.is_empty() => {
                 for tool_call in &message.tool_calls {
                     seen_function_call_ids.insert(tool_call.id.clone());
                 }
                 input.extend(translate_message_to_responses(message));
             }
-            "tool" if tool_output_has_matching_call(message, &seen_function_call_ids) => {
+            MessageRole::Tool
+                if tool_output_has_matching_call(message, &seen_function_call_ids) =>
+            {
                 input.extend(translate_message_to_responses(message));
             }
-            "tool" => input.extend(orphan_tool_output_to_responses_context(message)),
+            MessageRole::Tool => input.extend(orphan_tool_output_to_responses_context(message)),
             _ => input.extend(translate_message_to_responses(message)),
         }
     }
@@ -118,8 +121,8 @@ pub(crate) fn translate_message_to_openai(
     message: &Message,
     include_reasoning_content: bool,
 ) -> serde_json::Value {
-    let mut translated = match message.role.as_str() {
-        "assistant" if !message.tool_calls.is_empty() => serde_json::json!({
+    let mut translated = match message.role {
+        MessageRole::Assistant if !message.tool_calls.is_empty() => serde_json::json!({
             "role": "assistant",
             "content": if message.content.is_empty_textual() {
                 serde_json::Value::Null
@@ -137,7 +140,7 @@ pub(crate) fn translate_message_to_openai(
                 })
             }).collect::<Vec<_>>(),
         }),
-        "tool" => serde_json::json!({
+        MessageRole::Tool => serde_json::json!({
             "role": "tool",
             "content": message.content.as_text_lossy(),
             "tool_call_id": message.tool_call_id,
@@ -149,7 +152,7 @@ pub(crate) fn translate_message_to_openai(
     };
 
     if include_reasoning_content
-        && message.role == "assistant"
+        && message.role == MessageRole::Assistant
         && let Some(reasoning_content) = message.reasoning_content.as_deref()
     {
         translated["reasoning_content"] = serde_json::Value::String(reasoning_content.to_string());
@@ -168,8 +171,8 @@ pub(crate) fn translate_content_to_chat_completions(content: &MessageContent) ->
 }
 
 pub(crate) fn translate_message_to_responses(message: &Message) -> Vec<serde_json::Value> {
-    match message.role.as_str() {
-        "assistant" if !message.tool_calls.is_empty() => {
+    match message.role {
+        MessageRole::Assistant if !message.tool_calls.is_empty() => {
             let mut items = Vec::new();
             if !message.content.is_empty_textual() {
                 items.push(serde_json::json!({
@@ -188,7 +191,7 @@ pub(crate) fn translate_message_to_responses(message: &Message) -> Vec<serde_jso
             }));
             items
         }
-        "tool" => {
+        MessageRole::Tool => {
             let mut items = vec![serde_json::json!({
                 "type": "function_call_output",
                 "call_id": message.tool_call_id.clone().unwrap_or_default(),
@@ -230,8 +233,8 @@ pub(crate) fn synthetic_tool_attachment_parts(content: &MessageContent) -> Vec<s
     })];
     if let MessageContent::Parts(items) = content {
         parts.extend(items.iter().filter_map(|part| match part {
-            MessageContentPart::InputText { .. } => None,
-            MessageContentPart::InputImage { image_url, detail } => Some(serde_json::json!({
+            MessageContentPart::Text { .. } => None,
+            MessageContentPart::Image { image_url, detail } => Some(serde_json::json!({
                 "type": "input_image",
                 "image_url": image_url,
                 "detail": detail.clone().unwrap_or_else(|| "auto".to_string()),
@@ -290,11 +293,11 @@ fn default_detail(detail: &Option<String>) -> String {
 
 fn chat_content_part(part: &MessageContentPart) -> serde_json::Value {
     match part {
-        MessageContentPart::InputText { text } => serde_json::json!({
+        MessageContentPart::Text { text } => serde_json::json!({
             "type": "text",
             "text": text,
         }),
-        MessageContentPart::InputImage { image_url, detail } => serde_json::json!({
+        MessageContentPart::Image { image_url, detail } => serde_json::json!({
             "type": "image_url",
             "image_url": {
                 "url": image_url,
@@ -306,11 +309,11 @@ fn chat_content_part(part: &MessageContentPart) -> serde_json::Value {
 
 fn responses_content_part(part: &MessageContentPart) -> serde_json::Value {
     match part {
-        MessageContentPart::InputText { text } => serde_json::json!({
+        MessageContentPart::Text { text } => serde_json::json!({
             "type": "input_text",
             "text": text,
         }),
-        MessageContentPart::InputImage { image_url, detail } => serde_json::json!({
+        MessageContentPart::Image { image_url, detail } => serde_json::json!({
             "type": "input_image",
             "image_url": image_url,
             "detail": default_detail(detail),
@@ -324,7 +327,7 @@ fn translate_text_first_responses_content(content: &MessageContent) -> serde_jso
         MessageContent::Parts(parts)
             if parts
                 .iter()
-                .all(|part| matches!(part, MessageContentPart::InputText { .. })) =>
+                .all(|part| matches!(part, MessageContentPart::Text { .. })) =>
         {
             serde_json::Value::String(content.as_text_lossy())
         }
@@ -343,7 +346,7 @@ mod tests {
         let body = build_responses_request_body(
             "gpt-5.3-codex",
             "system",
-            &[Message::text("user", "hello")],
+            &[Message::user("hello")],
             None,
             None,
         );
@@ -360,7 +363,7 @@ mod tests {
         let body = build_streaming_request_body(
             "gpt-5.3-codex",
             "",
-            &[Message::text("user", "hello")],
+            &[Message::user("hello")],
             None,
             Some("high"),
             false,
@@ -375,7 +378,7 @@ mod tests {
         let body = build_responses_request_body(
             "gpt-5.3-codex",
             "",
-            &[Message::text("user", "hello")],
+            &[Message::user("hello")],
             None,
             Some("high"),
         );
@@ -389,12 +392,12 @@ mod tests {
             "gpt-4o-mini",
             "",
             &[Message {
-                role: "user".to_string(),
+                role: MessageRole::User,
                 content: MessageContent::parts(vec![
-                    MessageContentPart::InputText {
+                    MessageContentPart::Text {
                         text: "describe".to_string(),
                     },
-                    MessageContentPart::InputImage {
+                    MessageContentPart::Image {
                         image_url: "data:image/png;base64,AAAA".to_string(),
                         detail: Some("auto".to_string()),
                     },
@@ -417,7 +420,7 @@ mod tests {
         let body = build_responses_request_body(
             "gpt-5.3-codex",
             "",
-            &[Message::text("user", "hello")],
+            &[Message::user("hello")],
             Some(&[ToolDefinition {
                 name: "read".to_string(),
                 description: "Read a file".to_string(),
@@ -433,7 +436,7 @@ mod tests {
 
     #[test]
     fn chat_completions_request_omits_reasoning_content_by_default() {
-        let mut message = Message::text("assistant", "visible");
+        let mut message = Message::assistant("visible");
         message.reasoning_content = Some("hidden reasoning".to_string());
 
         let body =
@@ -446,7 +449,7 @@ mod tests {
 
     #[test]
     fn chat_completions_request_preserves_reasoning_content_when_enabled() {
-        let mut message = Message::text("assistant", "visible");
+        let mut message = Message::assistant("visible");
         message.reasoning_content = Some("hidden reasoning".to_string());
 
         let body =
@@ -463,7 +466,7 @@ mod tests {
             "",
             &[
                 Message {
-                    role: "assistant".to_string(),
+                    role: MessageRole::Assistant,
                     content: MessageContent::text(""),
                     reasoning_content: None,
                     tool_calls: vec![ToolCall {
@@ -476,7 +479,7 @@ mod tests {
                     finish_reason: None,
                 },
                 Message {
-                    role: "tool".to_string(),
+                    role: MessageRole::Tool,
                     content: MessageContent::text("read result"),
                     reasoning_content: None,
                     tool_calls: Vec::new(),
@@ -499,7 +502,7 @@ mod tests {
             "gpt-5.3-codex",
             "",
             &[Message {
-                role: "tool".to_string(),
+                role: MessageRole::Tool,
                 content: MessageContent::text("orphan result"),
                 reasoning_content: None,
                 tool_calls: Vec::new(),

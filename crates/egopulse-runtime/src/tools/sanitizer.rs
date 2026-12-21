@@ -158,15 +158,13 @@ pub(crate) fn sanitize_message_content(
             parts
                 .into_iter()
                 .map(|part| match part {
-                    MessageContentPart::InputText { text } => MessageContentPart::InputText {
+                    MessageContentPart::Text { text } => MessageContentPart::Text {
                         text: sanitize_output_string(&text, secrets),
                     },
-                    MessageContentPart::InputImage { image_url, detail } => {
-                        MessageContentPart::InputImage {
-                            image_url: sanitize_output_string(&image_url, secrets),
-                            detail: detail.map(|value| sanitize_output_string(&value, secrets)),
-                        }
-                    }
+                    MessageContentPart::Image { image_url, detail } => MessageContentPart::Image {
+                        image_url: sanitize_output_string(&image_url, secrets),
+                        detail: detail.map(|value| sanitize_output_string(&value, secrets)),
+                    },
                 })
                 .collect(),
         ),
@@ -454,16 +452,16 @@ mod tests {
         assert!(trace.contains("[REDACTED:key]"));
     }
 
-    /// sanitize_message_content: MessageContent::Parts 内の InputText/InputImage もサニタイズされる。
+    /// sanitize_message_content: MessageContent::Parts 内の Text/Image もサニタイズされる。
     #[test]
     fn test_sanitize_message_content_parts() {
         // Arrange
         let secrets = vec![("secret".to_string(), "SECRET123".to_string())];
         let content = MessageContent::parts(vec![
-            MessageContentPart::InputText {
+            MessageContentPart::Text {
                 text: "payload SECRET123".to_string(),
             },
-            MessageContentPart::InputImage {
+            MessageContentPart::Image {
                 image_url: "https://example.com/img?token=SECRET123".to_string(),
                 detail: Some("detail SECRET123".to_string()),
             },
@@ -477,18 +475,18 @@ mod tests {
             MessageContent::Parts(parts) => {
                 assert_eq!(parts.len(), 2);
                 match &parts[0] {
-                    MessageContentPart::InputText { text } => {
+                    MessageContentPart::Text { text } => {
                         assert!(!text.contains("SECRET123"));
                         assert!(text.contains("[REDACTED:secret]"));
                     }
-                    other => panic!("expected InputText, got {other:?}"),
+                    other => panic!("expected Text, got {other:?}"),
                 }
                 match &parts[1] {
-                    MessageContentPart::InputImage { image_url, detail } => {
+                    MessageContentPart::Image { image_url, detail } => {
                         assert!(!image_url.contains("SECRET123"));
                         assert!(detail.as_deref().is_some_and(|d| !d.contains("SECRET123")));
                     }
-                    other => panic!("expected InputImage, got {other:?}"),
+                    other => panic!("expected Image, got {other:?}"),
                 }
             }
             other => panic!("expected Parts, got {other:?}"),
@@ -584,18 +582,18 @@ mod tests {
         assert!(!rendered.contains("wh-receiver-tok"));
 
         // (3) LLM message content.
-        let content = MessageContent::parts(vec![MessageContentPart::InputText {
+        let content = MessageContent::parts(vec![MessageContentPart::Text {
             text: "sk-prod-123 and wh-receiver-tok in content".to_string(),
         }]);
         let redacted_content = sanitize_message_content(content, &secrets);
         match redacted_content {
             MessageContent::Parts(parts) => match &parts[0] {
-                MessageContentPart::InputText { text } => {
+                MessageContentPart::Text { text } => {
                     assert!(!text.contains("sk-prod-123"));
                     assert!(!text.contains("wh-receiver-tok"));
                     assert!(text.contains("[REDACTED:"));
                 }
-                other => panic!("expected InputText, got {other:?}"),
+                other => panic!("expected Text, got {other:?}"),
             },
             other => panic!("expected Parts, got {other:?}"),
         }

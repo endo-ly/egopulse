@@ -3,6 +3,7 @@
 //! SQLite 上の chat/session snapshot と LLM 用の `Message` 表現を相互変換し、
 //! 1 ターンごとの楽観的同時実行制御つき保存を提供する。
 
+use egopulse_core::messages::MessageRole;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use egopulse_core::conversation::{ConversationChanged, ConversationScope, Surfac
 use egopulse_core::error::{EgoPulseError, StorageError};
 use egopulse_core::messages::{Message, MessageContent, ToolCall};
 use egopulse_storage::storage::{
-    SenderKind, SessionSnapshot, StoredMessage, ToolCall as StoredToolCall, ToolState,
+    MessageKind, SenderKind, SessionSnapshot, StoredMessage, ToolCall as StoredToolCall, ToolState,
     call_blocking,
 };
 
@@ -81,178 +82,41 @@ fn stored_history_to_messages(
             .push(tool_call);
     }
 
-    let mut restored_calls_by_message = HashMap::<String, Vec<RestoredToolCall>>::new();
+    let mut assistant_calls = HashMap::<String, Vec<StoredToolCall>>::new();
     for stored in &stored_messages {
-        if stored.sender_kind == SenderKind::Assistant && stored.parent_message_id.is_none() {
-            let ledger_calls = calls_by_message
-                .get(&stored.id)
-                .cloned()
-                .unwrap_or_default();
-            let restored_calls = restore_tool_calls(&stored.id, &stored.content, &ledger_calls);
-            if !restored_calls.is_empty() {
-                restored_calls_by_message.insert(stored.id.clone(), restored_calls);
-            }
+        if stored.sender_kind == SenderKind::Assistant
+            && stored.message_kind == MessageKind::Message
+            && let Some(calls) = calls_by_message.get(&stored.id)
+        {
+            assistant_calls.insert(stored.id.clone(), calls.clone());
         }
     }
 
     let mut history = Vec::with_capacity(stored_messages.len());
     for stored in stored_messages {
+        if stored.message_kind == MessageKind::ToolResultPreview {
+            if let Some(parent_id) = stored.parent_message_id.as_deref()
+                && let Some(calls) = assistant_calls.remove(parent_id)
+            {
+                history.extend(calls.iter().map(persisted_tool_result_message));
+            }
+            continue;
+        }
         match stored.sender_kind {
-            SenderKind::User => history.push(Message::text("user", stored.content)),
-            SenderKind::System => history.push(Message::text("system", stored.content)),
-            SenderKind::Tool => history.push(Message::text("tool", stored.content)),
+            SenderKind::User => history.push(Message::user(stored.content)),
+            SenderKind::System => history.push(Message::system(stored.content)),
             SenderKind::Assistant => {
-                if let Some(parent_id) = stored.parent_message_id.as_deref() {
-                    if let Some(calls) = restored_calls_by_message.get(parent_id) {
-                        let restored_results = restore_tool_results(&stored.content, calls);
-                        if !restored_results.is_empty() {
-                            history.extend(restored_results);
-                            continue;
-                        }
-                    }
-
-                    // Ledger rows may be missing for some restored calls (e.g.
-                    // synthetic calls without a stored row). Keep an
-                    // unstructured summary rather than dropping the result
-                    // when structured reconstruction is unavailable.
-                    history.push(Message::text("tool", stored.content));
-                    continue;
-                }
-
-                if let Some(calls) = restored_calls_by_message.get(&stored.id) {
-                    let mut message =
-                        Message::text("assistant", strip_tool_call_preview(&stored.content));
-                    message.tool_calls = calls.iter().map(|call| call.call.clone()).collect();
+                if let Some(calls) = assistant_calls.get(&stored.id) {
+                    let mut message = Message::assistant(stored.content);
+                    message.tool_calls = calls.iter().map(tool_call_message).collect();
                     history.push(message);
                 } else {
-                    history.push(Message::text("assistant", stored.content));
+                    history.push(Message::assistant(stored.content));
                 }
             }
         }
     }
     history
-}
-
-#[derive(Debug, Clone)]
-struct RestoredToolCall {
-    call: ToolCall,
-    ledger: Option<StoredToolCall>,
-}
-
-#[derive(Debug, Clone)]
-struct ToolResultPreview {
-    is_error: bool,
-    content: String,
-}
-
-fn restore_tool_calls(
-    message_id: &str,
-    content: &str,
-    ledger_calls: &[StoredToolCall],
-) -> Vec<RestoredToolCall> {
-    let preview_names = tool_call_preview_names(content);
-    let mut unmatched_ledger = ledger_calls.to_vec();
-    let mut restored = Vec::with_capacity(preview_names.len().max(ledger_calls.len()));
-
-    for (index, name) in preview_names.into_iter().enumerate() {
-        if let Some(ledger_index) = unmatched_ledger
-            .iter()
-            .position(|call| call.tool_name == name)
-        {
-            let ledger = unmatched_ledger.remove(ledger_index);
-            restored.push(RestoredToolCall {
-                call: tool_call_message(&ledger),
-                ledger: Some(ledger),
-            });
-        } else {
-            restored.push(RestoredToolCall {
-                call: synthetic_tool_call(message_id, index, name),
-                ledger: None,
-            });
-        }
-    }
-
-    restored.extend(unmatched_ledger.into_iter().map(|ledger| RestoredToolCall {
-        call: tool_call_message(&ledger),
-        ledger: Some(ledger),
-    }));
-    restored
-}
-
-fn tool_call_preview_names(content: &str) -> Vec<String> {
-    content
-        .split_once("[tool_call]")
-        .map(|(_, names)| {
-            names
-                .split(',')
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map(ToString::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn synthetic_tool_call(message_id: &str, index: usize, name: String) -> ToolCall {
-    ToolCall {
-        id: format!("restored:{message_id}:{index}"),
-        name,
-        arguments: serde_json::json!({}),
-        invalid_arguments: None,
-    }
-}
-
-fn restore_tool_results(summary: &str, calls: &[RestoredToolCall]) -> Vec<Message> {
-    let previews = tool_result_previews(summary);
-    calls
-        .iter()
-        .enumerate()
-        .map(|(index, call)| match call.ledger.as_ref() {
-            Some(ledger) => persisted_tool_result_message(ledger),
-            None => {
-                let preview = previews.get(index).cloned().unwrap_or(ToolResultPreview {
-                    is_error: true,
-                    content: "tool result was not persisted".to_string(),
-                });
-                preview_tool_result_message(&call.call, preview)
-            }
-        })
-        .collect()
-}
-
-fn tool_result_previews(summary: &str) -> Vec<ToolResultPreview> {
-    let mut previews = Vec::new();
-    for line in summary.lines() {
-        let line = line.trim_end_matches('\r');
-        let parsed = line
-            .strip_prefix("[tool_result]: ")
-            .map(|content| ToolResultPreview {
-                is_error: false,
-                content: content.to_string(),
-            })
-            .or_else(|| {
-                line.strip_prefix("[tool_error]: ")
-                    .map(|content| ToolResultPreview {
-                        is_error: true,
-                        content: content.to_string(),
-                    })
-            });
-
-        if let Some(preview) = parsed {
-            previews.push(preview);
-        } else if let Some(previous) = previews.last_mut() {
-            previous.content.push('\n');
-            previous.content.push_str(line);
-        }
-    }
-
-    if previews.is_empty() && !summary.trim().is_empty() {
-        previews.push(ToolResultPreview {
-            is_error: false,
-            content: summary.to_string(),
-        });
-    }
-    previews
 }
 
 fn tool_call_message(call: &StoredToolCall) -> ToolCall {
@@ -266,14 +130,7 @@ fn tool_call_message(call: &StoredToolCall) -> ToolCall {
 }
 
 fn tool_result_message(call_id: &str, output: &str) -> Message {
-    Message {
-        role: "tool".to_string(),
-        content: MessageContent::text(output),
-        reasoning_content: None,
-        tool_calls: Vec::new(),
-        tool_call_id: Some(call_id.to_string()),
-        finish_reason: None,
-    }
+    Message::tool(call_id, output)
 }
 
 fn persisted_tool_result_message(call: &StoredToolCall) -> Message {
@@ -300,22 +157,6 @@ fn persisted_tool_result_message(call: &StoredToolCall) -> Message {
         "result": error,
     });
     tool_result_message(&call.id, &payload.to_string())
-}
-
-fn preview_tool_result_message(call: &ToolCall, preview: ToolResultPreview) -> Message {
-    let payload = serde_json::json!({
-        "tool": call.name,
-        "status": if preview.is_error { "error" } else { "success" },
-        "result": preview.content,
-    });
-    tool_result_message(&call.id, &payload.to_string())
-}
-
-fn strip_tool_call_preview(content: &str) -> String {
-    content.split_once("[tool_call]").map_or_else(
-        || content.to_string(),
-        |(text, _)| text.trim_end().to_string(),
-    )
 }
 
 /// Loads the trimmed session snapshot used as input for the next agent turn.
@@ -503,7 +344,7 @@ fn repair_orphan_tool_outputs(messages: Vec<Message>) -> Vec<Message> {
     let mut iter = messages.into_iter().peekable();
 
     while let Some(message) = iter.next() {
-        if message.role == "assistant" && !message.tool_calls.is_empty() {
+        if message.role == MessageRole::Assistant && !message.tool_calls.is_empty() {
             let expected_ids = message
                 .tool_calls
                 .iter()
@@ -514,7 +355,7 @@ fn repair_orphan_tool_outputs(messages: Vec<Message>) -> Vec<Message> {
             let mut seen_ids = std::collections::HashSet::new();
             while iter
                 .peek()
-                .is_some_and(|candidate| candidate.role == "tool")
+                .is_some_and(|candidate| candidate.role == MessageRole::Tool)
             {
                 let tool_message = iter.next().expect("peeked tool message exists");
                 if let Some(id) = &tool_message.tool_call_id {
@@ -536,7 +377,7 @@ fn repair_orphan_tool_outputs(messages: Vec<Message>) -> Vec<Message> {
 
 fn orphan_tool_output_message(tool_call_id: String) -> Message {
     Message {
-        role: "tool".to_string(),
+        role: MessageRole::Tool,
         content: MessageContent::text(
             r#"{"status":"error","error":"tool output was missing from the restored session snapshot"}"#,
         ),
@@ -557,9 +398,9 @@ fn loaded_from_recent(snapshot: &SessionSnapshot) -> LoadedSession {
                     .iter()
                     .map(|message| {
                         let role = match message.sender_kind {
-                            SenderKind::Assistant | SenderKind::Tool => "assistant",
-                            SenderKind::User => "user",
-                            SenderKind::System => "system",
+                            SenderKind::Assistant => MessageRole::Assistant,
+                            SenderKind::User => MessageRole::User,
+                            SenderKind::System => MessageRole::System,
                         };
                         Message::text(role, message.content.clone())
                     })
@@ -733,7 +574,9 @@ mod tests {
     use egopulse_core::config::Config;
     use egopulse_core::conversation::{ConversationScope, SurfaceContext};
     use egopulse_core::error::LlmError;
-    use egopulse_core::messages::{Message, MessageContent, MessageContentPart, ToolCall};
+    use egopulse_core::messages::{
+        Message, MessageContent, MessageContentPart, MessageRole, ToolCall,
+    };
     use egopulse_storage::storage::{
         MessageKind, SenderKind, StoredMessage, ToolCall as StoredToolCall, ToolState,
         call_blocking,
@@ -832,16 +675,16 @@ mod tests {
         // Arrange
         let mut user = StoredMessage::user(1, "local_user".to_string(), "inspect".to_string());
         user.id = "user-1".to_string();
-        let mut assistant = StoredMessage::assistant(
+        let mut assistant =
+            StoredMessage::assistant(1, "default".to_string(), "checking".to_string());
+        assistant.id = "assistant-1".to_string();
+        let mut tool_summary = StoredMessage::tool_result_preview(
             1,
             "default".to_string(),
-            "checking [tool_call] shell".to_string(),
+            "[tool_result]: /tmp".to_string(),
+            assistant.id.clone(),
         );
-        assistant.id = "assistant-1".to_string();
-        let mut tool_summary =
-            StoredMessage::assistant(1, "default".to_string(), "[tool_result]: /tmp".to_string());
         tool_summary.id = "tool-summary-1".to_string();
-        tool_summary.parent_message_id = Some(assistant.id.clone());
         let final_message = StoredMessage::assistant(
             1,
             "default".to_string(),
@@ -867,10 +710,10 @@ mod tests {
 
         // Assert
         assert_eq!(history.len(), 4);
-        assert_eq!(history[0].role, "user");
+        assert_eq!(history[0].role, MessageRole::User);
         assert_eq!(history[1].content.as_text_lossy(), "checking");
         assert_eq!(history[1].tool_calls[0].name, "shell");
-        assert_eq!(history[2].role, "tool");
+        assert_eq!(history[2].role, MessageRole::Tool);
         assert_eq!(history[2].tool_call_id.as_deref(), Some("call-1"));
         assert_eq!(
             history[3].content.as_text_lossy(),
@@ -881,18 +724,16 @@ mod tests {
     #[test]
     fn transcript_history_reconstructs_failed_tool_as_error() {
         // Arrange
-        let mut assistant = StoredMessage::assistant(
-            1,
-            "default".to_string(),
-            "running [tool_call] shell".to_string(),
-        );
+        let mut assistant =
+            StoredMessage::assistant(1, "default".to_string(), "running".to_string());
         assistant.id = "assistant-failed".to_string();
-        let mut tool_summary = StoredMessage::assistant(
+        let mut tool_summary = StoredMessage::tool_result_preview(
             1,
             "default".to_string(),
             "[tool_error]: permission denied".to_string(),
+            assistant.id.clone(),
         );
-        tool_summary.parent_message_id = Some(assistant.id.clone());
+        tool_summary.id = "tool-summary-failed".to_string();
         let calls = vec![stored_tool_call(
             "failed-call",
             &assistant.id,
@@ -921,33 +762,37 @@ mod tests {
     }
 
     #[test]
-    fn transcript_history_reconstructs_read_only_tool_from_preview() {
+    fn transcript_history_reconstructs_read_only_tool_from_ledger() {
         // Arrange
-        let mut assistant = StoredMessage::assistant(
-            1,
-            "default".to_string(),
-            "checking [tool_call] read".to_string(),
-        );
+        let mut assistant =
+            StoredMessage::assistant(1, "default".to_string(), "checking".to_string());
         assistant.id = "assistant-read-only".to_string();
-        let mut tool_summary = StoredMessage::assistant(
+        let mut tool_summary = StoredMessage::tool_result_preview(
             1,
             "default".to_string(),
             "[tool_result]: file contents".to_string(),
+            assistant.id.clone(),
         );
-        tool_summary.parent_message_id = Some(assistant.id.clone());
+        tool_summary.id = "tool-summary-read-only".to_string();
+        let calls = vec![stored_tool_call(
+            "read-call",
+            &assistant.id,
+            "read",
+            ToolState::Succeeded,
+            Some(r#"{"tool":"read","status":"success","result":"file contents"}"#),
+            None,
+            None,
+        )];
 
         // Act
-        let history = stored_history_to_messages(vec![assistant, tool_summary], Vec::new());
+        let history = stored_history_to_messages(vec![assistant, tool_summary], calls);
 
         // Assert
         assert_eq!(history.len(), 2, "read-only tool must remain visible");
         assert_eq!(history[0].tool_calls.len(), 1);
         assert_eq!(history[0].tool_calls[0].name, "read");
-        assert_eq!(history[1].role, "tool");
-        assert_eq!(
-            history[1].tool_call_id.as_deref(),
-            Some("restored:assistant-read-only:0")
-        );
+        assert_eq!(history[1].role, MessageRole::Tool);
+        assert_eq!(history[1].tool_call_id.as_deref(), Some("read-call"));
         assert!(!crate::agent_loop::message_format::is_tool_error_message(
             &history[1]
         ));
@@ -957,27 +802,36 @@ mod tests {
     #[test]
     fn transcript_history_reconstructs_mixed_read_only_and_ledger_tools() {
         // Arrange
-        let mut assistant = StoredMessage::assistant(
-            1,
-            "default".to_string(),
-            "checking [tool_call] read, write".to_string(),
-        );
+        let mut assistant =
+            StoredMessage::assistant(1, "default".to_string(), "checking".to_string());
         assistant.id = "assistant-mixed".to_string();
-        let mut tool_summary = StoredMessage::assistant(
+        let mut tool_summary = StoredMessage::tool_result_preview(
             1,
             "default".to_string(),
             "[tool_result]: file contents\n[tool_result]: written".to_string(),
+            assistant.id.clone(),
         );
-        tool_summary.parent_message_id = Some(assistant.id.clone());
-        let calls = vec![stored_tool_call(
-            "write-call",
-            &assistant.id,
-            "write",
-            ToolState::Succeeded,
-            Some(r#"{"tool":"write","status":"success","result":"written"}"#),
-            None,
-            None,
-        )];
+        tool_summary.id = "tool-summary-mixed".to_string();
+        let calls = vec![
+            stored_tool_call(
+                "read-call",
+                &assistant.id,
+                "read",
+                ToolState::Succeeded,
+                Some(r#"{"tool":"read","status":"success","result":"file contents"}"#),
+                None,
+                None,
+            ),
+            stored_tool_call(
+                "write-call",
+                &assistant.id,
+                "write",
+                ToolState::Succeeded,
+                Some(r#"{"tool":"write","status":"success","result":"written"}"#),
+                None,
+                None,
+            ),
+        ];
 
         // Act
         let history = stored_history_to_messages(vec![assistant, tool_summary], calls);
@@ -991,10 +845,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["read", "write"]
         );
-        assert_eq!(
-            history[1].tool_call_id.as_deref(),
-            Some("restored:assistant-mixed:0")
-        );
+        assert_eq!(history[1].tool_call_id.as_deref(), Some("read-call"));
         assert_eq!(history[2].tool_call_id.as_deref(), Some("write-call"));
         assert!(history[1].content.as_text_lossy().contains("file contents"));
         assert!(history[2].content.as_text_lossy().contains("written"));
@@ -1003,18 +854,16 @@ mod tests {
     #[test]
     fn transcript_history_matches_success_and_failure_to_each_call() {
         // Arrange
-        let mut assistant = StoredMessage::assistant(
-            1,
-            "default".to_string(),
-            "attempt [tool_call] write, shell".to_string(),
-        );
+        let mut assistant =
+            StoredMessage::assistant(1, "default".to_string(), "attempt".to_string());
         assistant.id = "assistant-success-failure".to_string();
-        let mut tool_summary = StoredMessage::assistant(
+        let mut tool_summary = StoredMessage::tool_result_preview(
             1,
             "default".to_string(),
             "[tool_result]: written\n[tool_error]: permission denied".to_string(),
+            assistant.id.clone(),
         );
-        tool_summary.parent_message_id = Some(assistant.id.clone());
+        tool_summary.id = "tool-summary-success-failure".to_string();
         let calls = vec![
             stored_tool_call(
                 "success-call",
@@ -1269,8 +1118,8 @@ mod tests {
                 parent_message_id: None,
                 finish_reason: None,
             },
-            Message::text("user", "next"),
-            context_of(vec![Message::text("user", "hello")]),
+            Message::user("next"),
+            context_of(vec![Message::user("hello")]),
             Some(stale_session_revision),
         )
         .await
@@ -1300,12 +1149,12 @@ mod tests {
         let data_url = "data:image/png;base64,AAAA";
 
         let messages = vec![Message {
-            role: "tool".to_string(),
+            role: MessageRole::Tool,
             content: MessageContent::parts(vec![
-                MessageContentPart::InputText {
+                MessageContentPart::Text {
                     text: "Read image file [image/png]".to_string(),
                 },
-                MessageContentPart::InputImage {
+                MessageContentPart::Image {
                     image_url: data_url.to_string(),
                     detail: Some("auto".to_string()),
                 },
@@ -1361,7 +1210,7 @@ mod tests {
             MessageContent::Parts(parts) => {
                 assert!(matches!(
                     parts[1],
-                    MessageContentPart::InputImage { ref image_url, .. } if image_url == data_url
+                    MessageContentPart::Image { ref image_url, .. } if image_url == data_url
                 ));
             }
             other => panic!("expected multimodal content, got {other:?}"),
@@ -1402,7 +1251,7 @@ mod tests {
             MessageContent::Parts(parts) => {
                 assert!(matches!(
                     parts[1],
-                    MessageContentPart::InputText { ref text }
+                    MessageContentPart::Text { ref text }
                     if text.contains("missing image_ref aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
                 ));
             }
@@ -1424,9 +1273,9 @@ mod tests {
             .await
             .expect("chat id");
         let snapshot = vec![
-            Message::text("user", "please inspect"),
+            Message::user("please inspect"),
             Message {
-                role: "assistant".to_string(),
+                role: MessageRole::Assistant,
                 content: MessageContent::text("I will inspect."),
                 reasoning_content: None,
                 tool_calls: vec![ToolCall {
@@ -1438,7 +1287,7 @@ mod tests {
                 tool_call_id: None,
                 finish_reason: None,
             },
-            Message::text("user", "what happened?"),
+            Message::user("what happened?"),
         ];
         super::save_test_session(&state.assets, &state.db, chat_id, snapshot);
 
@@ -1448,7 +1297,7 @@ mod tests {
                 .expect("load messages");
 
         assert_eq!(loaded.context.messages.len(), 4);
-        assert_eq!(loaded.context.messages[2].role, "tool");
+        assert_eq!(loaded.context.messages[2].role, MessageRole::Tool);
         assert_eq!(
             loaded.context.messages[2].tool_call_id.as_deref(),
             Some("call-missing")
@@ -1480,10 +1329,11 @@ mod tests {
             .expect("chat id");
         let snapshot = (0..55)
             .map(|index| {
-                Message::text(
-                    if index % 2 == 0 { "user" } else { "assistant" },
-                    format!("message-{index}"),
-                )
+                if index % 2 == 0 {
+                    Message::user(format!("message-{index}"))
+                } else {
+                    Message::assistant(format!("message-{index}"))
+                }
             })
             .collect::<Vec<_>>();
         super::save_test_session(&state.assets, &state.db, chat_id, snapshot);
@@ -1518,10 +1368,11 @@ mod tests {
             .expect("chat id");
         let seed_messages = (0..51)
             .map(|index| {
-                Message::text(
-                    if index % 2 == 0 { "user" } else { "assistant" },
-                    format!("seed-{index}"),
-                )
+                if index % 2 == 0 {
+                    Message::user(format!("seed-{index}"))
+                } else {
+                    Message::assistant(format!("seed-{index}"))
+                }
             })
             .collect::<Vec<_>>();
         super::save_test_session(&state.assets, &state.db, chat_id, seed_messages.clone());
@@ -1548,7 +1399,7 @@ mod tests {
             finish_reason: None,
         };
         let mut latest_messages = seed_messages.clone();
-        latest_messages.push(Message::text("assistant", "concurrent"));
+        latest_messages.push(Message::assistant("concurrent"));
         let latest_json = egopulse_storage::test_support::session_envelope(
             &serde_json::to_string(&latest_messages).expect("latest json"),
         );
@@ -1566,7 +1417,7 @@ mod tests {
         .expect("advance session");
 
         let mut stale_messages = seed_messages.clone();
-        stale_messages.push(Message::text("user", "next"));
+        stale_messages.push(Message::user("next"));
         let persisted = persist_phase(
             &state.turn_services(),
             ConversationScope::Normal,
@@ -1584,7 +1435,7 @@ mod tests {
                 parent_message_id: None,
                 finish_reason: None,
             },
-            Message::text("user", "next"),
+            Message::user("next"),
             context_of(stale_messages),
             Some(stale_session_revision),
         )
@@ -1793,7 +1644,7 @@ mod tests {
         let message = StoredMessage::assistant(1, "lyre".to_string(), "hello".to_string());
         assert_eq!(message.sender_kind, SenderKind::Assistant);
         let role = match message.sender_kind {
-            SenderKind::Assistant | SenderKind::Tool => "assistant",
+            SenderKind::Assistant => "assistant",
             SenderKind::User => "user",
             SenderKind::System => "system",
         };
@@ -1805,7 +1656,7 @@ mod tests {
         let message = StoredMessage::user(1, "user:cli:default".to_string(), "hi".to_string());
         assert_eq!(message.sender_kind, SenderKind::User);
         let role = match message.sender_kind {
-            SenderKind::Assistant | SenderKind::Tool => "assistant",
+            SenderKind::Assistant => "assistant",
             SenderKind::User => "user",
             SenderKind::System => "system",
         };
@@ -1817,7 +1668,7 @@ mod tests {
         let message = StoredMessage::system(1, "boot complete".to_string());
         assert_eq!(message.sender_kind, SenderKind::System);
         let role = match message.sender_kind {
-            SenderKind::Assistant | SenderKind::Tool => "assistant",
+            SenderKind::Assistant => "assistant",
             SenderKind::User => "user",
             SenderKind::System => "system",
         };
@@ -1825,16 +1676,16 @@ mod tests {
     }
 
     #[test]
-    fn load_session_maps_tool_to_assistant() {
-        let message = StoredMessage::tool(
+    fn load_session_maps_agent_send_to_assistant() {
+        let message = StoredMessage::agent_send(
             1,
             "lyre".to_string(),
             "vega".to_string(),
             "hello".to_string(),
         );
-        assert_eq!(message.sender_kind, SenderKind::Tool);
+        assert_eq!(message.sender_kind, SenderKind::Assistant);
         let role = match message.sender_kind {
-            SenderKind::Assistant | SenderKind::Tool => "assistant",
+            SenderKind::Assistant => "assistant",
             SenderKind::User => "user",
             SenderKind::System => "system",
         };
@@ -1903,9 +1754,9 @@ mod tests {
                 .expect("load messages");
 
         assert_eq!(loaded.context.messages.len(), 2);
-        assert_eq!(loaded.context.messages[0].role, "user");
+        assert_eq!(loaded.context.messages[0].role, MessageRole::User);
         assert_eq!(loaded.context.messages[0].content.as_text_lossy(), "hello");
-        assert_eq!(loaded.context.messages[1].role, "assistant");
+        assert_eq!(loaded.context.messages[1].role, MessageRole::Assistant);
         assert_eq!(
             loaded.context.messages[1].content.as_text_lossy(),
             "response"
@@ -1928,10 +1779,8 @@ mod tests {
             .await
             .expect("chat id");
 
-        let messages: Arc<Vec<Message>> = Arc::new(vec![
-            Message::text("user", "hello"),
-            Message::text("assistant", "hi"),
-        ]);
+        let messages: Arc<Vec<Message>> =
+            Arc::new(vec![Message::user("hello"), Message::assistant("hi")]);
 
         let _persisted = persist_phase(
             &state.turn_services(),
@@ -1950,7 +1799,7 @@ mod tests {
                 parent_message_id: None,
                 finish_reason: None,
             },
-            Message::text("user", "test"),
+            Message::user("test"),
             context_of((*messages).clone()),
             None,
         )
@@ -1984,7 +1833,7 @@ mod tests {
             &state.turn_services(),
             ConversationScope::Normal,
             stored,
-            Message::text("assistant", "hello"),
+            Message::assistant("hello"),
             context_of(Vec::new()),
             None,
         )

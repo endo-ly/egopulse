@@ -129,7 +129,7 @@ GET /api/history?session_key=main&limit=300&before_seq=6524
 | フィールド | 値と契約 |
 |---|---|
 | `sender_kind` | `user` / `assistant` / `system` |
-| `message_kind` | `message` / `agent_send` / `system_event` / `tool_call` / `turn_failure` |
+| `message_kind` | 永続行は `message` / `agent_send` / `system_event` / `turn_failure`、台帳から合成するツールカードは `tool_call` |
 | `finish_reason` | 出力上限停止時 `"max_output_tokens"`、それ以外 `null` |
 | `message_kind: "tool_call"` | `content` に `{tool, status, result, input, attachments}` の JSON |
 | `attachments` | `send_attachment` 配信物 `{id, filename, content_type, size_bytes}` |
@@ -137,7 +137,7 @@ GET /api/history?session_key=main&limit=300&before_seq=6524
 
 `tool_calls.state` からツールカードの `status` への対応は `succeeded` → `success`、`failed` → `error`（サニタイズ済みメッセージ）、`uncertain` → `error`（結果未記録）、`pending` / `running` → `pending`。
 
-エントリは `messages` を `timestamp` 昇順に並べ、各メッセージの直後に紐づくツール呼び出しを `timestamp` 昇順で挿入する。重複するツール結果・発言なしツール呼び出しプレビューは除外し、発言付き呼び出しは発言部分だけを返す（判定は本文の接頭辞ではなく構造で行うため、同じ接頭辞で始まる通常回答は除外されない）。
+エントリは `messages` を `timestamp` 昇順に並べ、各メッセージの直後に紐づくツール呼び出しを `timestamp` 昇順で挿入する。`message_kind = tool_result_preview` の表示用プレビュー行は API から除外し、ツールカードは `tool_calls` 台帳から合成する。assistant の Tool Call 発行行は発言本文だけを保持し、呼び出しはカードとして返す。除外判定は本文の接頭辞ではなく `message_kind` と台帳構造で行う。
 
 ### 2.3 ストリーミングチャット
 

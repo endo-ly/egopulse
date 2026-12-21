@@ -19,6 +19,7 @@
 //!
 //! Summaries are reference material for the next request, never instructions.
 
+use egopulse_core::messages::MessageRole;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -282,7 +283,7 @@ impl FileOperations {
         let mut index = 0;
         while index < messages.len() {
             let message = &messages[index];
-            if message.role != "assistant" || message.tool_calls.is_empty() {
+            if message.role != MessageRole::Assistant || message.tool_calls.is_empty() {
                 index += 1;
                 continue;
             }
@@ -293,7 +294,7 @@ impl FileOperations {
             let mut successful_results = HashSet::new();
             let mut result_index = index + 1;
             while let Some(result) = messages.get(result_index) {
-                if result.role != "tool" {
+                if result.role != MessageRole::Tool {
                     break;
                 }
                 if let Some(tool_call_id) = result.tool_call_id.as_deref() {
@@ -470,11 +471,11 @@ pub(crate) fn should_compact(
 }
 
 fn is_cut_point(message: &Message) -> bool {
-    matches!(message.role.as_str(), "user" | "assistant")
+    matches!(message.role, MessageRole::User | MessageRole::Assistant)
 }
 
 fn is_turn_start(message: &Message) -> bool {
-    message.role == "user"
+    message.role == MessageRole::User
 }
 
 /// Finds the boundary that keeps approximately `keep_recent_tokens` verbatim.
@@ -584,8 +585,8 @@ fn content_text(content: &MessageContent) -> String {
         MessageContent::Parts(parts) => parts
             .iter()
             .map(|part| match part {
-                MessageContentPart::InputText { text } => text.clone(),
-                MessageContentPart::InputImage { .. } => "[image]".to_string(),
+                MessageContentPart::Text { text } => text.clone(),
+                MessageContentPart::Image { .. } => "[image]".to_string(),
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -613,14 +614,14 @@ impl ConversationPart {
 fn conversation_parts(messages: &[Message]) -> Vec<ConversationPart> {
     let mut parts = Vec::new();
     for message in messages {
-        match message.role.as_str() {
-            "user" => {
+        match message.role {
+            MessageRole::User => {
                 let content = content_text(&message.content);
                 if !content.trim().is_empty() {
                     parts.push(ConversationPart::new("User", content));
                 }
             }
-            "assistant" => {
+            MessageRole::Assistant => {
                 let content = content_text(&message.content);
                 if !content.trim().is_empty() {
                     parts.push(ConversationPart::new("Assistant", content));
@@ -635,7 +636,7 @@ fn conversation_parts(messages: &[Message]) -> Vec<ConversationPart> {
                     parts.push(ConversationPart::new("Assistant tool calls", calls));
                 }
             }
-            "tool" => {
+            MessageRole::Tool => {
                 let content = content_text(&message.content);
                 if content.trim().is_empty() {
                     continue;
@@ -842,7 +843,7 @@ async fn request_summary(
     llm: &Arc<dyn LlmProvider>,
     prompt: String,
 ) -> Result<MessagesResponse, LlmError> {
-    let messages = Arc::new(vec![Message::text("user", prompt)]);
+    let messages = Arc::new(vec![Message::user(prompt)]);
     let policy = RetryPolicy::new(tokio::time::Instant::now() + SUMMARY_REQUEST_DEADLINE);
     complete_response(
         policy,
@@ -1508,13 +1509,13 @@ mod tests {
     use crate::llm::tokens::text_chars;
     use egopulse_core::messages::ToolCall;
 
-    fn text(role: &str, content: &str) -> Message {
+    fn text(role: MessageRole, content: &str) -> Message {
         Message::text(role, content)
     }
 
     fn tool_call(id: &str, name: &str, path: &str) -> Message {
         Message {
-            role: "assistant".to_string(),
+            role: MessageRole::Assistant,
             content: MessageContent::text(""),
             reasoning_content: None,
             tool_calls: vec![ToolCall {
@@ -1530,7 +1531,7 @@ mod tests {
 
     fn tool_result(id: &str, body: &str) -> Message {
         Message {
-            role: "tool".to_string(),
+            role: MessageRole::Tool,
             content: MessageContent::text(body),
             reasoning_content: None,
             tool_calls: Vec::new(),
@@ -1581,9 +1582,9 @@ mod tests {
     #[test]
     fn zero_keep_recent_keeps_only_the_last_turn_boundary() {
         let messages = vec![
-            text("user", "first question"),
-            text("assistant", "first answer"),
-            text("user", "second question"),
+            text(MessageRole::User, "first question"),
+            text(MessageRole::Assistant, "first answer"),
+            text(MessageRole::User, "second question"),
         ];
 
         let cut = find_cut_point(&messages, 0);
@@ -1595,9 +1596,9 @@ mod tests {
     #[test]
     fn keeps_the_whole_history_when_it_fits_the_budget() {
         let messages = vec![
-            text("user", "hello"),
-            text("assistant", "hi"),
-            text("user", "how are you"),
+            text(MessageRole::User, "hello"),
+            text(MessageRole::Assistant, "hi"),
+            text(MessageRole::User, "how are you"),
         ];
 
         let cut = find_cut_point(&messages, 20_000);
@@ -1612,11 +1613,11 @@ mod tests {
         let mut messages = Vec::new();
         for index in 0..10 {
             messages.push(text(
-                "user",
+                MessageRole::User,
                 &format!("question {index} {}", "x".repeat(5_000)),
             ));
             messages.push(text(
-                "assistant",
+                MessageRole::Assistant,
                 &format!("answer {index} {}", "y".repeat(5_000)),
             ));
         }
@@ -1628,21 +1629,21 @@ mod tests {
             .map(estimate_message_tokens)
             .sum();
         assert!(kept >= 20_000);
-        assert_eq!(messages[cut.first_kept_index].role, "user");
+        assert_eq!(messages[cut.first_kept_index].role, MessageRole::User);
         assert!(!cut.is_split_turn);
     }
 
     #[test]
     fn never_cuts_at_a_tool_result() {
-        let mut messages = vec![text("user", &"a".repeat(60_000))];
+        let mut messages = vec![text(MessageRole::User, &"a".repeat(60_000))];
         messages.push(tool_call("call_1", "read", "src/main.rs"));
         messages.push(tool_result("call_1", &"r".repeat(60_000)));
-        messages.push(text("assistant", "done"));
-        messages.push(text("user", "next"));
+        messages.push(text(MessageRole::Assistant, "done"));
+        messages.push(text(MessageRole::User, "next"));
 
         let cut = find_cut_point(&messages, 10);
 
-        assert_ne!(messages[cut.first_kept_index].role, "tool");
+        assert_ne!(messages[cut.first_kept_index].role, MessageRole::Tool);
         assert!(
             cut.first_kept_index >= 1,
             "the retained range must not start before the tool call that owns it"
@@ -1652,14 +1653,17 @@ mod tests {
     #[test]
     fn splits_a_turn_when_a_single_turn_exceeds_the_budget() {
         let mut messages = vec![
-            text("user", "older turn"),
-            text("assistant", "older answer"),
+            text(MessageRole::User, "older turn"),
+            text(MessageRole::Assistant, "older answer"),
         ];
-        messages.push(text("user", &format!("big request {}", "x".repeat(60_000))));
+        messages.push(text(
+            MessageRole::User,
+            &format!("big request {}", "x".repeat(60_000)),
+        ));
         messages.push(tool_call("call_1", "read", "src/lib.rs"));
         messages.push(tool_result("call_1", &"r".repeat(60_000)));
-        messages.push(text("assistant", "partial answer"));
-        messages.push(text("assistant", &"z".repeat(60_000)));
+        messages.push(text(MessageRole::Assistant, "partial answer"));
+        messages.push(text(MessageRole::Assistant, &"z".repeat(60_000)));
 
         let cut = find_cut_point(&messages, 20_000);
 
@@ -1680,9 +1684,9 @@ mod tests {
     #[test]
     fn carries_previous_checkpoint_and_file_operations_forward() {
         let mut previous = session(vec![
-            text("user", "old question"),
-            text("assistant", &"old answer ".repeat(1_000)),
-            text("user", "fresh question"),
+            text(MessageRole::User, "old question"),
+            text(MessageRole::Assistant, &"old answer ".repeat(1_000)),
+            text(MessageRole::User, "fresh question"),
         ]);
         previous.checkpoint = Some(CompactionCheckpoint {
             summary: "previous".to_string(),
@@ -1696,9 +1700,9 @@ mod tests {
                 "call_1",
                 r#"{"tool":"read","status":"success","result":"ok"}"#,
             ),
-            text("assistant", "answer"),
-            text("user", &"b".repeat(60_000)),
-            text("assistant", "reply"),
+            text(MessageRole::Assistant, "answer"),
+            text(MessageRole::User, &"b".repeat(60_000)),
+            text(MessageRole::Assistant, "reply"),
         ]);
 
         let preparation = prepare_compaction(&previous, 100).expect("preparation");
@@ -1739,7 +1743,7 @@ mod tests {
             // A later turn may reuse an id. The failure must not erase the
             // earlier success, and the later success must not apply to the
             // earlier failed call.
-            text("user", "next turn"),
+            text(MessageRole::User, "next turn"),
             tool_call("2", "write", "/tmp/old"),
             tool_result_status("2", "error"),
             tool_call("4", "read", "/tmp/later"),
@@ -1769,7 +1773,7 @@ mod tests {
     fn serializes_tool_results_with_a_character_limit() {
         let long = "x".repeat(2050);
         let messages = vec![
-            text("user", "hello"),
+            text(MessageRole::User, "hello"),
             tool_call("call_1", "read", "src/main.rs"),
             tool_result(
                 "call_1",
@@ -1791,7 +1795,7 @@ mod tests {
 
     #[test]
     fn serialization_omits_reasoning() {
-        let mut message = text("assistant", "answer");
+        let mut message = text(MessageRole::Assistant, "answer");
         message.reasoning_content = Some("hidden chain of thought".to_string());
 
         let serialized = conversation_parts(&[message])
@@ -1857,9 +1861,9 @@ mod tests {
     fn a_usage_anchor_is_used_until_the_request_shape_changes() {
         // Arrange
         let mut context = session(vec![
-            text("user", &"one ".repeat(1_000)),
-            text("assistant", &"two ".repeat(1_000)),
-            text("user", &"three ".repeat(1_000)),
+            text(MessageRole::User, &"one ".repeat(1_000)),
+            text(MessageRole::Assistant, &"two ".repeat(1_000)),
+            text(MessageRole::User, &"three ".repeat(1_000)),
         ]);
         context.last_usage = Some(crate::agent_loop::session_snapshot::ContextUsageAnchor {
             after_message_index: 1,
@@ -1903,7 +1907,10 @@ mod tests {
     fn request_only_messages_are_added_to_a_measured_anchor() {
         // Arrange: the anchor was measured without channel context, and the
         // next request prepends a large one.
-        let mut context = session(vec![text("user", "hello"), text("assistant", "hi")]);
+        let mut context = session(vec![
+            text(MessageRole::User, "hello"),
+            text(MessageRole::Assistant, "hi"),
+        ]);
         context.last_usage = Some(crate::agent_loop::session_snapshot::ContextUsageAnchor {
             after_message_index: 1,
             input_tokens: 1_000,
@@ -1917,7 +1924,7 @@ mod tests {
             tools_json: None,
             has_tools: false,
         };
-        let channel_context = text("user", &"channel ".repeat(1_000));
+        let channel_context = text(MessageRole::User, &"channel ".repeat(1_000));
 
         // Act
         let without = project_context_tokens(&prompt, &context, &[], "p/m", "shape", 1.0);
@@ -2025,10 +2032,10 @@ mod tests {
             "The old plan is withdrawn. New decision: keep the newest text. API key: {secret}"
         );
         let session = session(vec![
-            text("user", "old question"),
-            text("assistant", &huge_answer),
-            text("user", &correction),
-            text("user", "fresh question"),
+            text(MessageRole::User, "old question"),
+            text(MessageRole::Assistant, &huge_answer),
+            text(MessageRole::User, &correction),
+            text(MessageRole::User, "fresh question"),
         ]);
         let fixture = CompactionFixture::new(config, &provider, "manual-compact").await;
         let request = fixture.request();
@@ -2101,8 +2108,8 @@ mod tests {
         let oversized = SessionContext {
             checkpoint: None,
             messages: Arc::new(vec![
-                text("user", "old question"),
-                text("user", &"x".repeat(100_000)),
+                text(MessageRole::User, "old question"),
+                text(MessageRole::User, &"x".repeat(100_000)),
             ]),
             last_usage: None,
         };
@@ -2135,9 +2142,9 @@ mod tests {
         let fixture = CompactionFixture::new(config, &provider, "below-minimum").await;
         let request = fixture.request();
         let session = session(vec![
-            text("user", "old question"),
-            text("assistant", "old answer"),
-            text("user", "fresh question"),
+            text(MessageRole::User, "old question"),
+            text(MessageRole::Assistant, "old answer"),
+            text(MessageRole::User, "fresh question"),
         ]);
 
         // Act
@@ -2178,12 +2185,12 @@ mod tests {
         let fixture = CompactionFixture::new(config, &provider, "large-checkpoint").await;
         let request = fixture.request();
         let mut session = session(vec![
-            text("user", "old question"),
+            text(MessageRole::User, "old question"),
             text(
-                "assistant",
+                MessageRole::Assistant,
                 "The earlier plan is withdrawn; the current decision is the correction.",
             ),
-            text("user", "fresh question"),
+            text(MessageRole::User, "fresh question"),
         ]);
         let latest_decision = "The old plan is withdrawn. Latest decision: use plan B.";
         session.checkpoint = Some(CompactionCheckpoint {
@@ -2243,7 +2250,7 @@ mod tests {
         // Act
         let result = generate_summary(
             &request,
-            &[text("user", "new conversation")],
+            &[text(MessageRole::User, "new conversation")],
             Some(&oversized),
             None,
             "history",
@@ -2272,9 +2279,9 @@ mod tests {
             1,
         );
         let mut session = session(vec![
-            text("user", "older question"),
-            text("assistant", "older answer"),
-            text("user", "newest question"),
+            text(MessageRole::User, "older question"),
+            text(MessageRole::Assistant, "older answer"),
+            text(MessageRole::User, "newest question"),
         ]);
         session.checkpoint = Some(CompactionCheckpoint {
             summary: "previous summary".to_string(),
@@ -2339,9 +2346,9 @@ mod tests {
             1,
         );
         let session = session(vec![
-            text("user", &"old question ".repeat(2_000)),
-            text("assistant", "old answer"),
-            text("user", "fresh question"),
+            text(MessageRole::User, &"old question ".repeat(2_000)),
+            text(MessageRole::Assistant, "old answer"),
+            text(MessageRole::User, "fresh question"),
         ]);
         let fixture = CompactionFixture::new(config, &provider, "overflow-compact").await;
         let request = fixture.request();
@@ -2414,9 +2421,9 @@ mod tests {
             200,
         );
         let session = session(vec![
-            text("user", "old question"),
-            text("assistant", "old answer"),
-            text("user", "fresh question"),
+            text(MessageRole::User, "old question"),
+            text(MessageRole::Assistant, "old answer"),
+            text(MessageRole::User, "fresh question"),
         ]);
         let fixture = CompactionFixture::new(config, &provider, "tiny-compact").await;
         let request = fixture.request();
@@ -2454,16 +2461,16 @@ mod tests {
             1,
         );
         let mut messages = vec![
-            text("user", "old question"),
-            text("assistant", "old answer"),
-            text("user", "big request"),
+            text(MessageRole::User, "old question"),
+            text(MessageRole::Assistant, "old answer"),
+            text(MessageRole::User, "big request"),
         ];
         messages.push(tool_call("call_1", "read", "src/lib.rs"));
         messages.push(tool_result(
             "call_1",
             r#"{"tool":"read","status":"success","result":"contents"}"#,
         ));
-        messages.push(text("assistant", &"partial ".repeat(50)));
+        messages.push(text(MessageRole::Assistant, &"partial ".repeat(50)));
         let session = session(messages);
         let fixture = CompactionFixture::new(config, &provider, "split-compact").await;
         let request = fixture.request();
@@ -2503,7 +2510,10 @@ mod tests {
             dir.path().to_string_lossy().to_string(),
             1,
         );
-        let session = session(vec![text("user", "hello"), text("assistant", "hi")]);
+        let session = session(vec![
+            text(MessageRole::User, "hello"),
+            text(MessageRole::Assistant, "hi"),
+        ]);
         let fixture = CompactionFixture::new(config, &provider, "small-compact").await;
         let request = fixture.request();
 
@@ -2520,7 +2530,10 @@ mod tests {
     #[test]
     fn a_measured_context_is_not_rescaled_when_the_request_is_unchanged() {
         // Arrange: the anchor describes exactly the current request overhead.
-        let mut context = session(vec![text("user", "hello"), text("assistant", "hi")]);
+        let mut context = session(vec![
+            text(MessageRole::User, "hello"),
+            text(MessageRole::Assistant, "hi"),
+        ]);
         let prompt = PromptContext {
             system_prompt: "system prompt",
             tools_json: Some("[{\"name\":\"read\"}]"),
@@ -2549,7 +2562,10 @@ mod tests {
     #[test]
     fn a_smaller_request_overhead_reduces_the_projection() {
         // Arrange: the measured request carried a much larger channel context.
-        let mut context = session(vec![text("user", "hello"), text("assistant", "hi")]);
+        let mut context = session(vec![
+            text(MessageRole::User, "hello"),
+            text(MessageRole::Assistant, "hi"),
+        ]);
         let prompt = PromptContext {
             system_prompt: "",
             tools_json: None,

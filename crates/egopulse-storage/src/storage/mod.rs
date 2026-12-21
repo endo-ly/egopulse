@@ -315,28 +315,38 @@ impl StoredMessage {
         parent_message_id: String,
     ) -> Self {
         let mut message = Self::assistant(chat_id, sender_id, content);
+        message.message_kind = MessageKind::ToolResultPreview;
         message.parent_message_id = Some(parent_message_id);
         message
     }
 
     pub fn system(chat_id: i64, content: String) -> Self {
-        Self::new(
+        let mut message = Self::new(
             chat_id,
             "system".to_string(),
             content,
             SenderKind::System,
             None,
-        )
+        );
+        message.message_kind = MessageKind::SystemEvent;
+        message
     }
 
-    pub fn tool(chat_id: i64, sender_id: String, recipient_id: String, content: String) -> Self {
-        Self::new(
+    pub fn agent_send(
+        chat_id: i64,
+        sender_id: String,
+        recipient_id: String,
+        content: String,
+    ) -> Self {
+        let mut message = Self::new(
             chat_id,
             sender_id,
             content,
-            SenderKind::Tool,
+            SenderKind::Assistant,
             Some(recipient_id),
-        )
+        );
+        message.message_kind = MessageKind::AgentSend;
+        message
     }
 }
 
@@ -406,7 +416,7 @@ define_enum! {
         Message => "message",
         AgentSend => "agent_send",
         SystemEvent => "system_event",
-        ToolCall => "tool_call",
+        ToolResultPreview => "tool_result_preview",
         // A Turn or Pulse activation ended without a result. Persisted into the
         // conversation so the failure survives a reload, and appended to the
         // LLM session snapshot as a system event so the agent knows about it.
@@ -420,7 +430,6 @@ define_enum! {
         User => "user",
         Assistant => "assistant",
         System => "system",
-        Tool => "tool",
     }
 }
 

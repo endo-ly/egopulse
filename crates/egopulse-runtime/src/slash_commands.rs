@@ -825,7 +825,7 @@ mod tests {
     use egopulse_core::config::{AgentId, Config};
     use egopulse_core::conversation::{ConversationScope, SurfaceContext};
     use egopulse_core::error::LlmError;
-    use egopulse_core::messages::Message;
+    use egopulse_core::messages::{Message, MessageRole};
     use egopulse_storage::storage::{MessageKind, SenderKind, StoredMessage, call_blocking};
 
     use super::{
@@ -944,9 +944,9 @@ mod tests {
     /// Seeds a session long enough that manual compaction has a boundary.
     async fn seed_compactable_session(state: &TurnContext, chat_id: i64) {
         let messages = vec![
-            Message::text("user", "old question"),
-            Message::text("assistant", "old answer ".repeat(10_000)),
-            Message::text("user", "fresh question"),
+            Message::user("old question"),
+            Message::assistant("old answer ".repeat(10_000)),
+            Message::user("fresh question"),
         ];
         crate::agent_loop::session::save_test_session(&state.assets, &state.db, chat_id, messages);
     }
@@ -1091,7 +1091,7 @@ mod tests {
         let checkpoint = loaded.context.checkpoint.expect("saved checkpoint");
         assert!(checkpoint.summary.contains("summary"));
         assert_eq!(loaded.context.messages.len(), 2);
-        assert_eq!(loaded.context.messages[0].role, "assistant");
+        assert_eq!(loaded.context.messages[0].role, MessageRole::Assistant);
         assert_eq!(
             loaded.context.messages[1].content.as_text_lossy(),
             "fresh question"

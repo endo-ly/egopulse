@@ -522,10 +522,10 @@ impl<'a> AgentLoop<'a> {
             suffix.extend(retry.iter().cloned());
         }
         if let Some(guard) = iteration_guard(iteration) {
-            suffix.push(Message::text("user", guard));
+            suffix.push(Message::user(guard));
         }
         if guard_tracker.limit_reached() {
-            suffix.push(Message::text("user", GUARD_DENIAL_WRAP_GUARD));
+            suffix.push(Message::user(GUARD_DENIAL_WRAP_GUARD));
         }
         RequestScope {
             prefix: if iteration == 1 {
@@ -968,7 +968,7 @@ pub(crate) fn append_guard_denial_wrap(
         return messages;
     }
     let mut messages = (*messages).clone();
-    messages.push(Message::text("user", GUARD_DENIAL_WRAP_GUARD));
+    messages.push(Message::user(GUARD_DENIAL_WRAP_GUARD));
     Arc::new(messages)
 }
 
@@ -990,7 +990,7 @@ pub(crate) fn messages_for_iteration(
         return Arc::clone(messages);
     };
     let mut request_messages = (**messages).clone();
-    request_messages.push(Message::text("user", guard));
+    request_messages.push(Message::user(guard));
     Arc::new(request_messages)
 }
 
@@ -1081,6 +1081,7 @@ mod tests {
     use crate::llm::MessagesResponse;
     use crate::tools::{Tool, ToolExecutionContext, ToolResult};
     use egopulse_core::conversation::ConversationScope;
+    use egopulse_core::messages::MessageRole;
     use egopulse_core::messages::ToolCall;
     use egopulse_storage::storage::call_blocking;
     use serial_test::serial;
@@ -1302,8 +1303,8 @@ mod tests {
             &state.db,
             chat_id,
             vec![
-                Message::text("user", "old question"),
-                Message::text("assistant", "old answer"),
+                Message::user("old question"),
+                Message::assistant("old answer"),
             ],
         );
 
@@ -1498,8 +1499,8 @@ mod tests {
             &state.db,
             chat_id,
             vec![
-                Message::text("user", "old question"),
-                Message::text("assistant", "old answer"),
+                Message::user("old question"),
+                Message::assistant("old answer"),
             ],
         );
 
@@ -1522,7 +1523,7 @@ mod tests {
             "the retried request must start with the checkpoint"
         );
         let suffix = &retried[retried.len() - 2..];
-        assert_eq!(suffix[0].role, "assistant");
+        assert_eq!(suffix[0].role, MessageRole::Assistant);
         assert_eq!(
             suffix[0].content.as_text_lossy(),
             "I will inspect the files."
@@ -1567,8 +1568,8 @@ mod tests {
             &state.db,
             chat_id,
             vec![
-                Message::text("user", "old question"),
-                Message::text("assistant", "old answer"),
+                Message::user("old question"),
+                Message::assistant("old answer"),
             ],
         );
 
@@ -1857,7 +1858,7 @@ mod tests {
         let requests = provider.seen_messages();
         assert!(
             requests[1].iter().any(|message| {
-                message.role == "tool"
+                message.role == MessageRole::Tool
                     && message.tool_call_id.as_deref() == Some("truncated-write")
                     && message.content.as_text_lossy().contains("truncated")
             }),
@@ -2041,10 +2042,10 @@ mod tests {
             &state.db,
             chat_id,
             vec![
-                Message::text("user", "old question"),
-                Message::text("assistant", "old answer ".repeat(5_000)),
-                Message::text("user", "another question"),
-                Message::text("assistant", "another answer"),
+                Message::user("old question"),
+                Message::assistant("old answer ".repeat(5_000)),
+                Message::user("another question"),
+                Message::assistant("another answer"),
             ],
         );
         provider.watch(Arc::clone(&state.db), chat_id);
@@ -2234,8 +2235,8 @@ mod tests {
             &state.db,
             chat_id,
             vec![
-                egopulse_core::messages::Message::text("user", "old question"),
-                egopulse_core::messages::Message::text("assistant", "old answer"),
+                egopulse_core::messages::Message::user("old question"),
+                egopulse_core::messages::Message::assistant("old answer"),
             ],
         );
         chat_id
@@ -2526,7 +2527,7 @@ mod tests {
     #[test]
     fn messages_for_iteration_adds_warning_guards_only_in_final_window() {
         // Arrange
-        let messages = Arc::new(vec![Message::text("user", "inspect")]);
+        let messages = Arc::new(vec![Message::user("inspect")]);
 
         // Act
         let before_warning =
@@ -2573,7 +2574,7 @@ mod tests {
         match action {
             LoopAction::Retry(suffix) => {
                 assert_eq!(suffix.len(), 2);
-                assert_eq!(suffix[0].role, "assistant");
+                assert_eq!(suffix[0].role, MessageRole::Assistant);
                 assert!(suffix[1].content.as_text_lossy().contains("runtime_guard"));
             }
             LoopAction::Done { .. } => {
@@ -2901,14 +2902,7 @@ mod tests {
 
         // Assert
         let spoken: Vec<&str> = window.iter().map(|m| m.content.as_str()).collect();
-        assert_eq!(
-            spoken,
-            vec![
-                "read the note",
-                "checking again [tool_call] read",
-                "all done"
-            ]
-        );
+        assert_eq!(spoken, vec!["read the note", "checking again", "all done"]);
         assert!(tool_output.is_empty(), "{tool_output:?}");
     }
 

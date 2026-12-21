@@ -728,7 +728,7 @@ pub(crate) async fn ask(config: Config, prompt: &str) -> Result<String, EgoPulse
         &config.resolve_global_llm(),
         &egopulse_runtime::llm::HeaderContext::process_global(),
     )?;
-    let messages = Arc::new(vec![Message::text("user", prompt)]);
+    let messages = Arc::new(vec![Message::user(prompt)]);
     // Bound the whole request (attempts and waits included) so retries restore
     // transient failures without extending the command's worst case.
     let policy =

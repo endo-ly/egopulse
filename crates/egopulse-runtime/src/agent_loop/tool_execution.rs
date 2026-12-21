@@ -1,5 +1,6 @@
 //! Safe execution of validated tool calls and durable tool outcomes.
 
+use egopulse_core::messages::MessageRole;
 use std::sync::Arc;
 
 use crate::agent_loop::TurnServices;
@@ -277,7 +278,7 @@ impl<'a> ToolExecutor<'a> {
         finished_at: String,
     ) -> ExecutedToolCall {
         let message = Message {
-            role: "tool".to_string(),
+            role: MessageRole::Tool,
             content: tool_message_content(&payload, &result),
             reasoning_content: None,
             tool_calls: Vec::new(),
@@ -559,6 +560,7 @@ fn summarize_tool_result_messages(tool_messages: &[Message]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egopulse_core::messages::MessageRole;
     use serde_json::json;
 
     fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> ToolCall {
@@ -606,7 +608,7 @@ mod tests {
             result: ToolResult::success("alpha".to_string()),
             payload: json!({"tool": "read", "status": "success", "result": "alpha"}).to_string(),
             message: Message {
-                role: "tool".to_string(),
+                role: MessageRole::Tool,
                 content: egopulse_core::messages::MessageContent::text(
                     json!({"tool": "read", "status": "success", "result": "alpha"}).to_string(),
                 ),
@@ -624,7 +626,7 @@ mod tests {
             result: ToolResult::success("beta".to_string()),
             payload: json!({"tool": "grep", "status": "success", "result": "beta"}).to_string(),
             message: Message {
-                role: "tool".to_string(),
+                role: MessageRole::Tool,
                 content: egopulse_core::messages::MessageContent::text(
                     json!({"tool": "grep", "status": "success", "result": "beta"}).to_string(),
                 ),
@@ -658,6 +660,7 @@ mod tests {
 
 #[cfg(test)]
 mod integration_tests {
+    use egopulse_core::messages::MessageRole;
     use serial_test::serial;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1614,7 +1617,10 @@ mod integration_tests {
         let seen = provider.seen_messages();
         assert_eq!(seen.len(), 2, "should have 2 LLM calls");
         let second_call = &seen[1];
-        let tool_msgs: Vec<_> = second_call.iter().filter(|m| m.role == "tool").collect();
+        let tool_msgs: Vec<_> = second_call
+            .iter()
+            .filter(|m| m.role == MessageRole::Tool)
+            .collect();
         assert_eq!(tool_msgs.len(), 3);
         assert_eq!(
             tool_msgs[0].tool_call_id.as_deref(),

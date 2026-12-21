@@ -14,8 +14,8 @@ use crate::llm::LlmProvider;
 use egopulse_core::messages::Message;
 use egopulse_core::util::text::truncate_by_chars;
 use egopulse_storage::storage::{
-    EpisodeEvent, EpisodeEventCertainty, EpisodeEventKind, EpisodeSourceRef, SenderKind,
-    StoredMessage,
+    EpisodeEvent, EpisodeEventCertainty, EpisodeEventKind, EpisodeSourceRef, MessageKind,
+    SenderKind, StoredMessage,
 };
 
 use super::SleepBatchError;
@@ -200,10 +200,9 @@ pub(crate) async fn send_extract_events_request(
     chunk_index: usize,
     total_chunks: usize,
 ) -> Result<(ExtractEventsOutput, i64, i64), SleepBatchError> {
-    let user_message = Message::text(
-        "user",
-        format!("Extract episode events from chunk {chunk_index} of {total_chunks}."),
-    );
+    let user_message = Message::user(format!(
+        "Extract episode events from chunk {chunk_index} of {total_chunks}."
+    ));
     let response = super::llm_call::send(
         provider,
         agent_id,
@@ -228,8 +227,8 @@ pub(crate) async fn send_extract_events_request(
 
             let retry_messages = vec![
                 user_message,
-                Message::text("assistant", &response.content),
-                Message::text("user", EVENTS_RETRY_GUARD),
+                Message::assistant(&response.content),
+                Message::user(EVENTS_RETRY_GUARD),
             ];
             let retry_response = super::llm_call::send(
                 provider,
@@ -321,20 +320,18 @@ pub(super) async fn run_extract_events_for_chunks(
 }
 
 fn message_role(msg: &StoredMessage) -> &'static str {
-    // Tool results are stored as assistant messages linked to their call.
-    if msg.parent_message_id.is_some() {
+    if msg.message_kind == MessageKind::ToolResultPreview {
         return "tool";
     }
     match msg.sender_kind {
         SenderKind::User => "user",
         SenderKind::Assistant => "assistant",
         SenderKind::System => "system",
-        SenderKind::Tool => "tool",
     }
 }
 
 fn sanitized_message_body(msg: &StoredMessage) -> String {
-    let content = if msg.sender_kind == SenderKind::Tool {
+    let content = if msg.message_kind == MessageKind::ToolResultPreview {
         truncate_by_chars(&msg.content, MAX_TOOL_RESULT_TEXT_CHARS)
     } else {
         msg.content.clone()
@@ -881,6 +878,22 @@ mod tests {
     fn messages_to_extract_lines_format_and_sanitize_a_conversation_fixture() {
         // Arrange
         let long_content = "A".repeat(300);
+        let mut m3 = make_message(
+            "m3",
+            1,
+            SenderKind::Assistant,
+            &long_content,
+            "2025-01-01T00:00:02Z",
+        );
+        m3.message_kind = MessageKind::ToolResultPreview;
+        let mut m4 = make_message(
+            "m4",
+            1,
+            SenderKind::Assistant,
+            "short",
+            "2025-01-01T00:00:03Z",
+        );
+        m4.message_kind = MessageKind::ToolResultPreview;
         let messages = vec![
             make_message(
                 "m1",
@@ -896,14 +909,8 @@ mod tests {
                 "<thinking>internal</thinking>visible",
                 "2025-01-01T00:00:01Z",
             ),
-            make_message(
-                "m3",
-                1,
-                SenderKind::Tool,
-                &long_content,
-                "2025-01-01T00:00:02Z",
-            ),
-            make_message("m4", 1, SenderKind::Tool, "short", "2025-01-01T00:00:03Z"),
+            m3,
+            m4,
             StoredMessage::tool_result_preview(
                 1,
                 "agent".to_string(),

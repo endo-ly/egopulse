@@ -20,13 +20,11 @@ const MESSAGE_SELECT_COLUMNS: &str = "m.id, m.chat_id, m.sender_id, m.content, m
      m.timestamp, m.message_kind, m.recipient_agent_id, m.seq, m.turn_id, m.parent_message_id, \
      m.finish_reason";
 
-/// Tool activity is stored as ordinary assistant messages: results carry a
-/// `parent_message_id`, and calls without narration consist of the
-/// `[tool_call] {names}` marker alone and own rows in `tool_calls`.
+/// Conversational rows are normal user/assistant messages. Tool result
+/// previews own a dedicated `message_kind` and are never part of recall.
 const CONVERSATIONAL_MESSAGE_PREDICATE: &str = "m.seq IS NOT NULL AND m.message_kind = 'message' \
      AND m.sender_kind IN ('user', 'assistant') AND m.parent_message_id IS NULL \
-     AND NOT (substr(m.content, 1, 12) = '[tool_call] ' AND EXISTS( \
-         SELECT 1 FROM tool_calls t WHERE t.chat_id = m.chat_id AND t.message_id = m.id))";
+     AND m.content <> ''";
 
 const SEARCHABLE_CHAT_PREDICATE: &str = "c.chat_type NOT IN ('channel_log', 'voice')";
 
@@ -1169,7 +1167,7 @@ mod tests {
                 id: "msg-kind".into(),
                 seq: Some(2),
                 sender_kind: SenderKind::Assistant,
-                message_kind: MessageKind::ToolCall,
+                message_kind: MessageKind::ToolResultPreview,
                 content: "検索対象のキーワード".into(),
                 ..Default::default()
             },
@@ -1180,6 +1178,7 @@ mod tests {
                 id: "msg-tool-result".into(),
                 seq: Some(4),
                 sender_kind: SenderKind::Assistant,
+                message_kind: MessageKind::ToolResultPreview,
                 parent_message_id: Some("msg-ok".into()),
                 content: "検索対象のキーワード".into(),
                 ..Default::default()
@@ -1336,7 +1335,8 @@ mod tests {
             MessageRow {
                 id: "m2".into(),
                 seq: Some(2),
-                sender_kind: SenderKind::Tool,
+                sender_kind: SenderKind::Assistant,
+                message_kind: MessageKind::ToolResultPreview,
                 timestamp: "2026-01-01T00:00:02Z".into(),
                 content: "tool-row".into(),
                 ..Default::default()
@@ -1359,6 +1359,7 @@ mod tests {
                 id: "m4".into(),
                 seq: Some(4),
                 sender_kind: SenderKind::Assistant,
+                message_kind: MessageKind::ToolResultPreview,
                 parent_message_id: Some("m3".into()),
                 timestamp: "2026-01-01T00:00:04Z".into(),
                 content: "[tool_result]: ok".into(),

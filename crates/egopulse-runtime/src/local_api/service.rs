@@ -1,5 +1,6 @@
 //! Runtime-owned handlers for local API operations.
 
+use egopulse_core::messages::MessageRole;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -344,9 +345,9 @@ fn messages_to_entries(messages: &[egopulse_core::messages::Message]) -> Vec<Tra
     let mut tools = HashMap::new();
     for message in messages {
         let text = message.content.as_text_lossy();
-        match message.role.as_str() {
-            "user" => entries.push(TranscriptEntry::User { text }),
-            "assistant" => {
+        match message.role {
+            MessageRole::User => entries.push(TranscriptEntry::User { text }),
+            MessageRole::Assistant => {
                 if !text.trim().is_empty() {
                     entries.push(TranscriptEntry::Assistant { text });
                 }
@@ -359,7 +360,7 @@ fn messages_to_entries(messages: &[egopulse_core::messages::Message]) -> Vec<Tra
                     });
                 }
             }
-            "tool" => {
+            MessageRole::Tool => {
                 let call_id = message.tool_call_id.clone().unwrap_or_default();
                 let (name, _) = tools
                     .get(&call_id)
@@ -376,8 +377,7 @@ fn messages_to_entries(messages: &[egopulse_core::messages::Message]) -> Vec<Tra
                     duration_ms: None,
                 });
             }
-            "system" => entries.push(TranscriptEntry::System { text }),
-            _ => entries.push(TranscriptEntry::Assistant { text }),
+            MessageRole::System => entries.push(TranscriptEntry::System { text }),
         }
     }
     entries
@@ -470,6 +470,7 @@ async fn write_error(
 
 #[cfg(test)]
 mod tests {
+    use egopulse_core::messages::MessageRole;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1231,9 +1232,9 @@ mod tests {
     fn transcript_conversion_preserves_tool_lifecycle() {
         // Arrange
         let messages = vec![
-            Message::text("user", "inspect"),
+            Message::user("inspect"),
             Message {
-                role: "assistant".to_string(),
+                role: MessageRole::Assistant,
                 content: MessageContent::text(""),
                 reasoning_content: None,
                 tool_calls: vec![ToolCall {
@@ -1246,7 +1247,7 @@ mod tests {
                 finish_reason: None,
             },
             Message {
-                role: "tool".to_string(),
+                role: MessageRole::Tool,
                 content: MessageContent::text(
                     r#"{"tool":"shell","status":"success","result":"/tmp"}"#,
                 ),

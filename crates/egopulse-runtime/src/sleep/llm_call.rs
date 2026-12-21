@@ -261,7 +261,7 @@ mod tests {
     }
 
     fn request() -> Arc<Vec<Message>> {
-        Arc::new(vec![Message::text("user", "hello")])
+        Arc::new(vec![Message::user("hello")])
     }
 
     #[tokio::test(start_paused = true)]

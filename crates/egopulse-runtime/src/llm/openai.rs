@@ -799,7 +799,7 @@ mod tests {
     use crate::llm::{LlmProvider, LlmUsage, StreamedResponse};
     use egopulse_core::config::ResolvedLlmConfig;
     use egopulse_core::messages::{
-        Message, MessageContent, MessageContentPart, ToolCall, TruncationReason,
+        Message, MessageContent, MessageContentPart, MessageRole, ToolCall, TruncationReason,
     };
 
     use bytes::Bytes;
@@ -817,7 +817,7 @@ mod tests {
     }
 
     fn message(content: &str) -> Arc<Vec<Message>> {
-        Arc::new(vec![Message::text("user", content)])
+        Arc::new(vec![Message::user(content)])
     }
 
     #[tokio::test]
@@ -1288,12 +1288,12 @@ mod tests {
 
     fn multimodal_message() -> Arc<Vec<Message>> {
         Arc::new(vec![Message {
-            role: "user".to_string(),
+            role: MessageRole::User,
             content: MessageContent::parts(vec![
-                MessageContentPart::InputText {
+                MessageContentPart::Text {
                     text: "describe this image".to_string(),
                 },
-                MessageContentPart::InputImage {
+                MessageContentPart::Image {
                     image_url: "data:image/png;base64,AAAA".to_string(),
                     detail: Some("auto".to_string()),
                 },
@@ -1567,8 +1567,8 @@ mod tests {
             max_output_tokens_source: egopulse_core::config::ModelValueSource::Configured,
         };
         let provider = OpenAiProvider::new(&llm_config).expect("provider");
-        let mut image = Message::text("user", "look");
-        image.content = MessageContent::parts(vec![MessageContentPart::InputImage {
+        let mut image = Message::user("look");
+        image.content = MessageContent::parts(vec![MessageContentPart::Image {
             image_url: "data:image/png;base64,AA==".to_string(),
             detail: None,
         }]);

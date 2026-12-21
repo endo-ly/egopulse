@@ -60,8 +60,8 @@ fn content_chars(content: &MessageContent) -> usize {
         MessageContent::Parts(parts) => parts
             .iter()
             .map(|part| match part {
-                MessageContentPart::InputText { text } => text_chars(text),
-                MessageContentPart::InputImage { .. } => ESTIMATED_IMAGE_CHARS,
+                MessageContentPart::Text { text } => text_chars(text),
+                MessageContentPart::Image { .. } => ESTIMATED_IMAGE_CHARS,
             })
             .sum(),
     }
@@ -161,9 +161,9 @@ pub(crate) fn max_output_tokens_for_request(
 mod tests {
     use super::*;
 
-    use egopulse_core::messages::{Message, ToolCall};
+    use egopulse_core::messages::{Message, MessageRole, ToolCall};
 
-    fn text(role: &str, content: &str) -> Message {
+    fn text(role: MessageRole, content: &str) -> Message {
         Message::text(role, content)
     }
 
@@ -172,7 +172,7 @@ mod tests {
         // Arrange: ASCII, CJK, emoji, reasoning, and tool arguments exercise
         // the UTF-16 length and the non-content fields.
         let assistant = Message {
-            role: "assistant".to_string(),
+            role: MessageRole::Assistant,
             content: MessageContent::text("ok"),
             reasoning_content: Some("1234".to_string()),
             tool_calls: vec![ToolCall {
@@ -186,9 +186,15 @@ mod tests {
         };
 
         // Act & Assert
-        assert_eq!(estimate_message_tokens(&text("user", "hello world")), 3);
-        assert_eq!(estimate_message_tokens(&text("user", "こんにちは世界")), 2);
-        assert_eq!(estimate_message_tokens(&text("user", "😀😀")), 1);
+        assert_eq!(
+            estimate_message_tokens(&text(MessageRole::User, "hello world")),
+            3
+        );
+        assert_eq!(
+            estimate_message_tokens(&text(MessageRole::User, "こんにちは世界")),
+            2
+        );
+        assert_eq!(estimate_message_tokens(&text(MessageRole::User, "😀😀")), 1);
         assert_eq!(estimate_message_tokens(&assistant), 6);
     }
 
@@ -196,8 +202,8 @@ mod tests {
     fn image_parts_use_a_fixed_character_budget() {
         // Arrange
         let message = Message {
-            role: "user".to_string(),
-            content: MessageContent::Parts(vec![MessageContentPart::InputImage {
+            role: MessageRole::User,
+            content: MessageContent::Parts(vec![MessageContentPart::Image {
                 image_url: "data:image/png;base64,AAAA".to_string(),
                 detail: None,
             }]),

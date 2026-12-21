@@ -26,10 +26,38 @@ pub struct ToolDefinition {
     pub parameters: serde_json::Value,
 }
 
+/// Role of a chat message sent to or received from an LLM provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageRole {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+impl MessageRole {
+    /// Stable wire and display name for the role.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::Tool => "tool",
+        }
+    }
+}
+
+impl std::fmt::Display for MessageRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Chat message in a conversation.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Message {
-    pub role: String,
+    pub role: MessageRole,
     pub content: MessageContent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
@@ -59,9 +87,9 @@ pub enum MessageContent {
 #[allow(clippy::enum_variant_names)]
 pub enum MessageContentPart {
     #[serde(rename = "input_text")]
-    InputText { text: String },
+    Text { text: String },
     #[serde(rename = "input_image")]
-    InputImage {
+    Image {
         image_url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
@@ -87,7 +115,7 @@ impl MessageContent {
 
     /// Returns `true` if the content includes at least one image part.
     pub fn is_multimodal(&self) -> bool {
-        matches!(self, Self::Parts(parts) if parts.iter().any(|part| matches!(part, MessageContentPart::InputImage { .. })))
+        matches!(self, Self::Parts(parts) if parts.iter().any(|part| matches!(part, MessageContentPart::Image { .. })))
     }
 
     /// Extract all text, discarding images (lossy conversion).
@@ -97,8 +125,8 @@ impl MessageContent {
             Self::Parts(parts) => parts
                 .iter()
                 .filter_map(|part| match part {
-                    MessageContentPart::InputText { text } => Some(text.clone()),
-                    MessageContentPart::InputImage { .. } => None,
+                    MessageContentPart::Text { text } => Some(text.clone()),
+                    MessageContentPart::Image { .. } => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -113,15 +141,37 @@ impl MessageContent {
 
 impl Message {
     /// Create a plain-text message with the given role.
-    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
+    pub fn text(role: MessageRole, content: impl Into<String>) -> Self {
         Self {
-            role: role.into(),
+            role,
             content: MessageContent::text(content),
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             finish_reason: None,
         }
+    }
+
+    /// Create a plain-text system message.
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::text(MessageRole::System, content)
+    }
+
+    /// Create a plain-text user message.
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::text(MessageRole::User, content)
+    }
+
+    /// Create a plain-text assistant message.
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self::text(MessageRole::Assistant, content)
+    }
+
+    /// Create a plain-text tool result message.
+    pub fn tool(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        let mut message = Self::text(MessageRole::Tool, content);
+        message.tool_call_id = Some(tool_call_id.into());
+        message
     }
 }
 
@@ -150,5 +200,37 @@ impl TruncationReason {
     /// Text shown next to a truncated answer on text-only channels.
     pub fn notice(self) -> &'static str {
         "The response stopped at the output limit, so it may be incomplete."
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Message, MessageRole};
+
+    #[test]
+    fn roles_serialize_as_lowercase_wire_names() {
+        for (role, expected) in [
+            (MessageRole::System, "\"system\""),
+            (MessageRole::User, "\"user\""),
+            (MessageRole::Assistant, "\"assistant\""),
+            (MessageRole::Tool, "\"tool\""),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&role).expect("serialize role"),
+                expected
+            );
+            assert_eq!(role.as_str(), expected.trim_matches('"'));
+            assert_eq!(role.to_string(), expected.trim_matches('"'));
+        }
+    }
+
+    #[test]
+    fn constructors_set_role_and_tool_call_id() {
+        assert_eq!(Message::system("s").role, MessageRole::System);
+        assert_eq!(Message::user("u").role, MessageRole::User);
+        assert_eq!(Message::assistant("a").role, MessageRole::Assistant);
+        let tool = Message::tool("call-1", "result");
+        assert_eq!(tool.role, MessageRole::Tool);
+        assert_eq!(tool.tool_call_id.as_deref(), Some("call-1"));
     }
 }

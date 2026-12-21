@@ -8,7 +8,7 @@ use egopulse_core::error::StorageError;
 ///
 /// スキーマを変更する際はこの値をインクリメントし、
 /// `run_migrations` に対応する `if version < N` ブロックを追加する。
-pub(super) const SCHEMA_VERSION: i64 = 28;
+pub(super) const SCHEMA_VERSION: i64 = 29;
 
 /// `db_meta` に格納されたスキーマバージョンを読み取る。
 ///
@@ -1418,6 +1418,36 @@ pub(super) fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         version = 28;
     }
 
+    if version < 29 {
+        let tx = conn.unchecked_transaction()?;
+        // Normalize the persisted message taxonomy:
+        // - agent_send rows use sender_kind=assistant (agent is the sender)
+        // - legacy tool_call rows and parent-linked tool previews are previews
+        // - assistant tool-call narration no longer carries the text marker
+        tx.execute_batch(
+            "UPDATE messages SET sender_kind = 'assistant' WHERE sender_kind = 'tool';
+             UPDATE messages SET message_kind = 'tool_result_preview' WHERE message_kind = 'tool_call';
+             UPDATE messages SET message_kind = 'tool_result_preview'
+             WHERE message_kind = 'message' AND sender_kind = 'assistant'
+               AND parent_message_id IS NOT NULL;
+             UPDATE messages
+             SET content = CASE
+                 WHEN instr(content, ' [tool_call] ') > 0
+                 THEN substr(content, 1, instr(content, ' [tool_call] ') - 1)
+                 ELSE ''
+             END
+             WHERE message_kind = 'message' AND sender_kind = 'assistant'
+               AND (substr(content, 1, 12) = '[tool_call] ' OR instr(content, ' [tool_call] ') > 0)
+               AND EXISTS (
+                   SELECT 1 FROM tool_calls t
+                   WHERE t.chat_id = messages.chat_id AND t.message_id = messages.id
+               );",
+        )?;
+        set_schema_version_in_tx(&tx, 29, "normalize persisted message taxonomy")?;
+        tx.commit()?;
+        version = 29;
+    }
+
     debug_assert_eq!(version, SCHEMA_VERSION, "all migrations applied");
     Ok(())
 }
@@ -1473,7 +1503,7 @@ fn migrate_session_snapshots_to_envelope(
 /// Secret DB のスキーマバージョン。
 ///
 /// `egopulse.db` とは独立して管理する。
-pub(super) const SECRET_SCHEMA_VERSION: i64 = 13;
+pub(super) const SECRET_SCHEMA_VERSION: i64 = 14;
 
 /// Secret DB のマイグレーションを実行する。
 ///
@@ -1864,6 +1894,32 @@ pub(super) fn run_secret_migrations(conn: &Connection) -> Result<(), StorageErro
         set_schema_version_in_tx(&tx, 13, "add messages FTS5 index (secret db)")?;
         tx.commit()?;
         version = 13;
+    }
+
+    if version < 14 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "UPDATE messages SET sender_kind = 'assistant' WHERE sender_kind = 'tool';
+             UPDATE messages SET message_kind = 'tool_result_preview' WHERE message_kind = 'tool_call';
+             UPDATE messages SET message_kind = 'tool_result_preview'
+             WHERE message_kind = 'message' AND sender_kind = 'assistant'
+               AND parent_message_id IS NOT NULL;
+             UPDATE messages
+             SET content = CASE
+                 WHEN instr(content, ' [tool_call] ') > 0
+                 THEN substr(content, 1, instr(content, ' [tool_call] ') - 1)
+                 ELSE ''
+             END
+             WHERE message_kind = 'message' AND sender_kind = 'assistant'
+               AND (substr(content, 1, 12) = '[tool_call] ' OR instr(content, ' [tool_call] ') > 0)
+               AND EXISTS (
+                   SELECT 1 FROM tool_calls t
+                   WHERE t.chat_id = messages.chat_id AND t.message_id = messages.id
+               );",
+        )?;
+        set_schema_version_in_tx(&tx, 14, "normalize persisted message taxonomy (secret db)")?;
+        tx.commit()?;
+        version = 14;
     }
 
     debug_assert_eq!(version, SECRET_SCHEMA_VERSION);
@@ -2325,7 +2381,7 @@ mod tests {
                 (
                     "m5".to_string(),
                     "lyre".to_string(),
-                    "tool".to_string(),
+                    "assistant".to_string(),
                     "agent send".to_string(),
                     "agent_send".to_string(),
                     Some("bob".to_string()),
@@ -4045,7 +4101,27 @@ mod tests {
         super::run_migrations(&conn).expect("migrate v27 to v28");
 
         // Assert: existing events keep defaults for the new recall columns.
-        assert_eq!(schema_version(&conn), 28);
+        assert_eq!(schema_version(&conn), 29);
+        let (legacy_kind, legacy_sender): (String, String) = conn
+            .query_row(
+                "SELECT message_kind, sender_kind FROM messages WHERE id = 'msg-tool'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("migrated legacy tool row");
+        assert_eq!(legacy_kind, "tool_result_preview");
+        assert_eq!(legacy_sender, "assistant");
+        let (preview_kind, agent_sender): (String, String) = conn
+            .query_row(
+                "SELECT message_kind,
+                        (SELECT sender_kind FROM messages WHERE id = 'msg-agent-send')
+                 FROM messages WHERE id = 'msg-tool-result'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("migrated preview and agent_send rows");
+        assert_eq!(preview_kind, "tool_result_preview");
+        assert_eq!(agent_sender, "assistant");
         let (recall_count, last_recalled_at): (i64, Option<String>) = conn
             .query_row(
                 "SELECT recall_count, last_recalled_at FROM episode_events WHERE id = 'evt-v27'",
@@ -4077,6 +4153,74 @@ mod tests {
             );
         }
         assert_all_fts_integrity(&conn);
+    }
+
+    #[test]
+    fn migration_v28_to_v29_normalizes_message_taxonomy() {
+        // Arrange: v28 rows using every legacy representation.
+        let conn = rusqlite::Connection::open_in_memory().expect("conn");
+        super::run_migrations(&conn).expect("fresh migrations");
+        conn.execute_batch(
+            "INSERT INTO chats
+                 (chat_id, chat_type, last_message_time, channel, external_chat_id, agent_id)
+             VALUES (1, 'private', '2026-01-01T00:00:00Z', 'web', 'web:1', 'lyre');
+             INSERT INTO messages
+                 (id, chat_id, sender_id, content, sender_kind, timestamp, message_kind, parent_message_id)
+             VALUES
+                 ('agent-send', 1, 'lyre', 'hello', 'tool', '2026-01-01T00:00:00Z', 'agent_send', NULL),
+                 ('legacy-tool', 1, 'lyre', '{}', 'assistant', '2026-01-01T00:00:01Z', 'tool_call', NULL),
+                 ('preview', 1, 'lyre', '[tool_result]: ok', 'assistant', '2026-01-01T00:00:02Z', 'message', 'assistant-call'),
+                 ('assistant-call', 1, 'lyre', '読みます [tool_call] read', 'assistant', '2026-01-01T00:00:03Z', 'message', NULL),
+                 ('ordinary', 1, 'lyre', 'literal [tool_call] read', 'assistant', '2026-01-01T00:00:04Z', 'message', NULL);
+             INSERT INTO tool_calls
+                 (id, chat_id, message_id, tool_name, tool_input, timestamp, state)
+             VALUES ('call-1', 1, 'assistant-call', 'read', '{}', '2026-01-01T00:00:03Z', 'succeeded');
+             UPDATE db_meta SET value = '28' WHERE key = 'schema_version';",
+        )
+        .expect("seed v28 rows");
+
+        // Act
+        super::run_migrations(&conn).expect("migrate v28 to v29");
+
+        // Assert
+        assert_eq!(schema_version(&conn), 29);
+        let agent_send: (String, String) = conn
+            .query_row(
+                "SELECT sender_kind, message_kind FROM messages WHERE id = 'agent-send'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("agent_send row");
+        assert_eq!(
+            agent_send,
+            ("assistant".to_string(), "agent_send".to_string())
+        );
+        for id in ["legacy-tool", "preview"] {
+            let kind: String = conn
+                .query_row(
+                    "SELECT message_kind FROM messages WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .expect("preview row");
+            assert_eq!(kind, "tool_result_preview", "{id}");
+        }
+        let assistant_content: String = conn
+            .query_row(
+                "SELECT content FROM messages WHERE id = 'assistant-call'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("assistant row");
+        assert_eq!(assistant_content, "読みます");
+        let ordinary_content: String = conn
+            .query_row(
+                "SELECT content FROM messages WHERE id = 'ordinary'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("ordinary row");
+        assert_eq!(ordinary_content, "literal [tool_call] read");
     }
 
     #[test]
@@ -4117,7 +4261,7 @@ mod tests {
         super::run_secret_migrations(&conn).expect("migrate secret v12 to v13");
 
         // Assert: existing eligible rows are searchable; exclusions stay out.
-        assert_eq!(schema_version(&conn), 13);
+        assert_eq!(schema_version(&conn), 14);
         assert_eq!(fts_message_ids(&conn, "secretv12marker"), vec!["s-user"]);
         assert!(fts_message_ids(&conn, "secrettoolnoise").is_empty());
         assert!(fts_message_ids(&conn, "secretsystemnoise").is_empty());

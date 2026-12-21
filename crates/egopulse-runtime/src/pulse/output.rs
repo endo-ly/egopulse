@@ -331,7 +331,7 @@ async fn persist_pulse_input(
             format_synthetic_content(intention),
         )
     };
-    let synthetic_message = Message::text("user", &synthetic_input.content);
+    let synthetic_message = Message::user(&synthetic_input.content);
     let mut session_context = SessionContext {
         checkpoint: loaded.context.checkpoint.clone(),
         messages: Arc::new((*loaded.context.messages).clone()),
@@ -377,7 +377,7 @@ async fn persist_tool_phases(
                 ..StoredMessage::assistant(
                     chat_id,
                     agent_id.to_string(),
-                    phase.assistant_preview.clone(),
+                    phase.assistant_text.clone(),
                 )
             },
             phase.assistant_message.clone(),
@@ -509,7 +509,7 @@ async fn persist_notification_with_loaded(
         ..StoredMessage::assistant(chat_id, agent_id.to_string(), output_text.to_string())
     };
 
-    let assistant_message = Message::text("assistant", output_text);
+    let assistant_message = Message::assistant(output_text);
     let mut messages = (*session_context.messages).clone();
     messages.push(assistant_message.clone());
     session_context.messages = Arc::new(messages);
@@ -533,6 +533,7 @@ mod tests {
     use crate::pulse::runner::ToolPhase;
     use crate::test_support::TestChannelRegistry;
     use crate::turn::TurnContext;
+    use egopulse_core::messages::MessageRole;
     use egopulse_core::ports::channel::ChannelAdapter;
     use egopulse_storage::storage::{Database, SenderKind};
     use std::sync::Arc;
@@ -924,9 +925,9 @@ mod tests {
         let home_surface = test_home_surface(chat_id);
         let phase = ToolPhase {
             assistant_message_id: format!("pulse:{pulse_run_id}:step:test"),
-            assistant_message: Message::text("assistant", "launching the fix agent"),
-            assistant_preview: "launching the fix agent".to_string(),
-            tool_messages: vec![Message::text("tool", "the fix agent created PR #127")],
+            assistant_message: Message::assistant("launching the fix agent"),
+            assistant_text: "launching the fix agent".to_string(),
+            tool_messages: vec![Message::tool("call-1", "the fix agent created PR #127")],
             tool_result_preview: "the fix agent created PR #127".to_string(),
         };
         let error = EgoPulseError::Internal("pulse activation timeout after 2700s".to_string());
@@ -1130,7 +1131,7 @@ mod tests {
 
         let home_surface = test_home_surface(chat_id);
         let assistant_message = Message {
-            role: "assistant".to_string(),
+            role: MessageRole::Assistant,
             content: egopulse_core::messages::MessageContent::text("I'll inspect it."),
             reasoning_content: None,
             tool_calls: vec![egopulse_core::messages::ToolCall {
@@ -1143,7 +1144,7 @@ mod tests {
             finish_reason: None,
         };
         let tool_message = Message {
-            role: "tool".to_string(),
+            role: MessageRole::Tool,
             content: egopulse_core::messages::MessageContent::text(
                 "{\"status\":\"success\",\"result\":\"ok\"}",
             ),
@@ -1158,7 +1159,7 @@ mod tests {
             tool_phases: vec![ToolPhase {
                 assistant_message_id: "assistant-tool-1".to_string(),
                 assistant_message,
-                assistant_preview: "I'll inspect it. [tool_call] read".to_string(),
+                assistant_text: "I'll inspect it.".to_string(),
                 tool_messages: vec![tool_message],
                 tool_result_preview: "ok".to_string(),
             }],
@@ -1187,7 +1188,7 @@ mod tests {
         assert!(
             messages
                 .iter()
-                .any(|message| message.content.contains("[tool_call] read"))
+                .any(|message| message.content == "I'll inspect it.")
         );
         assert!(messages.iter().any(|message| message.content == "ok"));
         assert!(

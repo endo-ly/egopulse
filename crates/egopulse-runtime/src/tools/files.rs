@@ -440,8 +440,8 @@ fn image_read_result(bytes: &[u8], mime_type: &str) -> ToolResult {
     ToolResult::success_with_llm_content(
         preview.clone(),
         MessageContent::parts(vec![
-            MessageContentPart::InputText { text: preview },
-            MessageContentPart::InputImage {
+            MessageContentPart::Text { text: preview },
+            MessageContentPart::Image {
                 image_url: data_url,
                 detail: Some("auto".to_string()),
             },

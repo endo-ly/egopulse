@@ -17,7 +17,7 @@ use egopulse_core::ports::channel::ChannelDirectory;
 use egopulse_core::turn_contract::SubmitOutcome;
 use egopulse_core::turn_contract::{ResponseDelivery, ScheduledTurn, TurnInputKind, TurnSubmitter};
 use egopulse_core::turn_contract::{StopReason, evaluate_stop_conditions};
-use egopulse_storage::storage::{MessageKind, StoredMessage, call_blocking};
+use egopulse_storage::storage::{StoredMessage, call_blocking};
 
 use super::{ToolErrorKind, sanitize_tool_result};
 
@@ -270,14 +270,13 @@ impl Tool for AgentSendTool {
         // 1. Save to Channel Log
         let message_id = uuid::Uuid::new_v4().to_string();
         let chat_id = context.chat_id;
-        let mut stored = StoredMessage::tool(
+        let mut stored = StoredMessage::agent_send(
             context.channel_log_chat_id.unwrap_or(chat_id),
             context.agent_id.clone(),
             target_id.clone(),
             display_text.clone(),
         );
         stored.id = message_id;
-        stored.message_kind = MessageKind::AgentSend;
 
         if let Err(error) = call_blocking(self.db_for(context.scope), move |db| {
             db.store_message_only(&stored)
@@ -1142,7 +1141,7 @@ mod integration_tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].message_kind, MessageKind::AgentSend);
         assert_eq!(messages[0].sender_id, "lyre");
-        assert_eq!(messages[0].sender_kind, SenderKind::Tool);
+        assert_eq!(messages[0].sender_kind, SenderKind::Assistant);
         assert_eq!(messages[0].recipient_agent_id.as_deref(), Some("vega"));
         assert!(messages[0].content.contains("[Lyre → Vega]"));
         assert!(messages[0].content.contains("check this design"));

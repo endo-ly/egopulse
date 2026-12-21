@@ -1307,7 +1307,7 @@ impl Database {
              WHERE chat_id = ?1
                AND seq IS NOT NULL
                AND (recipient_agent_id IS NULL OR recipient_agent_id <> ?2)
-               AND NOT (sender_id = ?2 AND sender_kind IN ('assistant', 'tool'))
+               AND NOT (sender_id = ?2 AND sender_kind = 'assistant')
                AND (
                     (message_kind = 'message' AND sender_kind IN ('user', 'assistant'))
                     OR message_kind = 'agent_send'
@@ -1343,8 +1343,7 @@ impl Database {
         reason: &impl fmt::Display,
     ) -> Result<(), StorageError> {
         let content = serde_json::json!({ "reason": reason.to_string() }).to_string();
-        let mut message = StoredMessage::system(channel_log_chat_id, content);
-        message.message_kind = MessageKind::SystemEvent;
+        let message = StoredMessage::system(channel_log_chat_id, content);
         self.store_channel_log_message(&message).map(|_| ())
     }
 
@@ -2621,7 +2620,7 @@ mod tests {
         );
         let own_response =
             StoredMessage::assistant(chat_id, "vega".to_string(), "vega response".to_string());
-        let own_tool = StoredMessage::tool(
+        let own_tool = StoredMessage::agent_send(
             chat_id,
             "vega".to_string(),
             "lyre".to_string(),
@@ -2629,29 +2628,25 @@ mod tests {
         );
         let other_response =
             StoredMessage::assistant(chat_id, "lyre".to_string(), "lyre response".to_string());
-        let mut other_tool = StoredMessage::tool(
+        let mut other_tool = StoredMessage::assistant(
             chat_id,
             "lyre".to_string(),
-            "shell".to_string(),
             "private tool result".to_string(),
         );
-        other_tool.message_kind = MessageKind::ToolCall;
-        let mut system_event = StoredMessage::system(chat_id, "private system event".to_string());
-        system_event.message_kind = MessageKind::SystemEvent;
-        let mut send_to_target = StoredMessage::tool(
+        other_tool.message_kind = MessageKind::ToolResultPreview;
+        let system_event = StoredMessage::system(chat_id, "private system event".to_string());
+        let send_to_target = StoredMessage::agent_send(
             chat_id,
             "lyre".to_string(),
             "vega".to_string(),
             "send to vega".to_string(),
         );
-        send_to_target.message_kind = MessageKind::AgentSend;
-        let mut send_to_other = StoredMessage::tool(
+        let send_to_other = StoredMessage::agent_send(
             chat_id,
             "lyre".to_string(),
             "lyre".to_string(),
             "send to lyre".to_string(),
         );
-        send_to_other.message_kind = MessageKind::AgentSend;
 
         for message in [
             target_input,
@@ -2758,7 +2753,7 @@ mod tests {
         let tool_chat = db
             .resolve_or_create_chat_id("cli", "cli:tool-kind", "cli", "default")
             .expect("create tool chat");
-        let tool = StoredMessage::tool(
+        let tool = StoredMessage::agent_send(
             tool_chat,
             "tool:web_fetch".to_string(),
             "lyre".to_string(),
@@ -2785,7 +2780,7 @@ mod tests {
 
         let tool = &db.get_recent_messages(tool_chat, 10).expect("read tool")[0];
         assert_eq!(tool.sender_id, "tool:web_fetch");
-        assert_eq!(tool.sender_kind, SenderKind::Tool);
+        assert_eq!(tool.sender_kind, SenderKind::Assistant);
         assert_eq!(tool.recipient_agent_id.as_deref(), Some("lyre"));
 
         let assistant = &db
@@ -2859,7 +2854,7 @@ mod tests {
         let chat_id = db
             .resolve_or_create_chat_id("cli", "cli:recipient", "cli", "default")
             .expect("create chat");
-        let message = StoredMessage::tool(
+        let message = StoredMessage::agent_send(
             chat_id,
             "tool:read".to_string(),
             "bob".to_string(),
@@ -2872,7 +2867,7 @@ mod tests {
         let msgs = db.get_recent_messages(chat_id, 10).expect("messages");
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].recipient_agent_id.as_deref(), Some("bob"));
-        assert_eq!(msgs[0].sender_kind, SenderKind::Tool);
+        assert_eq!(msgs[0].sender_kind, SenderKind::Assistant);
     }
 
     #[test]

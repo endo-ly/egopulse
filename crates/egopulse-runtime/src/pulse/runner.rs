@@ -56,7 +56,7 @@ pub(crate) struct ActivationResult {
 pub(crate) struct ToolPhase {
     pub assistant_message_id: String,
     pub assistant_message: Message,
-    pub assistant_preview: String,
+    pub assistant_text: String,
     pub tool_messages: Vec<Message>,
     pub tool_result_preview: String,
 }
@@ -185,7 +185,7 @@ pub(crate) async fn run_activation_with_snapshot(
     );
     let mcp_scope = crate::tools::mcp::McpScope::for_agent(&config_snapshot.config, agent_id);
     let tool_defs = state.tools.definitions_async(&mcp_scope).await;
-    let mut messages = Arc::new(vec![Message::text("user", &capsule.prompt)]);
+    let mut messages = Arc::new(vec![Message::user(&capsule.prompt)]);
     let mut tool_phases = Vec::new();
     let guard_tracker = Arc::new(GuardDenialTracker::new());
 
@@ -287,7 +287,7 @@ pub(crate) async fn run_activation_with_snapshot(
         let phase = ToolPhase {
             assistant_message_id,
             assistant_message: assistant_phase.assistant_message,
-            assistant_preview: assistant_phase.assistant_preview,
+            assistant_text: assistant_phase.assistant_text,
             tool_messages: tool_result_phase.tool_messages,
             tool_result_preview: tool_result_phase.tool_result_preview,
         };
@@ -346,6 +346,7 @@ mod tests {
     use crate::pulse::capsule::HomeSurface;
     use crate::pulse::capsule::build_capsule;
     use crate::tools::{Tool, ToolExecutionContext, ToolResult};
+    use egopulse_core::messages::MessageRole;
     use egopulse_core::messages::ToolDefinition;
     use egopulse_storage::pulse_core::definition::{TemporalIntention, TemporalSchedule};
     use serial_test::serial;
@@ -888,7 +889,7 @@ mod tests {
         let seen_messages = observer.seen_messages();
         assert_eq!(seen_messages.len(), 2);
         let retry_message = seen_messages[1].last().expect("runtime guard message");
-        assert_eq!(retry_message.role, "user");
+        assert_eq!(retry_message.role, MessageRole::User);
         assert!(
             crate::agent_loop::message_format::message_to_text(retry_message)
                 .contains("no user-visible text")

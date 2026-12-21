@@ -157,7 +157,7 @@ impl<'a> TurnPersistence<'a> {
             reasoning_content,
             finish_reason,
         } = answer;
-        let mut assistant_message = Message::text("assistant", final_content.clone());
+        let mut assistant_message = Message::assistant(final_content.clone());
         assistant_message.reasoning_content = reasoning_content;
         assistant_message.finish_reason = finish_reason;
         let mut updated = (*context.messages).clone();
@@ -230,7 +230,7 @@ impl<'a> TurnPersistence<'a> {
             ..StoredMessage::assistant(
                 self.chat_id,
                 self.context.agent_id.clone(),
-                assistant_phase.assistant_preview.clone(),
+                assistant_phase.assistant_text.clone(),
             )
         };
         stored.finish_reason = assistant_message
@@ -330,14 +330,11 @@ impl<'a> TurnPersistence<'a> {
 
             let mut candidate = (*context.messages).clone();
             for message in &staged {
-                candidate.push(Message::text(
-                    "user",
-                    format_direct_input(
-                        &message.content,
-                        &message.timestamp,
-                        &config_snapshot.config.timezone,
-                    ),
-                ));
+                candidate.push(Message::user(format_direct_input(
+                    &message.content,
+                    &message.timestamp,
+                    &config_snapshot.config.timezone,
+                )));
             }
             let candidate_context = SessionContext {
                 checkpoint: context.checkpoint.clone(),
@@ -591,10 +588,7 @@ mod tests {
                 &final_id,
                 crate::agent_loop::session_snapshot::SessionContext {
                     checkpoint: None,
-                    messages: Arc::new(vec![
-                        Message::text("user", "do it"),
-                        Message::text("assistant", "done"),
-                    ]),
+                    messages: Arc::new(vec![Message::user("do it"), Message::assistant("done")]),
                     last_usage: None,
                 },
                 None,

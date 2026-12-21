@@ -14,7 +14,7 @@ SQLite（WAL モード）データベースのテーブル定義・制約・マ�
 
 ## 1. 全体構成
 
-DB ファイルは `{state_root}/runtime/egopulse.db`（通常スコープ、`SCHEMA_VERSION = 28`）。DDL の正本は `src/storage/migration.rs`。
+DB ファイルは `{state_root}/runtime/egopulse.db`（通常スコープ、`SCHEMA_VERSION = 29`）。DDL の正本は `src/storage/migration.rs`。
 
 ```text
 egopulse.db (SQLite / WAL mode)
@@ -77,7 +77,7 @@ egopulse.db (SQLite / WAL mode)
 | `chat_id` | INTEGER | PK（複合） | `chats.chat_id` |
 | `sender_id` | TEXT | NOT NULL | 送信者識別子（例: `"lyre"`, `"user:discord:123"`, `"system"`, `"pulse"`） |
 | `content` | TEXT | NOT NULL | 本文 |
-| `sender_kind` | TEXT | NOT NULL | `user` / `assistant` / `system`（`tool` は `agent_send` 専用の旧値） |
+| `sender_kind` | TEXT | NOT NULL | `user` / `assistant` / `system` |
 | `timestamp` | TEXT | NOT NULL | RFC3339 |
 | `message_kind` | TEXT | NOT NULL DEFAULT `'message'` | 下記参照 |
 | `recipient_agent_id` | TEXT | nullable | 宛先エージェント ID（Multi-Agent Room） |
@@ -91,10 +91,10 @@ egopulse.db (SQLite / WAL mode)
 
 | `message_kind` | 説明 |
 |---|---|
-| `message` | 通常のチャットメッセージ |
-| `agent_send` | エージェント間通信（`recipient_agent_id` に宛先） |
+| `message` | 通常のチャットメッセージ。Tool Call を発行した assistant 行は発言（narration）だけを保持し、呼び出し本体は `tool_calls` 台帳と session snapshot に置く |
+| `agent_send` | エージェント間通信（`sender_kind = assistant`、`recipient_agent_id` に宛先） |
 | `system_event` | 停止条件・LLM 失敗・回復 Turn 入力・Pulse 合成入力（`sender_id` は `"system"` または `"pulse"`） |
-| `tool_call` | ツール実行結果の JSON（`{tool, status, result, input}`） |
+| `tool_result_preview` | Tool Result の表示用プレビュー行（`parent_message_id` で発行元 assistant を参照）。実行結果の正本は `tool_calls` 台帳で、構造化 UI はこの行を表示しない |
 | `turn_failure` | Turn / Pulse Activation が結果を返さず終了した記録（LLM 文脈にも `<system-event>` として追記） |
 
 ### sessions
@@ -352,7 +352,7 @@ config から削除されたエージェントの行は残存しても無害（�
 
 ### マイグレーション機構
 
-バージョンベースのインクリメンタル方式（現行 `SCHEMA_VERSION = 28`）。
+バージョンベースのインクリメンタル方式（現行 `SCHEMA_VERSION = 29`）。
 
 - 起動時に DDL/DML より前に `db_meta.schema_version` を読み取る。対応版より新しい場合は `storage_unsupported_schema_version` で起動を拒否し、データと版番号を書き換えない。
 - 既存 DB があればマイグレーション前にバックアップを取得する（バックアップ失敗時は起動を拒否）。
@@ -374,7 +374,7 @@ config から削除されたエージェントの行は残存しても無害（�
 |---|---|
 | ファイルパス | `{state_root}/runtime/secret.db` |
 | 初期化条件 | `secret: true` のチャネル設定が 1 件以上ある場合 |
-| スキーマバージョン | `SECRET_SCHEMA_VERSION = 13`（`egopulse.db` と独立） |
+| スキーマバージョン | `SECRET_SCHEMA_VERSION = 14`（`egopulse.db` と独立） |
 
 含まれるテーブル（`egopulse.db` と同スキーマ）: `chats`, `messages`, `messages_fts`, `sessions`, `tool_calls`, `llm_usage_logs`, `turn_runs`, `turn_origins`, `recoveries`（`source_kind = 'pulse'` 行は持たない）, `db_meta`, `schema_migrations`。
 

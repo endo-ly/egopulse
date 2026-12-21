@@ -199,9 +199,10 @@ mod tests {
         HeaderContext, LlmError, LlmProvider, Message, MessageContent, MessageContentPart,
         MessagesResponse, ToolCall, ToolDefinition, create_provider, extract_raw_tool_use_blocks,
     };
+    use egopulse_core::messages::MessageRole;
 
     fn message(content: &str) -> Arc<Vec<Message>> {
-        Arc::new(vec![Message::text("user", content)])
+        Arc::new(vec![Message::user(content)])
     }
 
     #[test]
@@ -585,7 +586,7 @@ mod tests {
                 "",
                 Arc::new(vec![
                     Message {
-                        role: "assistant".to_string(),
+                        role: MessageRole::Assistant,
                         content: MessageContent::text(""),
                         reasoning_content: None,
                         tool_calls: vec![ToolCall {
@@ -598,12 +599,12 @@ mod tests {
                         finish_reason: None,
                     },
                     Message {
-                        role: "tool".to_string(),
+                        role: MessageRole::Tool,
                         content: MessageContent::parts(vec![
-                            MessageContentPart::InputText {
+                            MessageContentPart::Text {
                                 text: "{\"tool\":\"read\",\"status\":\"success\",\"result\":\"Read image file [image/png]\"}".to_string(),
                             },
-                            MessageContentPart::InputImage {
+                            MessageContentPart::Image {
                                 image_url: "data:image/png;base64,AAAA".to_string(),
                                 detail: Some("auto".to_string()),
                             },
@@ -862,10 +863,8 @@ mod tests {
         }
 
         let provider = SharedMessagesProvider;
-        let messages: Arc<Vec<Message>> = Arc::new(vec![
-            Message::text("user", "hello"),
-            Message::text("assistant", "world"),
-        ]);
+        let messages: Arc<Vec<Message>> =
+            Arc::new(vec![Message::user("hello"), Message::assistant("world")]);
 
         let shared = Arc::clone(&messages);
         assert_eq!(Arc::strong_count(&messages), 2);

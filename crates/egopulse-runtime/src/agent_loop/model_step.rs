@@ -1,5 +1,6 @@
 //! Shared one-step LLM execution used by normal turns and Pulse activations.
 
+use egopulse_core::messages::MessageRole;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -8,9 +9,7 @@ use tokio::time::Instant;
 use tracing::warn;
 
 use crate::agent_loop::TurnServices;
-use crate::agent_loop::message_format::{
-    sanitize_assistant_response_text, strip_thinking, summarize_tool_calls_with_content,
-};
+use crate::agent_loop::message_format::{sanitize_assistant_response_text, strip_thinking};
 use crate::agent_loop::response_guard::{EMPTY_REPLY_RUNTIME_GUARD, runtime_guard_suffix};
 use crate::llm::calibration::CalibrationKey;
 use crate::llm::tokens::estimate_prompt_tokens;
@@ -33,7 +32,7 @@ const MODEL_ITERATION_DEADLINE: Duration = Duration::from_secs(300);
 
 pub(crate) struct AssistantToolPhase {
     pub(crate) assistant_message: Message,
-    pub(crate) assistant_preview: String,
+    pub(crate) assistant_text: String,
     pub(crate) tool_calls: Vec<ToolCall>,
     /// Provider usage of the request that produced this phase.
     pub(crate) usage: Option<LlmUsage>,
@@ -633,10 +632,9 @@ pub(crate) fn build_assistant_tool_phase(
     usage: Option<LlmUsage>,
 ) -> AssistantToolPhase {
     let assistant_text = sanitize_assistant_response_text(&content);
-    let assistant_preview = summarize_tool_calls_with_content(&assistant_text, &tool_calls);
     let assistant_message = Message {
-        role: "assistant".to_string(),
-        content: egopulse_core::messages::MessageContent::text(assistant_text),
+        role: MessageRole::Assistant,
+        content: egopulse_core::messages::MessageContent::text(assistant_text.clone()),
         reasoning_content,
         tool_calls: tool_calls.clone(),
         tool_call_id: None,
@@ -645,7 +643,7 @@ pub(crate) fn build_assistant_tool_phase(
 
     AssistantToolPhase {
         assistant_message,
-        assistant_preview,
+        assistant_text,
         tool_calls,
         usage,
     }
@@ -805,7 +803,7 @@ mod tests {
             Some("reasoning")
         );
         assert_eq!(phase.assistant_message.tool_calls, tool_calls);
-        assert_eq!(phase.assistant_preview, "Reading notes [tool_call] read");
+        assert_eq!(phase.assistant_text, "Reading notes");
     }
 
     #[tokio::test]
@@ -870,7 +868,7 @@ mod tests {
             state,
             llm,
             system_prompt: "system prompt",
-            messages: Arc::new(vec![Message::text("user", "hello")]),
+            messages: Arc::new(vec![Message::user("hello")]),
             tools: None,
             chat_id: 1,
             caller_channel: "cli",
@@ -1138,7 +1136,7 @@ mod tests {
             state: &state.turn_services(),
             llm: llm.as_ref(),
             system_prompt: "system prompt",
-            messages: Arc::new(vec![Message::text("user", "hello")]),
+            messages: Arc::new(vec![Message::user("hello")]),
             tools: Some(tools),
             chat_id: 1,
             caller_channel: "cli",
@@ -1205,7 +1203,7 @@ mod tests {
                 state: &state.turn_services(),
                 llm: llm.as_ref(),
                 system_prompt: "system prompt",
-                messages: Arc::new(vec![Message::text("user", "hello")]),
+                messages: Arc::new(vec![Message::user("hello")]),
                 tools: None,
                 chat_id: 1,
                 caller_channel: "cli",
@@ -1232,7 +1230,7 @@ mod tests {
         let seen_messages = observer.seen_messages();
         assert_eq!(seen_messages.len(), 2);
         let retry_message = seen_messages[1].last().expect("runtime guard message");
-        assert_eq!(retry_message.role, "user");
+        assert_eq!(retry_message.role, MessageRole::User);
         assert!(message_to_text(retry_message).contains("no user-visible text"));
     }
 
@@ -1278,7 +1276,7 @@ mod tests {
             state: &runtime,
             llm: llm.as_ref(),
             system_prompt: "system prompt",
-            messages: Arc::new(vec![Message::text("user", "hello")]),
+            messages: Arc::new(vec![Message::user("hello")]),
             tools: None,
             chat_id: 1,
             caller_channel: "cli",
@@ -1304,8 +1302,8 @@ mod tests {
             ModelStep::Final(response) if response.content == "recovered response"
         ));
         assert_eq!(outcome.recovery_suffix.len(), 2);
-        assert_eq!(outcome.recovery_suffix[0].role, "assistant");
-        assert_eq!(outcome.recovery_suffix[1].role, "user");
+        assert_eq!(outcome.recovery_suffix[0].role, MessageRole::Assistant);
+        assert_eq!(outcome.recovery_suffix[1].role, MessageRole::User);
         assert!(message_to_text(&outcome.recovery_suffix[1]).contains("no user-visible text"));
     }
 
@@ -1339,7 +1337,7 @@ mod tests {
                 state: &state.turn_services(),
                 llm: llm.as_ref(),
                 system_prompt: "system prompt",
-                messages: Arc::new(vec![Message::text("user", "hello")]),
+                messages: Arc::new(vec![Message::user("hello")]),
                 tools: None,
                 chat_id: 1,
                 caller_channel: "cli",
@@ -1400,7 +1398,7 @@ mod tests {
             state: &state.turn_services(),
             llm: llm.as_ref(),
             system_prompt: "system prompt",
-            messages: Arc::new(vec![Message::text("user", "hello")]),
+            messages: Arc::new(vec![Message::user("hello")]),
             tools: None,
             chat_id: 1,
             caller_channel: "cli",
@@ -1463,7 +1461,7 @@ mod tests {
             state: &state.turn_services(),
             llm: llm.as_ref(),
             system_prompt: "system prompt",
-            messages: Arc::new(vec![Message::text("user", "hello")]),
+            messages: Arc::new(vec![Message::user("hello")]),
             tools: Some(Arc::new(Vec::new())),
             chat_id: 1,
             caller_channel: "cli",

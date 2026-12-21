@@ -1,6 +1,7 @@
 //! Sleep batch orchestrator — coordinates event_extraction, episodic_update,
 //! semantic_update, and publish/finalize.
 
+use egopulse_core::messages::MessageRole;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -502,7 +503,7 @@ async fn call_rollup_llm_with_retry(
     usage: &mut RollupTokenUsage,
 ) -> Result<RollupCallResult, SleepBatchError> {
     let user_prompt = event_rollup::build_rollup_user_prompt(input_json);
-    let user_message = Message::text("user", user_prompt);
+    let user_message = Message::user(user_prompt);
 
     let response = super::llm_call::send(
         provider,
@@ -535,9 +536,9 @@ async fn call_rollup_llm_with_retry(
             let (guard, include_previous) = rollup_retry_guard(&first.failures);
             let mut retry_messages = vec![user_message];
             if include_previous {
-                retry_messages.push(Message::text("assistant", &response.content));
+                retry_messages.push(Message::assistant(&response.content));
             }
-            retry_messages.push(Message::text("user", guard));
+            retry_messages.push(Message::user(guard));
 
             let retry_response = match super::llm_call::send(
                 provider,
@@ -598,8 +599,8 @@ async fn call_rollup_llm_with_retry(
             );
             let retry_messages = vec![
                 user_message,
-                Message::text("assistant", &response.content),
-                Message::text("user", ROLLUP_SCHEMA_RETRY_GUARD),
+                Message::assistant(&response.content),
+                Message::user(ROLLUP_SCHEMA_RETRY_GUARD),
             ];
             let retry_response = super::llm_call::send(
                 provider,
@@ -2140,7 +2141,7 @@ fn truncate_session_json(
     let retained: Vec<Message> = context
         .messages
         .iter()
-        .filter(|message| message.role != "tool" && message.tool_calls.is_empty())
+        .filter(|message| message.role != MessageRole::Tool && message.tool_calls.is_empty())
         .cloned()
         .collect();
     let start = retained.len().saturating_sub(keep);

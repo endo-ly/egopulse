@@ -17,12 +17,9 @@ pub(crate) fn runtime_guard_suffix(
     assistant_reasoning_content: Option<&str>,
     guard_text: &str,
 ) -> Vec<Message> {
-    let mut assistant_message = Message::text("assistant", assistant_text.to_string());
+    let mut assistant_message = Message::assistant(assistant_text.to_string());
     assistant_message.reasoning_content = assistant_reasoning_content.map(ToString::to_string);
-    vec![
-        assistant_message,
-        Message::text("user", guard_text.to_string()),
-    ]
+    vec![assistant_message, Message::user(guard_text.to_string())]
 }
 
 /// レスポンスが「宣言だけしてツールを実行しない」パターンに一致するか判定する。

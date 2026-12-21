@@ -1,5 +1,6 @@
 //! Shared providers and fixtures for agent-loop tests.
 
+use egopulse_core::messages::MessageRole;
 use std::sync::Arc;
 
 use crate::llm::LlmProvider;
@@ -318,7 +319,7 @@ pub fn cli_context(session: &str) -> SurfaceContext {
 
 pub fn tool_result_message(status: &str, result: &str) -> Message {
     Message {
-        role: "tool".to_string(),
+        role: MessageRole::Tool,
         content: egopulse_core::messages::MessageContent::text(
             serde_json::json!({
                 "tool": "read",
