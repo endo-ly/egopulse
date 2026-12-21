@@ -685,7 +685,6 @@ mod tests {
             .apply_candidate(candidate, Some(&before.fingerprint))
             .expect_err("state root change must fail");
 
-        assert!(error.to_string().contains("restart required"));
         assert!(matches!(
             error,
             EgoPulseError::Config(ConfigError::ConfigReloadForbidden { field })

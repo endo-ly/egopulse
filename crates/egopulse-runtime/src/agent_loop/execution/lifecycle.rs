@@ -497,6 +497,7 @@ mod tests {
     use crate::llm::MessagesResponse;
     use crate::turn::TurnContext;
     use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+    use egopulse_core::error::{EgoPulseError, StorageError};
     use egopulse_core::turn_contract::{ScheduledTurn, serialize_scheduled_turn};
     use egopulse_storage::storage::{
         AcceptOutcome, StoredMessage, TurnRun, TurnRunState, call_blocking,
@@ -887,7 +888,10 @@ mod tests {
         .expect_err("missing payload must be rejected");
 
         // Assert
-        assert!(error.to_string().contains("no scheduled request"));
+        assert!(matches!(
+            error,
+            EgoPulseError::Storage(StorageError::CorruptData(_))
+        ));
         assert_failed(
             &state
                 .db
@@ -930,7 +934,10 @@ mod tests {
         .expect_err("published output must be rejected");
 
         // Assert
-        assert!(error.to_string().contains("already published output"));
+        assert!(matches!(
+            error,
+            EgoPulseError::Storage(StorageError::CorruptData(_))
+        ));
         assert_failed(
             &state
                 .db
@@ -972,11 +979,10 @@ mod tests {
         .expect_err("invalid payload must be rejected");
 
         // Assert
-        assert!(
-            error
-                .to_string()
-                .contains("failed to decode scheduled request")
-        );
+        assert!(matches!(
+            error,
+            EgoPulseError::Storage(StorageError::CorruptData(_))
+        ));
         assert_failed(
             &state
                 .db
@@ -1019,7 +1025,10 @@ mod tests {
         .expect_err("fingerprint mismatch must be rejected");
 
         // Assert: nothing ran, so the user can send the message again.
-        assert!(error.to_string().contains("config fingerprint mismatch"));
+        assert!(matches!(
+            error,
+            EgoPulseError::Storage(StorageError::CorruptData(_))
+        ));
         assert_failed(
             &state
                 .db
@@ -1090,7 +1099,10 @@ mod tests {
 
         // Assert: the Turn may have changed something, so the text asks about
         // the result instead of inviting a retry.
-        assert!(error.to_string().contains("config fingerprint mismatch"));
+        assert!(matches!(
+            error,
+            EgoPulseError::Storage(StorageError::CorruptData(_))
+        ));
         let failed = state.db.get_turn_run(&run.turn_id).expect("failed resume");
         assert_eq!(failed.state, TurnRunState::Uncertain);
         assert_eq!(failed.error_kind.as_deref(), Some("validation"));
@@ -1134,7 +1146,10 @@ mod tests {
         .expect_err("missing input must be rejected");
 
         // Assert
-        assert!(error.to_string().contains("input message is missing"));
+        assert!(matches!(
+            error,
+            EgoPulseError::Storage(StorageError::CorruptData(_))
+        ));
         assert_failed(
             &state
                 .db

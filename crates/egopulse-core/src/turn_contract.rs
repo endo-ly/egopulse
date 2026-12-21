@@ -557,7 +557,13 @@ mod tests {
         })
         .to_string();
         let err = deserialize_scheduled_turn(&future).expect_err("should reject");
-        assert!(err.to_string().contains("version"));
+        assert!(matches!(
+            err,
+            crate::error::TurnContractError::UnsupportedVersion {
+                found: 999,
+                supported: 1
+            }
+        ));
     }
 
     #[test]
@@ -581,6 +587,9 @@ mod tests {
         })
         .to_string();
         let err = deserialize_scheduled_turn(&no_version).expect_err("should reject");
-        assert!(err.to_string().contains("version"));
+        assert!(matches!(
+            err,
+            crate::error::TurnContractError::MissingVersion
+        ));
     }
 }
