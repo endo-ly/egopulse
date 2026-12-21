@@ -1,4 +1,4 @@
-//! `egopulse -p`: answers one prompt on stdout.
+//! Non-interactive mode (`egopulse -p`): answers one prompt on stdout.
 
 use std::future::Future;
 use std::io::{self, IsTerminal, Write};
@@ -20,7 +20,7 @@ use tracing::warn;
 use crate::app::AppState;
 use crate::{CliError, load_config};
 
-/// Conversation a headless prompt belongs to.
+/// Conversation the prompt belongs to.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SessionTarget {
     Named(String),
@@ -40,10 +40,7 @@ impl SessionTarget {
 }
 
 /// Answers one prompt on stdout. Ctrl-C ends it quietly.
-pub(crate) async fn run_headless(
-    prompt: Option<String>,
-    target: SessionTarget,
-) -> Result<(), CliError> {
+pub(crate) async fn run_ask(prompt: Option<String>, target: SessionTarget) -> Result<(), CliError> {
     let prompt = combine_prompt(prompt, read_piped_stdin()?)?;
     let (config, path) = load_config(Config::load)?;
 
@@ -79,14 +76,11 @@ fn read_piped_stdin() -> Result<Option<String>, CliError> {
     Ok(Some(text).filter(|text| !text.is_empty()))
 }
 
-fn combine_prompt(
-    argument: Option<String>,
-    stdin: Option<String>,
-) -> Result<String, HeadlessError> {
+fn combine_prompt(argument: Option<String>, stdin: Option<String>) -> Result<String, AskError> {
     match (argument, stdin) {
         (Some(argument), Some(stdin)) => Ok(format!("{argument}\n\n{stdin}")),
         (Some(prompt), None) | (None, Some(prompt)) => Ok(prompt),
-        (None, None) => Err(HeadlessError::NoPrompt),
+        (None, None) => Err(AskError::NoPrompt),
     }
 }
 
@@ -94,10 +88,7 @@ async fn latest_session(state: &AppState) -> Result<String, CliError> {
     let sessions = call_blocking(Arc::clone(&state.turn.db), |db| db.list_sessions())
         .await
         .map_err(EgoPulseError::from)?;
-    let latest = sessions
-        .into_iter()
-        .next()
-        .ok_or(HeadlessError::NoSessions)?;
+    let latest = sessions.into_iter().next().ok_or(AskError::NoSessions)?;
     Ok(latest.surface_thread)
 }
 
@@ -170,18 +161,18 @@ fn write_stdout(response: &str) -> Result<(), CliError> {
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-pub(crate) enum HeadlessError {
+pub(crate) enum AskError {
     #[error("no prompt: pass PROMPT or pipe stdin")]
     NoPrompt,
     #[error("no sessions available to continue")]
     NoSessions,
 }
 
-impl ClassifiedError for HeadlessError {
+impl ClassifiedError for AskError {
     fn error_code(&self) -> &'static str {
         match self {
-            Self::NoPrompt => "headless_no_prompt",
-            Self::NoSessions => "headless_no_sessions",
+            Self::NoPrompt => "ask_no_prompt",
+            Self::NoSessions => "ask_no_sessions",
         }
     }
 }
@@ -199,7 +190,7 @@ mod tests {
         assert_eq!(prompt(Some("a"), Some("b")), Ok("a\n\nb".to_string()));
         assert_eq!(prompt(Some("a"), None), Ok("a".to_string()));
         assert_eq!(prompt(None, Some("b")), Ok("b".to_string()));
-        assert_eq!(prompt(None, None), Err(HeadlessError::NoPrompt));
+        assert_eq!(prompt(None, None), Err(AskError::NoPrompt));
     }
 
     #[tokio::test]
@@ -213,9 +204,6 @@ mod tests {
         let latest = latest_session(&state).await;
 
         // Assert
-        assert!(matches!(
-            latest,
-            Err(CliError::Headless(HeadlessError::NoSessions))
-        ));
+        assert!(matches!(latest, Err(CliError::Ask(AskError::NoSessions))));
     }
 }

@@ -1,8 +1,8 @@
 //! EgoPulse command-line entry point.
 
 mod app;
+mod ask;
 mod gateway;
-mod headless;
 mod setup;
 
 use std::io;
@@ -21,8 +21,8 @@ use egopulse_storage::storage::SleepRunTrigger;
 use thiserror::Error;
 
 use crate::app::AppState;
+use crate::ask::{AskError, SessionTarget, run_ask};
 use crate::gateway::{GatewayAction, GatewayError};
-use crate::headless::{HeadlessError, SessionTarget, run_headless};
 
 #[tokio::main]
 async fn main() {
@@ -37,7 +37,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         None if cli.print => {
             let session = SessionTarget::from_args(cli.session, cli.continue_);
-            run_headless(cli.prompt, session).await
+            run_ask(cli.prompt, session).await
         }
         None => open_tui(cli.session.as_deref()).await,
         Some(Command::Run) => run_foreground().await,
@@ -273,7 +273,7 @@ fn is_date_only(input: &str) -> bool {
 #[derive(Debug, Error)]
 enum CliError {
     #[error(transparent)]
-    Headless(#[from] HeadlessError),
+    Ask(#[from] AskError),
     #[error(transparent)]
     Runtime(#[from] EgoPulseError),
     #[error(transparent)]
@@ -325,7 +325,7 @@ impl CliError {
 
     fn exit_code(&self) -> i32 {
         match self {
-            Self::Headless(HeadlessError::NoPrompt) => 2,
+            Self::Ask(AskError::NoPrompt) => 2,
             _ => 1,
         }
     }
@@ -334,7 +334,7 @@ impl CliError {
 impl ClassifiedError for CliError {
     fn error_code(&self) -> &'static str {
         match self {
-            Self::Headless(error) => error.error_code(),
+            Self::Ask(error) => error.error_code(),
             Self::Runtime(error) => error.error_code(),
             Self::Gateway(error) => error.error_code(),
             Self::Argument(error) => error.error_code(),
