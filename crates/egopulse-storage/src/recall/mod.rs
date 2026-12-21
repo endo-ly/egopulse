@@ -88,6 +88,16 @@ pub enum RecallError {
     #[error("storage: {0}")]
     Storage(#[from] StorageError),
 }
+impl egopulse_core::error::ClassifiedError for RecallError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidInput(_) => "recall_invalid_input",
+            Self::NotFound(_) => "recall_not_found",
+            Self::MessagesDatabaseUnavailable => "recall_messages_database_unavailable",
+            Self::Storage(_) => "recall_storage_failed",
+        }
+    }
+}
 
 /// Event match with a query-centered excerpt.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -4,6 +4,7 @@
 //! メタデータを抽出して利用可能スキルとして登録する。プロンプト予算に応じた
 //! コンパクトモードでのカタログ出力も行う。
 
+use crate::error::ClassifiedError;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -349,6 +350,17 @@ pub enum SkillFileError {
     NotText,
     #[error("failed to read skill file: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl ClassifiedError for SkillFileError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::NotFound => "skill_file_not_found",
+            Self::TooLarge => "skill_file_too_large",
+            Self::NotText => "skill_file_not_utf8",
+            Self::Io(_) => "skill_file_io_failed",
+        }
+    }
 }
 
 /// Lists the files bundled with the skill in `dir` (everything except its

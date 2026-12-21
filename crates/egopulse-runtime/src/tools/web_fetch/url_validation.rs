@@ -26,6 +26,18 @@ pub(crate) enum UrlValidationError {
     #[error("dns resolution failed for '{0}'")]
     DnsResolutionFailed(String),
 }
+impl egopulse_core::error::ClassifiedError for UrlValidationError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidUrl(_) => "web_fetch_url_invalid",
+            Self::SchemeNotAllowed(_) => "web_fetch_scheme_not_allowed",
+            Self::HostBlocked(_) => "web_fetch_host_blocked",
+            Self::HostNotInAllowlist(_) => "web_fetch_host_not_in_allowlist",
+            Self::PrivateIpBlocked(_) => "web_fetch_private_ip_blocked",
+            Self::DnsResolutionFailed(_) => "web_fetch_dns_resolution_failed",
+        }
+    }
+}
 
 /// Normalizes a single host string: lowercase, trim whitespace, remove
 /// trailing dots, and strip a leading `*.` wildcard prefix.

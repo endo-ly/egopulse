@@ -8,6 +8,16 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+/// Stable machine-readable classification for an error variant.
+///
+/// Unlike [`std::fmt::Display`], this code is not user-facing prose and must
+/// remain stable when diagnostic wording changes. It is suitable for logs,
+/// metrics labels, protocol error payloads, and tests.
+pub trait ClassifiedError {
+    /// Returns the stable snake_case code for this error variant.
+    fn error_code(&self) -> &'static str;
+}
+
 /// Conversation text for a Turn that may already have produced output or Tool
 /// side effects.
 ///
@@ -97,6 +107,14 @@ impl EgoPulseError {
             Self::ActivationTimeout { .. } => "activation_timeout",
             Self::ActivationPanicked(_) => "activation_panicked",
         }
+    }
+
+    /// Returns the stable machine-readable code for this error.
+    ///
+    /// This is the detailed variant code delegated to the wrapped domain error,
+    /// unlike [`Self::error_kind`], which is the broad subsystem grouping.
+    pub fn error_code(&self) -> &'static str {
+        ClassifiedError::error_code(self)
     }
 
     /// エラー全文をそのままユーザーに返す。
@@ -751,6 +769,206 @@ pub enum McpError {
     ToolListFailed { server: String, detail: String },
 }
 
+impl ClassifiedError for EgoPulseError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::Config(error) => error.error_code(),
+            Self::Llm(error) => error.error_code(),
+            Self::Logging(error) => error.error_code(),
+            Self::Tui(error) => error.error_code(),
+            Self::Storage(error) => error.error_code(),
+            Self::Channel(error) => error.error_code(),
+            Self::Mcp(error) => error.error_code(),
+            Self::Pulse(error) => error.error_code(),
+            Self::SetupWizard(error) => error.error_code(),
+            Self::ShutdownRequested => "shutdown_requested",
+            Self::RuntimeAlreadyRunning(_) => "runtime_already_running",
+            Self::RuntimeUnavailable => "runtime_unavailable",
+            Self::RuntimeProtocolMismatch { .. } => "runtime_protocol_mismatch",
+            Self::RuntimeLocalApi(_) => "runtime_local_api",
+            Self::Internal(_) => "internal_error",
+            Self::ActivationTimeout { .. } => "activation_timeout",
+            Self::ActivationPanicked(_) => "activation_panicked",
+            Self::TurnConcurrencyConflict => "turn_concurrency_conflict",
+        }
+    }
+}
+
+impl ClassifiedError for ConfigError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::ConfigNotFound { .. } => "config_not_found",
+            Self::AutoConfigNotFound { .. } => "config_auto_discovery_failed",
+            Self::ConfigReadFailed { .. } => "config_read_failed",
+            Self::ConfigParseFailed { .. } => "config_parse_failed",
+            Self::ConfigConflict { .. } => "config_conflict",
+            Self::ConfigSourceChangedDuringReload => "config_source_changed_during_reload",
+            Self::ConfigSourceGenerationMismatch { .. } => "config_source_generation_mismatch",
+            Self::ConfigSecretConflict { .. } => "config_secret_conflict",
+            Self::ConfigReloadForbidden { .. } => "config_reload_forbidden",
+            Self::ConfigPathUnavailable => "config_path_unavailable",
+            Self::ConfigRevisionExhausted => "config_revision_exhausted",
+            Self::MissingDefaultProvider => "missing_default_provider",
+            Self::MissingProviders => "missing_providers",
+            Self::MissingProvider => "missing_provider",
+            Self::MissingProviderBaseUrl { .. } => "missing_provider_base_url",
+            Self::MissingProviderDefaultModel { .. } => "missing_provider_default_model",
+            Self::InvalidProviderHeader { .. } => "invalid_provider_header",
+            Self::InvalidProviderReference { .. } => "invalid_provider_reference",
+            Self::InvalidBaseUrl => "invalid_base_url",
+            Self::WebChannelDisabled => "web_channel_disabled",
+            Self::MissingWebAuthToken => "missing_web_auth_token",
+            Self::MissingVoiceAuthToken => "missing_voice_auth_token",
+            Self::VoiceRequiresWebChannel => "voice_channel_requires_web_channel",
+            Self::MissingProviderApiKey { .. } => "missing_provider_api_key",
+            Self::InvalidCompactionConfig(_) => "invalid_compaction_config",
+            Self::InvalidAgentId { .. } => "invalid_agent_id",
+            Self::DefaultAgentNotFound { .. } => "default_agent_not_found",
+            Self::AgentNotFound { .. } => "agent_not_found",
+            Self::InvalidBotId { .. } => "invalid_bot_id",
+            Self::DiscordBotChannelAgentNotFound { .. } => "discord_bot_channel_agent_not_found",
+            Self::DuplicateBotId { .. } => "duplicate_bot_id",
+            Self::InvalidChannelsKey { .. } => "invalid_channels_key",
+            Self::InvalidChatsKey { .. } => "invalid_chats_key",
+            Self::HomeDirectoryUnresolved => "home_directory_unresolved",
+            Self::StateRootMustBeAbsolute { .. } => "state_root_must_be_absolute",
+            Self::SecretRefUnresolved { .. } => "secret_ref_unresolved",
+            Self::SecretRefExecFailed { .. } => "secret_ref_exec_failed",
+            Self::SleepBatchEnabledRequiresSchedule => "sleep_batch_enabled_requires_schedule",
+            Self::SleepBatchUnknownAgent { .. } => "sleep_batch_unknown_agent",
+            Self::SleepBatchInvalidSchedule { .. } => "sleep_batch_invalid_schedule",
+            Self::SleepBatchInvalidRetry { .. } => "sleep_batch_invalid_retry",
+            Self::DiscordBotChannelMultiAgentMismatch { .. } => {
+                "discord_bot_channel_multi_agent_mismatch"
+            }
+            Self::AgentDiscordBotNotFound { .. } => "agent_discord_bot_not_found",
+            Self::TelegramBotChannelAgentNotFound { .. } => "telegram_bot_channel_agent_not_found",
+            Self::TelegramBotChannelMultiAgentMismatch { .. } => {
+                "telegram_bot_channel_multi_agent_mismatch"
+            }
+            Self::AgentTelegramBotNotFound { .. } => "agent_telegram_bot_not_found",
+            Self::PulseInvalidTimezone { .. } => "pulse_invalid_timezone",
+            Self::PulseInvalidTickInterval { .. } => "pulse_invalid_tick_interval",
+            Self::InvalidTimezone { .. } => "invalid_timezone",
+            Self::ModelInstructionsConflict { .. } => "model_instructions_conflict",
+            Self::ModelInstructionsFileUnreadable { .. } => "model_instructions_file_unreadable",
+            Self::InvalidBackupConfig(_) => "invalid_backup_config",
+            Self::InvalidWebhookReceiverId { .. } => "invalid_webhook_receiver_id",
+            Self::WebhookReceiverTokenMissing { .. } => "webhook_receiver_token_missing",
+            Self::WebhookTargetChannelMissing { .. } => "webhook_target_channel_missing",
+            Self::WebhookTargetThreadRequired { .. } => "webhook_target_thread_required",
+        }
+    }
+}
+
+impl ClassifiedError for TuiError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::InitFailed(_) => "tui_init_failed",
+            Self::RenderFailed(_) => "tui_render_failed",
+            Self::EventFailed(_) => "tui_event_failed",
+        }
+    }
+}
+
+impl ClassifiedError for LlmError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::InitFailed(_) => "llm_init_failed",
+            Self::RequestFailed(_) => "llm_request_failed",
+            Self::IncompleteStream(_) => "llm_incomplete_stream",
+            Self::IncompleteResponse(_) => "llm_incomplete_response",
+            Self::ApiError { .. } => "llm_api_error",
+            Self::ContextOverflow { .. } => "llm_context_overflow",
+            Self::OutputCapacityExceeded { .. } => "llm_output_capacity_exceeded",
+            Self::OutputLimitBelowApiMinimum { .. } => "llm_output_limit_below_api_minimum",
+            Self::SummaryInputCapacityExceeded { .. } => "llm_summary_input_capacity_exceeded",
+            Self::InvalidResponse(_) => "llm_invalid_response",
+            Self::DeadlineExceeded => "llm_deadline_exceeded",
+            Self::RequestConstructionFailed(_) => "llm_request_construction_failed",
+        }
+    }
+}
+
+impl ClassifiedError for PulseParseError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::ParseFailed { .. } => "pulse_parse_error",
+            Self::UnsafeAgentId { .. } => "pulse_unsafe_agent_id",
+            Self::DuplicateIntentionId { .. } => "pulse_duplicate_intention_id",
+            Self::InvalidSchedule { .. } => "pulse_invalid_schedule",
+            Self::InvalidDelivery { .. } => "pulse_invalid_delivery",
+            Self::SaveFailed { .. } => "pulse_save_error",
+        }
+    }
+}
+
+impl ClassifiedError for SetupWizardError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::Aborted => "setup_aborted",
+            Self::Prompt(_) => "setup_prompt_failed",
+            Self::Save(_) => "setup_save_failed",
+            Self::Io(_) => "setup_io_failed",
+            Self::ConfigResolve(_) => "setup_config_resolve_failed",
+        }
+    }
+}
+
+impl ClassifiedError for LoggingError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::InitFailed(_) => "logging_init_failed",
+        }
+    }
+}
+
+impl ClassifiedError for StorageError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::InitFailed(_) => "storage_init_failed",
+            Self::InvalidAsset(_) => "storage_invalid_asset",
+            Self::Io(_) => "storage_io_failed",
+            Self::Sqlite(_) => "storage_sqlite_failed",
+            Self::TaskJoin(_) => "storage_task_join_failed",
+            Self::SessionSerialize(_) => "storage_session_serialize_failed",
+            Self::InvalidSnapshot(_) => "session_snapshot_invalid",
+            Self::SessionSnapshotConflict => "storage_session_snapshot_conflict",
+            Self::NotFound(_) => "storage_not_found",
+            Self::Conflict(_) => "storage_conflict",
+            Self::TurnSessionQueueFull => "storage_turn_session_queue_full",
+            Self::TurnGlobalQueueFull => "storage_turn_global_queue_full",
+            Self::ToolFollowupSessionCapacityFull => "storage_tool_followup_session_capacity_full",
+            Self::ToolFollowupScopeCapacityFull => "storage_tool_followup_scope_capacity_full",
+            Self::ToolInputConflict { .. } => "storage_tool_input_conflict",
+            Self::UnsupportedSchemaVersion { .. } => "storage_unsupported_schema_version",
+            Self::MigrationBackupFailed { .. } => "storage_migration_backup_failed",
+        }
+    }
+}
+
+impl ClassifiedError for ChannelError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::NotFound(_) => "channel_not_found",
+            Self::SendFailed(_) => "channel_send_failed",
+            Self::CrossChatNotAllowed => "channel_cross_chat_not_allowed",
+        }
+    }
+}
+
+impl ClassifiedError for McpError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::ConfigReadFailed { .. } => "mcp_config_read_failed",
+            Self::ConfigParseFailed { .. } => "mcp_config_parse_failed",
+            Self::ConnectionFailed { .. } => "mcp_connection_failed",
+            Self::ToolCallFailed { .. } => "mcp_tool_call_failed",
+            Self::ToolListFailed { .. } => "mcp_tool_list_failed",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,6 +979,29 @@ mod tests {
             body_preview: String::new(),
             retry_after_secs: None,
         })
+    }
+
+    #[test]
+    fn error_code_is_specific_while_error_kind_stays_the_broad_domain() {
+        let config = EgoPulseError::Config(ConfigError::ConfigPathUnavailable);
+        assert_eq!(config.error_kind(), "config");
+        assert_eq!(config.error_code(), "config_path_unavailable");
+
+        let llm = EgoPulseError::Llm(LlmError::DeadlineExceeded);
+        assert_eq!(llm.error_kind(), "llm");
+        assert_eq!(llm.error_code(), "llm_deadline_exceeded");
+
+        let storage = EgoPulseError::Storage(StorageError::Conflict("conflict".to_string()));
+        assert_eq!(storage.error_kind(), "storage");
+        assert_eq!(storage.error_code(), "storage_conflict");
+
+        let channel = EgoPulseError::Channel(ChannelError::SendFailed("failed".to_string()));
+        assert_eq!(channel.error_kind(), "channel");
+        assert_eq!(channel.error_code(), "channel_send_failed");
+
+        let internal = EgoPulseError::Internal("detail".to_string());
+        assert_eq!(internal.error_kind(), "internal");
+        assert_eq!(internal.error_code(), "internal_error");
     }
 
     #[test]

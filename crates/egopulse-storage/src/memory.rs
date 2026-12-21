@@ -97,6 +97,16 @@ pub enum MemoryError {
         file: String,
     },
 }
+impl egopulse_core::error::ClassifiedError for MemoryError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::Io { .. } => "memory_io_failed",
+            Self::UnsafeAgentId(_) => "memory_unsafe_agent_id",
+            Self::Conflict { .. } => "memory_publication_conflict",
+            Self::RecoveryValidation { .. } => "memory_recovery_validation_failed",
+        }
+    }
+}
 
 /// Per-agent lock pair for memory access.
 ///

@@ -7,12 +7,12 @@ mod api_error;
 mod cache;
 pub mod calibration;
 mod headers;
-mod messages;
 mod openai;
 mod responses;
 mod retry;
 mod sse;
 pub(crate) mod tokens;
+mod translation;
 
 use std::sync::Arc;
 
@@ -29,14 +29,14 @@ use egopulse_core::messages::{
 
 pub use cache::{PROVIDER_CACHE_CAP, ProviderCache};
 pub use headers::{HeaderContext, rendered_config};
-#[allow(unused_imports)]
-pub(crate) use messages::*;
 pub(crate) use openai::*;
 #[allow(unused_imports)]
 pub(crate) use responses::*;
 pub use retry::{
     MAX_ATTEMPTS, RetryDecision, RetryFailure, RetryPolicy, RetryStop, complete_response, decide,
 };
+#[allow(unused_imports)]
+pub(crate) use translation::*;
 
 /// LLM API レスポンスに含まれるトークン使用量。
 #[derive(Clone, Debug, PartialEq, Eq)]

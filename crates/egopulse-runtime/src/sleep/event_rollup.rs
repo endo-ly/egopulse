@@ -660,6 +660,15 @@ pub(crate) enum RollupOutputError {
     #[error("validation failed: {0}")]
     Validation(String),
 }
+impl egopulse_core::error::ClassifiedError for RollupOutputError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::JsonParse(_) => "sleep_rollup_json_parse_failed",
+            Self::Length { .. } => "sleep_rollup_summary_too_long",
+            Self::Validation(_) => "sleep_rollup_validation_failed",
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Rollup Input / Output types

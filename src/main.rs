@@ -135,6 +135,24 @@ impl From<EgoPulseError> for CliError {
     }
 }
 
+impl egopulse_core::error::ClassifiedError for HeadlessError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::NoPrompt => "headless_no_prompt",
+            Self::NoSessions => "headless_no_sessions",
+        }
+    }
+}
+
+impl egopulse_core::error::ClassifiedError for CliError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::Headless(error) => error.error_code(),
+            Self::Runtime(error) => error.error_code(),
+        }
+    }
+}
+
 /// Parses the CLI and runs the requested command.
 #[tokio::main]
 async fn main() {

@@ -1,5 +1,5 @@
 use super::*;
-use super::{messages::*, responses::*};
+use super::{responses::*, translation::*};
 use egopulse_core::config::ModelMetadata;
 use futures_util::StreamExt;
 use reqwest::StatusCode;

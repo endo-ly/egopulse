@@ -28,6 +28,16 @@ pub(crate) enum MediaError {
     #[error("path traversal detected: {0}")]
     PathTraversal(String),
 }
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
+impl egopulse_core::error::ClassifiedError for MediaError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "media_io_failed",
+            Self::InvalidFilename(_) => "media_invalid_filename",
+            Self::PathTraversal(_) => "media_path_traversal",
+        }
+    }
+}
 
 /// 受信ファイルを `workspace/media/inbound/` に保存する。
 ///

@@ -52,6 +52,22 @@ pub enum SleepBatchError {
         reason: String,
     },
 }
+impl egopulse_core::error::ClassifiedError for SleepBatchError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::AlreadyRunning { .. } => "sleep_batch_already_running",
+            Self::Storage(_) => "sleep_batch_storage_failed",
+            Self::Internal(_) => "sleep_batch_internal_error",
+            Self::ParseFailed(_) => "sleep_batch_parse_failed",
+            Self::ContextOverflow { .. } => "sleep_batch_context_overflow",
+            Self::Io(_) => "sleep_batch_io_failed",
+            Self::UnsafeAgentId(_) => "sleep_batch_unsafe_agent_id",
+            Self::Llm(_) => "sleep_batch_llm_failed",
+            Self::PublicationPending { .. } => "sleep_batch_publication_pending",
+            Self::ArchivePending { .. } => "sleep_batch_archive_pending",
+        }
+    }
+}
 
 pub use orchestrator::{SKIP_THRESHOLD, recover_memory_publication};
 pub use orchestrator::{run_events_extract, run_sleep_batch};
