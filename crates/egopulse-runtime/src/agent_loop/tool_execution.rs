@@ -6,10 +6,11 @@ use crate::agent_loop::TurnServices;
 use crate::agent_loop::message_format::{
     format_tool_result, message_to_text, tool_message_content,
 };
-use crate::llm::{Message, ToolCall};
+
 use crate::tools::{ToolExecutionContext, ToolResult};
 use egopulse_core::attachment::AttachmentInfo;
 use egopulse_core::error::EgoPulseError;
+use egopulse_core::messages::{Message, ToolCall};
 use egopulse_core::util::text::truncate_by_chars;
 use egopulse_storage::storage::call_blocking;
 use egopulse_storage::storage::{
@@ -606,7 +607,7 @@ mod tests {
             payload: json!({"tool": "read", "status": "success", "result": "alpha"}).to_string(),
             message: Message {
                 role: "tool".to_string(),
-                content: crate::llm::MessageContent::text(
+                content: egopulse_core::messages::MessageContent::text(
                     json!({"tool": "read", "status": "success", "result": "alpha"}).to_string(),
                 ),
                 reasoning_content: None,
@@ -624,7 +625,7 @@ mod tests {
             payload: json!({"tool": "grep", "status": "success", "result": "beta"}).to_string(),
             message: Message {
                 role: "tool".to_string(),
-                content: crate::llm::MessageContent::text(
+                content: egopulse_core::messages::MessageContent::text(
                     json!({"tool": "grep", "status": "success", "result": "beta"}).to_string(),
                 ),
                 reasoning_content: None,
@@ -667,9 +668,10 @@ mod integration_tests {
     use crate::agent_loop::test_support::{
         RecordingProvider, build_state_with_provider, cli_context,
     };
-    use crate::llm::{MessagesResponse, ToolCall, ToolDefinition};
+    use crate::llm::MessagesResponse;
     use crate::tools::{Tool, ToolExecutionContext, ToolResult};
     use egopulse_core::conversation::ConversationScope;
+    use egopulse_core::messages::{ToolCall, ToolDefinition};
     use egopulse_storage::storage::call_blocking;
 
     struct ConcurrentReadTool {
@@ -906,12 +908,12 @@ mod integration_tests {
                     content: String::new(),
                     reasoning_content: None,
                     tool_calls: vec![
-                        ToolCall::from_raw_arguments(
+                        crate::llm::tool_call_from_raw_arguments(
                             "invalid-read".to_string(),
                             "read".to_string(),
                             r#"{"path": "valid.txt""#,
                         ),
-                        ToolCall::from_raw_arguments(
+                        crate::llm::tool_call_from_raw_arguments(
                             "invalid-bash".to_string(),
                             "bash".to_string(),
                             r#"{"command": "printf ran > invalid-bash-ran""#,

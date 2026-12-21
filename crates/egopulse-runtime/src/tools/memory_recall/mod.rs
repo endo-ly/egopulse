@@ -7,13 +7,13 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::llm::ToolDefinition;
 use crate::tools::{
     Tool, ToolErrorKind, ToolExecutionContext, ToolResult, parse_params, schema_object,
 };
 use egopulse_core::config::ConfigManager;
 use egopulse_core::conversation::ConversationScope;
 use egopulse_core::error::StorageError;
+use egopulse_core::messages::ToolDefinition;
 use egopulse_storage::recall::{
     EventContextMode, RecallEngine, RecallError, RecallSearchRequest, RecallSort, RecallSource,
 };

@@ -21,7 +21,7 @@ pub(crate) enum TurnAcceptance {
         turn_id: String,
         assistant_message_id: String,
         text: String,
-        finish_reason: Option<crate::llm::TruncationReason>,
+        finish_reason: Option<egopulse_core::messages::TruncationReason>,
     },
     /// The Turn already exists and is non-terminal; another executor owns it.
     InProgress {
@@ -138,7 +138,7 @@ impl<'a> TurnLifecycle<'a> {
                         text,
                         finish_reason: finish_reason
                             .as_deref()
-                            .and_then(crate::llm::TruncationReason::from_stored),
+                            .and_then(egopulse_core::messages::TruncationReason::from_stored),
                     })
                 }
                 other if other.is_terminal() => Ok(TurnAcceptance::Terminated {

@@ -40,12 +40,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::json;
 
-use crate::llm::ToolDefinition;
 use egopulse_core::attachment::AttachmentInfo;
 use egopulse_core::config::Config;
 use egopulse_core::config::secret_ref::DotenvFile;
 use egopulse_core::config::secrets::collect_config_secrets;
 use egopulse_core::conversation::ConversationScope;
+use egopulse_core::messages::ToolDefinition;
 use egopulse_core::skills::SkillManager;
 use mcp::McpScope;
 
@@ -129,7 +129,7 @@ pub struct ToolResult {
     /// Kept separate from [`Self::details`] so channel metadata never exposes
     /// unrelated tool details (for example an edit diff) to the Web timeline.
     pub attachments: Vec<AttachmentInfo>,
-    pub llm_content: crate::llm::MessageContent,
+    pub llm_content: egopulse_core::messages::MessageContent,
     /// Failure classification recorded in the `tool_calls.error_kind` ledger
     /// column. `None` falls back to the generic `tool_error` kind.
     pub error_kind: Option<ToolErrorKind>,
@@ -170,7 +170,7 @@ impl ToolResult {
     /// Create a successful result with plain text content.
     pub(crate) fn success(content: String) -> Self {
         Self {
-            llm_content: crate::llm::MessageContent::text(content.clone()),
+            llm_content: egopulse_core::messages::MessageContent::text(content.clone()),
             content,
             is_error: false,
             details: None,
@@ -182,7 +182,7 @@ impl ToolResult {
     /// Create a successful result with structured details (e.g. truncation metadata).
     pub(crate) fn success_with_details(content: String, details: serde_json::Value) -> Self {
         Self {
-            llm_content: crate::llm::MessageContent::text(content.clone()),
+            llm_content: egopulse_core::messages::MessageContent::text(content.clone()),
             content,
             is_error: false,
             details: Some(details),
@@ -194,7 +194,7 @@ impl ToolResult {
     /// Create a successful result with separate LLM-facing multimodal content (e.g. images).
     pub(crate) fn success_with_llm_content(
         content: String,
-        llm_content: crate::llm::MessageContent,
+        llm_content: egopulse_core::messages::MessageContent,
     ) -> Self {
         Self {
             content,
@@ -209,7 +209,7 @@ impl ToolResult {
     /// Create an error result with plain text content.
     pub(crate) fn error(content: String) -> Self {
         Self {
-            llm_content: crate::llm::MessageContent::text(content.clone()),
+            llm_content: egopulse_core::messages::MessageContent::text(content.clone()),
             content,
             is_error: true,
             details: None,
@@ -221,7 +221,7 @@ impl ToolResult {
     /// Create an error result classified with a failure kind for the ledger.
     pub(crate) fn error_with_kind(kind: ToolErrorKind, content: String) -> Self {
         Self {
-            llm_content: crate::llm::MessageContent::text(content.clone()),
+            llm_content: egopulse_core::messages::MessageContent::text(content.clone()),
             content,
             is_error: true,
             details: None,
@@ -245,7 +245,7 @@ impl ToolResult {
     /// Create an error result with structured details.
     pub(crate) fn error_with_details(content: String, details: serde_json::Value) -> Self {
         Self {
-            llm_content: crate::llm::MessageContent::text(content.clone()),
+            llm_content: egopulse_core::messages::MessageContent::text(content.clone()),
             content,
             is_error: true,
             details: Some(details),
@@ -709,8 +709,9 @@ pub(crate) fn kill_process_group(child: &mut tokio::process::Child) {
 #[cfg(test)]
 mod tests {
     use super::{Tool, ToolErrorKind, ToolExecutionContext, ToolRegistry, ToolResult};
-    use crate::llm::{MessageContent, MessageContentPart, ToolDefinition};
+
     use egopulse_core::config::{ChannelConfig, ChannelName, Config};
+    use egopulse_core::messages::{MessageContent, MessageContentPart, ToolDefinition};
     use egopulse_core::skills::SkillManager;
     use egopulse_core::test_support::EnvVarGuard;
 
@@ -855,11 +856,11 @@ mod tests {
         assert!(!result.is_error);
         assert!(result.content.contains("Read image file [image/png]"));
         match result.llm_content {
-            crate::llm::MessageContent::Parts(parts) => {
+            egopulse_core::messages::MessageContent::Parts(parts) => {
                 assert_eq!(parts.len(), 2);
                 assert!(matches!(
                     &parts[1],
-                    crate::llm::MessageContentPart::InputImage { .. }
+                    egopulse_core::messages::MessageContentPart::InputImage { .. }
                 ));
             }
             other => panic!("expected multimodal llm_content, got {other:?}"),

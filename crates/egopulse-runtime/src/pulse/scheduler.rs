@@ -1465,8 +1465,8 @@ intentions:
         async fn send_message(
             &self,
             _system: &str,
-            _messages: std::sync::Arc<Vec<crate::llm::Message>>,
-            _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: std::sync::Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             Ok(crate::llm::MessagesResponse {
                 content: "PULSE_OK".to_string(),
@@ -1483,8 +1483,8 @@ intentions:
         async fn send_message_streaming(
             &self,
             system: &str,
-            messages: std::sync::Arc<Vec<crate::llm::Message>>,
-            tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            messages: std::sync::Arc<Vec<egopulse_core::messages::Message>>,
+            tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
@@ -1709,8 +1709,8 @@ intentions:
         async fn send_message(
             &self,
             _system: &str,
-            _messages: std::sync::Arc<Vec<crate::llm::Message>>,
-            _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: std::sync::Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             std::future::pending().await
         }
@@ -1718,8 +1718,8 @@ intentions:
         async fn send_message_streaming(
             &self,
             system: &str,
-            messages: std::sync::Arc<Vec<crate::llm::Message>>,
-            tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            messages: std::sync::Arc<Vec<egopulse_core::messages::Message>>,
+            tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
@@ -1742,8 +1742,8 @@ intentions:
         async fn send_message(
             &self,
             _system: &str,
-            _messages: std::sync::Arc<Vec<crate::llm::Message>>,
-            _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: std::sync::Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             panic!("panicking-mock-llm: boom from send_message")
         }
@@ -1751,8 +1751,8 @@ intentions:
         async fn send_message_streaming(
             &self,
             system: &str,
-            messages: std::sync::Arc<Vec<crate::llm::Message>>,
-            tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            messages: std::sync::Arc<Vec<egopulse_core::messages::Message>>,
+            tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
@@ -2015,7 +2015,7 @@ intentions:
                 Ok(crate::llm::MessagesResponse {
                     content: "Listing the workspace.".to_string(),
                     reasoning_content: None,
-                    tool_calls: vec![crate::llm::ToolCall {
+                    tool_calls: vec![egopulse_core::messages::ToolCall {
                         id: "pulse-ls-1".to_string(),
                         name: "ls".to_string(),
                         arguments: serde_json::json!({}),

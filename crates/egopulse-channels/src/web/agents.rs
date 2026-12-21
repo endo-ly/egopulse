@@ -226,7 +226,8 @@ mod tests {
 
     use crate::web::{RunHub, WebState};
     use egopulse_core::error::LlmError;
-    use egopulse_runtime::llm::{LlmProvider, Message, MessagesResponse};
+    use egopulse_core::messages::Message;
+    use egopulse_runtime::llm::{LlmProvider, MessagesResponse};
     use egopulse_runtime::test_support::build_state_with_provider;
     use std::sync::Arc;
 
@@ -246,7 +247,7 @@ mod tests {
             &self,
             _system: &str,
             _messages: Arc<Vec<Message>>,
-            _tools: Option<Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, LlmError> {
             panic!("handler tests should not call LLM")
         }
@@ -255,7 +256,7 @@ mod tests {
             &self,
             system: &str,
             messages: Arc<Vec<Message>>,
-            tools: Option<Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
+            tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, LlmError> {
             let _ = on_delta;

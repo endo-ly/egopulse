@@ -999,7 +999,8 @@ mod tests {
     use crate::web::RunHub;
     use crate::web::stream::resolve_send_request;
     use egopulse_core::error::LlmError;
-    use egopulse_runtime::llm::{LlmProvider, Message as LlmMessage, MessagesResponse};
+    use egopulse_core::messages::Message as LlmMessage;
+    use egopulse_runtime::llm::{LlmProvider, MessagesResponse};
     use egopulse_runtime::test_support::build_state_with_provider;
 
     fn collect_text_messages(rx: &mut mpsc::UnboundedReceiver<Message>) -> Vec<String> {
@@ -1044,7 +1045,7 @@ mod tests {
             &self,
             _system: &str,
             _messages: Arc<Vec<LlmMessage>>,
-            _tools: Option<Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, LlmError> {
             Ok(MessagesResponse {
                 content: "stub reply".to_string(),
@@ -1058,7 +1059,7 @@ mod tests {
             &self,
             system: &str,
             messages: Arc<Vec<LlmMessage>>,
-            tools: Option<Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
+            tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, LlmError> {
             let _ = on_delta;

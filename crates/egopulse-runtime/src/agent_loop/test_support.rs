@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
+use crate::llm::LlmProvider;
 use crate::llm::tokens::{
     estimate_message_tokens, estimate_text_tokens, max_output_tokens_for_request,
 };
-use crate::llm::{LlmProvider, Message};
 use crate::turn::TurnContext;
 use egopulse_core::conversation::SurfaceContext;
+use egopulse_core::messages::Message;
 
 pub struct DeltaEmittingProvider {
     pub chunks: Vec<String>,
@@ -20,7 +21,7 @@ impl LlmProvider for DeltaEmittingProvider {
         &self,
         _system: &str,
         _messages: Arc<Vec<Message>>,
-        _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+        _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
     ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
         Ok(crate::llm::MessagesResponse {
             content: self.final_response.clone(),
@@ -34,7 +35,7 @@ impl LlmProvider for DeltaEmittingProvider {
         &self,
         _system: &str,
         _messages: Arc<Vec<Message>>,
-        _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+        _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
         for chunk in self.chunks.clone() {
@@ -75,7 +76,7 @@ pub struct RecordingProvider {
     >,
     seen_messages: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
     seen_systems: Arc<std::sync::Mutex<Vec<String>>>,
-    seen_tools: Arc<std::sync::Mutex<Vec<Option<Vec<crate::llm::ToolDefinition>>>>>,
+    seen_tools: Arc<std::sync::Mutex<Vec<Option<Vec<egopulse_core::messages::ToolDefinition>>>>>,
     delays_ms: Arc<std::sync::Mutex<Vec<u64>>>,
     streaming_delta: Option<String>,
     output_limits: Option<TestOutputLimits>,
@@ -87,7 +88,7 @@ impl LlmProvider for FakeProvider {
         &self,
         _system: &str,
         _messages: Arc<Vec<Message>>,
-        _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+        _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
     ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
         let mut locked = self.responses.lock().expect("responses");
         Ok(locked.remove(0))
@@ -97,7 +98,7 @@ impl LlmProvider for FakeProvider {
         &self,
         system: &str,
         messages: Arc<Vec<Message>>,
-        tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+        tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
         let _ = on_delta;
@@ -119,7 +120,7 @@ impl LlmProvider for RecordingProvider {
         &self,
         system: &str,
         messages: Arc<Vec<Message>>,
-        tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+        tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
     ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
         self.seen_systems
             .lock()
@@ -144,7 +145,7 @@ impl LlmProvider for RecordingProvider {
         &self,
         system: &str,
         messages: Arc<Vec<Message>>,
-        tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+        tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
         if let Some(delta) = &self.streaming_delta {
@@ -226,7 +227,7 @@ impl RecordingProvider {
         self.seen_systems.lock().expect("systems").clone()
     }
 
-    pub fn seen_tools(&self) -> Vec<Option<Vec<crate::llm::ToolDefinition>>> {
+    pub fn seen_tools(&self) -> Vec<Option<Vec<egopulse_core::messages::ToolDefinition>>> {
         self.seen_tools.lock().expect("tools").clone()
     }
 }
@@ -318,7 +319,7 @@ pub fn cli_context(session: &str) -> SurfaceContext {
 pub fn tool_result_message(status: &str, result: &str) -> Message {
     Message {
         role: "tool".to_string(),
-        content: crate::llm::MessageContent::text(
+        content: egopulse_core::messages::MessageContent::text(
             serde_json::json!({
                 "tool": "read",
                 "status": status,
@@ -372,7 +373,7 @@ impl LlmProvider for DeltaThenFailProvider {
         &self,
         _: &str,
         _: Arc<Vec<Message>>,
-        _: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+        _: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
     ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
         unreachable!("agent loop uses the streaming path")
     }
@@ -381,7 +382,7 @@ impl LlmProvider for DeltaThenFailProvider {
         &self,
         _: &str,
         _: Arc<Vec<Message>>,
-        _: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+        _: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -413,7 +414,7 @@ impl LlmProvider for DeltaThenThinkingProvider {
         &self,
         _: &str,
         _: Arc<Vec<Message>>,
-        _: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+        _: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
     ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
         unreachable!("agent loop uses the streaming path")
     }
@@ -422,7 +423,7 @@ impl LlmProvider for DeltaThenThinkingProvider {
         &self,
         _: &str,
         _: Arc<Vec<Message>>,
-        _: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+        _: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

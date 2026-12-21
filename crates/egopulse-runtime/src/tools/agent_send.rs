@@ -9,10 +9,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::json;
 
-use crate::llm::ToolDefinition;
 use crate::tools::{Tool, ToolExecutionContext, ToolResult, parse_params, schema_object};
 use egopulse_core::config::{AgentConfig, AgentId};
 use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+use egopulse_core::messages::ToolDefinition;
 use egopulse_core::ports::channel::ChannelDirectory;
 use egopulse_core::turn_contract::SubmitOutcome;
 use egopulse_core::turn_contract::{ResponseDelivery, ScheduledTurn, TurnInputKind, TurnSubmitter};

@@ -1209,7 +1209,7 @@ async fn begin_scheduled_turn(
 async fn truncated_finish_reason(
     state: &TurnContext,
     turn: &ScheduledTurn,
-) -> Option<crate::llm::TruncationReason> {
+) -> Option<egopulse_core::messages::TruncationReason> {
     let turn_id = turn.turn_id.clone();
     call_blocking(state.db_for(turn.context.scope), move |db| {
         db.get_turn_final_finish_reason(&turn_id)
@@ -1218,7 +1218,7 @@ async fn truncated_finish_reason(
     .ok()
     .flatten()
     .as_deref()
-    .and_then(crate::llm::TruncationReason::from_stored)
+    .and_then(egopulse_core::messages::TruncationReason::from_stored)
 }
 
 fn observer_key(turn: &ScheduledTurn) -> Option<&str> {

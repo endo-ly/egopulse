@@ -11,9 +11,10 @@ use tracing::{info, warn};
 
 use crate::agent_loop::compaction::archive_conversation_blocking;
 use crate::agent_loop::session_snapshot::SessionContext;
-use crate::llm::{LlmProvider, Message};
+use crate::llm::LlmProvider;
 use crate::turn::TurnContext;
 use egopulse_core::error::EgoPulseError;
+use egopulse_core::messages::Message;
 use egopulse_storage::memory::{MemoryBundle, MemoryError};
 use egopulse_storage::storage::{
     AgentSessionInfo, CheckpointSourceKind, Database, EpisodeEvent, MemoryFile, MemorySnapshot,
@@ -2147,8 +2148,9 @@ fn parse_session_context(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{LlmProvider, LlmUsage, Message, MessagesResponse, ToolDefinition};
+    use crate::llm::{LlmProvider, LlmUsage, MessagesResponse};
     use crate::turn::TurnContext;
+    use egopulse_core::messages::{Message, ToolDefinition};
 
     fn list_episode_events_by_run(
         db: &egopulse_storage::storage::Database,

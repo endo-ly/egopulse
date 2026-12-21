@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::llm::{Message, MessageContent, MessageContentPart, ToolCall};
 use egopulse_core::assets::AssetStore;
 use egopulse_core::error::StorageError;
+use egopulse_core::messages::{Message, MessageContent, MessageContentPart, ToolCall};
 
 use egopulse_storage::storage::SESSION_SNAPSHOT_VERSION;
 
@@ -133,7 +133,7 @@ pub(crate) struct SnapshotMessage {
     pub(crate) tool_call_id: Option<String>,
     /// Why an assistant message ended before the model chose to stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) finish_reason: Option<crate::llm::TruncationReason>,
+    pub(crate) finish_reason: Option<egopulse_core::messages::TruncationReason>,
 }
 
 /// The persisted snapshot envelope.
@@ -385,8 +385,9 @@ fn missing_image_text_part(image_ref: &str, error: StorageError) -> MessageConte
 #[cfg(test)]
 mod tests {
     use super::{SnapshotContent, SnapshotContentPart, SnapshotMessage, messages_from_snapshot};
-    use crate::llm::{MessageContent, MessageContentPart};
+
     use egopulse_core::assets::AssetStore;
+    use egopulse_core::messages::{MessageContent, MessageContentPart};
 
     #[test]
     fn snapshot_requires_version() {

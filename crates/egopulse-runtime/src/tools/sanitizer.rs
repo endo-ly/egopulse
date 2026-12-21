@@ -147,10 +147,10 @@ pub(crate) fn sanitize_output_string(output: &str, secrets: &[(String, String)])
 }
 
 pub(crate) fn sanitize_message_content(
-    content: crate::llm::MessageContent,
+    content: egopulse_core::messages::MessageContent,
     secrets: &[(String, String)],
-) -> crate::llm::MessageContent {
-    use crate::llm::{MessageContent, MessageContentPart};
+) -> egopulse_core::messages::MessageContent {
+    use egopulse_core::messages::{MessageContent, MessageContentPart};
 
     match content {
         MessageContent::Text(text) => MessageContent::Text(sanitize_output_string(&text, secrets)),
@@ -215,11 +215,12 @@ pub(crate) fn sanitize_tool_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{MessageContent, MessageContentPart};
+
     use egopulse_core::config::Config;
     use egopulse_core::config::secret_ref::ResolvedValue;
     use egopulse_core::config::secrets::collect_config_secrets;
     use egopulse_core::config::{ChannelConfig, ChannelName, ProviderConfig, ProviderId};
+    use egopulse_core::messages::{MessageContent, MessageContentPart};
     use egopulse_core::test_support::EnvVarGuard;
     use serde_json::json;
 

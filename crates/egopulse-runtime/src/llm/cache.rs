@@ -83,8 +83,8 @@ mod tests {
         async fn send_message(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             Err(egopulse_core::error::LlmError::InvalidResponse(
                 "null".to_string(),
@@ -94,8 +94,8 @@ mod tests {
         async fn send_message_streaming(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             _on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             Err(egopulse_core::error::LlmError::InvalidResponse(

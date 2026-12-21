@@ -26,13 +26,13 @@ use rmcp::transport::{
     streamable_http_client::StreamableHttpClientTransportConfig,
 };
 
-use crate::llm::ToolDefinition;
 use crate::tools::is_plausible_secret_value;
 use egopulse_core::config::secret_ref::{
     DotenvFile, ResolvedValue, StringOrRef, resolve_string_or_ref,
 };
 use egopulse_core::config::{AgentId, Config, default_state_root};
 use egopulse_core::error::{ConfigError, EgoPulseError, McpError};
+use egopulse_core::messages::ToolDefinition;
 
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_CONNECTION_TIMEOUT_SECS: u64 = 30;

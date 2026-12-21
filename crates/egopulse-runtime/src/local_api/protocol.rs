@@ -167,7 +167,7 @@ pub enum TurnEvent {
     FinalResponse {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        finish_reason: Option<crate::llm::TruncationReason>,
+        finish_reason: Option<egopulse_core::messages::TruncationReason>,
     },
     Error {
         message: String,

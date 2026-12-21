@@ -25,9 +25,10 @@ use crate::agent_loop::tool_execution::{
     ExecutedToolCall, GuardDenialTracker, MAX_TOOL_RESULT_TEXT_CHARS, ToolExecutionHooks,
     ToolExecutor, build_tool_result_phase,
 };
-use crate::llm::{Message, ToolCall, ToolDefinition, TruncationReason};
+
 use egopulse_core::conversation::SurfaceContext;
 use egopulse_core::error::{EgoPulseError, LlmError};
+use egopulse_core::messages::{Message, ToolCall, ToolDefinition, TruncationReason};
 use egopulse_core::util::text::truncate_by_chars;
 
 /// Maximum number of model/tool iterations allowed for one activation.
@@ -1077,9 +1078,10 @@ mod tests {
         RecordingProvider, build_state, build_state_with_compaction_window,
         build_state_with_provider, cli_context,
     };
-    use crate::llm::{MessagesResponse, ToolCall};
+    use crate::llm::MessagesResponse;
     use crate::tools::{Tool, ToolExecutionContext, ToolResult};
     use egopulse_core::conversation::ConversationScope;
+    use egopulse_core::messages::ToolCall;
     use egopulse_storage::storage::call_blocking;
     use serial_test::serial;
     use std::sync::Arc;
@@ -1103,8 +1105,8 @@ mod tests {
         async fn send_message(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let (chunks, response) = self.script.lock().expect("script").remove(0);
             debug_assert!(chunks.is_empty(), "scripted chunks need streaming");
@@ -1114,8 +1116,8 @@ mod tests {
         async fn send_message_streaming(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let (chunks, response) = self.script.lock().expect("script").remove(0);
@@ -1182,8 +1184,8 @@ mod tests {
         async fn send_message(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             Ok(MessagesResponse {
                 content: "history summary".to_string(),
@@ -1196,8 +1198,8 @@ mod tests {
         async fn send_message_streaming(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             _on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let persisted = {
@@ -1238,8 +1240,8 @@ mod tests {
             "wait_test"
         }
 
-        fn definition(&self) -> crate::llm::ToolDefinition {
-            crate::llm::ToolDefinition {
+        fn definition(&self) -> egopulse_core::messages::ToolDefinition {
+            egopulse_core::messages::ToolDefinition {
                 name: "wait_test".to_string(),
                 description: "test-only blocking tool".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
@@ -2077,7 +2079,7 @@ mod tests {
         model_requests: std::sync::atomic::AtomicUsize,
         summary_requests: std::sync::atomic::AtomicUsize,
         fail_summary: std::sync::atomic::AtomicBool,
-        seen_messages: std::sync::Mutex<Vec<Vec<crate::llm::Message>>>,
+        seen_messages: std::sync::Mutex<Vec<Vec<egopulse_core::messages::Message>>>,
     }
 
     #[derive(Clone)]
@@ -2117,7 +2119,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst)
         }
 
-        fn seen_messages(&self) -> Vec<Vec<crate::llm::Message>> {
+        fn seen_messages(&self) -> Vec<Vec<egopulse_core::messages::Message>> {
             self.inner.seen_messages.lock().expect("messages").clone()
         }
     }
@@ -2127,8 +2129,8 @@ mod tests {
         async fn send_message(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             self.inner
                 .summary_requests
@@ -2148,8 +2150,8 @@ mod tests {
         async fn send_message_streaming(
             &self,
             system: &str,
-            messages: Arc<Vec<crate::llm::Message>>,
-            tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            messages: Arc<Vec<egopulse_core::messages::Message>>,
+            tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             match self
@@ -2169,8 +2171,8 @@ mod tests {
         async fn send_message_streaming_with_truncation(
             &self,
             _system: &str,
-            messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<crate::llm::StreamedResponse, egopulse_core::error::LlmError> {
             self.inner
@@ -2203,7 +2205,7 @@ mod tests {
                                 cached_input_tokens: None,
                             }),
                         },
-                        reason: crate::llm::TruncationReason::MaxOutputTokens,
+                        reason: egopulse_core::messages::TruncationReason::MaxOutputTokens,
                     }
                 }
                 TruncatedScriptStep::Complete(content) => {
@@ -2232,8 +2234,8 @@ mod tests {
             &state.db,
             chat_id,
             vec![
-                crate::llm::Message::text("user", "old question"),
-                crate::llm::Message::text("assistant", "old answer"),
+                egopulse_core::messages::Message::text("user", "old question"),
+                egopulse_core::messages::Message::text("assistant", "old answer"),
             ],
         );
         chat_id

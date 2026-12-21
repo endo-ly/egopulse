@@ -6,6 +6,7 @@ pub mod builtin_skills;
 pub mod config;
 pub mod conversation;
 pub mod error;
+pub mod messages;
 pub mod observability;
 pub mod ports;
 pub mod skills;

@@ -38,11 +38,12 @@ use crate::llm::tokens::{
     CHARS_PER_TOKEN_ESTIMATE, estimate_message_tokens, estimate_messages_tokens,
     estimate_text_tokens,
 };
-use crate::llm::{LlmProvider, Message, MessageContent, MessageContentPart, MessagesResponse};
+use crate::llm::{LlmProvider, MessagesResponse};
 use crate::llm::{RetryPolicy, complete_response};
 use crate::tools::sanitize_output_string;
 use egopulse_core::conversation::SurfaceContext;
 use egopulse_core::error::{EgoPulseError, LlmError};
+use egopulse_core::messages::{Message, MessageContent, MessageContentPart};
 
 const TOOL_RESULT_MAX_CHARS: usize = 2_000;
 
@@ -1504,8 +1505,8 @@ pub(crate) fn archive_conversation_blocking(
 mod tests {
     use super::*;
     use crate::agent_loop::test_support::{RecordingProvider, TestOutputLimits};
-    use crate::llm::ToolCall;
     use crate::llm::tokens::text_chars;
+    use egopulse_core::messages::ToolCall;
 
     fn text(role: &str, content: &str) -> Message {
         Message::text(role, content)

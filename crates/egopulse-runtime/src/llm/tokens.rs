@@ -9,8 +9,8 @@
 //! Both the compaction trigger and the request output limit use these
 //! functions so that one request is never sized by two different estimators.
 
-use crate::llm::{Message, MessageContent, MessageContentPart};
 use egopulse_core::error::OutputCapacityError;
+use egopulse_core::messages::{Message, MessageContent, MessageContentPart};
 
 /// Characters per token used by the raw estimate.
 pub(crate) const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
@@ -160,7 +160,8 @@ pub(crate) fn max_output_tokens_for_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{Message, ToolCall};
+
+    use egopulse_core::messages::{Message, ToolCall};
 
     fn text(role: &str, content: &str) -> Message {
         Message::text(role, content)

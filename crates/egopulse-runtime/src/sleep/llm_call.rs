@@ -10,8 +10,9 @@ use std::time::Duration;
 use tracing::warn;
 
 use crate::llm::{
-    LlmProvider, MAX_ATTEMPTS, Message, MessagesResponse, RetryPolicy, RetryStop, complete_response,
+    LlmProvider, MAX_ATTEMPTS, MessagesResponse, RetryPolicy, RetryStop, complete_response,
 };
+use egopulse_core::messages::Message;
 
 use super::SleepBatchError;
 
@@ -116,8 +117,9 @@ mod tests {
     use async_trait::async_trait;
     use reqwest::StatusCode;
 
-    use crate::llm::{LlmProvider, Message, MessagesResponse, ToolDefinition};
+    use crate::llm::{LlmProvider, MessagesResponse};
     use egopulse_core::error::LlmError;
+    use egopulse_core::messages::{Message, ToolDefinition};
 
     use crate::llm::MAX_ATTEMPTS;
 

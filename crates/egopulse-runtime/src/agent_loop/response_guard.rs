@@ -1,6 +1,6 @@
 //! ランタイムガード: 宣言のみや空応答の検出とリトライメッセージ構築。
 
-use crate::llm::Message;
+use egopulse_core::messages::Message;
 
 /// Runtime instruction appended once when a model response has no user-visible
 /// text and no executable tool call.
@@ -80,9 +80,10 @@ mod tests {
     use super::*;
     use crate::agent_loop::process_turn;
     use crate::agent_loop::test_support::{FakeProvider, build_state_with_provider, cli_context};
-    use crate::llm::{MessagesResponse, ToolCall};
+    use crate::llm::MessagesResponse;
     use egopulse_core::conversation::ConversationScope;
     use egopulse_core::error::EgoPulseError;
+    use egopulse_core::messages::ToolCall;
     use serial_test::serial;
     use std::sync::Arc;
 

@@ -11,7 +11,7 @@ use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
 
-use crate::llm::ToolDefinition;
+use egopulse_core::messages::ToolDefinition;
 
 use super::bash_sandbox::BashSandbox;
 use super::path_guard::{self, PathAccessMode, RuntimePathPolicy};

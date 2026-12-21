@@ -7,8 +7,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::json;
 
-use crate::llm::ToolDefinition;
 use egopulse_core::config::secret_ref::DotenvFile;
+use egopulse_core::messages::ToolDefinition;
 use egopulse_core::skills::{LoadedSkill, SkillManager, resolve_required_env};
 
 use super::{Tool, ToolExecutionContext, ToolResult, parse_params, schema_object};

@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::time::{Duration, timeout};
 
-use crate::llm::ToolDefinition;
 use egopulse_core::config::secret_ref::DotenvFile;
+use egopulse_core::messages::ToolDefinition;
 use egopulse_core::skills::{SkillManager, resolve_required_env};
 
 use super::bash_sandbox::BashSandbox;

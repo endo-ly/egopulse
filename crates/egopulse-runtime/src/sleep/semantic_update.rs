@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use crate::llm::{LlmProvider, Message};
+use crate::llm::LlmProvider;
+use egopulse_core::messages::Message;
 use egopulse_storage::storage::EpisodeEvent;
 
 use super::SleepBatchError;

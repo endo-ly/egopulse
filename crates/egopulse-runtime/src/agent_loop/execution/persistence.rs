@@ -12,9 +12,9 @@ use crate::agent_loop::session::{
 };
 use crate::agent_loop::session_snapshot::SessionContext;
 use crate::agent_loop::tool_execution::ToolResultPhase;
-use crate::llm::Message;
 use egopulse_core::conversation::SurfaceContext;
 use egopulse_core::error::{EgoPulseError, StorageError};
+use egopulse_core::messages::Message;
 use egopulse_core::turn_contract::TurnInputKind;
 use egopulse_storage::storage::{MessageKind, StoredMessage};
 
@@ -31,7 +31,7 @@ pub(crate) struct FinalAnswer {
     pub content: String,
     pub(crate) reasoning_content: Option<String>,
     /// Why the model stopped early, when the answer is a truncated partial one.
-    pub(crate) finish_reason: Option<crate::llm::TruncationReason>,
+    pub(crate) finish_reason: Option<egopulse_core::messages::TruncationReason>,
 }
 
 pub(super) struct UserInput<'a> {
@@ -404,9 +404,10 @@ mod tests {
     use crate::agent_loop::test_support::{
         RecordingProvider, build_state_with_provider, cli_context,
     };
-    use crate::llm::{Message, MessagesResponse, ToolCall};
+    use crate::llm::MessagesResponse;
     use crate::turn::TurnContext;
     use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+    use egopulse_core::messages::{Message, ToolCall};
     use egopulse_storage::storage::{
         AcceptTurnParams, StoredMessage, TurnFailure, TurnRunState, call_blocking,
     };

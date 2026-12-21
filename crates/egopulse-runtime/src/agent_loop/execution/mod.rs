@@ -19,11 +19,12 @@ use crate::agent_loop::TurnServices;
 use crate::agent_loop::loop_runner::AgentLoop;
 use crate::agent_loop::session::{load_messages_for_turn_with_limit, resolve_chat_id};
 use crate::agent_loop::session_snapshot::SessionContext;
-use crate::llm::{LlmProvider, Message, ToolDefinition};
+use crate::llm::LlmProvider;
 use crate::tools::ToolExecutionContext;
 use chrono::Utc;
 use egopulse_core::conversation::{ConversationScope, SurfaceContext, SystemEventKind};
 use egopulse_core::error::EgoPulseError;
+use egopulse_core::messages::{Message, ToolDefinition};
 use egopulse_core::turn_contract::{ScheduledTurn, TurnInputKind, serialize_scheduled_turn};
 use egopulse_storage::storage::{TurnRun, call_blocking};
 use std::sync::Arc;
@@ -743,9 +744,10 @@ mod tests {
 
     use crate::agent_loop::event::AgentEvent;
     use crate::agent_loop::{process_turn, process_turn_with_events, resolve_chat_id};
-    use crate::llm::{MessagesResponse, ToolCall};
+    use crate::llm::MessagesResponse;
     use egopulse_core::conversation::{ConversationScope, SurfaceContext};
     use egopulse_core::error::EgoPulseError;
+    use egopulse_core::messages::ToolCall;
     use egopulse_core::turn_contract::{ScheduledTurn, serialize_scheduled_turn};
     use egopulse_storage::storage::{
         AcceptOutcome, SenderKind, StoredMessage, TurnRunState, call_blocking,
@@ -820,7 +822,12 @@ mod tests {
         commit_followup_before_recovery: bool,
         current_iteration: i64,
         response: Option<MessagesResponse>,
-    ) -> (Vec<Vec<crate::llm::Message>>, TurnRunState, i64, usize) {
+    ) -> (
+        Vec<Vec<egopulse_core::messages::Message>>,
+        TurnRunState,
+        i64,
+        usize,
+    ) {
         // Arrange: persist a Turn exactly at the crash boundary after Tool
         // Results and before or after staged follow-ups are committed.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -879,9 +886,9 @@ mod tests {
         input_message.id = "recovery-request".to_string();
         input_message.turn_id = Some(run.turn_id.clone());
         input_message.timestamp = "2026-08-29T12:00:00Z".to_string();
-        let assistant_tool = crate::llm::Message {
+        let assistant_tool = egopulse_core::messages::Message {
             role: "assistant".to_string(),
-            content: crate::llm::MessageContent::text("checking"),
+            content: egopulse_core::messages::MessageContent::text("checking"),
             reasoning_content: None,
             tool_calls: vec![ToolCall {
                 id: "recovery-tool".to_string(),
@@ -892,9 +899,9 @@ mod tests {
             tool_call_id: None,
             finish_reason: None,
         };
-        let tool_result = crate::llm::Message {
+        let tool_result = egopulse_core::messages::Message {
             role: "tool".to_string(),
-            content: crate::llm::MessageContent::text("tool result already persisted"),
+            content: egopulse_core::messages::MessageContent::text("tool result already persisted"),
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some("recovery-tool".to_string()),
@@ -905,7 +912,7 @@ mod tests {
             crate::agent_loop::session_snapshot::SessionContext {
                 checkpoint: None,
                 messages: Arc::new(vec![
-                    crate::llm::Message::text("user", "original input"),
+                    egopulse_core::messages::Message::text("user", "original input"),
                     assistant_tool.clone(),
                     tool_result.clone(),
                 ]),
@@ -963,7 +970,7 @@ mod tests {
             .db
             .mark_turn_output_published(&run.turn_id)
             .expect("mark output published");
-        let committed_followup = crate::llm::Message::text(
+        let committed_followup = egopulse_core::messages::Message::text(
             "user",
             crate::agent_loop::message_format::format_direct_input(
                 "follow-up input",
@@ -976,7 +983,7 @@ mod tests {
             crate::agent_loop::session_snapshot::SessionContext {
                 checkpoint: None,
                 messages: Arc::new(vec![
-                    crate::llm::Message::text("user", "original input"),
+                    egopulse_core::messages::Message::text("user", "original input"),
                     assistant_tool,
                     tool_result,
                     committed_followup,

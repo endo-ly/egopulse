@@ -698,7 +698,7 @@ impl ChatCompletionAccumulator {
                         "chat completions tool call finished without a function name"
                     );
                 }
-                ToolCall::from_raw_arguments(id.unwrap_or_default(), name, &arguments)
+                crate::llm::tool_call_from_raw_arguments(id.unwrap_or_default(), name, &arguments)
             })
             .collect::<Vec<_>>();
         assemble_response_with_required_content(
@@ -796,11 +796,11 @@ mod tests {
     use wiremock::matchers::{body_partial_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use crate::llm::{
-        LlmProvider, LlmUsage, Message, MessageContent, MessageContentPart, StreamedResponse,
-        ToolCall, TruncationReason,
-    };
+    use crate::llm::{LlmProvider, LlmUsage, StreamedResponse};
     use egopulse_core::config::ResolvedLlmConfig;
+    use egopulse_core::messages::{
+        Message, MessageContent, MessageContentPart, ToolCall, TruncationReason,
+    };
 
     use bytes::Bytes;
     use futures_util::stream;

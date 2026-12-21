@@ -820,10 +820,11 @@ mod tests {
     use async_trait::async_trait;
 
     use crate::agent_loop::test_support::{build_state, build_state_for_config_file, test_config};
-    use crate::llm::{LlmProvider, Message, MessagesResponse};
+    use crate::llm::{LlmProvider, MessagesResponse};
     use egopulse_core::config::{AgentId, Config};
     use egopulse_core::conversation::{ConversationScope, SurfaceContext};
     use egopulse_core::error::LlmError;
+    use egopulse_core::messages::Message;
     use egopulse_storage::storage::{MessageKind, SenderKind, StoredMessage, call_blocking};
 
     use super::{
@@ -872,7 +873,7 @@ mod tests {
             &self,
             _system: &str,
             _messages: Arc<Vec<Message>>,
-            _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            _tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, LlmError> {
             Ok(MessagesResponse {
                 content: "summary".to_string(),
@@ -886,7 +887,7 @@ mod tests {
             &self,
             system: &str,
             messages: Arc<Vec<Message>>,
-            tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, LlmError> {
             let _ = on_delta;
@@ -911,7 +912,7 @@ mod tests {
             &self,
             _system: &str,
             _messages: Arc<Vec<Message>>,
-            _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            _tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, LlmError> {
             Err(LlmError::ApiError {
                 status: reqwest::StatusCode::BAD_REQUEST,
@@ -924,7 +925,7 @@ mod tests {
             &self,
             system: &str,
             messages: Arc<Vec<Message>>,
-            tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, LlmError> {
             let _ = on_delta;

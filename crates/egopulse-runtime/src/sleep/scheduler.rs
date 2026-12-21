@@ -679,8 +679,8 @@ mod tests {
         async fn send_message(
             &self,
             _system: &str,
-            _messages: std::sync::Arc<Vec<crate::llm::Message>>,
-            _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: std::sync::Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             Ok(crate::llm::MessagesResponse {
                 content: self.response.clone(),
@@ -697,8 +697,8 @@ mod tests {
         async fn send_message_streaming(
             &self,
             system: &str,
-            messages: std::sync::Arc<Vec<crate::llm::Message>>,
-            tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            messages: std::sync::Arc<Vec<egopulse_core::messages::Message>>,
+            tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<crate::llm::MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;

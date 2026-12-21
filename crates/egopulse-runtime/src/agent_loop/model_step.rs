@@ -15,11 +15,12 @@ use crate::agent_loop::response_guard::{EMPTY_REPLY_RUNTIME_GUARD, runtime_guard
 use crate::llm::calibration::CalibrationKey;
 use crate::llm::tokens::estimate_prompt_tokens;
 use crate::llm::{
-    LlmProvider, LlmUsage, MAX_ATTEMPTS, Message, MessagesResponse, RetryDecision, RetryPolicy,
-    RetryStop, ToolCall, ToolDefinition, decide,
+    LlmProvider, LlmUsage, MAX_ATTEMPTS, MessagesResponse, RetryDecision, RetryPolicy, RetryStop,
+    decide,
 };
 use egopulse_core::conversation::ConversationScope;
 use egopulse_core::error::{EgoPulseError, LlmError};
+use egopulse_core::messages::{Message, ToolCall, ToolDefinition};
 use egopulse_storage::storage::call_blocking;
 
 /// Wall-clock ceiling for one model iteration across every transport attempt.
@@ -56,7 +57,7 @@ pub(crate) enum ModelStep {
     /// persisted as a final answer without recovery.
     Truncated {
         response: MessagesResponse,
-        reason: crate::llm::TruncationReason,
+        reason: egopulse_core::messages::TruncationReason,
     },
 }
 
@@ -635,7 +636,7 @@ pub(crate) fn build_assistant_tool_phase(
     let assistant_preview = summarize_tool_calls_with_content(&assistant_text, &tool_calls);
     let assistant_message = Message {
         role: "assistant".to_string(),
-        content: crate::llm::MessageContent::text(assistant_text),
+        content: egopulse_core::messages::MessageContent::text(assistant_text),
         reasoning_content,
         tool_calls: tool_calls.clone(),
         tool_call_id: None,
@@ -703,10 +704,11 @@ mod tests {
         DeltaThenFailProvider, DeltaThenThinkingProvider, RecordingProvider,
         build_state_with_provider, cli_context,
     };
+    use crate::llm::MessagesResponse;
     use crate::llm::calibration::{CalibrationKey, DEFAULT_FACTOR};
-    use crate::llm::{Message, MessagesResponse, ToolCall, ToolDefinition};
     use egopulse_core::conversation::SurfaceContext;
     use egopulse_core::error::EgoPulseError;
+    use egopulse_core::messages::{Message, ToolCall, ToolDefinition};
     use egopulse_storage::storage::call_blocking;
 
     fn llm_usage_summary(

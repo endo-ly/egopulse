@@ -1826,8 +1826,8 @@ mod tests {
         async fn send_message(
             &self,
             _system: &str,
-            _messages: Arc<Vec<egopulse_runtime::llm::Message>>,
-            _tools: Option<Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<egopulse_runtime::llm::MessagesResponse, egopulse_core::error::LlmError>
         {
             // Signal that a turn has reached the provider (i.e. it is actively
@@ -1841,8 +1841,8 @@ mod tests {
         async fn send_message_streaming(
             &self,
             system: &str,
-            messages: Arc<Vec<egopulse_runtime::llm::Message>>,
-            tools: Option<Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
+            messages: Arc<Vec<egopulse_core::messages::Message>>,
+            tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             _on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<egopulse_runtime::llm::MessagesResponse, egopulse_core::error::LlmError>
         {

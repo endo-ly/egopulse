@@ -15,12 +15,12 @@ use crate::agent_loop::session::{
 };
 use crate::agent_loop::session_snapshot::SessionContext;
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
-use crate::llm::Message;
 use crate::pulse::capsule::HomeSurface;
 use crate::pulse::runner::{ActivationResult, ToolPhase};
 use crate::turn::TurnContext;
 use egopulse_core::conversation::{ConversationChanged, ConversationScope, SystemEventKind};
 use egopulse_core::error::EgoPulseError;
+use egopulse_core::messages::Message;
 use egopulse_core::util::text::truncate_by_chars;
 use egopulse_storage::pulse_core::definition::{TemporalIntention, format_schedule};
 use egopulse_storage::pulse_core::message_id;
@@ -1131,9 +1131,9 @@ mod tests {
         let home_surface = test_home_surface(chat_id);
         let assistant_message = Message {
             role: "assistant".to_string(),
-            content: crate::llm::MessageContent::text("I'll inspect it."),
+            content: egopulse_core::messages::MessageContent::text("I'll inspect it."),
             reasoning_content: None,
-            tool_calls: vec![crate::llm::ToolCall {
+            tool_calls: vec![egopulse_core::messages::ToolCall {
                 id: "call-read".to_string(),
                 name: "read".to_string(),
                 arguments: serde_json::json!({"path": "notes.md"}),
@@ -1144,7 +1144,9 @@ mod tests {
         };
         let tool_message = Message {
             role: "tool".to_string(),
-            content: crate::llm::MessageContent::text("{\"status\":\"success\",\"result\":\"ok\"}"),
+            content: egopulse_core::messages::MessageContent::text(
+                "{\"status\":\"success\",\"result\":\"ok\"}",
+            ),
             reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some("call-read".to_string()),

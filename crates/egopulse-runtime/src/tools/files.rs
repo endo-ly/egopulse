@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use base64::Engine;
 use serde_json::json;
 
-use crate::llm::{MessageContent, MessageContentPart, ToolDefinition};
+use egopulse_core::messages::{MessageContent, MessageContentPart, ToolDefinition};
 
 use super::checked_path::CheckedPath;
 use super::path_guard::{PathAccessMode, RuntimePathPolicy};

@@ -10,7 +10,8 @@ use tracing::warn;
 
 use crate::agent_loop::message_format::strip_thinking;
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
-use crate::llm::{LlmProvider, Message};
+use crate::llm::LlmProvider;
+use egopulse_core::messages::Message;
 use egopulse_core::util::text::truncate_by_chars;
 use egopulse_storage::storage::{
     EpisodeEvent, EpisodeEventCertainty, EpisodeEventKind, EpisodeSourceRef, SenderKind,
@@ -647,8 +648,9 @@ pub(super) fn to_episode_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{MessagesResponse, ToolDefinition};
+    use crate::llm::MessagesResponse;
     use async_trait::async_trait;
+    use egopulse_core::messages::ToolDefinition;
 
     fn make_message(
         id: &str,

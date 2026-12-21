@@ -1,8 +1,9 @@
 //! メッセージのフォーマット、サニタイズ、表示用テキスト変換。
 
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
-use crate::llm::{Message, MessageContent, MessageContentPart, ToolCall};
+
 use egopulse_core::error::FailureClass;
+use egopulse_core::messages::{Message, MessageContent, MessageContentPart, ToolCall};
 use egopulse_storage::storage::StoredMessage;
 
 /// Formats a user input in the representation shared by initial turns and
@@ -114,24 +115,26 @@ pub fn extract_tool_result_text(payload: &str) -> String {
 pub(crate) fn tool_message_content(
     payload: &str,
     result: &crate::tools::ToolResult,
-) -> crate::llm::MessageContent {
+) -> egopulse_core::messages::MessageContent {
     match &result.llm_content {
-        crate::llm::MessageContent::Text(_) => crate::llm::MessageContent::text(payload),
-        crate::llm::MessageContent::Parts(parts) => {
+        egopulse_core::messages::MessageContent::Text(_) => {
+            egopulse_core::messages::MessageContent::text(payload)
+        }
+        egopulse_core::messages::MessageContent::Parts(parts) => {
             let mut content = Vec::with_capacity(parts.len() + 1);
-            content.push(crate::llm::MessageContentPart::InputText {
+            content.push(egopulse_core::messages::MessageContentPart::InputText {
                 text: payload.to_string(),
             });
             content.extend(parts.iter().filter_map(|part| match part {
-                crate::llm::MessageContentPart::InputText { .. } => None,
-                crate::llm::MessageContentPart::InputImage { image_url, detail } => {
-                    Some(crate::llm::MessageContentPart::InputImage {
+                egopulse_core::messages::MessageContentPart::InputText { .. } => None,
+                egopulse_core::messages::MessageContentPart::InputImage { image_url, detail } => {
+                    Some(egopulse_core::messages::MessageContentPart::InputImage {
                         image_url: image_url.clone(),
                         detail: detail.clone(),
                     })
                 }
             }));
-            crate::llm::MessageContent::parts(content)
+            egopulse_core::messages::MessageContent::parts(content)
         }
     }
 }
@@ -338,11 +341,15 @@ fn sanitize_message_text(text: &str, should_strip: bool) -> String {
 
 pub(crate) fn tool_result_payload(message: &Message) -> Option<&str> {
     match &message.content {
-        crate::llm::MessageContent::Text(text) => Some(text.as_str()),
-        crate::llm::MessageContent::Parts(parts) => parts.iter().find_map(|part| match part {
-            crate::llm::MessageContentPart::InputText { text } => Some(text.as_str()),
-            crate::llm::MessageContentPart::InputImage { .. } => None,
-        }),
+        egopulse_core::messages::MessageContent::Text(text) => Some(text.as_str()),
+        egopulse_core::messages::MessageContent::Parts(parts) => {
+            parts.iter().find_map(|part| match part {
+                egopulse_core::messages::MessageContentPart::InputText { text } => {
+                    Some(text.as_str())
+                }
+                egopulse_core::messages::MessageContentPart::InputImage { .. } => None,
+            })
+        }
     }
 }
 
@@ -391,7 +398,8 @@ pub(crate) fn format_channel_log_message(msg: &StoredMessage) -> String {
 mod tests {
     use super::*;
     use crate::agent_loop::test_support::tool_result_message;
-    use crate::llm::{Message, MessageContent, MessageContentPart, ToolCall};
+
+    use egopulse_core::messages::{Message, MessageContent, MessageContentPart, ToolCall};
 
     #[test]
     fn direct_input_uses_the_durable_acceptance_time_and_timezone() {

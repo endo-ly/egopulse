@@ -9,7 +9,6 @@ use crate::agent_loop::model_step::{ModelRunner, ModelStep, ModelStepRequest, ig
 use crate::agent_loop::tool_execution::{
     GuardDenialTracker, ToolExecutionHooks, ToolExecutor, build_tool_result_phase,
 };
-use crate::llm::Message;
 use crate::pulse::capsule::HomeSurface;
 use crate::pulse::capsule::PulseCapsule;
 use crate::tools::ToolExecutionContext;
@@ -18,6 +17,7 @@ use egopulse_core::conversation::ConversationScope;
 use egopulse_core::conversation::SurfaceContext;
 use egopulse_core::error::EgoPulseError;
 use egopulse_core::error::LlmError;
+use egopulse_core::messages::Message;
 use egopulse_storage::storage::PulseOutputKind;
 use tracing::warn;
 
@@ -343,10 +343,10 @@ fn classify_output(text: &str) -> PulseOutputKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::ToolDefinition;
     use crate::pulse::capsule::HomeSurface;
     use crate::pulse::capsule::build_capsule;
     use crate::tools::{Tool, ToolExecutionContext, ToolResult};
+    use egopulse_core::messages::ToolDefinition;
     use egopulse_storage::pulse_core::definition::{TemporalIntention, TemporalSchedule};
     use serial_test::serial;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -526,7 +526,7 @@ mod tests {
         // a fixed Notify result.
         let dir = tempfile::tempdir().expect("tempdir");
         let write_calls = Arc::new(AtomicUsize::new(0));
-        let denied_call = |id: &str| crate::llm::ToolCall {
+        let denied_call = |id: &str| egopulse_core::messages::ToolCall {
             id: id.to_string(),
             name: "bash".to_string(),
             arguments: serde_json::json!({"command": "cat .env"}),
@@ -547,7 +547,7 @@ mod tests {
             Ok(crate::llm::MessagesResponse {
                 content: "Once more.".to_string(),
                 reasoning_content: None,
-                tool_calls: vec![crate::llm::ToolCall {
+                tool_calls: vec![egopulse_core::messages::ToolCall {
                     id: "pulse-guard-blocked".to_string(),
                     name: "write_probe".to_string(),
                     arguments: serde_json::json!({}),
@@ -662,7 +662,7 @@ mod tests {
             responses.push(Ok(crate::llm::MessagesResponse {
                 content: format!("Checking result {iteration}"),
                 reasoning_content: None,
-                tool_calls: vec![crate::llm::ToolCall {
+                tool_calls: vec![egopulse_core::messages::ToolCall {
                     id: format!("pulse-ls-{iteration}"),
                     name: "ls".to_string(),
                     arguments: serde_json::json!({}),
@@ -936,12 +936,14 @@ mod tests {
                 },
             );
             let mut send_response = pulse_ok_response().unwrap();
-            send_response.tool_calls.push(crate::llm::ToolCall {
-                id: "pulse-send".to_string(),
-                name: "agent_send".to_string(),
-                arguments: serde_json::json!({"to":"vega", "message":"pulse delivery"}),
-                invalid_arguments: None,
-            });
+            send_response
+                .tool_calls
+                .push(egopulse_core::messages::ToolCall {
+                    id: "pulse-send".to_string(),
+                    name: "agent_send".to_string(),
+                    arguments: serde_json::json!({"to":"vega", "message":"pulse delivery"}),
+                    invalid_arguments: None,
+                });
             let provider = crate::agent_loop::test_support::RecordingProvider::new(
                 vec![Ok(send_response), pulse_ok_response(), pulse_ok_response()],
                 vec![0; 3],
@@ -1231,7 +1233,7 @@ mod tests {
             responses: std::sync::Mutex::new(vec![crate::llm::MessagesResponse {
                 content: String::new(),
                 reasoning_content: Some("thinking".to_string()),
-                tool_calls: vec![crate::llm::ToolCall {
+                tool_calls: vec![egopulse_core::messages::ToolCall {
                     id: "call_bad".to_string(),
                     name: String::new(),
                     arguments: serde_json::json!({}),

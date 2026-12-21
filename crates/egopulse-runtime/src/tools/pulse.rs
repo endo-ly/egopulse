@@ -410,8 +410,8 @@ impl Tool for PulseTool {
         "pulse"
     }
 
-    fn definition(&self) -> crate::llm::ToolDefinition {
-        crate::llm::ToolDefinition {
+    fn definition(&self) -> egopulse_core::messages::ToolDefinition {
+        egopulse_core::messages::ToolDefinition {
             name: "pulse".to_string(),
             description: TOOL_DESCRIPTION.to_string(),
             parameters: crate::tools::schema_object(

@@ -10,10 +10,11 @@ use crate::agent_loop::TurnServices;
 use crate::agent_loop::session_snapshot::{
     ContextSnapshot, SessionContext, context_from_snapshot, context_to_snapshot,
 };
-use crate::llm::{Message, MessageContent, ToolCall};
+
 use egopulse_core::assets::AssetStore;
 use egopulse_core::conversation::{ConversationChanged, ConversationScope, SurfaceContext};
 use egopulse_core::error::{EgoPulseError, StorageError};
+use egopulse_core::messages::{Message, MessageContent, ToolCall};
 use egopulse_storage::storage::{
     SenderKind, SessionSnapshot, StoredMessage, ToolCall as StoredToolCall, ToolState,
     call_blocking,
@@ -727,13 +728,12 @@ mod tests {
             last_usage: None,
         }
     }
-    use crate::llm::{
-        LlmProvider, Message, MessageContent, MessageContentPart, MessagesResponse, ToolCall,
-    };
+    use crate::llm::{LlmProvider, MessagesResponse};
     use crate::turn::TurnContext;
     use egopulse_core::config::Config;
     use egopulse_core::conversation::{ConversationScope, SurfaceContext};
     use egopulse_core::error::LlmError;
+    use egopulse_core::messages::{Message, MessageContent, MessageContentPart, ToolCall};
     use egopulse_storage::storage::{
         MessageKind, SenderKind, StoredMessage, ToolCall as StoredToolCall, ToolState,
         call_blocking,
@@ -757,7 +757,7 @@ mod tests {
             &self,
             _system: &str,
             messages: Arc<Vec<Message>>,
-            _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            _tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, LlmError> {
             let prompt = messages
                 .iter()
@@ -776,7 +776,7 @@ mod tests {
             &self,
             system: &str,
             messages: Arc<Vec<Message>>,
-            tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, LlmError> {
             let _ = on_delta;

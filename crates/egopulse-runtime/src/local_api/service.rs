@@ -329,7 +329,7 @@ fn session_summary(summary: StoredSessionSummary) -> SessionSummary {
     }
 }
 
-fn messages_to_entries(messages: &[crate::llm::Message]) -> Vec<TranscriptEntry> {
+fn messages_to_entries(messages: &[egopulse_core::messages::Message]) -> Vec<TranscriptEntry> {
     let mut entries = Vec::new();
     let mut tools = HashMap::new();
     for message in messages {
@@ -468,7 +468,7 @@ mod tests {
     use super::{handle_connection, map_agent_event, messages_to_entries};
     use crate::agent_loop::event::AgentEvent;
     use crate::llm::{LlmProvider, MessagesResponse};
-    use crate::llm::{Message, MessageContent, ToolCall};
+
     use crate::local_api::LocalRuntimeClient;
     use crate::local_api::PROTOCOL_VERSION;
     use crate::local_api::protocol::{
@@ -476,6 +476,7 @@ mod tests {
     };
     use crate::test_support::TestChannelRegistry;
     use egopulse_core::config::{AgentConfig, AgentId, AgentProfileConfig};
+    use egopulse_core::messages::{Message, MessageContent, ToolCall};
     use egopulse_core::ports::channel::ChannelAdapter;
     use egopulse_storage::storage::{MessageKind, SenderKind, StoredMessage};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -545,7 +546,7 @@ mod tests {
             &self,
             _system: &str,
             _messages: Arc<Vec<Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             self.respond().await
         }
@@ -554,7 +555,7 @@ mod tests {
             &self,
             _system: &str,
             _messages: Arc<Vec<Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let response = self.respond().await?;

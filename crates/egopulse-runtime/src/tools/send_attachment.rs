@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 
-use crate::llm::ToolDefinition;
 use egopulse_core::conversation::ConversationScope;
+use egopulse_core::messages::ToolDefinition;
 use egopulse_core::ports::channel::{ChannelDirectory, PreparedAttachment};
 use egopulse_storage::storage::{Database, call_blocking};
 
