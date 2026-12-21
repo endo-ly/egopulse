@@ -658,9 +658,13 @@ impl From<&Config> for SerializableConfig {
     }
 }
 
-fn save_yaml_locked(config: &Config, path: &Path, generation: &str) -> Result<(), EgoPulseError> {
-    let yaml = yaml_serde::to_string(&SerializableConfig::from(config))
-        .map_err(|error| EgoPulseError::Internal(error.to_string()))?;
+fn save_yaml_locked(config: &Config, path: &Path, generation: &str) -> Result<(), ConfigError> {
+    let yaml = yaml_serde::to_string(&SerializableConfig::from(config)).map_err(|error| {
+        ConfigError::ConfigSerializeFailed {
+            path: path.to_path_buf(),
+            detail: error.to_string(),
+        }
+    })?;
     let contents = format!("{CONFIG_SOURCE_GENERATION_PREFIX}{generation}\n{yaml}");
     write_atomically(path, contents.as_bytes())
 }
@@ -672,7 +676,9 @@ fn save_yaml_locked(config: &Config, path: &Path, generation: &str) -> Result<()
 pub fn save_config_with_secrets(config: &Config, yaml_path: &Path) -> Result<(), EgoPulseError> {
     let _guard = CONFIG_WRITE_LOCK
         .lock()
-        .map_err(|_| EgoPulseError::Internal("config write lock poisoned".to_string()))?;
+        .map_err(|_| ConfigError::ConfigLockPoisoned {
+            lock: "config write",
+        })?;
     let _lock_file = acquire_config_lock(yaml_path)?;
 
     save_config_sources_locked(config, yaml_path, &[])
@@ -692,7 +698,9 @@ pub fn save_config_with_secrets_if_unchanged(
 ) -> Result<String, EgoPulseError> {
     let _guard = CONFIG_WRITE_LOCK
         .lock()
-        .map_err(|_| EgoPulseError::Internal("config write lock poisoned".to_string()))?;
+        .map_err(|_| ConfigError::ConfigLockPoisoned {
+            lock: "config write",
+        })?;
     let _lock_file = acquire_config_lock(yaml_path)?;
 
     let current_fingerprint = crate::config::manager::source_fingerprint(yaml_path)?;
@@ -717,7 +725,9 @@ where
 {
     let _guard = CONFIG_WRITE_LOCK
         .lock()
-        .map_err(|_| EgoPulseError::Internal("config write lock poisoned".to_string()))?;
+        .map_err(|_| ConfigError::ConfigLockPoisoned {
+            lock: "config write",
+        })?;
     let _lock_file = acquire_config_lock(yaml_path)?;
     operation()
 }
@@ -760,20 +770,16 @@ fn save_config_sources_locked(
             &env_path,
             env_backup.as_ref().and_then(|backup| backup.as_deref()),
         );
-        if let (Err(yaml_error), Err(env_error)) = (&yaml_restore, &env_restore) {
-            return Err(EgoPulseError::Internal(format!(
-                "failed to persist .env ({error}); YAML rollback failed ({yaml_error}); .env rollback failed ({env_error})"
-            )));
-        }
-        if let Err(yaml_error) = yaml_restore {
-            return Err(EgoPulseError::Internal(format!(
-                "failed to persist .env ({error}); YAML rollback failed ({yaml_error})"
-            )));
-        }
-        if let Err(env_error) = env_restore {
-            return Err(EgoPulseError::Internal(format!(
-                "failed to persist .env ({error}); .env rollback failed ({env_error})"
-            )));
+        let yaml_error = yaml_restore.err().map(Box::new);
+        let env_error = env_restore.err().map(Box::new);
+        if yaml_error.is_some() || env_error.is_some() {
+            return Err(EgoPulseError::Config(
+                ConfigError::ConfigPersistRollbackFailed {
+                    cause: Box::new(error),
+                    yaml_error,
+                    env_error,
+                },
+            ));
         }
         return Err(EgoPulseError::Config(error));
     }
@@ -823,18 +829,18 @@ pub(crate) fn validate_source_generation(yaml_path: &Path) -> Result<(), ConfigE
     Ok(())
 }
 
-fn read_file_for_restore(path: &Path) -> Result<Option<Vec<u8>>, EgoPulseError> {
+fn read_file_for_restore(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
     match fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(EgoPulseError::Internal(format!(
-            "failed to read {} before config persistence: {error}",
-            path.display()
-        ))),
+        Err(source) => Err(ConfigError::ConfigReadFailed {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 
-fn restore_file(path: &Path, previous: Option<&[u8]>) -> Result<(), EgoPulseError> {
+fn restore_file(path: &Path, previous: Option<&[u8]>) -> Result<(), ConfigError> {
     if let Some(previous) = previous {
         return write_atomically(path, previous);
     }
@@ -842,10 +848,10 @@ fn restore_file(path: &Path, previous: Option<&[u8]>) -> Result<(), EgoPulseErro
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(EgoPulseError::Internal(format!(
-            "failed to remove {} during config rollback: {error}",
-            path.display()
-        ))),
+        Err(source) => Err(ConfigError::ConfigRollbackRemoveFailed {
+            path: path.to_path_buf(),
+            source,
+        }),
     }
 }
 
@@ -910,11 +916,13 @@ fn collect_env_ref(
     Ok(())
 }
 
-fn acquire_config_lock(path: &Path) -> Result<File, EgoPulseError> {
+fn acquire_config_lock(path: &Path) -> Result<File, ConfigError> {
     let lock_path = {
         let parent = path
             .parent()
-            .ok_or_else(|| EgoPulseError::Internal("config path has no parent".to_string()))?;
+            .ok_or_else(|| ConfigError::ConfigPathHasNoParent {
+                path: path.to_path_buf(),
+            })?;
         let file_name = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -922,7 +930,10 @@ fn acquire_config_lock(path: &Path) -> Result<File, EgoPulseError> {
         parent.join(format!(".{file_name}.lock"))
     };
     if let Some(parent) = lock_path.parent() {
-        fs::create_dir_all(parent).map_err(|error| EgoPulseError::Internal(error.to_string()))?;
+        fs::create_dir_all(parent).map_err(|source| ConfigError::ConfigLockFailed {
+            path: lock_path.clone(),
+            source,
+        })?;
     }
 
     let lock_file = OpenOptions::new()
@@ -931,18 +942,29 @@ fn acquire_config_lock(path: &Path) -> Result<File, EgoPulseError> {
         .write(true)
         .truncate(false)
         .open(&lock_path)
-        .map_err(|error| EgoPulseError::Internal(error.to_string()))?;
+        .map_err(|source| ConfigError::ConfigLockFailed {
+            path: lock_path.clone(),
+            source,
+        })?;
     lock_file
         .lock_exclusive()
-        .map_err(|error| EgoPulseError::Internal(error.to_string()))?;
+        .map_err(|source| ConfigError::ConfigLockFailed {
+            path: lock_path,
+            source,
+        })?;
     Ok(lock_file)
 }
 
-fn write_atomically(path: &Path, content: &[u8]) -> Result<(), EgoPulseError> {
+fn write_atomically(path: &Path, content: &[u8]) -> Result<(), ConfigError> {
     let parent = path
         .parent()
-        .ok_or_else(|| EgoPulseError::Internal("config path has no parent".to_string()))?;
-    fs::create_dir_all(parent).map_err(|error| EgoPulseError::Internal(error.to_string()))?;
+        .ok_or_else(|| ConfigError::ConfigPathHasNoParent {
+            path: path.to_path_buf(),
+        })?;
+    fs::create_dir_all(parent).map_err(|source| ConfigError::ConfigWriteFailed {
+        path: path.to_path_buf(),
+        source,
+    })?;
 
     let temp_path = parent.join(format!(
         ".{}.tmp-{}-{}",
@@ -962,21 +984,36 @@ fn write_atomically(path: &Path, content: &[u8]) -> Result<(), EgoPulseError> {
     }
     let mut temp_file = opts
         .open(&temp_path)
-        .map_err(|error| EgoPulseError::Internal(error.to_string()))?;
+        .map_err(|source| ConfigError::ConfigWriteFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
     temp_file
         .write_all(content)
-        .map_err(|error| EgoPulseError::Internal(error.to_string()))?;
+        .map_err(|source| ConfigError::ConfigWriteFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
     temp_file
         .flush()
-        .map_err(|error| EgoPulseError::Internal(error.to_string()))?;
+        .map_err(|source| ConfigError::ConfigWriteFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
     temp_file
         .sync_all()
-        .map_err(|error| EgoPulseError::Internal(error.to_string()))?;
+        .map_err(|source| ConfigError::ConfigWriteFailed {
+            path: path.to_path_buf(),
+            source,
+        })?;
     drop(temp_file);
 
-    if let Err(error) = fs::rename(&temp_path, path) {
+    if let Err(source) = fs::rename(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
-        return Err(EgoPulseError::Internal(error.to_string()));
+        return Err(ConfigError::ConfigWriteFailed {
+            path: path.to_path_buf(),
+            source,
+        });
     }
 
     if let Ok(dir) = OpenOptions::new().read(true).open(parent) {

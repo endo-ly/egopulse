@@ -223,10 +223,12 @@ impl ConfigManager {
         removed_dotenv_keys: &[String],
     ) -> Result<Arc<ConfigSnapshot>, EgoPulseError> {
         let (current, path) = {
-            let _update_guard = self
-                .update_lock
-                .lock()
-                .map_err(|_| EgoPulseError::Internal("config update lock poisoned".to_string()))?;
+            let _update_guard =
+                self.update_lock
+                    .lock()
+                    .map_err(|_| ConfigError::ConfigLockPoisoned {
+                        lock: "config update",
+                    })?;
             let current = self.current_blocking();
 
             if let Some(expected) = expected_fingerprint
@@ -279,10 +281,12 @@ impl ConfigManager {
             fingerprint,
         ));
 
-        let _update_guard = self
-            .update_lock
-            .lock()
-            .map_err(|_| EgoPulseError::Internal("config update lock poisoned".to_string()))?;
+        let _update_guard =
+            self.update_lock
+                .lock()
+                .map_err(|_| ConfigError::ConfigLockPoisoned {
+                    lock: "config update",
+                })?;
         let latest = self.current_blocking();
         if latest.fingerprint == snapshot.fingerprint {
             return Ok(latest);
@@ -308,10 +312,12 @@ impl ConfigManager {
     /// is treated as a no-op.
     pub fn reload_from_file(&self) -> Result<Arc<ConfigSnapshot>, EgoPulseError> {
         let (current, path) = {
-            let _update_guard = self
-                .update_lock
-                .lock()
-                .map_err(|_| EgoPulseError::Internal("config update lock poisoned".to_string()))?;
+            let _update_guard =
+                self.update_lock
+                    .lock()
+                    .map_err(|_| ConfigError::ConfigLockPoisoned {
+                        lock: "config update",
+                    })?;
             let current = self.current_blocking();
             let path = self
                 .config_path
@@ -351,10 +357,12 @@ impl ConfigManager {
             fingerprint,
         ));
 
-        let _update_guard = self
-            .update_lock
-            .lock()
-            .map_err(|_| EgoPulseError::Internal("config update lock poisoned".to_string()))?;
+        let _update_guard =
+            self.update_lock
+                .lock()
+                .map_err(|_| ConfigError::ConfigLockPoisoned {
+                    lock: "config update",
+                })?;
         let latest = self.current_blocking();
         if latest.revision != current.revision || latest.fingerprint != current.fingerprint {
             return Err(ConfigError::ConfigConflict {

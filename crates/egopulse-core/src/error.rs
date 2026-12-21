@@ -266,6 +266,20 @@ impl std::str::FromStr for FailureClass {
     }
 }
 
+fn format_yaml_rollback(error: &Option<Box<ConfigError>>) -> String {
+    error
+        .as_deref()
+        .map(|error| format!("; YAML rollback failed ({error})"))
+        .unwrap_or_default()
+}
+
+fn format_dotenv_rollback(error: &Option<Box<ConfigError>>) -> String {
+    error
+        .as_deref()
+        .map(|error| format!("; .env rollback failed ({error})"))
+        .unwrap_or_default()
+}
+
 /// Configuration loading and validation errors.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -283,6 +297,36 @@ pub enum ConfigError {
     },
     #[error("config_parse_failed: {path}: {detail}")]
     ConfigParseFailed { path: PathBuf, detail: String },
+    #[error("config_serialize_failed: {path}: {detail}")]
+    ConfigSerializeFailed { path: PathBuf, detail: String },
+    #[error("config_path_has_no_parent: {path}")]
+    ConfigPathHasNoParent { path: PathBuf },
+    #[error("config_lock_poisoned: {lock}")]
+    ConfigLockPoisoned { lock: &'static str },
+    #[error("config_lock_failed: {path}: {source}")]
+    ConfigLockFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("config_write_failed: {path}: {source}")]
+    ConfigWriteFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("config_rollback_remove_failed: {path}: {source}")]
+    ConfigRollbackRemoveFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("config_persist_rollback_failed: failed to persist .env ({cause}){yaml_suffix}{env_suffix}", yaml_suffix = format_yaml_rollback(.yaml_error), env_suffix = format_dotenv_rollback(.env_error))]
+    ConfigPersistRollbackFailed {
+        cause: Box<ConfigError>,
+        yaml_error: Option<Box<ConfigError>>,
+        env_error: Option<Box<ConfigError>>,
+    },
     /// The persisted configuration changed after the caller read it. Refresh
     /// the current snapshot and retry the update with its fingerprint.
     #[error("config_conflict: expected_fingerprint={expected} current_fingerprint={current}")]
@@ -807,6 +851,13 @@ impl ClassifiedError for ConfigError {
             Self::AutoConfigNotFound { .. } => "config_auto_discovery_failed",
             Self::ConfigReadFailed { .. } => "config_read_failed",
             Self::ConfigParseFailed { .. } => "config_parse_failed",
+            Self::ConfigSerializeFailed { .. } => "config_serialize_failed",
+            Self::ConfigPathHasNoParent { .. } => "config_path_has_no_parent",
+            Self::ConfigLockPoisoned { .. } => "config_lock_poisoned",
+            Self::ConfigLockFailed { .. } => "config_lock_failed",
+            Self::ConfigWriteFailed { .. } => "config_write_failed",
+            Self::ConfigRollbackRemoveFailed { .. } => "config_rollback_remove_failed",
+            Self::ConfigPersistRollbackFailed { .. } => "config_persist_rollback_failed",
             Self::ConfigConflict { .. } => "config_conflict",
             Self::ConfigSourceChangedDuringReload => "config_source_changed_during_reload",
             Self::ConfigSourceGenerationMismatch { .. } => "config_source_generation_mismatch",
