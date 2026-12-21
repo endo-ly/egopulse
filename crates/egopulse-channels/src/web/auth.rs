@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use url::Url;
 
-use egopulse_runtime::config::Config;
+use egopulse_core::config::Config;
 
 use super::WebState;
 
@@ -21,7 +21,7 @@ pub(super) async fn require_http_auth(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     let Some(expected_token) = snapshot.config.web_auth_token() else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -169,9 +169,7 @@ impl OriginParts {
 mod tests {
     use axum::http::{HeaderMap, HeaderValue, header};
 
-    use egopulse_runtime::config::{
-        ChannelConfig, ChannelName, Config, ProviderConfig, ProviderId,
-    };
+    use egopulse_core::config::{ChannelConfig, ChannelName, Config, ProviderConfig, ProviderId};
 
     use super::{
         OriginParts, constant_time_eq, is_authorized_bearer, is_valid_ws_token,
@@ -191,13 +189,13 @@ mod tests {
                     "gpt-4o-mini".to_string(),
                     std::collections::HashMap::from([(
                         "gpt-4o-mini".to_string(),
-                        egopulse_runtime::config::ModelConfig::default(),
+                        egopulse_core::config::ModelConfig::default(),
                     )]),
                 ),
             )]),
             state_root: ".egopulse".to_string(),
             log_level: "info".to_string(),
-            compaction: egopulse_runtime::config::CompactionConfig::default(),
+            compaction: egopulse_core::config::CompactionConfig::default(),
             max_history_messages: 50,
             channels: std::collections::HashMap::from([(
                 ChannelName::new("web"),
@@ -206,20 +204,20 @@ mod tests {
                     host: Some("127.0.0.1".to_string()),
                     port: Some(10961),
                     auth_token: auth_token.map(|t| {
-                        egopulse_runtime::config::secret_ref::ResolvedValue::Literal(t.to_string())
+                        egopulse_core::config::secret_ref::ResolvedValue::Literal(t.to_string())
                     }),
                     allowed_origins,
                     ..Default::default()
                 },
             )]),
-            default_agent: egopulse_runtime::config::AgentId::new("default"),
+            default_agent: egopulse_core::config::AgentId::new("default"),
             agents: std::collections::HashMap::new(),
             timezone: "UTC".to_string(),
-            sleep_batch: egopulse_runtime::config::SleepBatchConfig::default(),
-            pulse: egopulse_runtime::config::PulseConfig::default(),
-            db: egopulse_runtime::config::DatabaseConfig::default(),
-            web_fetch: egopulse_runtime::config::web_fetch::WebFetchConfig::default(),
-            webhooks: egopulse_runtime::config::WebhooksConfig::default(),
+            sleep_batch: egopulse_core::config::SleepBatchConfig::default(),
+            pulse: egopulse_core::config::PulseConfig::default(),
+            db: egopulse_core::config::DatabaseConfig::default(),
+            web_fetch: egopulse_core::config::web_fetch::WebFetchConfig::default(),
+            webhooks: egopulse_core::config::WebhooksConfig::default(),
         }
     }
 

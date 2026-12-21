@@ -33,7 +33,7 @@ struct PendingFinalResponse {
     turn_id: String,
     assistant_message_id: String,
     text: String,
-    finish_reason: Option<crate::llm::TruncationReason>,
+    finish_reason: Option<egopulse_core::messages::TruncationReason>,
 }
 
 /// How a Turn finished, as reported to the observer.

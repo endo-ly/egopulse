@@ -1,0 +1,42 @@
+[package]
+name = "egopulse-core"
+version = "2026.12.19"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/endo-ly/egopulse"
+build = "build.rs"
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+chrono = "0.4"
+chrono-tz = "0.10"
+dirs = "6.0"
+fs2 = "0.4"
+include_dir = "0.7"
+metrics = "0.24"
+metrics-exporter-prometheus = "0.18"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "multipart"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+secrecy = "0.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.52", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+yaml_serde = "0.10"
+
+[dev-dependencies]
+serial_test = "3.4"
+tempfile = "3.27"
+tokio = { version = "1.52", features = ["test-util"] }

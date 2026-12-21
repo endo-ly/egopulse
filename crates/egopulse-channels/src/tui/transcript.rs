@@ -274,7 +274,7 @@ impl Transcript {
 
 fn summarize_json(value: &serde_json::Value) -> String {
     let text = value.to_string().replace(['\n', '\r'], " ");
-    egopulse_runtime::util::text::truncate_by_chars(&text, 120)
+    egopulse_core::util::text::truncate_by_chars(&text, 120)
 }
 
 #[cfg(test)]
@@ -427,14 +427,14 @@ mod tests {
         // Act
         transcript.apply_turn_event(TurnEvent::FinalResponse {
             text: "partial".to_string(),
-            finish_reason: Some(egopulse_runtime::llm::TruncationReason::MaxOutputTokens),
+            finish_reason: Some(egopulse_core::messages::TruncationReason::MaxOutputTokens),
         });
 
         // Assert
         let pending = transcript.drain_pending();
         assert_eq!(
             pending.last().map(
-                |block| matches!(block, Block::Notice(text) if text == egopulse_runtime::llm::TruncationReason::MaxOutputTokens.notice())
+                |block| matches!(block, Block::Notice(text) if text == egopulse_core::messages::TruncationReason::MaxOutputTokens.notice())
             ),
             Some(true)
         );

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use egopulse_runtime::ports::channel::{ChannelAdapter, ChannelDirectory};
+use egopulse_core::ports::channel::{ChannelAdapter, ChannelDirectory};
 
 #[cfg(feature = "channel-discord")]
 pub mod discord;
@@ -21,7 +21,7 @@ pub mod web;
 pub async fn run_tui(
     socket_path: std::path::PathBuf,
     session: Option<&str>,
-) -> Result<(), egopulse_runtime::error::EgoPulseError> {
+) -> Result<(), egopulse_core::error::EgoPulseError> {
     tui::run(socket_path, session).await
 }
 

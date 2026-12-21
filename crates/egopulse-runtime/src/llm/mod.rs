@@ -7,179 +7,36 @@ mod api_error;
 mod cache;
 pub mod calibration;
 mod headers;
-mod messages;
 mod openai;
 mod responses;
 mod retry;
 mod sse;
 pub(crate) mod tokens;
+mod translation;
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use secrecy::ExposeSecret;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-use crate::config::{ProviderHeaderValue, ResolvedLlmConfig};
-use crate::error::LlmError;
+use egopulse_core::config::{ProviderHeaderValue, ResolvedLlmConfig};
+use egopulse_core::error::LlmError;
+use egopulse_core::messages::{
+    Message, MessageContent, MessageContentPart, ToolCall, ToolDefinition, TruncationReason,
+};
 
 pub use cache::{PROVIDER_CACHE_CAP, ProviderCache};
 pub use headers::{HeaderContext, rendered_config};
-#[allow(unused_imports)]
-pub(crate) use messages::*;
 pub(crate) use openai::*;
 #[allow(unused_imports)]
 pub(crate) use responses::*;
 pub use retry::{
     MAX_ATTEMPTS, RetryDecision, RetryFailure, RetryPolicy, RetryStop, complete_response, decide,
 };
-
-/// A single tool call requested by the LLM.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub arguments: serde_json::Value,
-    /// Parse error when the provider sent arguments that are not valid JSON.
-    ///
-    /// `arguments` is `{}` in that case. The call is reported back to the
-    /// model as a tool error instead of being executed, and this marker is not
-    /// persisted.
-    #[serde(skip)]
-    pub invalid_arguments: Option<String>,
-}
-
-impl ToolCall {
-    /// Builds a tool call from the provider's raw JSON argument string.
-    ///
-    /// Empty arguments mean `{}`. Arguments that are not valid JSON do not fail
-    /// the whole response; the call keeps `{}` and records the parse error in
-    /// [`Self::invalid_arguments`].
-    pub(crate) fn from_raw_arguments(id: String, name: String, raw_arguments: &str) -> Self {
-        let (arguments, invalid_arguments) = if raw_arguments.trim().is_empty() {
-            (serde_json::json!({}), None)
-        } else {
-            match serde_json::from_str::<serde_json::Value>(raw_arguments) {
-                Ok(arguments) => (arguments, None),
-                Err(error) => (serde_json::json!({}), Some(error.to_string())),
-            }
-        };
-        Self {
-            id,
-            name,
-            arguments,
-            invalid_arguments,
-        }
-    }
-}
-
-/// Tool definition passed to the LLM for function calling.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ToolDefinition {
-    pub name: String,
-    pub description: String,
-    pub parameters: serde_json::Value,
-}
-
-/// Chat message in a conversation.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Message {
-    pub role: String,
-    pub content: MessageContent,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_content: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tool_calls: Vec<ToolCall>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
-    /// Why an assistant message ended before the model chose to stop.
-    ///
-    /// The field is persisted with the session message and never sent to the
-    /// provider: request translation reads the content and tool calls only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finish_reason: Option<TruncationReason>,
-}
-
-/// Message content: either plain text or multimodal parts.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum MessageContent {
-    Text(String),
-    Parts(Vec<MessageContentPart>),
-}
-
-/// A single part of a multimodal message.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "type")]
-#[allow(clippy::enum_variant_names)]
-pub enum MessageContentPart {
-    #[serde(rename = "input_text")]
-    InputText { text: String },
-    #[serde(rename = "input_image")]
-    InputImage {
-        image_url: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-}
-
-impl Default for MessageContent {
-    fn default() -> Self {
-        Self::Text(String::new())
-    }
-}
-
-impl MessageContent {
-    /// Wrap plain text into `MessageContent::Text`.
-    pub fn text(text: impl Into<String>) -> Self {
-        Self::Text(text.into())
-    }
-
-    /// Wrap multimodal parts into `MessageContent::Parts`.
-    pub(crate) fn parts(parts: Vec<MessageContentPart>) -> Self {
-        Self::Parts(parts)
-    }
-
-    /// Returns `true` if the content includes at least one image part.
-    pub(crate) fn is_multimodal(&self) -> bool {
-        matches!(self, Self::Parts(parts) if parts.iter().any(|part| matches!(part, MessageContentPart::InputImage { .. })))
-    }
-
-    /// Extract all text, discarding images (lossy conversion).
-    pub(crate) fn as_text_lossy(&self) -> String {
-        match self {
-            Self::Text(text) => text.clone(),
-            Self::Parts(parts) => parts
-                .iter()
-                .filter_map(|part| match part {
-                    MessageContentPart::InputText { text } => Some(text.clone()),
-                    MessageContentPart::InputImage { .. } => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        }
-    }
-
-    /// Returns `true` if there is no textual content after trimming.
-    pub(crate) fn is_empty_textual(&self) -> bool {
-        self.as_text_lossy().trim().is_empty()
-    }
-}
-
-impl Message {
-    /// Create a plain-text message with the given role.
-    pub fn text(role: impl Into<String>, content: impl Into<String>) -> Self {
-        Self {
-            role: role.into(),
-            content: MessageContent::text(content),
-            reasoning_content: None,
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            finish_reason: None,
-        }
-    }
-}
+#[allow(unused_imports)]
+pub(crate) use translation::*;
 
 /// LLM API レスポンスに含まれるトークン使用量。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,34 +54,6 @@ pub struct MessagesResponse {
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Option<LlmUsage>,
-}
-
-/// Why a provider stopped a generation before the model chose to stop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TruncationReason {
-    /// The generation reached the requested (or context-clamped) output limit.
-    MaxOutputTokens,
-}
-
-impl TruncationReason {
-    /// Stable text used in errors and logs.
-    pub fn as_str(self) -> &'static str {
-        "max_output_tokens"
-    }
-
-    /// Parses the persisted form; unknown values read as "no reason".
-    pub(crate) fn from_stored(value: &str) -> Option<Self> {
-        match value {
-            "max_output_tokens" => Some(Self::MaxOutputTokens),
-            _ => None,
-        }
-    }
-
-    /// Text shown next to a truncated answer on text-only channels.
-    pub fn notice(self) -> &'static str {
-        "The response stopped at the output limit, so it may be incomplete."
-    }
 }
 
 /// Outcome of one streamed request.
@@ -314,6 +143,32 @@ pub trait LlmProvider: Send + Sync {
     }
 }
 
+/// Builds a tool call from the provider's raw JSON argument string.
+///
+/// Empty arguments mean `{}`. Arguments that are not valid JSON do not fail
+/// the whole response; the call keeps `{}` and records the parse error in
+/// [`ToolCall::invalid_arguments`].
+pub(crate) fn tool_call_from_raw_arguments(
+    id: String,
+    name: String,
+    raw_arguments: &str,
+) -> ToolCall {
+    let (arguments, invalid_arguments) = if raw_arguments.trim().is_empty() {
+        (serde_json::json!({}), None)
+    } else {
+        match serde_json::from_str::<serde_json::Value>(raw_arguments) {
+            Ok(arguments) => (arguments, None),
+            Err(error) => (serde_json::json!({}), Some(error.to_string())),
+        }
+    };
+    ToolCall {
+        id,
+        name,
+        arguments,
+        invalid_arguments,
+    }
+}
+
 /// Creates the LLM provider for `config` and the given conversation.
 ///
 /// Headers configured without a value are filled in from `context`.
@@ -338,15 +193,16 @@ mod tests {
     use wiremock::matchers::{body_partial_json, body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    use crate::config::{ProviderHeaderValue, ResolvedLlmConfig};
+    use egopulse_core::config::{ProviderHeaderValue, ResolvedLlmConfig};
 
     use super::{
         HeaderContext, LlmError, LlmProvider, Message, MessageContent, MessageContentPart,
         MessagesResponse, ToolCall, ToolDefinition, create_provider, extract_raw_tool_use_blocks,
     };
+    use egopulse_core::messages::MessageRole;
 
     fn message(content: &str) -> Arc<Vec<Message>> {
-        Arc::new(vec![Message::text("user", content)])
+        Arc::new(vec![Message::user(content)])
     }
 
     #[test]
@@ -355,7 +211,8 @@ mod tests {
         let raw = r#"{"path": "README.md"}"#;
 
         // Act
-        let call = ToolCall::from_raw_arguments("call_1".to_string(), "read".to_string(), raw);
+        let call =
+            crate::llm::tool_call_from_raw_arguments("call_1".to_string(), "read".to_string(), raw);
 
         // Assert
         assert_eq!(call.arguments, serde_json::json!({"path": "README.md"}));
@@ -368,7 +225,8 @@ mod tests {
         let raw = "  ";
 
         // Act
-        let call = ToolCall::from_raw_arguments("call_1".to_string(), "ls".to_string(), raw);
+        let call =
+            crate::llm::tool_call_from_raw_arguments("call_1".to_string(), "ls".to_string(), raw);
 
         // Assert
         assert_eq!(call.arguments, serde_json::json!({}));
@@ -381,7 +239,8 @@ mod tests {
         let raw = r#"{"path": "README.md""#;
 
         // Act
-        let call = ToolCall::from_raw_arguments("call_1".to_string(), "read".to_string(), raw);
+        let call =
+            crate::llm::tool_call_from_raw_arguments("call_1".to_string(), "read".to_string(), raw);
 
         // Assert
         assert_eq!(call.arguments, serde_json::json!({}));
@@ -391,7 +250,8 @@ mod tests {
     #[test]
     fn tool_call_invalid_arguments_marker_is_not_serialized() {
         // Arrange
-        let call = ToolCall::from_raw_arguments("call_1".to_string(), "read".to_string(), "{");
+        let call =
+            crate::llm::tool_call_from_raw_arguments("call_1".to_string(), "read".to_string(), "{");
 
         // Act
         let json = serde_json::to_value(&call).expect("serialize");
@@ -401,7 +261,7 @@ mod tests {
     }
 
     fn config(model: &str, base_url: String, api_key: Option<&str>) -> ResolvedLlmConfig {
-        crate::test_util::llm_config("test", model, base_url, api_key)
+        egopulse_core::test_support::llm_config("test", model, base_url, api_key)
     }
 
     fn chat_sse(content: &str) -> ResponseTemplate {
@@ -726,7 +586,7 @@ mod tests {
                 "",
                 Arc::new(vec![
                     Message {
-                        role: "assistant".to_string(),
+                        role: MessageRole::Assistant,
                         content: MessageContent::text(""),
                         reasoning_content: None,
                         tool_calls: vec![ToolCall {
@@ -739,12 +599,12 @@ mod tests {
                         finish_reason: None,
                     },
                     Message {
-                        role: "tool".to_string(),
+                        role: MessageRole::Tool,
                         content: MessageContent::parts(vec![
-                            MessageContentPart::InputText {
+                            MessageContentPart::Text {
                                 text: "{\"tool\":\"read\",\"status\":\"success\",\"result\":\"Read image file [image/png]\"}".to_string(),
                             },
-                            MessageContentPart::InputImage {
+                            MessageContentPart::Image {
                                 image_url: "data:image/png;base64,AAAA".to_string(),
                                 detail: Some("auto".to_string()),
                             },
@@ -1003,10 +863,8 @@ mod tests {
         }
 
         let provider = SharedMessagesProvider;
-        let messages: Arc<Vec<Message>> = Arc::new(vec![
-            Message::text("user", "hello"),
-            Message::text("assistant", "world"),
-        ]);
+        let messages: Arc<Vec<Message>> =
+            Arc::new(vec![Message::user("hello"), Message::assistant("world")]);
 
         let shared = Arc::clone(&messages);
         assert_eq!(Arc::strong_count(&messages), 2);

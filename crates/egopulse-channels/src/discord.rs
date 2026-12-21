@@ -22,18 +22,15 @@ use serenity::model::id::{ChannelId, UserId};
 use serenity::prelude::*;
 use tracing::{error, info, warn};
 
-use egopulse_runtime::config::Config;
-use egopulse_runtime::config::DiscordChannelConfig;
-use egopulse_runtime::config::manager::ConfigManager;
-use egopulse_runtime::config::manager::ConfigSnapshot;
-use egopulse_runtime::conversation::{ConversationScope, SurfaceContext};
-use egopulse_runtime::observability::status::RuntimeStatus;
-use egopulse_runtime::ports::channel::{
+use egopulse_core::config::DiscordChannelConfig;
+use egopulse_core::config::manager::ConfigSnapshot;
+use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+use egopulse_core::ports::channel::{
     ChannelAdapter, PreparedAttachment, ToolProgressHandle, ToolProgressSink, TurnActivity,
 };
+use egopulse_core::util::text::{keep_tail, split_text};
 use egopulse_runtime::turn::TurnContext;
 use egopulse_runtime::turn::intake::{ChannelLogKey, HumanChannelLogMessage};
-use egopulse_runtime::util::text::{keep_tail, split_text};
 
 /// Discord API リクエストのタイムアウト (秒)。
 const DISCORD_REQUEST_TIMEOUT_SECS: u64 = 10;
@@ -182,11 +179,11 @@ impl RouteDecision {
 /// `external_chat_id` から Discord bot token を解決する共有データ。
 /// [`DiscordAdapter`] と進捗 sink が `Arc` で共有する。
 struct DiscordTokenResolver {
-    config_manager: Arc<egopulse_runtime::config::ConfigManager>,
+    config_manager: Arc<egopulse_core::config::ConfigManager>,
 }
 
 impl DiscordTokenResolver {
-    fn with_manager(config_manager: Arc<egopulse_runtime::config::ConfigManager>) -> Self {
+    fn with_manager(config_manager: Arc<egopulse_core::config::ConfigManager>) -> Self {
         Self { config_manager }
     }
 
@@ -206,7 +203,7 @@ impl DiscordTokenResolver {
             })?;
             config
                 .agents
-                .get(&egopulse_runtime::config::AgentId::new(agent_id))
+                .get(&egopulse_core::config::AgentId::new(agent_id))
                 .and_then(|agent| agent.discord_bot.as_ref())
                 .map(ToString::to_string)
                 .ok_or_else(|| {
@@ -251,7 +248,7 @@ impl Drop for DiscordTypingActivity {
 
 impl DiscordAdapter {
     pub fn new_for_bots_with_manager(
-        config_manager: Arc<egopulse_runtime::config::ConfigManager>,
+        config_manager: Arc<egopulse_core::config::ConfigManager>,
     ) -> Self {
         Self::from_tokens(Arc::new(DiscordTokenResolver::with_manager(config_manager)))
     }
@@ -344,7 +341,7 @@ impl ChannelAdapter for DiscordAdapter {
         external_chat_id: &str,
         text: Option<&str>,
         attachment: &PreparedAttachment,
-    ) -> Result<Option<egopulse_runtime::attachment::AttachmentInfo>, String> {
+    ) -> Result<Option<egopulse_core::attachment::AttachmentInfo>, String> {
         let discord_chat_id = parse_discord_chat_id(external_chat_id)?;
         let token = self.select_token(external_chat_id)?;
         let url = format!("https://discord.com/api/v10/channels/{discord_chat_id}/messages");
@@ -576,33 +573,9 @@ impl ToolProgressHandle for DiscordToolProgressHandle {
     }
 }
 
-/// Dependency context for the Discord adapter.
-pub struct DiscordDeps {
-    config: Config,
-    config_manager: Arc<ConfigManager>,
-    runtime_status: Arc<RuntimeStatus>,
-    turn: Arc<TurnContext>,
-}
-
-impl DiscordDeps {
-    /// Builds Discord dependencies from the composition root's turn context.
-    pub fn new(turn: Arc<TurnContext>) -> Self {
-        Self {
-            config: turn.config.clone(),
-            config_manager: Arc::clone(&turn.config_manager),
-            runtime_status: Arc::clone(&turn.runtime_status),
-            turn,
-        }
-    }
-
-    fn slash_deps(&self) -> egopulse_runtime::slash_commands::SlashDeps {
-        egopulse_runtime::slash_commands::SlashDeps::new(Arc::clone(&self.turn))
-    }
-}
-
 /// serenity の [`EventHandler`] 実装。インバウンドメッセージを受信してエージェントに振り分ける。
 struct Handler {
-    app_state: Arc<DiscordDeps>,
+    turn: Arc<TurnContext>,
     bot_id: String,
     bot_user_id: OnceLock<UserId>,
     chain_state: Arc<BotChainState>,
@@ -624,9 +597,9 @@ impl Handler {
     fn agent_uses_this_bot(
         &self,
         snapshot: &ConfigSnapshot,
-        agent_id: &egopulse_runtime::config::AgentId,
+        agent_id: &egopulse_core::config::AgentId,
     ) -> bool {
-        let bot_id = egopulse_runtime::config::BotId::new(&self.bot_id);
+        let bot_id = egopulse_core::config::BotId::new(&self.bot_id);
         snapshot
             .config
             .agents
@@ -811,9 +784,8 @@ impl Handler {
     ) -> bool {
         let slash_context = self.make_context(channels, &msg.author.name, thread, agent_id);
         let sender_id = msg.author.id.get().to_string();
-        let slash = self.app_state.slash_deps();
         let outcome = egopulse_runtime::slash_commands::process_slash_command(
-            &slash,
+            &self.turn,
             &slash_context,
             text,
             Some(&sender_id),
@@ -885,7 +857,7 @@ impl EventHandler for Handler {
     async fn message(&self, ctx: Context, msg: Message) {
         let channel_id = msg.channel_id.get();
         let is_dm = msg.guild_id.is_none();
-        let snapshot = self.app_state.config_manager.current_blocking();
+        let snapshot = self.turn.config_manager.current_blocking();
         let channels = Self::channels(&snapshot);
 
         if self.is_self_message(msg.author.id.get()) {
@@ -933,7 +905,7 @@ impl EventHandler for Handler {
 
         let channel_log_chat_id = if is_multi_agent && !is_dm {
             egopulse_runtime::turn::intake::store_human_channel_log_message(
-                &self.app_state.turn,
+                &self.turn,
                 HumanChannelLogMessage {
                     key: ChannelLogKey::Discord(channel_id),
                     scope: self.scope_for_thread(&channels, &thread),
@@ -954,7 +926,7 @@ impl EventHandler for Handler {
             return;
         };
 
-        let workspace_dir = match self.app_state.config.workspace_dir() {
+        let workspace_dir = match self.turn.config.workspace_dir() {
             Ok(d) => d,
             Err(e) => {
                 error!("failed to resolve workspace dir: {e}");
@@ -986,7 +958,7 @@ impl EventHandler for Handler {
 
         if !msg.author.bot {
             match egopulse_runtime::turn::try_stage_tool_followup(
-                &self.app_state.turn,
+                &self.turn,
                 context.clone(),
                 combined_text.clone(),
             )
@@ -1006,9 +978,8 @@ impl EventHandler for Handler {
         }
 
         let outcome =
-            egopulse_runtime::turn::submit_agent_turn(&self.app_state.turn, context, combined_text)
-                .await;
-        if let egopulse_runtime::turn_contract::SubmitOutcome::Rejected(reason) = outcome {
+            egopulse_runtime::turn::submit_agent_turn(&self.turn, context, combined_text).await;
+        if let egopulse_core::turn_contract::SubmitOutcome::Rejected(reason) = outcome {
             warn!(reason = %reason, "discord turn rejected: origin or scheduler at capacity");
             let _ = msg
                 .channel_id
@@ -1022,15 +993,15 @@ impl EventHandler for Handler {
 
     async fn ready(&self, ctx: Context, ready: Ready) {
         let _ = self.bot_user_id.set(ready.user.id);
-        let snapshot = self.app_state.config_manager.current_blocking();
+        let snapshot = self.turn.config_manager.current_blocking();
 
         info!(
             "Discord bot ({}) connected as {}",
             snapshot.config.default_agent, ready.user.name
         );
-        self.app_state.runtime_status.update_channel(
+        self.turn.runtime_status.update_channel(
             "discord",
-            egopulse_runtime::observability::status::ChannelState::Running,
+            egopulse_core::observability::status::ChannelState::Running,
         );
 
         let commands: Vec<serenity::builder::CreateCommand> =
@@ -1070,7 +1041,7 @@ impl EventHandler for Handler {
 
         let channel_id = cmd.channel_id.get();
         let is_dm_int = cmd.guild_id.is_none();
-        let snapshot = self.app_state.config_manager.current_blocking();
+        let snapshot = self.turn.config_manager.current_blocking();
         let channels = Self::channels(&snapshot);
         let route = self.route_message(&snapshot, &channels, channel_id, is_dm_int, true);
         if route.is_rejected() {
@@ -1110,9 +1081,8 @@ impl EventHandler for Handler {
             self.make_context(&channels, &cmd.user.name, &thread, &interaction_agent);
         let sender_id = cmd.user.id.get().to_string();
 
-        let slash = self.app_state.slash_deps();
         let response_text = match egopulse_runtime::slash_commands::process_slash_command(
-            &slash,
+            &self.turn,
             &slash_context,
             &command_text,
             Some(&sender_id),
@@ -1142,7 +1112,7 @@ impl EventHandler for Handler {
 async fn send_discord_response(ctx: &Context, channel_id: ChannelId, text: &str) {
     let http = &ctx.http;
     if let Err(error) =
-        egopulse_runtime::util::text::send_chunked(text, DISCORD_MAX_MESSAGE_LEN, |chunk| {
+        egopulse_core::util::text::send_chunked(text, DISCORD_MAX_MESSAGE_LEN, |chunk| {
             let mentioned_users = extract_user_mention_ids(chunk);
             let msg = CreateMessage::new()
                 .content(chunk)
@@ -1265,9 +1235,9 @@ fn interaction_to_command_text(
 
 /// Discord bot を起動する。
 pub async fn start_discord_bot_for_bot(
-    state: Arc<DiscordDeps>,
+    state: Arc<TurnContext>,
     token: &str,
-    bot_id: &egopulse_runtime::config::BotId,
+    bot_id: &egopulse_core::config::BotId,
     chain_state: Arc<BotChainState>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -1295,7 +1265,7 @@ pub async fn start_discord_bot_for_bot(
         })?;
 
     let handler = Handler {
-        app_state: state,
+        turn: state,
         bot_id: bot_id.to_string(),
         bot_user_id: OnceLock::new(),
         chain_state,
@@ -1327,40 +1297,28 @@ pub async fn start_discord_bot_for_bot(
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-    use egopulse_runtime::turn::TurnContext;
-
-    pub(crate) fn deps_from_turn(turn: &TurnContext) -> DiscordDeps {
-        DiscordDeps::new(Arc::new(turn.clone()))
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
     fn test_state(
         channels: HashMap<u64, DiscordChannelConfig>,
         default_agent: &str,
-        agents: Option<
-            HashMap<egopulse_runtime::config::AgentId, egopulse_runtime::config::AgentConfig>,
-        >,
-    ) -> Arc<DiscordDeps> {
-        let mut config = egopulse_runtime::test_util::test_config(
+        agents: Option<HashMap<egopulse_core::config::AgentId, egopulse_core::config::AgentConfig>>,
+    ) -> Arc<TurnContext> {
+        let mut config = egopulse_core::test_support::test_config(
             tempfile::tempdir()
                 .expect("tempdir")
                 .path()
                 .to_str()
                 .expect("utf8"),
         );
-        config.default_agent = egopulse_runtime::config::AgentId::new(default_agent);
+        config.default_agent = egopulse_core::config::AgentId::new(default_agent);
         if let Some(agents) = agents {
             config.agents = agents;
         }
         config
             .channels
-            .entry(egopulse_runtime::config::ChannelName::new("discord"))
+            .entry(egopulse_core::config::ChannelName::new("discord"))
             .or_default()
             .discord_channels = Some(channels);
         let state = egopulse_runtime::agent_loop::test_support::build_state(
@@ -1374,12 +1332,12 @@ mod tests {
                 }]),
             }),
         );
-        Arc::new(crate::discord::test_support::deps_from_turn(&state))
+        Arc::new(state)
     }
 
     fn test_handler(channels: HashMap<u64, DiscordChannelConfig>) -> Handler {
         Handler {
-            app_state: test_state(channels, "developer", None),
+            turn: test_state(channels, "developer", None),
             bot_id: "main".to_string(),
             bot_user_id: OnceLock::new(),
             chain_state: Arc::new(BotChainState::new()),
@@ -1394,7 +1352,7 @@ mod tests {
         let lock = OnceLock::new();
         lock.set(UserId::new(bot_user_id)).expect("OnceLock set");
         Handler {
-            app_state: test_state(channels, "developer", None),
+            turn: test_state(channels, "developer", None),
             bot_id: "main".to_string(),
             bot_user_id: lock,
             chain_state: Arc::new(BotChainState::new()),
@@ -1410,7 +1368,7 @@ mod tests {
         let lock = OnceLock::new();
         lock.set(UserId::new(bot_user_id)).expect("OnceLock set");
         Handler {
-            app_state: test_state(channels, "developer", None),
+            turn: test_state(channels, "developer", None),
             bot_id: "bot_a".to_string(),
             bot_user_id: lock,
             chain_state,
@@ -1421,13 +1379,13 @@ mod tests {
     fn test_manager_with_discord_config(
         bot_tokens: &[(&str, &str)],
         agent_bots: &[(&str, &str)],
-    ) -> Arc<egopulse_runtime::config::ConfigManager> {
+    ) -> Arc<egopulse_core::config::ConfigManager> {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config =
-            egopulse_runtime::test_util::test_config(dir.path().to_str().expect("utf8"));
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         let discord = config
             .channels
-            .entry(egopulse_runtime::config::ChannelName::new("discord"))
+            .entry(egopulse_core::config::ChannelName::new("discord"))
             .or_default();
         discord.enabled = Some(true);
         discord.discord_bots = Some(
@@ -1435,13 +1393,11 @@ mod tests {
                 .iter()
                 .map(|(bot_id, token)| {
                     (
-                        egopulse_runtime::config::BotId::new(bot_id),
-                        egopulse_runtime::config::DiscordBotConfig {
-                            token: Some(
-                                egopulse_runtime::config::secret_ref::ResolvedValue::Literal(
-                                    (*token).to_string(),
-                                ),
-                            ),
+                        egopulse_core::config::BotId::new(bot_id),
+                        egopulse_core::config::DiscordBotConfig {
+                            token: Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
+                                (*token).to_string(),
+                            )),
                             file_token: None,
                         },
                     )
@@ -1451,10 +1407,10 @@ mod tests {
         let developer_bot = agent_bots
             .iter()
             .find(|(agent_id, _)| *agent_id == "developer")
-            .map(|(_, bot_id)| egopulse_runtime::config::BotId::new(bot_id));
+            .map(|(_, bot_id)| egopulse_core::config::BotId::new(bot_id));
         config.agents.insert(
-            egopulse_runtime::config::AgentId::new("developer"),
-            egopulse_runtime::config::AgentConfig {
+            egopulse_core::config::AgentId::new("developer"),
+            egopulse_core::config::AgentConfig {
                 label: "Developer".to_string(),
                 discord_bot: developer_bot,
                 ..Default::default()
@@ -1465,15 +1421,15 @@ mod tests {
                 continue;
             }
             config.agents.insert(
-                egopulse_runtime::config::AgentId::new(agent_id),
-                egopulse_runtime::config::AgentConfig {
+                egopulse_core::config::AgentId::new(agent_id),
+                egopulse_core::config::AgentConfig {
                     label: (*agent_id).to_string(),
-                    discord_bot: Some(egopulse_runtime::config::BotId::new(bot_id)),
+                    discord_bot: Some(egopulse_core::config::BotId::new(bot_id)),
                     ..Default::default()
                 },
             );
         }
-        Arc::new(egopulse_runtime::config::ConfigManager::new(config, None))
+        Arc::new(egopulse_core::config::ConfigManager::new(config, None))
     }
 
     fn test_adapter_with_manager_config(
@@ -1485,8 +1441,8 @@ mod tests {
         ))
     }
 
-    fn agent_id(id: &str) -> egopulse_runtime::config::AgentId {
-        egopulse_runtime::config::AgentId::new(id)
+    fn agent_id(id: &str) -> egopulse_core::config::AgentId {
+        egopulse_core::config::AgentId::new(id)
     }
 
     fn channel(
@@ -1519,13 +1475,13 @@ mod tests {
         label: &str,
         discord_bot: Option<&str>,
     ) -> (
-        egopulse_runtime::config::AgentId,
-        egopulse_runtime::config::AgentConfig,
+        egopulse_core::config::AgentId,
+        egopulse_core::config::AgentConfig,
     ) {
-        let id = egopulse_runtime::config::AgentId::new(label);
-        let cfg = egopulse_runtime::config::AgentConfig {
+        let id = egopulse_core::config::AgentId::new(label);
+        let cfg = egopulse_core::config::AgentConfig {
             label: label.to_string(),
-            discord_bot: discord_bot.map(egopulse_runtime::config::BotId::new),
+            discord_bot: discord_bot.map(egopulse_core::config::BotId::new),
             ..Default::default()
         };
         (id, cfg)
@@ -1533,7 +1489,7 @@ mod tests {
 
     fn agents(
         entries: &[(&str, Option<&str>)],
-    ) -> HashMap<egopulse_runtime::config::AgentId, egopulse_runtime::config::AgentConfig> {
+    ) -> HashMap<egopulse_core::config::AgentId, egopulse_core::config::AgentConfig> {
         entries
             .iter()
             .map(|(label, discord_bot)| agent_cfg(label, *discord_bot))
@@ -1546,14 +1502,14 @@ mod tests {
         bot_id: &str,
         default_agent: &str,
         agents: std::collections::HashMap<
-            egopulse_runtime::config::AgentId,
-            egopulse_runtime::config::AgentConfig,
+            egopulse_core::config::AgentId,
+            egopulse_core::config::AgentConfig,
         >,
     ) -> Handler {
         let lock = OnceLock::new();
         lock.set(UserId::new(bot_user_id)).expect("OnceLock set");
         Handler {
-            app_state: test_state(channels, default_agent, Some(agents)),
+            turn: test_state(channels, default_agent, Some(agents)),
             bot_id: bot_id.to_string(),
             bot_user_id: lock,
             chain_state: Arc::new(BotChainState::new()),
@@ -2189,7 +2145,7 @@ mod tests {
     // --- route_message tests ---
 
     fn snapshot(handler: &Handler) -> Arc<ConfigSnapshot> {
-        handler.app_state.config_manager.current_blocking()
+        handler.turn.config_manager.current_blocking()
     }
 
     fn route_accepts_channel(handler: &Handler, channel_id: u64) -> bool {
@@ -2390,12 +2346,12 @@ mod tests {
     #[test]
     fn discord_stored_message_has_user_kind() {
         let chat_id = 42;
-        let msg = egopulse_runtime::storage::StoredMessage::user(
+        let msg = egopulse_storage::storage::StoredMessage::user(
             chat_id,
             "user:discord:123456789".to_string(),
             "hello".to_string(),
         );
-        assert_eq!(msg.sender_kind, egopulse_runtime::storage::SenderKind::User);
+        assert_eq!(msg.sender_kind, egopulse_storage::storage::SenderKind::User);
         assert_eq!(msg.sender_id, "user:discord:123456789");
     }
 

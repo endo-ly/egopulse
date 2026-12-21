@@ -80,7 +80,9 @@ fn parse_completed_response(
                 arguments,
             } => {
                 let call_id = call_id.or(id).unwrap_or_default();
-                tool_calls.push(ToolCall::from_raw_arguments(call_id, name, &arguments));
+                tool_calls.push(crate::llm::tool_call_from_raw_arguments(
+                    call_id, name, &arguments,
+                ));
             }
             ResponsesOutputItem::Ignored | ResponsesOutputItem::Message { .. } => {}
         }

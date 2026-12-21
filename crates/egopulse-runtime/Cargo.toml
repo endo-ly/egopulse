@@ -5,11 +5,10 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/endo-ly/egopulse"
-build = "build.rs"
 
 [features]
 default = []
-test-support = []
+test-support = ["egopulse-core/test-support", "egopulse-storage/test-support"]
 
 [dependencies]
 async-stream = "0.3"
@@ -18,18 +17,13 @@ base64 = "0.22"
 bytes = "1"
 chrono = "0.4"
 chrono-tz = "0.10"
-dirs = "6.0"
-flate2 = "1.0"
-fs2 = "0.4"
+egopulse-core = { path = "../egopulse-core" }
+egopulse-storage = { path = "../egopulse-storage" }
 futures-util = "0.3"
 htmd = "0.5"
-include_dir = "0.7"
 libc = "0.2"
 metrics = "0.24"
-metrics-exporter-prometheus = "0.18"
 process-wrap = { version = "10", features = ["tokio1"] }
-pulldown-cmark = "0.13"
-r2d2 = "0.8"
 rand = "0.10"
 readability-js = "0.1.5"
 regex = "1"
@@ -40,31 +34,26 @@ rmcp = { version = "3.9", features = [
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
 ] }
-rusqlite = { version = "0.41", features = ["bundled"] }
 rustix = { version = "1.1.6", features = ["fs"] }
 secrecy = "0.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 similar = "3.1"
-syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
-tar = "0.4"
 tempfile = "3.27"
 thiserror = "2.0"
 tokio = { version = "1.52", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
-tokio-stream = "0.1"
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
-unicode-width = "0.2"
 url = "2.5"
 uuid = { version = "1", features = ["v4"] }
-walkdir = "2"
-yaml_serde = "0.10"
 
 [dev-dependencies]
+rusqlite = { version = "0.41", features = ["bundled"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+egopulse-core = { path = "../egopulse-core", features = ["test-support"] }
+egopulse-storage = { path = "../egopulse-storage", features = ["test-support"] }
 serial_test = "3.4"
 tempfile = "3.27"
 tokio = { version = "1.52", features = ["test-util"] }
-tower = { version = "0.5", features = ["util"] }
 wiremock = "0.6"

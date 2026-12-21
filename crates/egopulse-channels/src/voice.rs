@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use egopulse_runtime::conversation::SurfaceContext;
-use egopulse_runtime::ports::channel::ChannelAdapter;
+use egopulse_core::conversation::SurfaceContext;
+use egopulse_core::ports::channel::ChannelAdapter;
 use egopulse_runtime::turn::TurnContext;
 
 use super::web::WebState;
@@ -93,7 +93,7 @@ pub(crate) async fn require_voice_auth(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let snapshot = state.app_state.config_manager().current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     let Some(expected) = snapshot.config.voice_auth_token() else {
         return error(
             StatusCode::NOT_FOUND,
@@ -140,7 +140,7 @@ pub(crate) async fn turn(
             );
         }
     };
-    let turn = state.app_state.turn_context();
+    let turn = state.turn.clone();
     match process_request(&turn, request).await {
         Ok(response) => Json(response).into_response(),
         Err(response) => response,

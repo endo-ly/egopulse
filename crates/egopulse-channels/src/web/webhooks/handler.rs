@@ -6,8 +6,8 @@ use serde_json::json;
 
 use crate::web::WebState;
 use crate::web::auth::constant_time_eq;
-use egopulse_runtime::config::{Config, WebhookReceiverId};
-use egopulse_runtime::conversation::{ConversationScope, SurfaceContext};
+use egopulse_core::config::{Config, WebhookReceiverId};
+use egopulse_core::conversation::{ConversationScope, SurfaceContext};
 use egopulse_runtime::turn::intake::channel_scope_from_secret;
 
 pub(super) fn webhook_error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -31,7 +31,7 @@ pub(crate) async fn receive_webhook(
     body: Bytes,
 ) -> Response {
     let receiver_id = WebhookReceiverId::new(&raw_receiver_id);
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     let config = &snapshot.config;
 
     let Some(receiver) = config.webhook_receivers().get(&receiver_id) else {
@@ -67,7 +67,7 @@ pub(crate) async fn receive_webhook(
     }
 
     let target_channel = receiver.target.channel.as_str();
-    if target_channel == "voice" || state.app_state.channels.get(target_channel).is_none() {
+    if target_channel == "voice" || state.turn.channels.get(target_channel).is_none() {
         return webhook_error(
             StatusCode::BAD_REQUEST,
             "invalid_target",
@@ -119,9 +119,8 @@ pub(crate) async fn receive_webhook(
         }
     };
 
-    let outcome =
-        egopulse_runtime::turn::submit_agent_turn(&state.app_state.turn, context, input).await;
-    if let egopulse_runtime::turn_contract::SubmitOutcome::Rejected(reason) = outcome {
+    let outcome = egopulse_runtime::turn::submit_agent_turn(&state.turn, context, input).await;
+    if let egopulse_core::turn_contract::SubmitOutcome::Rejected(reason) = outcome {
         return webhook_error(
             StatusCode::TOO_MANY_REQUESTS,
             reason.as_str(),
@@ -177,7 +176,7 @@ fn resolve_target_scope(
 fn build_webhook_context(
     config: &Config,
     receiver_id: &WebhookReceiverId,
-    receiver: &egopulse_runtime::config::WebhookReceiverConfig,
+    receiver: &egopulse_core::config::WebhookReceiverConfig,
 ) -> Result<SurfaceContext, &'static str> {
     let target_channel = receiver.target.channel.as_str();
     let agent_id = receiver
@@ -244,11 +243,11 @@ fn webhook_request_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egopulse_runtime::config::{
+    use egopulse_core::config::{
         AgentId, ChannelConfig, ChannelName, Config, DiscordChannelConfig, ProviderConfig,
         ProviderId, WebhookReceiverConfig, WebhookReceiverId, WebhookTargetConfig,
     };
-    use egopulse_runtime::conversation::ConversationScope;
+    use egopulse_core::conversation::ConversationScope;
 
     fn test_config_with_discord_secret(thread: &str, secret: bool) -> Config {
         let channel_id: u64 = thread.parse().unwrap_or(0);
@@ -267,7 +266,7 @@ mod tests {
             )]),
             state_root: "/tmp/test".to_string(),
             log_level: "info".to_string(),
-            compaction: egopulse_runtime::config::CompactionConfig::default(),
+            compaction: egopulse_core::config::CompactionConfig::default(),
             max_history_messages: 50,
             channels: std::collections::HashMap::from([(
                 ChannelName::new("discord"),
@@ -286,17 +285,17 @@ mod tests {
             default_agent: AgentId::new("default"),
             agents: std::collections::HashMap::from([(
                 AgentId::new("default"),
-                egopulse_runtime::config::AgentConfig {
+                egopulse_core::config::AgentConfig {
                     label: "Default".to_string(),
                     ..Default::default()
                 },
             )]),
             timezone: "UTC".to_string(),
-            sleep_batch: egopulse_runtime::config::SleepBatchConfig::default(),
-            pulse: egopulse_runtime::config::PulseConfig::default(),
-            db: egopulse_runtime::config::DatabaseConfig::default(),
-            web_fetch: egopulse_runtime::config::web_fetch::WebFetchConfig::default(),
-            webhooks: egopulse_runtime::config::WebhooksConfig::default(),
+            sleep_batch: egopulse_core::config::SleepBatchConfig::default(),
+            pulse: egopulse_core::config::PulseConfig::default(),
+            db: egopulse_core::config::DatabaseConfig::default(),
+            web_fetch: egopulse_core::config::web_fetch::WebFetchConfig::default(),
+            webhooks: egopulse_core::config::WebhooksConfig::default(),
         }
     }
 
@@ -316,7 +315,7 @@ mod tests {
             )]),
             state_root: "/tmp/test".to_string(),
             log_level: "info".to_string(),
-            compaction: egopulse_runtime::config::CompactionConfig::default(),
+            compaction: egopulse_core::config::CompactionConfig::default(),
             max_history_messages: 50,
             channels: std::collections::HashMap::from([(
                 ChannelName::new("telegram"),
@@ -324,7 +323,7 @@ mod tests {
                     enabled: Some(true),
                     telegram_channels: Some(std::collections::HashMap::from([(
                         chat_id,
-                        egopulse_runtime::config::TelegramChatConfig {
+                        egopulse_core::config::TelegramChatConfig {
                             secret,
                             ..Default::default()
                         },
@@ -335,17 +334,17 @@ mod tests {
             default_agent: AgentId::new("default"),
             agents: std::collections::HashMap::from([(
                 AgentId::new("default"),
-                egopulse_runtime::config::AgentConfig {
+                egopulse_core::config::AgentConfig {
                     label: "Default".to_string(),
                     ..Default::default()
                 },
             )]),
             timezone: "UTC".to_string(),
-            sleep_batch: egopulse_runtime::config::SleepBatchConfig::default(),
-            pulse: egopulse_runtime::config::PulseConfig::default(),
-            db: egopulse_runtime::config::DatabaseConfig::default(),
-            web_fetch: egopulse_runtime::config::web_fetch::WebFetchConfig::default(),
-            webhooks: egopulse_runtime::config::WebhooksConfig::default(),
+            sleep_batch: egopulse_core::config::SleepBatchConfig::default(),
+            pulse: egopulse_core::config::PulseConfig::default(),
+            db: egopulse_core::config::DatabaseConfig::default(),
+            web_fetch: egopulse_core::config::web_fetch::WebFetchConfig::default(),
+            webhooks: egopulse_core::config::WebhooksConfig::default(),
         }
     }
 

@@ -10,9 +10,9 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::time::{Duration, timeout};
 
-use crate::config::secret_ref::DotenvFile;
-use crate::llm::ToolDefinition;
-use crate::skills::{SkillManager, resolve_required_env};
+use egopulse_core::config::secret_ref::DotenvFile;
+use egopulse_core::messages::ToolDefinition;
+use egopulse_core::skills::{SkillManager, resolve_required_env};
 
 use super::bash_sandbox::BashSandbox;
 use super::text::{format_size, truncate_tail};
@@ -360,7 +360,7 @@ fn append_truncation_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::EnvVarGuard;
+    use egopulse_core::test_support::EnvVarGuard;
     use serial_test::serial;
 
     fn child_env(parent: &[(&str, &str)], skill_env: &[(&str, &str)]) -> HashMap<String, String> {
@@ -445,7 +445,7 @@ mod tests {
         .expect("skill metadata");
         let dotenv_path = dir.path().join(".env");
         std::fs::write(&dotenv_path, "EGOPULSE_DIRECT_BASH_ENV=resolved-value\n").expect("dotenv");
-        let skills = Arc::new(crate::skills::SkillManager::from_dirs(
+        let skills = Arc::new(egopulse_core::skills::SkillManager::from_dirs(
             skills_dir,
             dir.path().join("builtin-skills"),
         ));
@@ -453,9 +453,9 @@ mod tests {
             workspace,
             skills,
             DotenvFile::for_config(Some(&dir.path().join("egopulse.config.yaml"))),
-            Arc::new(crate::test_util::unisolated_bash()),
+            Arc::new(crate::test_support::unisolated_bash()),
         );
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
 
         // Act
         let result = tool
@@ -486,7 +486,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&workspace).expect("workspace");
-        let skills = Arc::new(crate::skills::SkillManager::from_dirs(
+        let skills = Arc::new(egopulse_core::skills::SkillManager::from_dirs(
             dir.path().join("skills"),
             dir.path().join("builtin-skills"),
         ));
@@ -494,7 +494,7 @@ mod tests {
             workspace,
             skills,
             DotenvFile::default(),
-            Arc::new(crate::test_util::unisolated_bash()),
+            Arc::new(crate::test_support::unisolated_bash()),
         );
 
         // Act
@@ -503,7 +503,7 @@ mod tests {
                 serde_json::json!({
                     "command": "printf 'SERVICE_API_KEY=%s PORT=8080' Zk3pQ9vLm2XrT8wYb4NcHd6Fs1Jg"
                 }),
-                &crate::test_util::test_tool_context(),
+                &crate::test_support::test_tool_context(),
             )
             .await;
 
@@ -552,7 +552,7 @@ mod tests {
             ("SHELLOPTS".to_string(), "xtrace".to_string()),
             ("BASHOPTS".to_string(), "extdebug".to_string()),
         ]);
-        let skills = Arc::new(crate::skills::SkillManager::from_dirs(
+        let skills = Arc::new(egopulse_core::skills::SkillManager::from_dirs(
             dir.path().join("skills"),
             dir.path().join("builtin-skills"),
         ));
@@ -560,7 +560,7 @@ mod tests {
             workspace.clone(),
             skills,
             DotenvFile::default(),
-            Arc::new(crate::test_util::unisolated_bash()),
+            Arc::new(crate::test_support::unisolated_bash()),
         );
         let output_path = dir.path().join("bash-output.txt");
         let command = concat!(
@@ -603,7 +603,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = dir.path().join("workspace");
         std::fs::create_dir_all(&workspace).expect("workspace");
-        let skills = Arc::new(crate::skills::SkillManager::from_dirs(
+        let skills = Arc::new(egopulse_core::skills::SkillManager::from_dirs(
             dir.path().join("skills"),
             dir.path().join("builtin-skills"),
         ));
@@ -611,11 +611,11 @@ mod tests {
             workspace,
             skills,
             DotenvFile::default(),
-            Arc::new(crate::test_util::unisolated_bash()),
+            Arc::new(crate::test_support::unisolated_bash()),
         );
         let marker = dir.path().join("orphan-process-ran");
         let command = format!("( sleep 2; touch '{}' ) & wait", marker.display());
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
 
         // Act
         let result = tool

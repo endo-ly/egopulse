@@ -14,7 +14,7 @@ fn to_fixed(dt: DateTime<chrono_tz::Tz>) -> DateTime<FixedOffset> {
     dt.with_timezone(&dt.offset().fix())
 }
 
-use crate::storage::RollupGranularity;
+use egopulse_storage::storage::RollupGranularity;
 
 // ---------------------------------------------------------------------------
 // Data structures
@@ -659,6 +659,15 @@ pub(crate) enum RollupOutputError {
     },
     #[error("validation failed: {0}")]
     Validation(String),
+}
+impl egopulse_core::error::ClassifiedError for RollupOutputError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::JsonParse(_) => "sleep_rollup_json_parse_failed",
+            Self::Length { .. } => "sleep_rollup_summary_too_long",
+            Self::Validation(_) => "sleep_rollup_validation_failed",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

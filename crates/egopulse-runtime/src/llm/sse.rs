@@ -9,7 +9,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 
-use crate::error::LlmError;
+use egopulse_core::error::LlmError;
 
 /// A parsed SSE event from the LLM stream.
 #[derive(Debug, PartialEq, Eq)]
@@ -108,7 +108,10 @@ mod tests {
         Ok(Bytes::copy_from_slice(bytes))
     }
 
-    fn assert_data(actual: Option<Result<SseItem, crate::error::LlmError>>, expected: &str) {
+    fn assert_data(
+        actual: Option<Result<SseItem, egopulse_core::error::LlmError>>,
+        expected: &str,
+    ) {
         match actual {
             Some(Ok(SseItem::Data(s))) => assert_eq!(s, expected),
             other => panic!("expected Ok(Data({expected:?})), got {other:?}"),

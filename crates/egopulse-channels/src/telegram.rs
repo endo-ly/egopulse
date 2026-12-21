@@ -23,19 +23,16 @@ use teloxide::prelude::*;
 use teloxide::types::{FileId, MessageEntityKind};
 use tracing::{debug, error, info, warn};
 
-use egopulse_runtime::config::Config;
-use egopulse_runtime::config::TelegramChatConfig;
-use egopulse_runtime::config::manager::ConfigManager;
-use egopulse_runtime::config::manager::ConfigSnapshot;
-use egopulse_runtime::conversation::{ConversationScope, SurfaceContext};
-use egopulse_runtime::observability::status::RuntimeStatus;
-use egopulse_runtime::ports::channel::{
+use egopulse_core::config::TelegramChatConfig;
+use egopulse_core::config::manager::ConfigSnapshot;
+use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+use egopulse_core::ports::channel::{
     ChannelAdapter, PreparedAttachment, ToolProgressHandle, ToolProgressSink,
 };
+use egopulse_core::util::text::{floor_char_boundary, keep_tail, split_text};
 use egopulse_runtime::slash_commands::{self, SlashCommandOutcome, process_slash_command};
 use egopulse_runtime::turn::TurnContext;
 use egopulse_runtime::turn::intake::{ChannelLogKey, HumanChannelLogMessage};
-use egopulse_runtime::util::text::{floor_char_boundary, keep_tail, split_text};
 
 /// Telegram メッセージ長制限 (文字数)。
 const TELEGRAM_MAX_MESSAGE_LEN: usize = 4096;
@@ -178,32 +175,8 @@ impl RouteDecision {
 ///
 /// 各 Bot は独自の `TelegramHandler` インスタンスを持ち、
 /// 共有の `BotChainState` を通じて連鎖深さを追跡する。
-/// Dependency context for the Telegram adapter.
-pub struct TelegramDeps {
-    config: Config,
-    config_manager: Arc<ConfigManager>,
-    runtime_status: Arc<RuntimeStatus>,
-    turn: Arc<TurnContext>,
-}
-
-impl TelegramDeps {
-    /// Builds Telegram dependencies from the composition root's turn context.
-    pub fn new(turn: Arc<TurnContext>) -> Self {
-        Self {
-            config: turn.config.clone(),
-            config_manager: Arc::clone(&turn.config_manager),
-            runtime_status: Arc::clone(&turn.runtime_status),
-            turn,
-        }
-    }
-
-    fn slash_deps(&self) -> egopulse_runtime::slash_commands::SlashDeps {
-        egopulse_runtime::slash_commands::SlashDeps::new(Arc::clone(&self.turn))
-    }
-}
-
 struct TelegramHandler {
-    app_state: Arc<TelegramDeps>,
+    turn: Arc<TurnContext>,
     bot_id: String,
     bot_username: String,
     chain_state: Arc<BotChainState>,
@@ -224,9 +197,9 @@ impl TelegramHandler {
     fn agent_uses_this_bot(
         &self,
         snapshot: &ConfigSnapshot,
-        agent_id: &egopulse_runtime::config::AgentId,
+        agent_id: &egopulse_core::config::AgentId,
     ) -> bool {
-        let bot_id = egopulse_runtime::config::BotId::new(&self.bot_id);
+        let bot_id = egopulse_core::config::BotId::new(&self.bot_id);
         snapshot
             .config
             .agents
@@ -430,11 +403,11 @@ impl TelegramHandler {
 /// `external_chat_id` から Telegram bot token を解決する共有データ。
 /// [`TelegramAdapter`] と進捗 sink が `Arc` で共有する。
 struct TelegramTokenResolver {
-    config_manager: Arc<egopulse_runtime::config::ConfigManager>,
+    config_manager: Arc<egopulse_core::config::ConfigManager>,
 }
 
 impl TelegramTokenResolver {
-    fn with_manager(config_manager: Arc<egopulse_runtime::config::ConfigManager>) -> Self {
+    fn with_manager(config_manager: Arc<egopulse_core::config::ConfigManager>) -> Self {
         Self { config_manager }
     }
 
@@ -450,7 +423,7 @@ impl TelegramTokenResolver {
             .unwrap_or("");
         if let Some(bot_id) = config
             .agents
-            .get(&egopulse_runtime::config::AgentId::new(agent_id))
+            .get(&egopulse_core::config::AgentId::new(agent_id))
             .and_then(|agent| agent.telegram_bot.as_ref())
             && let Some(bot) = config
                 .telegram_bots()
@@ -477,7 +450,7 @@ pub struct TelegramAdapter {
 
 impl TelegramAdapter {
     pub fn new_multi_with_manager(
-        config_manager: Arc<egopulse_runtime::config::ConfigManager>,
+        config_manager: Arc<egopulse_core::config::ConfigManager>,
     ) -> Self {
         Self::from_tokens(Arc::new(TelegramTokenResolver::with_manager(
             config_manager,
@@ -538,7 +511,7 @@ impl ChannelAdapter for TelegramAdapter {
         external_chat_id: &str,
         text: Option<&str>,
         attachment: &PreparedAttachment,
-    ) -> Result<Option<egopulse_runtime::attachment::AttachmentInfo>, String> {
+    ) -> Result<Option<egopulse_core::attachment::AttachmentInfo>, String> {
         let chat_id = parse_telegram_chat_id(external_chat_id)?;
         let token = self.select_token(external_chat_id)?;
 
@@ -850,7 +823,7 @@ async fn download_and_save(
 /// Telegram にメッセージを送信 (4096文字制限で自動分割)。
 async fn send_telegram_response(bot: &Bot, chat_id: ChatId, text: &str) {
     if let Err(error) =
-        egopulse_runtime::util::text::send_chunked(text, TELEGRAM_MAX_MESSAGE_LEN, |chunk| {
+        egopulse_core::util::text::send_chunked(text, TELEGRAM_MAX_MESSAGE_LEN, |chunk| {
             let bot = bot.clone();
             let chunk = chunk.to_string();
             Box::pin(async move {
@@ -906,7 +879,7 @@ async fn handle_message(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let text = msg.text().map(str::to_string).unwrap_or_default();
     let raw_chat_id = msg.chat.id.0;
-    let snapshot = handler.app_state.config_manager.current_blocking();
+    let snapshot = handler.turn.config_manager.current_blocking();
 
     // チャット種別判定
     let is_dm = matches!(&msg.chat.kind, teloxide::types::ChatKind::Private(_));
@@ -978,8 +951,7 @@ async fn handle_message(
         }
 
         let sender_id = msg.from.as_ref().map(|u| u.id.0.to_string());
-        let slash = handler.app_state.slash_deps();
-        match process_slash_command(&slash, &context, &text, sender_id.as_deref()).await {
+        match process_slash_command(&handler.turn, &context, &text, sender_id.as_deref()).await {
             SlashCommandOutcome::Respond(response) => {
                 send_telegram_response(&bot, msg.chat.id, &response).await;
                 return Ok(());
@@ -1011,7 +983,7 @@ async fn handle_message(
 
     // 添付ファイル処理
     let mut attachment_paths: Vec<PathBuf> = Vec::new();
-    let workspace_dir = match handler.app_state.config.workspace_dir() {
+    let workspace_dir = match handler.turn.config.workspace_dir() {
         Ok(d) => d,
         Err(e) => {
             tracing::warn!(error = %e, "Telegram: failed to resolve workspace_dir");
@@ -1054,7 +1026,7 @@ async fn handle_message(
     // Channel Log: multi-agent room では combined_text（添付情報込み）を保存
     let channel_log_chat_id = if is_multi_agent && !is_dm {
         egopulse_runtime::turn::intake::store_human_channel_log_message(
-            &handler.app_state.turn,
+            &handler.turn,
             HumanChannelLogMessage {
                 key: ChannelLogKey::Telegram(raw_chat_id),
                 scope: handler.scope_for_thread(&snapshot, &thread),
@@ -1092,7 +1064,7 @@ async fn handle_message(
 
     if !author_is_bot {
         match egopulse_runtime::turn::try_stage_tool_followup(
-            &handler.app_state.turn,
+            &handler.turn,
             context.clone(),
             combined_text.clone(),
         )
@@ -1114,9 +1086,8 @@ async fn handle_message(
     }
 
     let outcome =
-        egopulse_runtime::turn::submit_agent_turn(&handler.app_state.turn, context, combined_text)
-            .await;
-    if let egopulse_runtime::turn_contract::SubmitOutcome::Rejected(reason) = outcome {
+        egopulse_runtime::turn::submit_agent_turn(&handler.turn, context, combined_text).await;
+    if let egopulse_core::turn_contract::SubmitOutcome::Rejected(reason) = outcome {
         warn!(reason = %reason, "telegram turn rejected: origin or scheduler at capacity");
         let _ = bot
             .send_message(
@@ -1135,9 +1106,9 @@ async fn handle_message(
 
 /// 指定した Bot ID で Telegram bot を起動する (multi-bot 用)。
 pub async fn start_telegram_bot_for_bot(
-    state: Arc<TelegramDeps>,
+    state: Arc<TurnContext>,
     token: &str,
-    bot_id: &egopulse_runtime::config::BotId,
+    bot_id: &egopulse_core::config::BotId,
     chain_state: Arc<BotChainState>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -1175,7 +1146,7 @@ pub async fn start_telegram_bot_for_bot(
         .clone();
     let runtime_status = Arc::clone(&state.runtime_status);
     let telegram_handler = Arc::new(TelegramHandler {
-        app_state: state,
+        turn: state,
         bot_id: bot_id.to_string(),
         bot_username: bot_username.clone(),
         chain_state,
@@ -1191,7 +1162,7 @@ pub async fn start_telegram_bot_for_bot(
     let listener = teloxide::update_listeners::polling_default(bot.clone()).await;
     runtime_status.update_channel(
         "telegram",
-        egopulse_runtime::observability::status::ChannelState::Running,
+        egopulse_core::observability::status::ChannelState::Running,
     );
     let listener_error_handler = teloxide::error_handlers::LoggingErrorHandler::with_custom_text(
         "An error from the Telegram update listener".to_string(),
@@ -1226,40 +1197,28 @@ pub async fn start_telegram_bot_for_bot(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use super::*;
-    use egopulse_runtime::turn::TurnContext;
-
-    pub(crate) fn deps_from_turn(turn: &TurnContext) -> TelegramDeps {
-        TelegramDeps::new(Arc::new(turn.clone()))
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
     fn test_state(
         channels: HashMap<i64, TelegramChatConfig>,
         default_agent: &str,
-        agents: Option<
-            HashMap<egopulse_runtime::config::AgentId, egopulse_runtime::config::AgentConfig>,
-        >,
-    ) -> Arc<TelegramDeps> {
-        let mut config = egopulse_runtime::test_util::test_config(
+        agents: Option<HashMap<egopulse_core::config::AgentId, egopulse_core::config::AgentConfig>>,
+    ) -> Arc<TurnContext> {
+        let mut config = egopulse_core::test_support::test_config(
             tempfile::tempdir()
                 .expect("tempdir")
                 .path()
                 .to_str()
                 .expect("utf8"),
         );
-        config.default_agent = egopulse_runtime::config::AgentId::new(default_agent);
+        config.default_agent = egopulse_core::config::AgentId::new(default_agent);
         if let Some(agents) = agents {
             config.agents = agents;
         }
         config
             .channels
-            .entry(egopulse_runtime::config::ChannelName::new("telegram"))
+            .entry(egopulse_core::config::ChannelName::new("telegram"))
             .or_default()
             .telegram_channels = Some(channels);
         let state = egopulse_runtime::agent_loop::test_support::build_state(
@@ -1273,12 +1232,12 @@ mod tests {
                 }]),
             }),
         );
-        Arc::new(crate::telegram::test_support::deps_from_turn(&state))
+        Arc::new(state)
     }
 
     fn test_handler(channels: HashMap<i64, TelegramChatConfig>) -> TelegramHandler {
         TelegramHandler {
-            app_state: test_state(channels, "developer", None),
+            turn: test_state(channels, "developer", None),
             bot_id: "main".to_string(),
             bot_username: "my_bot".to_string(),
             chain_state: Arc::new(BotChainState::new()),
@@ -1291,12 +1250,12 @@ mod tests {
         bot_username: &str,
         default_agent: &str,
         agents: std::collections::HashMap<
-            egopulse_runtime::config::AgentId,
-            egopulse_runtime::config::AgentConfig,
+            egopulse_core::config::AgentId,
+            egopulse_core::config::AgentConfig,
         >,
     ) -> TelegramHandler {
         TelegramHandler {
-            app_state: test_state(channels, default_agent, Some(agents)),
+            turn: test_state(channels, default_agent, Some(agents)),
             bot_id: bot_id.to_string(),
             bot_username: bot_username.to_string(),
             chain_state: Arc::new(BotChainState::new()),
@@ -1306,13 +1265,13 @@ mod tests {
     fn test_manager_with_telegram_config(
         bot_tokens: &[(&str, &str)],
         agent_bots: &[(&str, &str)],
-    ) -> Arc<egopulse_runtime::config::ConfigManager> {
+    ) -> Arc<egopulse_core::config::ConfigManager> {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config =
-            egopulse_runtime::test_util::test_config(dir.path().to_str().expect("utf8"));
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         config
             .channels
-            .entry(egopulse_runtime::config::ChannelName::new("telegram"))
+            .entry(egopulse_core::config::ChannelName::new("telegram"))
             .or_default()
             .enabled = Some(true);
         config
@@ -1324,13 +1283,11 @@ mod tests {
                 .iter()
                 .map(|(bot_id, token)| {
                     (
-                        egopulse_runtime::config::BotId::new(bot_id),
-                        egopulse_runtime::config::TelegramBotConfig {
-                            token: Some(
-                                egopulse_runtime::config::secret_ref::ResolvedValue::Literal(
-                                    (*token).to_string(),
-                                ),
-                            ),
+                        egopulse_core::config::BotId::new(bot_id),
+                        egopulse_core::config::TelegramBotConfig {
+                            token: Some(egopulse_core::config::secret_ref::ResolvedValue::Literal(
+                                (*token).to_string(),
+                            )),
                             file_token: None,
                         },
                     )
@@ -1340,10 +1297,10 @@ mod tests {
         let developer_bot = agent_bots
             .iter()
             .find(|(agent_id, _)| *agent_id == "alice")
-            .map(|(_, bot_id)| egopulse_runtime::config::BotId::new(bot_id));
+            .map(|(_, bot_id)| egopulse_core::config::BotId::new(bot_id));
         config.agents.insert(
-            egopulse_runtime::config::AgentId::new("alice"),
-            egopulse_runtime::config::AgentConfig {
+            egopulse_core::config::AgentId::new("alice"),
+            egopulse_core::config::AgentConfig {
                 label: "Alice".to_string(),
                 telegram_bot: developer_bot,
                 ..Default::default()
@@ -1351,15 +1308,15 @@ mod tests {
         );
         for (agent_id, bot_id) in agent_bots {
             config.agents.insert(
-                egopulse_runtime::config::AgentId::new(agent_id),
-                egopulse_runtime::config::AgentConfig {
+                egopulse_core::config::AgentId::new(agent_id),
+                egopulse_core::config::AgentConfig {
                     label: (*agent_id).to_string(),
-                    telegram_bot: Some(egopulse_runtime::config::BotId::new(bot_id)),
+                    telegram_bot: Some(egopulse_core::config::BotId::new(bot_id)),
                     ..Default::default()
                 },
             );
         }
-        Arc::new(egopulse_runtime::config::ConfigManager::new(config, None))
+        Arc::new(egopulse_core::config::ConfigManager::new(config, None))
     }
 
     fn test_adapter_with_manager_config(
@@ -1371,8 +1328,8 @@ mod tests {
         ))
     }
 
-    fn agent_id(id: &str) -> egopulse_runtime::config::AgentId {
-        egopulse_runtime::config::AgentId::new(id)
+    fn agent_id(id: &str) -> egopulse_core::config::AgentId {
+        egopulse_core::config::AgentId::new(id)
     }
 
     fn channel(agent_ids: &[&str], multi_agent: bool, require_mention: bool) -> TelegramChatConfig {
@@ -1398,13 +1355,13 @@ mod tests {
         label: &str,
         telegram_bot: Option<&str>,
     ) -> (
-        egopulse_runtime::config::AgentId,
-        egopulse_runtime::config::AgentConfig,
+        egopulse_core::config::AgentId,
+        egopulse_core::config::AgentConfig,
     ) {
-        let id = egopulse_runtime::config::AgentId::new(label);
-        let cfg = egopulse_runtime::config::AgentConfig {
+        let id = egopulse_core::config::AgentId::new(label);
+        let cfg = egopulse_core::config::AgentConfig {
             label: label.to_string(),
-            telegram_bot: telegram_bot.map(egopulse_runtime::config::BotId::new),
+            telegram_bot: telegram_bot.map(egopulse_core::config::BotId::new),
             ..Default::default()
         };
         (id, cfg)
@@ -1412,10 +1369,8 @@ mod tests {
 
     fn agents(
         entries: &[(&str, Option<&str>)],
-    ) -> std::collections::HashMap<
-        egopulse_runtime::config::AgentId,
-        egopulse_runtime::config::AgentConfig,
-    > {
+    ) -> std::collections::HashMap<egopulse_core::config::AgentId, egopulse_core::config::AgentConfig>
+    {
         entries
             .iter()
             .map(|(label, telegram_bot)| agent_cfg(label, *telegram_bot))
@@ -1423,7 +1378,7 @@ mod tests {
     }
 
     fn route_accepts(handler: &TelegramHandler, chat_id: i64, mentions_bot: bool) -> bool {
-        let snapshot = handler.app_state.config_manager.current_blocking();
+        let snapshot = handler.turn.config_manager.current_blocking();
         !handler
             .route_message(&snapshot, chat_id, false, mentions_bot)
             .is_rejected()
@@ -1435,7 +1390,7 @@ mod tests {
         is_dm: bool,
         mentions_bot: bool,
     ) -> Option<String> {
-        let snapshot = handler.app_state.config_manager.current_blocking();
+        let snapshot = handler.turn.config_manager.current_blocking();
         handler
             .route_message(&snapshot, chat_id, is_dm, mentions_bot)
             .agent_id()
@@ -1448,7 +1403,7 @@ mod tests {
         is_dm: bool,
         mentions_bot: bool,
     ) -> Option<String> {
-        let snapshot = handler.app_state.config_manager.current_blocking();
+        let snapshot = handler.turn.config_manager.current_blocking();
         handler
             .route_message(&snapshot, chat_id, is_dm, mentions_bot)
             .response_agent_id()
@@ -1462,7 +1417,7 @@ mod tests {
         raw_chat_id: i64,
         mentions_bot: bool,
     ) -> ReceiveDecision {
-        let snapshot = handler.app_state.config_manager.current_blocking();
+        let snapshot = handler.turn.config_manager.current_blocking();
         handler.should_process_message(&snapshot, is_bot, is_dm, raw_chat_id, mentions_bot)
     }
 
@@ -1543,7 +1498,7 @@ mod tests {
     #[test]
     fn route_accepts_dm_with_default_agent() {
         let handler = test_handler(HashMap::new());
-        let snapshot = handler.app_state.config_manager.current_blocking();
+        let snapshot = handler.turn.config_manager.current_blocking();
         let result = handler.route_message(&snapshot, 999, true, false);
         assert_eq!(
             result,
@@ -1556,7 +1511,7 @@ mod tests {
     #[test]
     fn route_rejects_unauthorized_group() {
         let handler = test_handler(HashMap::new());
-        let snapshot = handler.app_state.config_manager.current_blocking();
+        let snapshot = handler.turn.config_manager.current_blocking();
         assert!(
             handler
                 .route_message(&snapshot, -100123, false, false)
@@ -1750,7 +1705,7 @@ mod tests {
     #[test]
     fn route_dm_always_uses_default_agent() {
         let handler = test_handler(channels(&[(-100, &["reviewer"], false, false)]));
-        let snapshot = handler.app_state.config_manager.current_blocking();
+        let snapshot = handler.turn.config_manager.current_blocking();
         let result = handler.route_message(&snapshot, 999, true, false);
         assert_eq!(
             result,
@@ -1803,7 +1758,7 @@ mod tests {
     #[test]
     fn make_context_includes_agent_id_in_session_key() {
         let handler = test_handler(HashMap::new());
-        let snapshot = handler.app_state.config_manager.current_blocking();
+        let snapshot = handler.turn.config_manager.current_blocking();
         let ctx = handler.make_context(&snapshot, "user", "-100123", "alice");
         assert_eq!(ctx.session_key(), "telegram:-100123:agent:alice");
     }
@@ -1860,12 +1815,12 @@ mod tests {
     #[test]
     fn telegram_stored_message_has_user_kind() {
         let chat_id = 42;
-        let msg = egopulse_runtime::storage::StoredMessage::user(
+        let msg = egopulse_storage::storage::StoredMessage::user(
             chat_id,
             "user:telegram:987654321".to_string(),
             "hello".to_string(),
         );
-        assert_eq!(msg.sender_kind, egopulse_runtime::storage::SenderKind::User);
+        assert_eq!(msg.sender_kind, egopulse_storage::storage::SenderKind::User);
         assert_eq!(msg.sender_id, "user:telegram:987654321");
     }
 
@@ -1890,7 +1845,7 @@ mod tests {
         let mut channels = HashMap::new();
         channels.insert(-100123i64, secret_chat_config(&["default"], false, true));
         let handler = test_handler(channels);
-        let snapshot = handler.app_state.config_manager.current_blocking();
+        let snapshot = handler.turn.config_manager.current_blocking();
         let ctx = handler.make_context(&snapshot, "user", "-100123", "default");
         assert_eq!(ctx.scope, ConversationScope::Secret);
     }
@@ -1900,7 +1855,7 @@ mod tests {
         let mut channels = HashMap::new();
         channels.insert(-100456i64, secret_chat_config(&["default"], false, false));
         let handler = test_handler(channels);
-        let snapshot = handler.app_state.config_manager.current_blocking();
+        let snapshot = handler.turn.config_manager.current_blocking();
         let ctx = handler.make_context(&snapshot, "user", "-100456", "default");
         assert_eq!(ctx.scope, ConversationScope::Normal);
     }
@@ -1909,7 +1864,7 @@ mod tests {
     fn make_context_defaults_to_normal_scope_for_unknown_chat() {
         let channels: HashMap<i64, TelegramChatConfig> = HashMap::new();
         let handler = test_handler(channels);
-        let snapshot = handler.app_state.config_manager.current_blocking();
+        let snapshot = handler.turn.config_manager.current_blocking();
         let ctx = handler.make_context(&snapshot, "user", "-100789", "default");
         assert_eq!(ctx.scope, ConversationScope::Normal);
     }

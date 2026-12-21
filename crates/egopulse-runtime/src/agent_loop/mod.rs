@@ -5,6 +5,7 @@
 
 pub(crate) mod compaction;
 pub mod event;
+pub(crate) mod execution;
 pub(crate) mod loop_runner;
 pub mod message_format;
 pub(crate) mod model_step;
@@ -15,12 +16,11 @@ pub(crate) mod session_snapshot;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub(crate) mod tool_execution;
-pub(crate) mod turn;
 
-pub use session::{load_transcript_history, resolve_chat_id};
-pub use turn::dependencies::TurnDependencies;
-pub use turn::process_turn;
-pub(crate) use turn::{
+pub use execution::process_turn;
+pub use execution::services::TurnServices;
+pub(crate) use execution::{
     process_turn_with_events, process_turn_with_events_and_snapshot_and_received_at,
     resume_input_committed_turn, resume_tools_completed_turn,
 };
+pub use session::{load_transcript_history, resolve_chat_id};

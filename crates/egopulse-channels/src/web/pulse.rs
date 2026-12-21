@@ -14,12 +14,12 @@ use super::{
     ApiError, ApiResult, DEFAULT_RUN_LIMIT, MAX_RUN_LIMIT, WebState, internal_error, not_found,
     parse_before, parse_statuses,
 };
-use egopulse_runtime::pulse_core::definition::{
+use egopulse_runtime::pulse::capsule::{HomeSurface, resolve_home_surface};
+use egopulse_storage::pulse_core::definition::{
     DeliverySpec, TemporalIntention, TemporalSchedule, load_pulse_definition,
 };
-use egopulse_runtime::pulse_core::next_due::{NextDue, resolve_next_due};
-use egopulse_runtime::pulse_runtime::capsule::{HomeSurface, resolve_home_surface};
-use egopulse_runtime::storage::{PulseRun, PulseRunStatus, call_blocking};
+use egopulse_storage::pulse_core::next_due::{NextDue, resolve_next_due};
+use egopulse_storage::storage::{PulseRun, PulseRunStatus, call_blocking};
 
 /// Runs per intention shown as its recent results.
 const RECENT_RUNS_PER_INTENTION: usize = 10;
@@ -56,13 +56,13 @@ pub(super) async fn get_agent_pulse(
     let agent_id =
         resolved_agent_id(&state, &agent_id).ok_or_else(|| not_found("agent_not_found"))?;
     let timezone = state
-        .app_state
+        .turn
         .config_manager
         .current_blocking()
         .config
         .timezone
         .clone();
-    let state_root = PathBuf::from(&state.app_state.config.state_root);
+    let state_root = PathBuf::from(&state.turn.config.state_root);
     let agent = agent_id.as_str().to_string();
     let definition =
         tokio::task::spawn_blocking(move || load_pulse_definition(&state_root, &agent))
@@ -88,7 +88,7 @@ pub(super) async fn get_agent_pulse(
     };
 
     let now = Utc::now();
-    let channel_names = state.app_state.channels.names();
+    let channel_names = state.turn.channels.names();
     let available_channels: Vec<&str> = channel_names.iter().map(String::as_str).collect();
     // Intentions without an explicit delivery all fall back to the same
     // auto-resolved home surface, so resolve it once instead of per intention.
@@ -98,14 +98,9 @@ pub(super) async fn get_agent_pulse(
             .iter()
             .any(|intention| intention.delivery.is_none())
     {
-        resolve_home_surface(
-            &state.app_state.db,
-            agent_id.as_str(),
-            &available_channels,
-            None,
-        )
-        .await
-        .map_err(storage_error)?
+        resolve_home_surface(&state.turn.db, agent_id.as_str(), &available_channels, None)
+            .await
+            .map_err(storage_error)?
     } else {
         None
     };
@@ -117,7 +112,7 @@ pub(super) async fn get_agent_pulse(
             .or(definition.default_delivery.as_ref());
         let target = match delivery {
             Some(spec) => resolve_home_surface(
-                &state.app_state.db,
+                &state.turn.db,
                 agent_id.as_str(),
                 &available_channels,
                 Some(spec),
@@ -127,15 +122,10 @@ pub(super) async fn get_agent_pulse(
             None => auto_target.clone(),
         };
         let next = if definition.enabled && intention.enabled {
-            let next = resolve_next_due(
-                &state.app_state.db,
-                agent_id.as_str(),
-                intention,
-                &timezone,
-                now,
-            )
-            .await
-            .map_err(storage_error)?;
+            let next =
+                resolve_next_due(&state.turn.db, agent_id.as_str(), intention, &timezone, now)
+                    .await
+                    .map_err(storage_error)?;
             Some(next_due_json(next))
         } else {
             None
@@ -143,7 +133,7 @@ pub(super) async fn get_agent_pulse(
         let recent_runs = {
             let agent = agent_id.as_str().to_string();
             let intention_id = intention.id.clone();
-            call_blocking(Arc::clone(&state.app_state.db), move |db| {
+            call_blocking(Arc::clone(&state.turn.db), move |db| {
                 db.list_pulse_runs(
                     &agent,
                     Some(&intention_id),
@@ -198,7 +188,7 @@ pub(super) async fn list_pulse_runs(
     let before = parse_before(query.before.as_deref())?;
     let limit = query.limit.unwrap_or(DEFAULT_RUN_LIMIT).min(MAX_RUN_LIMIT);
     let agent_id = query.agent_id;
-    let (runs, has_more) = call_blocking(Arc::clone(&state.app_state.db), move |db| {
+    let (runs, has_more) = call_blocking(Arc::clone(&state.turn.db), move |db| {
         // One row past the page tells us whether older runs exist.
         let mut runs =
             db.list_pulse_runs(&agent_id, None, &statuses, before.as_ref(), limit + 1)?;
@@ -226,7 +216,7 @@ pub(super) async fn get_pulse_run_detail(
     State(state): State<WebState>,
     Path(run_id): Path<String>,
 ) -> ApiResult {
-    let run = call_blocking(Arc::clone(&state.app_state.db), move |db| {
+    let run = call_blocking(Arc::clone(&state.turn.db), move |db| {
         db.get_pulse_run(&run_id)
     })
     .await
@@ -234,7 +224,7 @@ pub(super) async fn get_pulse_run_detail(
     .ok_or_else(|| not_found("not_found"))?;
 
     let chat = match run.chat_id {
-        Some(chat_id) => call_blocking(Arc::clone(&state.app_state.db), move |db| {
+        Some(chat_id) => call_blocking(Arc::clone(&state.turn.db), move |db| {
             db.get_chat_by_id(chat_id)
         })
         .await
@@ -334,7 +324,7 @@ fn next_due_json(next: NextDue) -> serde_json::Value {
     serde_json::json!({"state": state, "at": at})
 }
 
-fn storage_error(error: egopulse_runtime::error::StorageError) -> ApiError {
+fn storage_error(error: egopulse_core::error::StorageError) -> ApiError {
     tracing::warn!(%error, "pulse api storage failure");
     internal_error()
 }
@@ -348,8 +338,8 @@ mod tests {
     use async_trait::async_trait;
 
     use crate::ChannelRegistry;
-    use egopulse_runtime::ports::channel::ChannelAdapter;
-    use egopulse_runtime::storage::PulseOutputKind;
+    use egopulse_core::ports::channel::ChannelAdapter;
+    use egopulse_storage::storage::PulseOutputKind;
 
     /// A sendable channel, so delivery targets on it can resolve.
     struct StubAdapter(&'static str);
@@ -366,11 +356,11 @@ mod tests {
 
     fn web_state(dir: &tempfile::TempDir) -> WebState {
         let state_root = dir.path().to_string_lossy().to_string();
-        let config = egopulse_runtime::test_util::test_config(&state_root);
+        let config = egopulse_core::test_support::test_config(&state_root);
         let mut channels = ChannelRegistry::new();
         channels.register(Arc::new(StubAdapter("discord")));
         channels.register(Arc::new(StubAdapter("web")));
-        let app_state = egopulse_runtime::test_util::build_state_with_config(
+        let app_state = egopulse_runtime::test_support::build_state_with_config(
             config,
             None,
             None,
@@ -378,7 +368,9 @@ mod tests {
             Some(Arc::new(channels)),
         );
         WebState {
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::new(app_state.clone()),
+            mcp_manager: None,
+            instance_lock_held: false,
             config_path: None,
             run_hub: super::super::RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -427,12 +419,12 @@ intentions:
         write_pulse(&dir, &yaml);
         let state = web_state(&dir);
         let chat_id = state
-            .app_state
+            .turn
             .db
             .resolve_or_create_chat_id("discord", "discord:123:agent:default", "dm", "default")
             .expect("chat");
         state
-            .app_state
+            .turn
             .db
             .try_create_pulse_run(
                 "run-1",
@@ -495,7 +487,7 @@ intentions:
         );
         let state = web_state(&dir);
         let chat_id = state
-            .app_state
+            .turn
             .db
             .resolve_or_create_chat_id("discord", "discord:123:agent:default", "dm", "default")
             .expect("chat");
@@ -524,7 +516,7 @@ intentions:
         let dir = tempfile::tempdir().expect("tempdir");
         let state = web_state(&dir);
         let chat_id = state
-            .app_state
+            .turn
             .db
             .resolve_or_create_chat_id("web", "web:session-1:agent:default", "web", "default")
             .expect("chat");
@@ -592,7 +584,7 @@ intentions:
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let state = web_state(&dir);
-        let db = &state.app_state.db;
+        let db = &state.turn.db;
         db.try_create_pulse_run("run-ok", "default", "morning", "k1", "x")
             .expect("run");
         db.update_pulse_run_success("run-ok", None, None, PulseOutputKind::Silent, "PULSE_OK")
@@ -620,7 +612,7 @@ intentions:
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let state = web_state(&dir);
-        let db = &state.app_state.db;
+        let db = &state.turn.db;
         db.try_create_pulse_run("run-1", "default", "morning", "k1", "x")
             .expect("run");
         db.try_create_pulse_run("run-2", "default", "morning", "k2", "x")
@@ -660,12 +652,12 @@ intentions:
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let state = web_state(&dir);
-        let db = &state.app_state.db;
+        let db = &state.turn.db;
         db.try_create_pulse_run("run-old", "default", "morning", "k1", "x")
             .expect("run");
         db.try_create_pulse_run("run-new", "default", "morning", "k2", "x")
             .expect("run");
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute(
             "UPDATE pulse_runs SET started_at = '2026-10-01T09:00:00+00:00' WHERE id = 'run-old'",
             [],
@@ -703,7 +695,7 @@ intentions:
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let state = web_state(&dir);
-        let db = &state.app_state.db;
+        let db = &state.turn.db;
         let chat_id = db
             .resolve_or_create_chat_id("discord", "discord:123", "dm", "default")
             .expect("chat");

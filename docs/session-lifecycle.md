@@ -80,8 +80,10 @@ DB スキーマ詳細は [db.md](./db.md) を参照。会話永続化は次の 4
 
 - **`chats`**: 論理 `chat_id` と外部識別子の対応。表示名（`chat_title`）を変えても識別は変わらない。`archived` と `pinned` は一覧の見え方だけを制御し、両方真ならアーカイブ優先でピン状態を保持する（アーカイブ解除で復元）。
 - **`messages`**: `/new` や compaction でも全行保持する。`seq IS NOT NULL` が確定済み（append-only・不変。履歴・preview・fallback・Channel Log・Sleep 入力の対象）、`seq IS NULL` が Tool 実行中に受理された未消費 follow-up（Tool phase 完了後に FIFO で `seq` を採番し snapshot と同一トランザクションで確定。中断時は `tools_completed` recovery が冪等に再実行）。
-- **`sessions`**: `messages_json` に `ContextSnapshot` エンベロープ（`version` / `checkpoint` / `messages` / `last_usage`）を格納する。不明・欠落バージョンは復元エラー。`/new` は `messages: []` の空エンベロープを保存する。
-- **`tool_calls`**: tool call の状態と実行台帳。
+  - 行の分類は `sender_kind`（`user` / `assistant` / `system`）と `message_kind`（`message` / `agent_send` / `system_event` / `tool_result_preview` / `turn_failure`）の二軸で持つ。
+  - Tool を発行した assistant 行は発言（narration）だけを `content` に持ち、呼び出し本体は `tool_calls` 台帳と session snapshot に置く。結果の表示用プレビュー行は `tool_result_preview` として親 assistant を `parent_message_id` で参照する。
+- **`sessions`**: `messages_json` に `ContextSnapshot` エンベロープ（`version` / `checkpoint` / `messages` / `last_usage`）を格納する。LLM リクエスト用の `Message` DTO（型付き role・content・tool_calls・tool_call_id・finish_reason）とは分離し、画像は asset store 参照へ変換して保存する。不明・欠落バージョンは復元エラー。`/new` は `messages: []` の空エンベロープを保存する。
+- **`tool_calls`**: tool call の状態と実行台帳。読み取り専用 Tool も完了後に終端状態で記録し、履歴復元と Web ツールカードの正本にする。
 
 **Conversation Scope（ストレージ分離）**: チャネル設定の `secret: true` から確定する `ConversationScope`（`Normal` / `Secret`）により、DB（`egopulse.db` / `secret.db`）とアーカイブ保存先（`runtime/groups/` / `runtime/secret_groups/`）のすべてが同一スコープへルーティングされる（chat_id 解決・session 読込/保存・message 保存・`tool_calls` 台帳・LLM usage log・compaction・slash command の全操作が対象）。秘匿アーカイブがトラブルシュート用ディレクトリへ混入しないよう分離している。
 

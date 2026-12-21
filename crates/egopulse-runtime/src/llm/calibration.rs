@@ -4,7 +4,7 @@ use std::collections::{HashMap, hash_map::Entry};
 
 use tokio::sync::RwLock;
 
-use crate::ports::CalibrationObservation;
+use egopulse_core::ports::CalibrationObservation;
 
 const EMA_ALPHA: f64 = 0.3;
 const MIN_FACTOR: f64 = 0.5;

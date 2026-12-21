@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use tracing::warn;
 
-use crate::config::secret_ref::DotenvFile;
+use egopulse_core::config::secret_ref::DotenvFile;
 
 use super::sanitizer::{is_plausible_secret_value, is_secret_like_key};
 

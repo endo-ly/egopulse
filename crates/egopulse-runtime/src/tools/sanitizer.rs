@@ -147,10 +147,10 @@ pub(crate) fn sanitize_output_string(output: &str, secrets: &[(String, String)])
 }
 
 pub(crate) fn sanitize_message_content(
-    content: crate::llm::MessageContent,
+    content: egopulse_core::messages::MessageContent,
     secrets: &[(String, String)],
-) -> crate::llm::MessageContent {
-    use crate::llm::{MessageContent, MessageContentPart};
+) -> egopulse_core::messages::MessageContent {
+    use egopulse_core::messages::{MessageContent, MessageContentPart};
 
     match content {
         MessageContent::Text(text) => MessageContent::Text(sanitize_output_string(&text, secrets)),
@@ -158,15 +158,13 @@ pub(crate) fn sanitize_message_content(
             parts
                 .into_iter()
                 .map(|part| match part {
-                    MessageContentPart::InputText { text } => MessageContentPart::InputText {
+                    MessageContentPart::Text { text } => MessageContentPart::Text {
                         text: sanitize_output_string(&text, secrets),
                     },
-                    MessageContentPart::InputImage { image_url, detail } => {
-                        MessageContentPart::InputImage {
-                            image_url: sanitize_output_string(&image_url, secrets),
-                            detail: detail.map(|value| sanitize_output_string(&value, secrets)),
-                        }
-                    }
+                    MessageContentPart::Image { image_url, detail } => MessageContentPart::Image {
+                        image_url: sanitize_output_string(&image_url, secrets),
+                        detail: detail.map(|value| sanitize_output_string(&value, secrets)),
+                    },
                 })
                 .collect(),
         ),
@@ -215,12 +213,13 @@ pub(crate) fn sanitize_tool_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
-    use crate::config::secret_ref::ResolvedValue;
-    use crate::config::secrets::collect_config_secrets;
-    use crate::config::{ChannelConfig, ChannelName, ProviderConfig, ProviderId};
-    use crate::llm::{MessageContent, MessageContentPart};
-    use crate::test_util::EnvVarGuard;
+
+    use egopulse_core::config::Config;
+    use egopulse_core::config::secret_ref::ResolvedValue;
+    use egopulse_core::config::secrets::collect_config_secrets;
+    use egopulse_core::config::{ChannelConfig, ChannelName, ProviderConfig, ProviderId};
+    use egopulse_core::messages::{MessageContent, MessageContentPart};
+    use egopulse_core::test_support::EnvVarGuard;
     use serde_json::json;
 
     /// Build a Config with no providers/channels/webhooks secrets, for tests that
@@ -232,17 +231,17 @@ mod tests {
             providers: std::collections::HashMap::new(),
             state_root: state_root.to_string(),
             log_level: "info".to_string(),
-            compaction: crate::config::CompactionConfig::default(),
+            compaction: egopulse_core::config::CompactionConfig::default(),
             max_history_messages: 50,
             channels: std::collections::HashMap::new(),
-            default_agent: crate::config::AgentId::new("default"),
+            default_agent: egopulse_core::config::AgentId::new("default"),
             agents: std::collections::HashMap::new(),
             timezone: "UTC".to_string(),
-            sleep_batch: crate::config::SleepBatchConfig::default(),
-            pulse: crate::config::PulseConfig::default(),
-            db: crate::config::DatabaseConfig::default(),
-            web_fetch: crate::config::web_fetch::WebFetchConfig::default(),
-            webhooks: crate::config::WebhooksConfig::default(),
+            sleep_batch: egopulse_core::config::SleepBatchConfig::default(),
+            pulse: egopulse_core::config::PulseConfig::default(),
+            db: egopulse_core::config::DatabaseConfig::default(),
+            web_fetch: egopulse_core::config::web_fetch::WebFetchConfig::default(),
+            webhooks: egopulse_core::config::WebhooksConfig::default(),
         }
     }
 
@@ -420,7 +419,7 @@ mod tests {
             content: "contains leaked-key here".to_string(),
             is_error: false,
             details: Some(json!({"trace": "leaked-key in trace"})),
-            attachments: vec![crate::attachment::AttachmentInfo {
+            attachments: vec![egopulse_core::attachment::AttachmentInfo {
                 id: "00000000-0000-4000-8000-000000000000.mp3".to_string(),
                 filename: "leaked-key.mp3".to_string(),
                 content_type: "audio/mpeg".to_string(),
@@ -453,16 +452,16 @@ mod tests {
         assert!(trace.contains("[REDACTED:key]"));
     }
 
-    /// sanitize_message_content: MessageContent::Parts 内の InputText/InputImage もサニタイズされる。
+    /// sanitize_message_content: MessageContent::Parts 内の Text/Image もサニタイズされる。
     #[test]
     fn test_sanitize_message_content_parts() {
         // Arrange
         let secrets = vec![("secret".to_string(), "SECRET123".to_string())];
         let content = MessageContent::parts(vec![
-            MessageContentPart::InputText {
+            MessageContentPart::Text {
                 text: "payload SECRET123".to_string(),
             },
-            MessageContentPart::InputImage {
+            MessageContentPart::Image {
                 image_url: "https://example.com/img?token=SECRET123".to_string(),
                 detail: Some("detail SECRET123".to_string()),
             },
@@ -476,18 +475,18 @@ mod tests {
             MessageContent::Parts(parts) => {
                 assert_eq!(parts.len(), 2);
                 match &parts[0] {
-                    MessageContentPart::InputText { text } => {
+                    MessageContentPart::Text { text } => {
                         assert!(!text.contains("SECRET123"));
                         assert!(text.contains("[REDACTED:secret]"));
                     }
-                    other => panic!("expected InputText, got {other:?}"),
+                    other => panic!("expected Text, got {other:?}"),
                 }
                 match &parts[1] {
-                    MessageContentPart::InputImage { image_url, detail } => {
+                    MessageContentPart::Image { image_url, detail } => {
                         assert!(!image_url.contains("SECRET123"));
                         assert!(detail.as_deref().is_some_and(|d| !d.contains("SECRET123")));
                     }
-                    other => panic!("expected InputImage, got {other:?}"),
+                    other => panic!("expected Image, got {other:?}"),
                 }
             }
             other => panic!("expected Parts, got {other:?}"),
@@ -502,16 +501,16 @@ mod tests {
 
         let mut discord_bots = std::collections::HashMap::new();
         discord_bots.insert(
-            crate::config::BotId::new("main"),
-            crate::config::DiscordBotConfig {
+            egopulse_core::config::BotId::new("main"),
+            egopulse_core::config::DiscordBotConfig {
                 token: Some(ResolvedValue::Literal("discord-bot-tok".to_string())),
                 file_token: None,
             },
         );
         let mut telegram_bots = std::collections::HashMap::new();
         telegram_bots.insert(
-            crate::config::BotId::new("main"),
-            crate::config::TelegramBotConfig {
+            egopulse_core::config::BotId::new("main"),
+            egopulse_core::config::TelegramBotConfig {
                 token: Some(ResolvedValue::Literal("tg-bot-tok".to_string())),
                 file_token: None,
             },
@@ -543,11 +542,11 @@ mod tests {
             },
         );
         config.webhooks.receivers.insert(
-            crate::config::WebhookReceiverId::new("egograph"),
-            crate::config::WebhookReceiverConfig {
+            egopulse_core::config::WebhookReceiverId::new("egograph"),
+            egopulse_core::config::WebhookReceiverConfig {
                 token: Some(ResolvedValue::Literal("wh-receiver-tok".to_string())),
                 file_token: None,
-                target: crate::config::WebhookTargetConfig {
+                target: egopulse_core::config::WebhookTargetConfig {
                     channel: ChannelName::new("web"),
                     thread: "main".to_string(),
                     agent: None,
@@ -583,18 +582,18 @@ mod tests {
         assert!(!rendered.contains("wh-receiver-tok"));
 
         // (3) LLM message content.
-        let content = MessageContent::parts(vec![MessageContentPart::InputText {
+        let content = MessageContent::parts(vec![MessageContentPart::Text {
             text: "sk-prod-123 and wh-receiver-tok in content".to_string(),
         }]);
         let redacted_content = sanitize_message_content(content, &secrets);
         match redacted_content {
             MessageContent::Parts(parts) => match &parts[0] {
-                MessageContentPart::InputText { text } => {
+                MessageContentPart::Text { text } => {
                     assert!(!text.contains("sk-prod-123"));
                     assert!(!text.contains("wh-receiver-tok"));
                     assert!(text.contains("[REDACTED:"));
                 }
-                other => panic!("expected InputText, got {other:?}"),
+                other => panic!("expected Text, got {other:?}"),
             },
             other => panic!("expected Parts, got {other:?}"),
         }

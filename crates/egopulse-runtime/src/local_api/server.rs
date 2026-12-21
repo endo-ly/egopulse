@@ -7,49 +7,47 @@ use std::sync::Arc;
 use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
-use super::service::LocalApiContext;
-use crate::error::EgoPulseError;
+use crate::turn::TurnContext;
+use egopulse_core::error::{EgoPulseError, LocalApiError};
 
 use super::service;
 
 pub fn bind_listener(path: &std::path::Path) -> Result<UnixListener, EgoPulseError> {
     let parent = path.parent().ok_or_else(|| {
-        EgoPulseError::RuntimeLocalApi("runtime socket has no parent directory".to_string())
+        EgoPulseError::from(LocalApiError::SocketPathNoParent {
+            path: path.to_path_buf(),
+        })
     })?;
-    std::fs::create_dir_all(parent).map_err(|error| {
-        EgoPulseError::RuntimeLocalApi(format!(
-            "failed to create runtime socket directory {}: {error}",
-            parent.display()
-        ))
+    std::fs::create_dir_all(parent).map_err(|source| LocalApiError::SocketDirectoryFailed {
+        path: parent.to_path_buf(),
+        source,
     })?;
 
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if metadata.file_type().is_socket() {
-            std::fs::remove_file(path).map_err(|error| {
-                EgoPulseError::RuntimeLocalApi(format!(
-                    "failed to remove stale runtime socket {}: {error}",
-                    path.display()
-                ))
+            std::fs::remove_file(path).map_err(|source| {
+                LocalApiError::StaleSocketRemoveFailed {
+                    path: path.to_path_buf(),
+                    source,
+                }
             })?;
         } else {
-            return Err(EgoPulseError::RuntimeLocalApi(format!(
-                "runtime socket path is occupied by a non-socket entry: {}",
-                path.display()
-            )));
+            return Err(LocalApiError::SocketPathOccupied {
+                path: path.to_path_buf(),
+            }
+            .into());
         }
     }
 
-    let listener = UnixListener::bind(path).map_err(|error| {
-        EgoPulseError::RuntimeLocalApi(format!(
-            "failed to bind runtime socket {}: {error}",
-            path.display()
-        ))
+    let listener = UnixListener::bind(path).map_err(|source| LocalApiError::SocketBindFailed {
+        path: path.to_path_buf(),
+        source,
     })?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|error| {
-        EgoPulseError::RuntimeLocalApi(format!(
-            "failed to secure runtime socket {}: {error}",
-            path.display()
-        ))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|source| {
+        LocalApiError::SocketPermissionsFailed {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
     Ok(listener)
 }
@@ -57,16 +55,15 @@ pub fn bind_listener(path: &std::path::Path) -> Result<UnixListener, EgoPulseErr
 pub async fn serve(
     listener: UnixListener,
     path: PathBuf,
-    state: Arc<dyn LocalApiContext>,
+    state: Arc<TurnContext>,
     shutdown: CancellationToken,
 ) -> Result<(), EgoPulseError> {
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => break,
             accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(|error| {
-                    EgoPulseError::RuntimeLocalApi(format!("runtime socket accept failed: {error}"))
-                })?;
+                let (stream, _) =
+                    accepted.map_err(|source| LocalApiError::SocketAcceptFailed { source })?;
                 let connection_state = Arc::clone(&state);
                 let connection_shutdown = shutdown.clone();
                 tokio::spawn(async move {
@@ -107,8 +104,7 @@ pub(crate) fn start_local_api_for_test(
 ) -> Result<(), EgoPulseError> {
     let path = super::socket_path(std::path::Path::new(&state.config.state_root));
     let listener = bind_listener(&path)?;
-    let context: Arc<dyn LocalApiContext> =
-        Arc::new(super::service::LocalApiDeps::new(Arc::clone(state)));
+    let context = Arc::clone(state);
     let shutdown = state.supervisor.shutdown_token();
     tokio::spawn(async move {
         if let Err(error) = serve(listener, path, context, shutdown).await {
@@ -203,9 +199,10 @@ mod tests {
     async fn idle_connection_does_not_delay_runtime_shutdown() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let mut config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         config.channels.clear();
-        let state = Arc::new(crate::test_util::build_state_with_config(
+        let state = Arc::new(crate::test_support::build_state_with_config(
             config, None, None, None, None,
         ));
         super::start_local_api_for_test(&state).expect("start local API");

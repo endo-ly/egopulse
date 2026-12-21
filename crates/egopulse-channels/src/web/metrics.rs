@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
-use egopulse_runtime::storage::{
+use egopulse_storage::storage::{
     AgentActivity, FailureRecord, FailureSource, PulseIntentionUsage, SleepRunCount,
     SleepUsageMinute, ToolCallCount, TurnFact, UsageMinute, call_blocking,
 };
@@ -267,14 +267,14 @@ pub(super) async fn get_metrics(
         None => None,
     };
 
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     let tz: Tz = snapshot.config.timezone.parse().unwrap_or(Tz::UTC);
     let buckets = Buckets::new(range, Utc::now(), tz);
     let start = rfc3339(buckets.start());
     let end = rfc3339(buckets.end);
     let previous_start = rfc3339(buckets.start() - (buckets.end - buckets.start()));
 
-    let db = Arc::clone(&state.app_state.db);
+    let db = Arc::clone(&state.turn.db);
     let failure_agent = agent_filter.clone();
     let data = call_blocking(db, move |db| {
         Ok(MetricsData {

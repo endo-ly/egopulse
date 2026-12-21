@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use crate::llm::{LlmProvider, Message};
-use crate::storage::EpisodeEvent;
+use crate::llm::LlmProvider;
+use egopulse_core::messages::Message;
+use egopulse_storage::storage::EpisodeEvent;
 
 use super::SleepBatchError;
 use super::prompt::{
@@ -135,10 +136,9 @@ pub(super) async fn send_semantic_request(
     batch_index: usize,
     total_batches: usize,
 ) -> Result<(String, i64, i64), SleepBatchError> {
-    let user_message = Message::text(
-        "user",
-        format!("Please process semantic update batch {batch_index} of {total_batches}."),
-    );
+    let user_message = Message::user(format!(
+        "Please process semantic update batch {batch_index} of {total_batches}."
+    ));
     let response = super::llm_call::send(
         provider,
         agent_id,
@@ -164,8 +164,8 @@ pub(super) async fn send_semantic_request(
 
             let retry_messages = vec![
                 user_message,
-                Message::text("assistant", &response.content),
-                Message::text("user", SEMANTIC_RETRY_GUARD),
+                Message::assistant(&response.content),
+                Message::user(SEMANTIC_RETRY_GUARD),
             ];
             let retry_response = super::llm_call::send(
                 provider,
@@ -234,7 +234,7 @@ fn estimate_text_tokens(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{EpisodeEventCertainty, EpisodeEventKind};
+    use egopulse_storage::storage::{EpisodeEventCertainty, EpisodeEventKind};
 
     fn event(id: &str, title: &str, body_md: &str) -> EpisodeEvent {
         EpisodeEvent {

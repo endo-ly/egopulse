@@ -14,9 +14,9 @@ use crate::setup::prompts::{DialoguerOutputSink, DialoguerPromptSource, OutputSi
 use crate::setup::provider::{PROVIDER_PRESETS, find_provider_preset, provider_label_for};
 use crate::setup::slugify_agent_id;
 use crate::setup::summary::{ExistingConfig, parse_existing_config, save_config};
-use egopulse_runtime::config::default_config_path;
-use egopulse_runtime::config::types::provider_allows_empty_api_key;
-use egopulse_runtime::error::SetupWizardError;
+use egopulse_core::config::default_config_path;
+use egopulse_core::config::types::provider_allows_empty_api_key;
+use egopulse_core::error::SetupWizardError;
 
 /// Web UI のデフォルトアクセス URL。
 const WEB_UI_URL: &str = "http://127.0.0.1:10961";

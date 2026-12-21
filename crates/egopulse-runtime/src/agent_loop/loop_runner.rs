@@ -5,13 +5,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing::warn;
 
-use crate::agent_loop::TurnDependencies;
+use crate::agent_loop::TurnServices;
 use crate::agent_loop::compaction::{
     CompactionOutcome, CompactionReason, CompactionRequest, MeasuredUsage, PromptContext,
     RequestMeasurement, compact, compact_if_needed, estimate_request_overhead, model_key,
     request_shape_hash,
 };
 use crate::agent_loop::event::{AgentEvent, EventEmitter};
+use crate::agent_loop::execution::PreparedTurn;
+use crate::agent_loop::execution::lifecycle::TurnLifecycle;
+use crate::agent_loop::execution::persistence::TurnPersistence;
 use crate::agent_loop::message_format::strip_thinking;
 use crate::agent_loop::model_step::{
     ModelRunner, ModelStep, ModelStepRequest, build_assistant_tool_phase,
@@ -22,13 +25,11 @@ use crate::agent_loop::tool_execution::{
     ExecutedToolCall, GuardDenialTracker, MAX_TOOL_RESULT_TEXT_CHARS, ToolExecutionHooks,
     ToolExecutor, build_tool_result_phase,
 };
-use crate::agent_loop::turn::PreparedTurn;
-use crate::agent_loop::turn::lifecycle::TurnLifecycle;
-use crate::agent_loop::turn::persistence::TurnPersistence;
-use crate::conversation::SurfaceContext;
-use crate::error::{EgoPulseError, LlmError};
-use crate::llm::{Message, ToolCall, ToolDefinition, TruncationReason};
-use crate::util::text::truncate_by_chars;
+
+use egopulse_core::conversation::SurfaceContext;
+use egopulse_core::error::{EgoPulseError, LlmError};
+use egopulse_core::messages::{Message, ToolCall, ToolDefinition, TruncationReason};
+use egopulse_core::util::text::truncate_by_chars;
 
 /// Maximum number of model/tool iterations allowed for one activation.
 pub(crate) const MAX_TOOL_ITERATIONS: usize = 50;
@@ -117,7 +118,7 @@ struct FinalizedAnswer {
 
 /// Executes the LLM/tool loop for one durable Turn.
 pub(crate) struct AgentLoop<'a> {
-    state: &'a TurnDependencies,
+    state: &'a TurnServices,
     context: &'a SurfaceContext,
     prepared: &'a PreparedTurn,
     channel_context_msg: Option<Message>,
@@ -127,9 +128,9 @@ pub(crate) struct AgentLoop<'a> {
 }
 
 impl<'a> AgentLoop<'a> {
-    /// Creates an Agent Loop with dependencies fixed for one Turn.
+    /// Creates an Agent Loop with services fixed for one Turn.
     pub(crate) fn new(
-        state: &'a TurnDependencies,
+        state: &'a TurnServices,
         context: &'a SurfaceContext,
         prepared: &'a PreparedTurn,
         channel_context_msg: Option<Message>,
@@ -163,7 +164,7 @@ impl<'a> AgentLoop<'a> {
             .config_snapshot
             .config
             .resolve_model_metadata(
-                &crate::config::ProviderId::new(self.prepared.channel_llm.provider_name()),
+                &egopulse_core::config::ProviderId::new(self.prepared.channel_llm.provider_name()),
                 self.prepared.channel_llm.model_name(),
             )
             .context_window;
@@ -178,8 +179,10 @@ impl<'a> AgentLoop<'a> {
             // The assistant message id is fixed before the model call, so
             // the streamed deltas, a tool preview, and the final row all
             // share one identity from the start.
-            let message_id =
-                crate::agent_loop::turn::assistant_message_id(&self.prepared.turn_id, iteration);
+            let message_id = crate::agent_loop::execution::assistant_message_id(
+                &self.prepared.turn_id,
+                iteration,
+            );
 
             // Tools and request-only messages are fixed for the whole
             // iteration, so the compaction decision, the request itself, and
@@ -479,7 +482,7 @@ impl<'a> AgentLoop<'a> {
                     // Truncation is decided in the model-step loop above;
                     // reaching this point would mean executing a partial answer.
                     return Err(EgoPulseError::Llm(
-                        crate::error::LlmError::IncompleteResponse(
+                        egopulse_core::error::LlmError::IncompleteResponse(
                             "model output was truncated".to_string(),
                         ),
                     ));
@@ -501,9 +504,9 @@ impl<'a> AgentLoop<'a> {
             iteration += 1;
         }
 
-        Err(EgoPulseError::Internal(format!(
-            "tool loop exceeded max iterations ({MAX_TOOL_ITERATIONS})"
-        )))
+        Err(EgoPulseError::IterationLimitExceeded {
+            limit: MAX_TOOL_ITERATIONS,
+        })
     }
 
     /// Builds the messages that belong to the upcoming request but not to the
@@ -519,10 +522,10 @@ impl<'a> AgentLoop<'a> {
             suffix.extend(retry.iter().cloned());
         }
         if let Some(guard) = iteration_guard(iteration) {
-            suffix.push(Message::text("user", guard));
+            suffix.push(Message::user(guard));
         }
         if guard_tracker.limit_reached() {
-            suffix.push(Message::text("user", GUARD_DENIAL_WRAP_GUARD));
+            suffix.push(Message::user(GUARD_DENIAL_WRAP_GUARD));
         }
         RequestScope {
             prefix: if iteration == 1 {
@@ -768,7 +771,7 @@ impl<'a> AgentLoop<'a> {
             .config_snapshot
             .config
             .resolve_model_metadata(
-                &crate::config::ProviderId::new(self.prepared.channel_llm.provider_name()),
+                &egopulse_core::config::ProviderId::new(self.prepared.channel_llm.provider_name()),
                 self.prepared.channel_llm.model_name(),
             )
             .max_output_tokens;
@@ -965,7 +968,7 @@ pub(crate) fn append_guard_denial_wrap(
         return messages;
     }
     let mut messages = (*messages).clone();
-    messages.push(Message::text("user", GUARD_DENIAL_WRAP_GUARD));
+    messages.push(Message::user(GUARD_DENIAL_WRAP_GUARD));
     Arc::new(messages)
 }
 
@@ -987,7 +990,7 @@ pub(crate) fn messages_for_iteration(
         return Arc::clone(messages);
     };
     let mut request_messages = (**messages).clone();
-    request_messages.push(Message::text("user", guard));
+    request_messages.push(Message::user(guard));
     Arc::new(request_messages)
 }
 
@@ -1022,9 +1025,11 @@ fn evaluate_end_turn(
     }
 
     if !has_displayable_output {
-        return Err(EgoPulseError::Llm(crate::error::LlmError::InvalidResponse(
-            "assistant content was empty after retry".to_string(),
-        )));
+        return Err(EgoPulseError::Llm(
+            egopulse_core::error::LlmError::InvalidResponse(
+                "assistant content was empty after retry".to_string(),
+            ),
+        ));
     }
 
     Ok(LoopAction::Done {
@@ -1041,9 +1046,11 @@ fn evaluate_malformed_response(
     let visible_text = strip_thinking(raw_content.trim());
 
     if visible_text.trim().is_empty() {
-        return Err(EgoPulseError::Llm(crate::error::LlmError::InvalidResponse(
-            "all tool calls were malformed (empty names)".to_string(),
-        )));
+        return Err(EgoPulseError::Llm(
+            egopulse_core::error::LlmError::InvalidResponse(
+                "all tool calls were malformed (empty names)".to_string(),
+            ),
+        ));
     }
 
     if !*declarative_retry_attempted && is_declarative_only_reply(&visible_text) {
@@ -1071,10 +1078,12 @@ mod tests {
         RecordingProvider, build_state, build_state_with_compaction_window,
         build_state_with_provider, cli_context,
     };
-    use crate::conversation::ConversationScope;
-    use crate::llm::{MessagesResponse, ToolCall};
-    use crate::storage::call_blocking;
+    use crate::llm::MessagesResponse;
     use crate::tools::{Tool, ToolExecutionContext, ToolResult};
+    use egopulse_core::conversation::ConversationScope;
+    use egopulse_core::messages::MessageRole;
+    use egopulse_core::messages::ToolCall;
+    use egopulse_storage::storage::call_blocking;
     use serial_test::serial;
     use std::sync::Arc;
 
@@ -1097,9 +1106,9 @@ mod tests {
         async fn send_message(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let (chunks, response) = self.script.lock().expect("script").remove(0);
             debug_assert!(chunks.is_empty(), "scripted chunks need streaming");
             Ok(response)
@@ -1108,10 +1117,10 @@ mod tests {
         async fn send_message_streaming(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let (chunks, response) = self.script.lock().expect("script").remove(0);
             for chunk in chunks {
                 on_delta(chunk);
@@ -1154,7 +1163,7 @@ mod tests {
     }
 
     struct SessionProbe {
-        db: Arc<crate::storage::Database>,
+        db: Arc<egopulse_storage::storage::Database>,
         chat_id: i64,
     }
 
@@ -1166,7 +1175,7 @@ mod tests {
             }
         }
 
-        fn watch(&self, db: Arc<crate::storage::Database>, chat_id: i64) {
+        fn watch(&self, db: Arc<egopulse_storage::storage::Database>, chat_id: i64) {
             *self.probe.lock().expect("probe") = Some(SessionProbe { db, chat_id });
         }
     }
@@ -1176,9 +1185,9 @@ mod tests {
         async fn send_message(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             Ok(MessagesResponse {
                 content: "history summary".to_string(),
                 reasoning_content: None,
@@ -1190,10 +1199,10 @@ mod tests {
         async fn send_message_streaming(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             _on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let persisted = {
                 let probe = self.probe.lock().expect("probe");
                 let probe = probe.as_ref().expect("probe is configured");
@@ -1232,8 +1241,8 @@ mod tests {
             "wait_test"
         }
 
-        fn definition(&self) -> crate::llm::ToolDefinition {
-            crate::llm::ToolDefinition {
+        fn definition(&self) -> egopulse_core::messages::ToolDefinition {
+            egopulse_core::messages::ToolDefinition {
                 name: "wait_test".to_string(),
                 description: "test-only blocking tool".to_string(),
                 parameters: serde_json::json!({"type": "object"}),
@@ -1261,7 +1270,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = RecordingProvider::new(
             vec![
-                Err(crate::error::LlmError::ContextOverflow {
+                Err(egopulse_core::error::LlmError::ContextOverflow {
                     status: reqwest::StatusCode::BAD_REQUEST,
                     body_preview: "maximum context length is 2000 tokens".to_string(),
                 }),
@@ -1285,7 +1294,7 @@ mod tests {
         let state =
             build_state_with_compaction_window(dir.path(), 60_000, Box::new(provider.clone()));
         let context = cli_context("overflow-recovery");
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
         let chat_id = crate::agent_loop::session::resolve_chat_id(&runtime, &context)
             .await
             .expect("chat id");
@@ -1294,8 +1303,8 @@ mod tests {
             &state.db,
             chat_id,
             vec![
-                Message::text("user", "old question"),
-                Message::text("assistant", "old answer"),
+                Message::user("old question"),
+                Message::assistant("old answer"),
             ],
         );
 
@@ -1363,7 +1372,7 @@ mod tests {
         let state =
             build_state_with_compaction_window(dir.path(), 9_000, Box::new(provider.clone()));
         let context = cli_context("silent-overflow");
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
 
         // Act
         let first = process_turn(&runtime, &context, "first question")
@@ -1432,13 +1441,9 @@ mod tests {
         let context = cli_context("forced-compaction");
 
         // Act
-        let reply = process_turn(
-            &state.turn_dependencies(),
-            &context,
-            "inspect the workspace",
-        )
-        .await
-        .expect("turn should finalize");
+        let reply = process_turn(&state.turn_services(), &context, "inspect the workspace")
+            .await
+            .expect("turn should finalize");
 
         // Assert: one summary, then the next model request with the checkpoint.
         assert_eq!(reply, "final answer");
@@ -1468,7 +1473,7 @@ mod tests {
         let provider = RecordingProvider::new(
             vec![
                 Ok(final_response("I will inspect the files.")),
-                Err(crate::error::LlmError::ContextOverflow {
+                Err(egopulse_core::error::LlmError::ContextOverflow {
                     status: reqwest::StatusCode::BAD_REQUEST,
                     body_preview: "maximum context length is 2000 tokens".to_string(),
                 }),
@@ -1485,7 +1490,7 @@ mod tests {
         let state =
             build_state_with_compaction_window(dir.path(), 60_000, Box::new(provider.clone()));
         let context = cli_context("overflow-retry-guard");
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
         let chat_id = crate::agent_loop::session::resolve_chat_id(&runtime, &context)
             .await
             .expect("chat id");
@@ -1494,8 +1499,8 @@ mod tests {
             &state.db,
             chat_id,
             vec![
-                Message::text("user", "old question"),
-                Message::text("assistant", "old answer"),
+                Message::user("old question"),
+                Message::assistant("old answer"),
             ],
         );
 
@@ -1518,7 +1523,7 @@ mod tests {
             "the retried request must start with the checkpoint"
         );
         let suffix = &retried[retried.len() - 2..];
-        assert_eq!(suffix[0].role, "assistant");
+        assert_eq!(suffix[0].role, MessageRole::Assistant);
         assert_eq!(
             suffix[0].content.as_text_lossy(),
             "I will inspect the files."
@@ -1533,7 +1538,7 @@ mod tests {
         // one attempt instead of looping.
         let dir = tempfile::tempdir().expect("tempdir");
         let overflow = || {
-            Err(crate::error::LlmError::ContextOverflow {
+            Err(egopulse_core::error::LlmError::ContextOverflow {
                 status: reqwest::StatusCode::BAD_REQUEST,
                 body_preview: "maximum context length exceeded".to_string(),
             })
@@ -1554,7 +1559,7 @@ mod tests {
         let state =
             build_state_with_compaction_window(dir.path(), 60_000, Box::new(provider.clone()));
         let context = cli_context("overflow-twice");
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
         let chat_id = crate::agent_loop::session::resolve_chat_id(&runtime, &context)
             .await
             .expect("chat id");
@@ -1563,8 +1568,8 @@ mod tests {
             &state.db,
             chat_id,
             vec![
-                Message::text("user", "old question"),
-                Message::text("assistant", "old answer"),
+                Message::user("old question"),
+                Message::assistant("old answer"),
             ],
         );
 
@@ -1599,7 +1604,7 @@ mod tests {
 
         // Act
         let reply = process_turn_with_events(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &context,
             "fresh question",
             move |event| event_log.lock().expect("events").push(event),
@@ -1660,7 +1665,7 @@ mod tests {
 
         // Act
         let reply = process_turn_with_events(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &context,
             "fresh question",
             move |event| {
@@ -1677,7 +1682,7 @@ mod tests {
         let (_, discarded, _) = collect_loop_events(&events);
         assert!(discarded.is_empty());
         let loaded = crate::agent_loop::session::load_messages_for_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             context.scope,
             chat_id,
         )
@@ -1720,7 +1725,7 @@ mod tests {
         );
         config
             .providers
-            .get_mut(&crate::config::ProviderId::new("test"))
+            .get_mut(&egopulse_core::config::ProviderId::new("test"))
             .expect("test provider")
             .models
             .get_mut("test-model")
@@ -1735,7 +1740,7 @@ mod tests {
 
         // Act
         let reply = process_turn_with_events(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &context,
             "fresh question",
             move |event| event_log.lock().expect("events").push(event),
@@ -1755,12 +1760,11 @@ mod tests {
         );
         assert_eq!(provider.model_requests(), 1);
         assert_eq!(provider.summary_requests(), 0);
-        let chat_id =
-            crate::agent_loop::session::resolve_chat_id(&state.turn_dependencies(), &context)
-                .await
-                .expect("chat id");
+        let chat_id = crate::agent_loop::session::resolve_chat_id(&state.turn_services(), &context)
+            .await
+            .expect("chat id");
         let loaded = crate::agent_loop::session::load_messages_for_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             context.scope,
             chat_id,
         )
@@ -1789,7 +1793,7 @@ mod tests {
         let replay_events = Arc::new(std::sync::Mutex::new(Vec::<AgentEvent>::new()));
         let replay_log = Arc::clone(&replay_events);
         let replay = process_turn_with_events(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &context,
             "fresh question",
             move |event| replay_log.lock().expect("events").push(event),
@@ -1842,7 +1846,7 @@ mod tests {
         let workspace = state.config.workspace_dir().expect("workspace_dir");
 
         // Act
-        let reply = process_turn(&state.turn_dependencies(), &context, "fresh question")
+        let reply = process_turn(&state.turn_services(), &context, "fresh question")
             .await
             .expect("the failure result is fed back to the model");
 
@@ -1854,7 +1858,7 @@ mod tests {
         let requests = provider.seen_messages();
         assert!(
             requests[1].iter().any(|message| {
-                message.role == "tool"
+                message.role == MessageRole::Tool
                     && message.tool_call_id.as_deref() == Some("truncated-write")
                     && message.content.as_text_lossy().contains("truncated")
             }),
@@ -1888,7 +1892,7 @@ mod tests {
         seed_short_session(&state, &context).await;
 
         // Act
-        let reply = process_turn(&state.turn_dependencies(), &context, "fresh question")
+        let reply = process_turn(&state.turn_services(), &context, "fresh question")
             .await
             .expect("the second partial answer is kept");
 
@@ -1905,7 +1909,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = RecordingProvider::new(
             vec![
-                Err(crate::error::LlmError::ContextOverflow {
+                Err(egopulse_core::error::LlmError::ContextOverflow {
                     status: reqwest::StatusCode::BAD_REQUEST,
                     body_preview: "maximum context length exceeded".to_string(),
                 }),
@@ -1924,13 +1928,13 @@ mod tests {
         seed_short_session(&state, &context).await;
 
         // Act
-        let result = process_turn(&state.turn_dependencies(), &context, "fresh question").await;
+        let result = process_turn(&state.turn_services(), &context, "fresh question").await;
 
         // Assert: no automatic summarization and no retry.
         assert!(matches!(
             result,
-            Err(crate::error::EgoPulseError::Llm(
-                crate::error::LlmError::ContextOverflow { .. }
+            Err(egopulse_core::error::EgoPulseError::Llm(
+                egopulse_core::error::LlmError::ContextOverflow { .. }
             ))
         ));
         assert_eq!(provider.seen_systems().len(), 1);
@@ -1961,7 +1965,7 @@ mod tests {
         seed_short_session(&state, &context).await;
 
         // Act
-        let reply = process_turn(&state.turn_dependencies(), &context, "fresh question")
+        let reply = process_turn(&state.turn_services(), &context, "fresh question")
             .await
             .expect("disabled compaction keeps the partial answer");
 
@@ -1998,7 +2002,7 @@ mod tests {
         let chat_id = seed_short_session(&state, &context).await;
 
         // Act
-        let reply = process_turn(&state.turn_dependencies(), &context, "fresh question")
+        let reply = process_turn(&state.turn_services(), &context, "fresh question")
             .await
             .expect("turn should finalize");
 
@@ -2029,7 +2033,7 @@ mod tests {
         let provider = CheckpointObservingProvider::new();
         let state = build_state(config, Box::new(provider.clone()));
         let context = cli_context("checkpoint-durable");
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
         let chat_id = crate::agent_loop::session::resolve_chat_id(&runtime, &context)
             .await
             .expect("chat id");
@@ -2038,16 +2042,16 @@ mod tests {
             &state.db,
             chat_id,
             vec![
-                Message::text("user", "old question"),
-                Message::text("assistant", "old answer ".repeat(5_000)),
-                Message::text("user", "another question"),
-                Message::text("assistant", "another answer"),
+                Message::user("old question"),
+                Message::assistant("old answer ".repeat(5_000)),
+                Message::user("another question"),
+                Message::assistant("another answer"),
             ],
         );
         provider.watch(Arc::clone(&state.db), chat_id);
 
         // Act
-        let reply = process_turn(&state.turn_dependencies(), &context, "fresh question")
+        let reply = process_turn(&state.turn_services(), &context, "fresh question")
             .await
             .expect("turn should finalize");
 
@@ -2076,7 +2080,7 @@ mod tests {
         model_requests: std::sync::atomic::AtomicUsize,
         summary_requests: std::sync::atomic::AtomicUsize,
         fail_summary: std::sync::atomic::AtomicBool,
-        seen_messages: std::sync::Mutex<Vec<Vec<crate::llm::Message>>>,
+        seen_messages: std::sync::Mutex<Vec<Vec<egopulse_core::messages::Message>>>,
     }
 
     #[derive(Clone)]
@@ -2116,7 +2120,7 @@ mod tests {
                 .load(std::sync::atomic::Ordering::SeqCst)
         }
 
-        fn seen_messages(&self) -> Vec<Vec<crate::llm::Message>> {
+        fn seen_messages(&self) -> Vec<Vec<egopulse_core::messages::Message>> {
             self.inner.seen_messages.lock().expect("messages").clone()
         }
     }
@@ -2126,9 +2130,9 @@ mod tests {
         async fn send_message(
             &self,
             _system: &str,
-            _messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             self.inner
                 .summary_requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2137,7 +2141,7 @@ mod tests {
                 .fail_summary
                 .load(std::sync::atomic::Ordering::SeqCst)
             {
-                return Err(crate::error::LlmError::InvalidResponse(
+                return Err(egopulse_core::error::LlmError::InvalidResponse(
                     "summary failed".to_string(),
                 ));
             }
@@ -2147,17 +2151,17 @@ mod tests {
         async fn send_message_streaming(
             &self,
             system: &str,
-            messages: Arc<Vec<crate::llm::Message>>,
-            tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            messages: Arc<Vec<egopulse_core::messages::Message>>,
+            tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             match self
                 .send_message_streaming_with_truncation(system, messages, tools, on_delta)
                 .await?
             {
                 crate::llm::StreamedResponse::Complete(response) => Ok(response),
                 crate::llm::StreamedResponse::Truncated { reason, .. } => {
-                    Err(crate::error::LlmError::IncompleteResponse(format!(
+                    Err(egopulse_core::error::LlmError::IncompleteResponse(format!(
                         "truncated ({})",
                         reason.as_str()
                     )))
@@ -2168,10 +2172,10 @@ mod tests {
         async fn send_message_streaming_with_truncation(
             &self,
             _system: &str,
-            messages: Arc<Vec<crate::llm::Message>>,
-            _tools: Option<Arc<Vec<crate::llm::ToolDefinition>>>,
+            messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<crate::llm::StreamedResponse, crate::error::LlmError> {
+        ) -> Result<crate::llm::StreamedResponse, egopulse_core::error::LlmError> {
             self.inner
                 .model_requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2202,7 +2206,7 @@ mod tests {
                                 cached_input_tokens: None,
                             }),
                         },
-                        reason: crate::llm::TruncationReason::MaxOutputTokens,
+                        reason: egopulse_core::messages::TruncationReason::MaxOutputTokens,
                     }
                 }
                 TruncatedScriptStep::Complete(content) => {
@@ -2222,7 +2226,7 @@ mod tests {
 
     /// Saves a two-message session so compaction has something to summarize.
     async fn seed_short_session(state: &crate::turn::TurnContext, context: &SurfaceContext) -> i64 {
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
         let chat_id = crate::agent_loop::session::resolve_chat_id(&runtime, context)
             .await
             .expect("chat id");
@@ -2231,8 +2235,8 @@ mod tests {
             &state.db,
             chat_id,
             vec![
-                crate::llm::Message::text("user", "old question"),
-                crate::llm::Message::text("assistant", "old answer"),
+                egopulse_core::messages::Message::user("old question"),
+                egopulse_core::messages::Message::assistant("old answer"),
             ],
         );
         chat_id
@@ -2273,13 +2277,9 @@ mod tests {
         let context = cli_context("late-tool-loop");
 
         // Act
-        let reply = process_turn(
-            &state.turn_dependencies(),
-            &context,
-            "inspect the workspace",
-        )
-        .await
-        .expect("late tool loop should finalize");
+        let reply = process_turn(&state.turn_services(), &context, "inspect the workspace")
+            .await
+            .expect("late tool loop should finalize");
 
         // Assert: the final response is returned at the hard-cap boundary.
         assert_eq!(reply, "The available results are complete.");
@@ -2315,7 +2315,7 @@ mod tests {
         .await
         .expect("chat id");
         let loaded = crate::agent_loop::session::load_messages_for_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             chat_id,
         )
@@ -2380,7 +2380,7 @@ mod tests {
         let context = cli_context("follow-up-integration");
         let events = Arc::new(std::sync::Mutex::new(Vec::<AgentEvent>::new()));
         let event_log = Arc::clone(&events);
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
         let turn_context = context.clone();
         let turn = tokio::spawn(async move {
             crate::agent_loop::process_turn_with_events(
@@ -2509,13 +2509,13 @@ mod tests {
         assert!(snapshot_json.contains("follow-up C"));
         assert!(
             call_blocking(Arc::clone(&state.db), move |db| {
-                let conn = db.get_conn()?;
+                let conn = egopulse_storage::test_support::connection(db)?;
                 let turn_id: String = conn.query_row(
                     "SELECT turn_id FROM turn_runs WHERE chat_id = ?1",
                     rusqlite::params![chat_id],
                     |row| row.get(0),
                 )?;
-                Ok::<bool, crate::error::StorageError>(
+                Ok::<bool, egopulse_core::error::StorageError>(
                     db.list_staged_user_messages(&turn_id)?.is_empty(),
                 )
             })
@@ -2527,7 +2527,7 @@ mod tests {
     #[test]
     fn messages_for_iteration_adds_warning_guards_only_in_final_window() {
         // Arrange
-        let messages = Arc::new(vec![Message::text("user", "inspect")]);
+        let messages = Arc::new(vec![Message::user("inspect")]);
 
         // Act
         let before_warning =
@@ -2574,7 +2574,7 @@ mod tests {
         match action {
             LoopAction::Retry(suffix) => {
                 assert_eq!(suffix.len(), 2);
-                assert_eq!(suffix[0].role, "assistant");
+                assert_eq!(suffix[0].role, MessageRole::Assistant);
                 assert!(suffix[1].content.as_text_lossy().contains("runtime_guard"));
             }
             LoopAction::Done { .. } => {
@@ -2633,13 +2633,13 @@ mod tests {
         .expect("chat id");
         let (turn_id, final_message_id): (String, Option<String>) =
             call_blocking(Arc::clone(&state.db), move |db| {
-                let conn = db.get_conn()?;
+                let conn = egopulse_storage::test_support::connection(db)?;
                 conn.query_row(
                     "SELECT turn_id, final_message_id FROM turn_runs WHERE chat_id = ?1",
                     rusqlite::params![chat_id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .map_err(crate::error::StorageError::from)
+                .map_err(egopulse_core::error::StorageError::from)
             })
             .await
             .expect("turn row");
@@ -2666,14 +2666,12 @@ mod tests {
         let event_log = Arc::clone(&events);
 
         // Act
-        let reply = process_turn_with_events(
-            &state.turn_dependencies(),
-            &context,
-            "help me",
-            move |event| event_log.lock().expect("events").push(event),
-        )
-        .await
-        .expect("turn succeeds after retry");
+        let reply =
+            process_turn_with_events(&state.turn_services(), &context, "help me", move |event| {
+                event_log.lock().expect("events").push(event)
+            })
+            .await
+            .expect("turn succeeds after retry");
         assert_eq!(reply, "Here is the answer you need.");
 
         // Assert: iteration 1 streamed under its own id, was discarded, and
@@ -2745,14 +2743,12 @@ mod tests {
         let event_log = Arc::clone(&events);
 
         // Act
-        let reply = process_turn_with_events(
-            &state.turn_dependencies(),
-            &context,
-            "help me",
-            move |event| event_log.lock().expect("events").push(event),
-        )
-        .await
-        .expect("turn succeeds after retry");
+        let reply =
+            process_turn_with_events(&state.turn_services(), &context, "help me", move |event| {
+                event_log.lock().expect("events").push(event)
+            })
+            .await
+            .expect("turn succeeds after retry");
         assert_eq!(reply, "Here is the answer.");
 
         // Assert: the streamed-but-unpersistable iteration is discarded by id.
@@ -2801,7 +2797,7 @@ mod tests {
 
         // Act
         let reply = process_turn_with_events(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &context,
             "read the note",
             move |event| event_log.lock().expect("events").push(event),
@@ -2880,14 +2876,9 @@ mod tests {
         std::fs::create_dir_all(note_path.parent().expect("parent")).expect("dir");
         std::fs::write(&note_path, "toolonlymarker").expect("file");
         let context = cli_context("recall-spoken");
-        process_turn_with_events(
-            &state.turn_dependencies(),
-            &context,
-            "read the note",
-            |_| {},
-        )
-        .await
-        .expect("turn");
+        process_turn_with_events(&state.turn_services(), &context, "read the note", |_| {})
+            .await
+            .expect("turn");
         let (chat_id, _, _) = chat_and_turn_ids(&state, "recall-spoken").await;
 
         // Act
@@ -2898,9 +2889,9 @@ mod tests {
             .expect("chat belongs to the agent");
         let tool_output = state
             .db
-            .search_agent_messages(&crate::storage::MessageSearchFilter {
+            .search_agent_messages(&egopulse_storage::storage::MessageSearchFilter {
                 agent_id: &context.agent_id,
-                tokens: &crate::storage::SearchTokens {
+                tokens: &egopulse_storage::storage::SearchTokens {
                     fts: vec!["toolonlymarker".to_string()],
                     like: Vec::new(),
                 },
@@ -2911,14 +2902,7 @@ mod tests {
 
         // Assert
         let spoken: Vec<&str> = window.iter().map(|m| m.content.as_str()).collect();
-        assert_eq!(
-            spoken,
-            vec![
-                "read the note",
-                "checking again [tool_call] read",
-                "all done"
-            ]
-        );
+        assert_eq!(spoken, vec!["read the note", "checking again", "all done"]);
         assert!(tool_output.is_empty(), "{tool_output:?}");
     }
 
@@ -2927,15 +2911,16 @@ mod tests {
     async fn malformed_tool_calls_rotate_the_upstream_session_for_the_next_turn() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let mut config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         config
             .providers
-            .get_mut(&crate::config::ProviderId::new("openai"))
+            .get_mut(&egopulse_core::config::ProviderId::new("openai"))
             .expect("test provider")
             .headers
             .insert(
                 "x-session".to_string(),
-                crate::config::ProviderHeaderValue::Generated,
+                egopulse_core::config::ProviderHeaderValue::Generated,
             );
         let provider = crate::agent_loop::test_support::FakeProvider {
             responses: std::sync::Mutex::new(vec![
@@ -2955,7 +2940,7 @@ mod tests {
         };
         let state = build_state(config, Box::new(provider));
         let context = cli_context("malformed-rotation");
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
 
         // Act
         let first = process_turn(&runtime, &context, "first question").await;
@@ -2963,8 +2948,8 @@ mod tests {
         // Assert
         assert!(matches!(
             first,
-            Err(crate::error::EgoPulseError::Llm(
-                crate::error::LlmError::InvalidResponse(_)
+            Err(egopulse_core::error::EgoPulseError::Llm(
+                egopulse_core::error::LlmError::InvalidResponse(_)
             ))
         ));
         let stored = state

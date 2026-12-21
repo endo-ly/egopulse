@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::assets::AssetStore;
-use crate::error::StorageError;
-use crate::llm::{Message, MessageContent, MessageContentPart, ToolCall};
+use egopulse_core::assets::AssetStore;
+use egopulse_core::error::StorageError;
+use egopulse_core::messages::{Message, MessageContent, MessageContentPart, MessageRole, ToolCall};
 
-use crate::storage::SESSION_SNAPSHOT_VERSION;
+use egopulse_storage::storage::SESSION_SNAPSHOT_VERSION;
 
 /// Header prepended to a compaction checkpoint when it is projected into an
 /// LLM request. The checkpoint is history, not a new instruction.
@@ -118,8 +118,8 @@ impl ContextUsageAnchor {
 /// storage-only content, such as asset references, out of LLM request types.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct SnapshotMessage {
-    /// Role name preserved from the LLM message stream.
-    pub(crate) role: String,
+    /// Role preserved from the LLM message stream.
+    pub(crate) role: MessageRole,
     /// Stored content for the message.
     pub content: SnapshotContent,
     /// Provider-specific reasoning text preserved across turns when available.
@@ -133,7 +133,7 @@ pub(crate) struct SnapshotMessage {
     pub(crate) tool_call_id: Option<String>,
     /// Why an assistant message ended before the model chose to stop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) finish_reason: Option<crate::llm::TruncationReason>,
+    pub(crate) finish_reason: Option<egopulse_core::messages::TruncationReason>,
 }
 
 /// The persisted snapshot envelope.
@@ -255,7 +255,7 @@ pub(crate) fn checkpoint_message(checkpoint: &CompactionCheckpoint) -> Message {
             content.push_str(&format!("\n\n<{tag}>\n{}\n</{tag}>", paths.join("\n")));
         }
     }
-    Message::text("user", content)
+    Message::user(content)
 }
 
 /// Converts persisted session snapshot messages into hydrated LLM messages.
@@ -277,7 +277,7 @@ fn message_to_snapshot(
     message: &Message,
 ) -> Result<SnapshotMessage, StorageError> {
     Ok(SnapshotMessage {
-        role: message.role.clone(),
+        role: message.role,
         content: content_to_snapshot(assets, &message.content)?,
         reasoning_content: message.reasoning_content.clone(),
         tool_calls: message.tool_calls.clone(),
@@ -306,10 +306,8 @@ fn part_to_snapshot(
     part: &MessageContentPart,
 ) -> Result<SnapshotContentPart, StorageError> {
     match part {
-        MessageContentPart::InputText { text } => {
-            Ok(SnapshotContentPart::Text { text: text.clone() })
-        }
-        MessageContentPart::InputImage { image_url, detail } => {
+        MessageContentPart::Text { text } => Ok(SnapshotContentPart::Text { text: text.clone() }),
+        MessageContentPart::Image { image_url, detail } => {
             let stored = assets.persist_image_data_url(image_url)?;
             Ok(SnapshotContentPart::ImageRef {
                 image_ref: stored.image_ref,
@@ -345,9 +343,9 @@ fn content_from_snapshot(assets: &AssetStore, content: SnapshotContent) -> Messa
 
 fn part_from_snapshot(assets: &AssetStore, part: SnapshotContentPart) -> MessageContentPart {
     match part {
-        SnapshotContentPart::Text { text } => MessageContentPart::InputText { text },
+        SnapshotContentPart::Text { text } => MessageContentPart::Text { text },
         SnapshotContentPart::Image { image_url, detail } => {
-            MessageContentPart::InputImage { image_url, detail }
+            MessageContentPart::Image { image_url, detail }
         }
         SnapshotContentPart::ImageRef {
             image_ref,
@@ -362,7 +360,7 @@ fn part_from_snapshot(assets: &AssetStore, part: SnapshotContentPart) -> Message
             }
             assets
                 .load_image_data_url(&image_ref, &mime_type)
-                .map(|image_url| MessageContentPart::InputImage { image_url, detail })
+                .map(|image_url| MessageContentPart::Image { image_url, detail })
                 .unwrap_or_else(|error| missing_image_text_part(&image_ref, error))
         }
     }
@@ -377,7 +375,7 @@ fn missing_image_text_part(image_ref: &str, error: StorageError) -> MessageConte
         StorageError::NotFound(_) => format!("missing image_ref {image_ref}"),
         other => other.to_string(),
     };
-    MessageContentPart::InputText {
+    MessageContentPart::Text {
         text: format!("Previously attached image could not be restored: {reason}"),
     }
 }
@@ -385,8 +383,9 @@ fn missing_image_text_part(image_ref: &str, error: StorageError) -> MessageConte
 #[cfg(test)]
 mod tests {
     use super::{SnapshotContent, SnapshotContentPart, SnapshotMessage, messages_from_snapshot};
-    use crate::assets::AssetStore;
-    use crate::llm::{MessageContent, MessageContentPart};
+
+    use egopulse_core::assets::AssetStore;
+    use egopulse_core::messages::{MessageContent, MessageContentPart, MessageRole};
 
     #[test]
     fn snapshot_requires_version() {
@@ -400,7 +399,7 @@ mod tests {
         let assets = AssetStore::new(dir.path()).expect("store");
         let snapshot = vec![
             SnapshotMessage {
-                role: "user".to_string(),
+                role: MessageRole::User,
                 content: SnapshotContent::Text("hello".to_string()),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
@@ -408,7 +407,7 @@ mod tests {
                 finish_reason: None,
             },
             SnapshotMessage {
-                role: "assistant".to_string(),
+                role: MessageRole::Assistant,
                 content: SnapshotContent::Text("world".to_string()),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
@@ -420,9 +419,9 @@ mod tests {
         let messages = messages_from_snapshot(&assets, snapshot);
 
         assert_eq!(messages.len(), 2);
-        assert_eq!(messages[0].role, "user");
+        assert_eq!(messages[0].role, MessageRole::User);
         assert_eq!(messages[0].content.as_text_lossy(), "hello");
-        assert_eq!(messages[1].role, "assistant");
+        assert_eq!(messages[1].role, MessageRole::Assistant);
         assert_eq!(messages[1].content.as_text_lossy(), "world");
     }
 
@@ -434,7 +433,7 @@ mod tests {
         let stored = assets.persist_image_data_url(data_url).expect("persist");
 
         let snapshot = vec![SnapshotMessage {
-            role: "tool".to_string(),
+            role: MessageRole::Tool,
             content: SnapshotContent::Parts(vec![
                 SnapshotContentPart::Text {
                     text: "screenshot".to_string(),
@@ -458,7 +457,7 @@ mod tests {
             MessageContent::Parts(parts) => {
                 assert!(matches!(
                     &parts[1],
-                    MessageContentPart::InputImage { image_url, detail }
+                    MessageContentPart::Image { image_url, detail }
                     if image_url == data_url && detail.as_deref() == Some("auto")
                 ));
             }
@@ -475,7 +474,7 @@ mod tests {
 
         let snapshot = vec![
             SnapshotMessage {
-                role: "user".to_string(),
+                role: MessageRole::User,
                 content: SnapshotContent::Text("look at this".to_string()),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
@@ -483,7 +482,7 @@ mod tests {
                 finish_reason: None,
             },
             SnapshotMessage {
-                role: "tool".to_string(),
+                role: MessageRole::Tool,
                 content: SnapshotContent::Parts(vec![
                     SnapshotContentPart::Text {
                         text: "file read".to_string(),
@@ -500,7 +499,7 @@ mod tests {
                 finish_reason: None,
             },
             SnapshotMessage {
-                role: "assistant".to_string(),
+                role: MessageRole::Assistant,
                 content: SnapshotContent::Text("I see the image".to_string()),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
@@ -512,21 +511,21 @@ mod tests {
         let restored = messages_from_snapshot(&assets, snapshot);
 
         assert_eq!(restored.len(), 3);
-        assert_eq!(restored[0].role, "user");
+        assert_eq!(restored[0].role, MessageRole::User);
         assert_eq!(restored[0].content.as_text_lossy(), "look at this");
-        assert_eq!(restored[1].role, "tool");
+        assert_eq!(restored[1].role, MessageRole::Tool);
         assert_eq!(restored[1].tool_call_id.as_deref(), Some("call_img"));
         match &restored[1].content {
             MessageContent::Parts(parts) => {
                 assert!(matches!(
                     &parts[1],
-                    MessageContentPart::InputImage { image_url, detail }
+                    MessageContentPart::Image { image_url, detail }
                     if image_url == data_url && detail.is_none()
                 ));
             }
             other => panic!("expected hydrated tool parts, got {other:?}"),
         }
-        assert_eq!(restored[2].role, "assistant");
+        assert_eq!(restored[2].role, MessageRole::Assistant);
         assert_eq!(restored[2].content.as_text_lossy(), "I see the image");
     }
 
@@ -535,7 +534,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let assets = AssetStore::new(dir.path()).expect("store");
         let snapshot = vec![SnapshotMessage {
-            role: "tool".to_string(),
+            role: MessageRole::Tool,
             content: SnapshotContent::Parts(vec![SnapshotContentPart::ImageRef {
                 image_ref: "../not-a-sha".to_string(),
                 mime_type: "image/png".to_string(),
@@ -549,13 +548,13 @@ mod tests {
 
         let restored = messages_from_snapshot(&assets, snapshot);
 
-        assert_eq!(restored[0].role, "tool");
+        assert_eq!(restored[0].role, MessageRole::Tool);
         assert_eq!(restored[0].tool_call_id.as_deref(), Some("call_bad_ref"));
         match &restored[0].content {
             MessageContent::Parts(parts) => {
                 assert!(matches!(
                     &parts[0],
-                    MessageContentPart::InputText { text }
+                    MessageContentPart::Text { text }
                     if text.contains("malformed image_ref ../not-a-sha")
                 ));
             }
@@ -569,7 +568,11 @@ mod tests {
         let assets = AssetStore::new(dir.path()).expect("store");
         let messages: Vec<SnapshotMessage> = (0..1000)
             .map(|index| SnapshotMessage {
-                role: if index % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                role: if index % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                },
                 content: SnapshotContent::Text(format!("message-{index}")),
                 reasoning_content: None,
                 tool_calls: Vec::new(),

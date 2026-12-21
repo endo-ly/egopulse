@@ -7,10 +7,10 @@ use axum::extract::{Path, Query, State};
 use chrono::Utc;
 use serde::Deserialize;
 
-use egopulse_runtime::memory::MemoryError;
 use egopulse_runtime::sleep::SKIP_THRESHOLD;
 use egopulse_runtime::sleep::scheduler::{next_scheduled_run, resolve_target_agents};
-use egopulse_runtime::storage::{
+use egopulse_storage::memory::MemoryError;
+use egopulse_storage::storage::{
     MemoryFile, SleepRun, SleepRunStatus, SleepStepName, call_blocking,
 };
 
@@ -42,7 +42,7 @@ pub(super) struct SleepRunsQuery {
 ///
 /// `has_more` says whether older runs exist beyond the returned page. Each run
 /// carries `changed_memory`: the memory files it published changes to (see
-/// [`egopulse_runtime::storage::Database::changed_memory_files`]).
+/// [`egopulse_storage::storage::Database::changed_memory_files`]).
 ///
 /// # Errors
 ///
@@ -55,7 +55,7 @@ pub(super) async fn list_sleep_runs(
     let statuses = parse_statuses::<SleepRunStatus>(query.status.as_deref())?;
     let before = parse_before(query.before.as_deref())?;
     let limit = query.limit.unwrap_or(DEFAULT_RUN_LIMIT).min(MAX_RUN_LIMIT);
-    let db = Arc::clone(&state.app_state.db);
+    let db = Arc::clone(&state.turn.db);
     let agent_id = query.agent_id;
 
     let (runs, changed, has_more) = call_blocking(db, move |db| {
@@ -101,14 +101,14 @@ pub(super) async fn get_agent_sleep_outlook(
 ) -> ApiResult {
     let agent_id =
         resolved_agent_id(&state, &agent_id).ok_or_else(|| not_found("agent_not_found"))?;
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     let config = &snapshot.config;
     let next_check = next_scheduled_run(&config.sleep_batch, &config.timezone, Utc::now());
     let targeted =
         resolve_target_agents(&config.sleep_batch, &config.agents, &config.default_agent)
             .contains(&agent_id);
 
-    let db = Arc::clone(&state.app_state.db);
+    let db = Arc::clone(&state.turn.db);
     let pending = call_blocking(db, move |db| {
         db.count_agent_pending_sleep_messages(agent_id.as_str())
     })
@@ -177,7 +177,7 @@ pub(super) async fn get_sleep_run_detail(
     State(state): State<WebState>,
     Path(run_id): Path<String>,
 ) -> ApiResult {
-    let db = Arc::clone(&state.app_state.db);
+    let db = Arc::clone(&state.turn.db);
 
     // One blocking hop for the run and everything hanging off it: the screen
     // needs all of it, and the queries are independent.
@@ -263,7 +263,7 @@ pub(super) async fn get_agent_memory(
     State(state): State<WebState>,
     Path(agent_id): Path<String>,
 ) -> ApiResult {
-    let loader = Arc::clone(&state.app_state.memory_loader);
+    let loader = Arc::clone(&state.turn.memory_loader);
     let lookup_agent_id = agent_id.clone();
     let bundle =
         match tokio::task::spawn_blocking(move || loader.load_bundle(&lookup_agent_id)).await {
@@ -299,9 +299,10 @@ mod tests {
     use std::sync::Arc;
 
     use crate::web::{RunHub, WebState};
-    use egopulse_runtime::error::LlmError;
-    use egopulse_runtime::llm::{LlmProvider, Message, MessagesResponse};
-    use egopulse_runtime::storage::{Database, SleepRunTrigger};
+    use egopulse_core::error::LlmError;
+    use egopulse_core::messages::Message;
+    use egopulse_runtime::llm::{LlmProvider, MessagesResponse};
+    use egopulse_storage::storage::{Database, SleepRunTrigger};
 
     struct DummyLlm;
 
@@ -319,7 +320,7 @@ mod tests {
             &self,
             _system: &str,
             _messages: Arc<Vec<Message>>,
-            _tools: Option<std::sync::Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
+            _tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, LlmError> {
             panic!("handler tests should not call LLM")
         }
@@ -328,7 +329,7 @@ mod tests {
             &self,
             system: &str,
             messages: Arc<Vec<Message>>,
-            tools: Option<std::sync::Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
+            tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, LlmError> {
             let _ = on_delta;
@@ -338,10 +339,14 @@ mod tests {
 
     fn test_web_state(dir: &tempfile::TempDir) -> WebState {
         let state_root = dir.path().to_string_lossy().to_string();
-        let app_state =
-            egopulse_runtime::test_util::build_state_with_provider(&state_root, Box::new(DummyLlm));
+        let app_state = egopulse_runtime::test_support::build_state_with_provider(
+            &state_root,
+            Box::new(DummyLlm),
+        );
         WebState {
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::new(app_state.clone()),
+            mcp_manager: None,
+            instance_lock_held: false,
             config_path: None,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -349,7 +354,7 @@ mod tests {
     }
 
     fn insert_sleep_run(db: &Database, id: &str, agent_id: &str, source_chats_json: &str) {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute(
             "INSERT INTO sleep_runs (id, agent_id, status, trigger_type, started_at, source_chats_json)
              VALUES (?1, ?2, 'success', 'manual', '2024-01-01T00:00:00Z', ?3)",
@@ -359,7 +364,7 @@ mod tests {
     }
 
     fn insert_memory_snapshot(db: &Database, id: &str, run_id: &str, agent_id: &str) {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute(
             "INSERT INTO memory_snapshots (id, run_id, agent_id, file, content_before, content_after, created_at)
              VALUES (?1, ?2, ?3, 'episodic', 'before', 'after', '2024-01-01T00:00:00Z')",
@@ -375,7 +380,7 @@ mod tests {
         status: &str,
         error_message: Option<&str>,
     ) {
-        let conn = db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute(
             "INSERT INTO sleep_run_steps (sleep_run_id, step_name, status, error_message)
              VALUES (?1, ?2, ?3, ?4)",
@@ -422,13 +427,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
         insert_sleep_run(
-            &web_state.app_state.db,
+            &web_state.turn.db,
             "run-1",
             "agent-a",
             r#"[{"chat_id": 1}, {"chat_id": 2}]"#,
         );
-        insert_memory_snapshot(&web_state.app_state.db, "snap-1", "run-1", "agent-a");
-        insert_sleep_run(&web_state.app_state.db, "run-b", "agent-b", "[]");
+        insert_memory_snapshot(&web_state.turn.db, "snap-1", "run-1", "agent-a");
+        insert_sleep_run(&web_state.turn.db, "run-b", "agent-b", "[]");
 
         // Act
         let body = list_sleep_runs(State(web_state), runs_query("agent-a", None, None))
@@ -451,7 +456,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
         for id in ["run-1", "run-2", "run-3"] {
-            insert_sleep_run(&web_state.app_state.db, id, "agent-a", "[]");
+            insert_sleep_run(&web_state.turn.db, id, "agent-a", "[]");
         }
 
         // Act
@@ -469,8 +474,8 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        insert_sleep_run(&web_state.app_state.db, "run-1", "agent-a", "[]");
-        insert_sleep_run(&web_state.app_state.db, "run-2", "agent-a", "[]");
+        insert_sleep_run(&web_state.turn.db, "run-1", "agent-a", "[]");
+        insert_sleep_run(&web_state.turn.db, "run-2", "agent-a", "[]");
 
         // Act
         let page = list_sleep_runs(
@@ -496,8 +501,8 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        insert_sleep_run(&web_state.app_state.db, "run-1", "agent-a", "[]");
-        let conn = web_state.app_state.db.get_conn().expect("pool");
+        insert_sleep_run(&web_state.turn.db, "run-1", "agent-a", "[]");
+        let conn = egopulse_storage::test_support::connection(&web_state.turn.db).expect("pool");
         conn.execute(
             "UPDATE sleep_runs SET started_at = '2024-01-02T00:00:00+00:00' WHERE id = 'run-1'",
             [],
@@ -545,9 +550,9 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
-        insert_sleep_run(&web_state.app_state.db, "run-ok", "agent-a", "[]");
+        insert_sleep_run(&web_state.turn.db, "run-ok", "agent-a", "[]");
         let skipped = web_state
-            .app_state
+            .turn
             .db
             .record_skipped_sleep_run("agent-a", SleepRunTrigger::Scheduled, "agent was active")
             .expect("record skip");
@@ -628,12 +633,12 @@ mod tests {
         let web_state = test_web_state(&dir);
 
         insert_sleep_run(
-            &web_state.app_state.db,
+            &web_state.turn.db,
             "run-1",
             "agent-a",
             r#"[{"chat_id": 1}]"#,
         );
-        insert_memory_snapshot(&web_state.app_state.db, "snap-1", "run-1", "agent-a");
+        insert_memory_snapshot(&web_state.turn.db, "snap-1", "run-1", "agent-a");
 
         // Act
         let result = get_sleep_run_detail(State(web_state), Path("run-1".to_string()))
@@ -682,8 +687,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
 
-        insert_sleep_run(&web_state.app_state.db, "run-file", "agent-a", "[]");
-        insert_memory_snapshot(&web_state.app_state.db, "snap-file", "run-file", "agent-a");
+        insert_sleep_run(&web_state.turn.db, "run-file", "agent-a", "[]");
+        insert_memory_snapshot(&web_state.turn.db, "snap-file", "run-file", "agent-a");
 
         let state = State(web_state);
         let path = Path("run-file".to_string());
@@ -700,24 +705,24 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
 
-        insert_sleep_run(&web_state.app_state.db, "run-steps", "agent-a", "[]");
+        insert_sleep_run(&web_state.turn.db, "run-steps", "agent-a", "[]");
         // Insert in a non-pipeline order to prove the handler reorders.
         insert_sleep_step(
-            &web_state.app_state.db,
+            &web_state.turn.db,
             "run-steps",
             "semantic_update",
             "failed",
             Some("rate limited"),
         );
         insert_sleep_step(
-            &web_state.app_state.db,
+            &web_state.turn.db,
             "run-steps",
             "event_extraction",
             "success",
             None,
         );
         insert_sleep_step(
-            &web_state.app_state.db,
+            &web_state.turn.db,
             "run-steps",
             "episodic_update",
             "success",
@@ -801,7 +806,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state(&dir);
 
-        let conn = web_state.app_state.db.get_conn().expect("pool");
+        let conn = egopulse_storage::test_support::connection(&web_state.turn.db).expect("pool");
         conn.execute(
             "INSERT INTO sleep_runs (id, agent_id, status, trigger_type, started_at, finished_at)
              VALUES ('run-pf', 'agent-a', 'partial_failure', 'manual', '2024-01-01T00:00:00Z', '2024-01-01T00:01:00Z')",

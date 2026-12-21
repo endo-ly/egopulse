@@ -10,12 +10,13 @@ use tracing::warn;
 
 use crate::agent_loop::message_format::strip_thinking;
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
-use crate::llm::{LlmProvider, Message};
-use crate::storage::{
-    EpisodeEvent, EpisodeEventCertainty, EpisodeEventKind, EpisodeSourceRef, SenderKind,
-    StoredMessage,
+use crate::llm::LlmProvider;
+use egopulse_core::messages::Message;
+use egopulse_core::util::text::truncate_by_chars;
+use egopulse_storage::storage::{
+    EpisodeEvent, EpisodeEventCertainty, EpisodeEventKind, EpisodeSourceRef, MessageKind,
+    SenderKind, StoredMessage,
 };
-use crate::util::text::truncate_by_chars;
 
 use super::SleepBatchError;
 use super::prompt::{escape_xml_attr, escape_xml_content, normalize_llm_response};
@@ -199,10 +200,9 @@ pub(crate) async fn send_extract_events_request(
     chunk_index: usize,
     total_chunks: usize,
 ) -> Result<(ExtractEventsOutput, i64, i64), SleepBatchError> {
-    let user_message = Message::text(
-        "user",
-        format!("Extract episode events from chunk {chunk_index} of {total_chunks}."),
-    );
+    let user_message = Message::user(format!(
+        "Extract episode events from chunk {chunk_index} of {total_chunks}."
+    ));
     let response = super::llm_call::send(
         provider,
         agent_id,
@@ -227,8 +227,8 @@ pub(crate) async fn send_extract_events_request(
 
             let retry_messages = vec![
                 user_message,
-                Message::text("assistant", &response.content),
-                Message::text("user", EVENTS_RETRY_GUARD),
+                Message::assistant(&response.content),
+                Message::user(EVENTS_RETRY_GUARD),
             ];
             let retry_response = super::llm_call::send(
                 provider,
@@ -320,20 +320,18 @@ pub(super) async fn run_extract_events_for_chunks(
 }
 
 fn message_role(msg: &StoredMessage) -> &'static str {
-    // Tool results are stored as assistant messages linked to their call.
-    if msg.parent_message_id.is_some() {
+    if msg.message_kind == MessageKind::ToolResultPreview {
         return "tool";
     }
     match msg.sender_kind {
         SenderKind::User => "user",
         SenderKind::Assistant => "assistant",
         SenderKind::System => "system",
-        SenderKind::Tool => "tool",
     }
 }
 
 fn sanitized_message_body(msg: &StoredMessage) -> String {
-    let content = if msg.sender_kind == SenderKind::Tool {
+    let content = if msg.message_kind == MessageKind::ToolResultPreview {
         truncate_by_chars(&msg.content, MAX_TOOL_RESULT_TEXT_CHARS)
     } else {
         msg.content.clone()
@@ -398,9 +396,10 @@ fn truncate_message_line(
     let open = message_open_tag(msg);
     let overhead = open.chars().count() + MESSAGE_CLOSE_TAG.chars().count();
     if overhead > max_line_chars {
-        return Err(SleepBatchError::Internal(format!(
-            "event extraction chunk budget is too small for message tags ({max_line_chars} chars)"
-        )));
+        return Err(SleepBatchError::ChunkBudgetTooSmall {
+            context: "message tags",
+            budget: max_line_chars,
+        });
     }
     let body_budget = max_line_chars - overhead;
     let mut line = open;
@@ -488,9 +487,10 @@ fn build_session_fragments(
     );
     let wrapper_chars = open.chars().count() + "</session>".chars().count() + 3;
     if max_chars <= wrapper_chars {
-        return Err(SleepBatchError::Internal(format!(
-            "event extraction chunk budget {max_chars} is too small for session wrapper"
-        )));
+        return Err(SleepBatchError::ChunkBudgetTooSmall {
+            context: "session wrapper",
+            budget: max_chars,
+        });
     }
     let max_line_chars = max_chars - wrapper_chars;
     let lines = messages_to_extract_lines(&session.messages);
@@ -619,8 +619,11 @@ pub(super) fn to_episode_events(
             let source_refs_json = if source_refs.is_empty() {
                 None
             } else {
-                Some(serde_json::to_string(&source_refs).map_err(|error| {
-                    SleepBatchError::Internal(format!("serialize source_refs_json: {error}"))
+                Some(serde_json::to_string(&source_refs).map_err(|source| {
+                    SleepBatchError::SerializationFailed {
+                        context: "source_refs_json",
+                        source,
+                    }
                 })?)
             };
             Ok(EpisodeEvent {
@@ -647,8 +650,9 @@ pub(super) fn to_episode_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{MessagesResponse, ToolDefinition};
+    use crate::llm::MessagesResponse;
     use async_trait::async_trait;
+    use egopulse_core::messages::ToolDefinition;
 
     fn make_message(
         id: &str,
@@ -664,7 +668,7 @@ mod tests {
             content: content.to_string(),
             sender_kind,
             timestamp: timestamp.to_string(),
-            message_kind: crate::storage::MessageKind::Message,
+            message_kind: egopulse_storage::storage::MessageKind::Message,
             recipient_agent_id: None,
             seq: None,
             turn_id: None,
@@ -714,7 +718,7 @@ mod tests {
             _system: &str,
             _messages: Arc<Vec<Message>>,
             _tools: Option<Arc<Vec<ToolDefinition>>>,
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             Ok(MessagesResponse {
                 content: self.response.clone(),
                 reasoning_content: None,
@@ -729,7 +733,7 @@ mod tests {
             messages: Arc<Vec<Message>>,
             tools: Option<Arc<Vec<ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
-        ) -> Result<MessagesResponse, crate::error::LlmError> {
+        ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             let _ = on_delta;
             self.send_message(system, messages, tools).await
         }
@@ -874,6 +878,22 @@ mod tests {
     fn messages_to_extract_lines_format_and_sanitize_a_conversation_fixture() {
         // Arrange
         let long_content = "A".repeat(300);
+        let mut m3 = make_message(
+            "m3",
+            1,
+            SenderKind::Assistant,
+            &long_content,
+            "2025-01-01T00:00:02Z",
+        );
+        m3.message_kind = MessageKind::ToolResultPreview;
+        let mut m4 = make_message(
+            "m4",
+            1,
+            SenderKind::Assistant,
+            "short",
+            "2025-01-01T00:00:03Z",
+        );
+        m4.message_kind = MessageKind::ToolResultPreview;
         let messages = vec![
             make_message(
                 "m1",
@@ -889,14 +909,8 @@ mod tests {
                 "<thinking>internal</thinking>visible",
                 "2025-01-01T00:00:01Z",
             ),
-            make_message(
-                "m3",
-                1,
-                SenderKind::Tool,
-                &long_content,
-                "2025-01-01T00:00:02Z",
-            ),
-            make_message("m4", 1, SenderKind::Tool, "short", "2025-01-01T00:00:03Z"),
+            m3,
+            m4,
             StoredMessage::tool_result_preview(
                 1,
                 "agent".to_string(),

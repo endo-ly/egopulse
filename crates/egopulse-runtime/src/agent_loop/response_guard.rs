@@ -1,6 +1,6 @@
 //! ランタイムガード: 宣言のみや空応答の検出とリトライメッセージ構築。
 
-use crate::llm::Message;
+use egopulse_core::messages::Message;
 
 /// Runtime instruction appended once when a model response has no user-visible
 /// text and no executable tool call.
@@ -17,12 +17,9 @@ pub(crate) fn runtime_guard_suffix(
     assistant_reasoning_content: Option<&str>,
     guard_text: &str,
 ) -> Vec<Message> {
-    let mut assistant_message = Message::text("assistant", assistant_text.to_string());
+    let mut assistant_message = Message::assistant(assistant_text.to_string());
     assistant_message.reasoning_content = assistant_reasoning_content.map(ToString::to_string);
-    vec![
-        assistant_message,
-        Message::text("user", guard_text.to_string()),
-    ]
+    vec![assistant_message, Message::user(guard_text.to_string())]
 }
 
 /// レスポンスが「宣言だけしてツールを実行しない」パターンに一致するか判定する。
@@ -80,9 +77,10 @@ mod tests {
     use super::*;
     use crate::agent_loop::process_turn;
     use crate::agent_loop::test_support::{FakeProvider, build_state_with_provider, cli_context};
-    use crate::conversation::ConversationScope;
-    use crate::error::EgoPulseError;
-    use crate::llm::{MessagesResponse, ToolCall};
+    use crate::llm::MessagesResponse;
+    use egopulse_core::conversation::ConversationScope;
+    use egopulse_core::error::EgoPulseError;
+    use egopulse_core::messages::ToolCall;
     use serial_test::serial;
     use std::sync::Arc;
 
@@ -131,13 +129,9 @@ mod tests {
             }),
         );
 
-        let error = process_turn(
-            &state.turn_dependencies(),
-            &cli_context("empty-guard"),
-            "hello",
-        )
-        .await
-        .expect_err("should fail after retry");
+        let error = process_turn(&state.turn_services(), &cli_context("empty-guard"), "hello")
+            .await
+            .expect_err("should fail after retry");
         assert!(matches!(error, EgoPulseError::Llm(_)));
     }
 
@@ -166,7 +160,7 @@ mod tests {
         );
 
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("declarative-guard"),
             "help me",
         )
@@ -174,7 +168,7 @@ mod tests {
         .expect("should succeed after retry");
         assert_eq!(reply, "Here is the answer you need.");
 
-        let chat_id = crate::storage::call_blocking(Arc::clone(&state.db), move |db| {
+        let chat_id = egopulse_storage::storage::call_blocking(Arc::clone(&state.db), move |db| {
             db.resolve_or_create_chat_id(
                 "cli",
                 "cli:declarative-guard:agent:default",
@@ -185,7 +179,7 @@ mod tests {
         .await
         .expect("chat id");
         let loaded = crate::agent_loop::session::load_messages_for_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             chat_id,
         )
@@ -230,7 +224,7 @@ mod tests {
         );
 
         let reply = process_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &cli_context("malformed-declarative"),
             "test",
         )

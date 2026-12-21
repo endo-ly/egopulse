@@ -8,10 +8,8 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 
-use egopulse_runtime::observability::metrics;
-use egopulse_runtime::observability::status::{
-    AuditError, ChannelHealth, ChannelState, StatusSnapshot, TurnRecord,
-};
+use egopulse_core::observability::metrics;
+use egopulse_core::observability::status::{AuditError, ChannelHealth, TurnRecord};
 use egopulse_runtime::tools::BashSandboxStatus;
 use egopulse_runtime::tools::mcp::McpStatus;
 
@@ -85,8 +83,8 @@ pub struct GatewayStatusResponse {
 
 /// Public liveness probe that exposes no runtime diagnostics.
 pub(crate) async fn health(state: State<WebState>) -> impl IntoResponse {
-    let snapshot = state.app_state.runtime_status.snapshot();
-    let ok = runtime_is_healthy(&snapshot);
+    let snapshot = state.turn.runtime_status.snapshot();
+    let ok = snapshot.is_healthy();
     let status = if ok {
         StatusCode::OK
     } else {
@@ -98,10 +96,10 @@ pub(crate) async fn health(state: State<WebState>) -> impl IntoResponse {
 
 /// Authenticated endpoint for detailed runtime diagnostics.
 pub(super) async fn status(state: State<WebState>) -> Json<DetailedStatusResponse> {
-    let snapshot = state.app_state.runtime_status.snapshot();
-    let active_turns = state.app_state.active_turns.total_active();
+    let snapshot = state.turn.runtime_status.snapshot();
+    let active_turns = state.turn.active_turns.total_active();
 
-    let ok = runtime_is_healthy(&snapshot);
+    let ok = snapshot.is_healthy();
 
     Json(DetailedStatusResponse {
         ok,
@@ -117,11 +115,11 @@ pub(super) async fn status(state: State<WebState>) -> Json<DetailedStatusRespons
         owned_task_count: snapshot.owned_task_count,
         channels: snapshot.channels,
         mcp: build_mcp_status(&state).await,
-        bash_sandbox: state.app_state.tools.bash_sandbox_status().clone(),
+        bash_sandbox: state.turn.tools.bash_sandbox_status().clone(),
         active_turns,
         recent_errors_count: snapshot.recent_errors.len(),
         instance_lock: InstanceLockStatus {
-            held: state.app_state.instance_lock_held,
+            held: state.instance_lock_held,
         },
     })
 }
@@ -131,27 +129,14 @@ pub(super) async fn telemetry_handler(state: State<WebState>) -> Json<TelemetryR
     let prom_text = metrics::metrics_output();
     let parsed_metrics = parse_prometheus_to_json(&prom_text);
 
-    let recent_turns = state.app_state.runtime_status.recent_turns();
-    let recent_errors = state.app_state.runtime_status.recent_errors();
+    let recent_turns = state.turn.runtime_status.recent_turns();
+    let recent_errors = state.turn.runtime_status.recent_errors();
 
     Json(TelemetryResponse {
         metrics: parsed_metrics,
         recent_turns,
         recent_errors,
     })
-}
-
-fn runtime_is_healthy(snapshot: &StatusSnapshot) -> bool {
-    let has_running_channel = snapshot
-        .channels
-        .values()
-        .any(|channel| matches!(channel.state, ChannelState::Running));
-
-    snapshot.db_healthy
-        && has_running_channel
-        && snapshot.accepting_inputs
-        && !snapshot.shutdown_started
-        && snapshot.critical_task_failure.is_none()
 }
 
 // ---------------------------------------------------------------------------
@@ -260,7 +245,7 @@ fn uptime_from_snapshot(started_at: &str) -> u64 {
 }
 
 async fn build_mcp_status(state: &WebState) -> McpStatus {
-    let Some(mcp_mgr) = &state.app_state.mcp_manager else {
+    let Some(mcp_mgr) = &state.mcp_manager else {
         return McpStatus::default();
     };
 
@@ -274,20 +259,22 @@ mod tests {
     use axum::body::to_bytes;
 
     use super::*;
-    use egopulse_runtime::observability::status::ChannelState;
+    use egopulse_core::observability::status::ChannelState;
 
     fn test_state() -> WebState {
         let dir = tempfile::TempDir::new().unwrap();
         let state_root = dir.path().to_string_lossy().to_string();
-        let app_state = egopulse_runtime::test_util::build_state_with_config(
-            egopulse_runtime::test_util::test_config(&state_root),
+        let app_state = egopulse_runtime::test_support::build_state_with_config(
+            egopulse_core::test_support::test_config(&state_root),
             None,
             None,
             None,
             None,
         );
         WebState {
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::new(app_state.clone()),
+            mcp_manager: None,
+            instance_lock_held: false,
             config_path: None,
             run_hub: crate::web::RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -314,7 +301,7 @@ mod tests {
     async fn status_returns_full_status() {
         let state = test_state();
         state
-            .app_state
+            .turn
             .runtime_status
             .update_channel("web", ChannelState::Running);
 
@@ -335,7 +322,7 @@ mod tests {
     async fn status_ok_when_all_healthy() {
         let state = test_state();
         state
-            .app_state
+            .turn
             .runtime_status
             .update_channel("web", ChannelState::Running);
 
@@ -345,28 +332,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn status_not_ok_when_db_unhealthy() {
-        let state = test_state();
-        state
-            .app_state
-            .runtime_status
-            .update_channel("discord", ChannelState::Running);
-        state.app_state.runtime_status.set_db_healthy(false);
-
-        let Json(resp) = status(State(state)).await;
-
-        assert!(!resp.ok);
-    }
-
-    #[tokio::test]
     async fn status_not_ok_when_all_channels_failed() {
         let state = test_state();
         state
-            .app_state
+            .turn
             .runtime_status
             .update_channel("web", ChannelState::Failed);
         state
-            .app_state
+            .turn
             .runtime_status
             .update_channel("discord", ChannelState::Failed);
 
@@ -379,7 +352,7 @@ mod tests {
     async fn status_includes_mcp_status() {
         let state = test_state();
         state
-            .app_state
+            .turn
             .runtime_status
             .update_channel("web", ChannelState::Running);
 
@@ -408,7 +381,7 @@ mod tests {
     async fn status_reports_shutdown_and_critical_failure_fields() {
         let state = test_state();
         state
-            .app_state
+            .turn
             .runtime_status
             .update_channel("web", ChannelState::Running);
 
@@ -421,8 +394,8 @@ mod tests {
         assert!(resp.ok);
 
         // Simulate shutdown: accepting_inputs flipped off.
-        state.app_state.runtime_status.set_accepting_inputs(false);
-        state.app_state.runtime_status.set_shutdown_started(true);
+        state.turn.runtime_status.set_accepting_inputs(false);
+        state.turn.runtime_status.set_shutdown_started(true);
         let Json(resp) = status(State(state.clone())).await;
         assert!(!resp.accepting_inputs);
         assert!(resp.shutdown_started);
@@ -430,7 +403,7 @@ mod tests {
 
         // A critical task failure also flips ok to false even before shutdown.
         state
-            .app_state
+            .turn
             .runtime_status
             .record_critical_task_failure("web died");
         let Json(resp) = status(State(state)).await;

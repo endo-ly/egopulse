@@ -9,15 +9,15 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde_json::json;
 
-use crate::config::{AgentConfig, AgentId};
-use crate::conversation::{ConversationScope, SurfaceContext};
-use crate::llm::ToolDefinition;
-use crate::ports::channel::ChannelDirectory;
-use crate::storage::{MessageKind, StoredMessage, call_blocking};
 use crate::tools::{Tool, ToolExecutionContext, ToolResult, parse_params, schema_object};
-use crate::turn_contract::SubmitOutcome;
-use crate::turn_contract::{ResponseDelivery, ScheduledTurn, TurnInputKind, TurnSubmitter};
-use crate::turn_contract::{StopReason, evaluate_stop_conditions};
+use egopulse_core::config::{AgentConfig, AgentId};
+use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+use egopulse_core::messages::ToolDefinition;
+use egopulse_core::ports::channel::ChannelDirectory;
+use egopulse_core::turn_contract::SubmitOutcome;
+use egopulse_core::turn_contract::{ResponseDelivery, ScheduledTurn, TurnInputKind, TurnSubmitter};
+use egopulse_core::turn_contract::{StopReason, evaluate_stop_conditions};
+use egopulse_storage::storage::{StoredMessage, call_blocking};
 
 use super::{ToolErrorKind, sanitize_tool_result};
 
@@ -32,9 +32,9 @@ struct AgentSendParams {
 }
 
 pub struct AgentSendTool {
-    config_manager: Arc<crate::config::ConfigManager>,
-    db: Arc<crate::storage::Database>,
-    secret_db: Option<Arc<crate::storage::Database>>,
+    config_manager: Arc<egopulse_core::config::ConfigManager>,
+    db: Arc<egopulse_storage::storage::Database>,
+    secret_db: Option<Arc<egopulse_storage::storage::Database>>,
     channels: Arc<dyn ChannelDirectory>,
     /// Shared durable-turn intake. Injected at construction so the tool never
     /// holds a reference back to the whole `TurnContext`: it durably accepts its
@@ -50,11 +50,11 @@ impl AgentSendTool {
     /// Turn-provided snapshot takes precedence for the duration of that tool
     /// execution.
     pub fn new_with_manager(
-        db: Arc<crate::storage::Database>,
-        secret_db: Option<Arc<crate::storage::Database>>,
+        db: Arc<egopulse_storage::storage::Database>,
+        secret_db: Option<Arc<egopulse_storage::storage::Database>>,
         channels: Arc<dyn ChannelDirectory>,
         intake: Arc<dyn TurnSubmitter>,
-        config_manager: Arc<crate::config::ConfigManager>,
+        config_manager: Arc<egopulse_core::config::ConfigManager>,
     ) -> Self {
         Self {
             config_manager,
@@ -65,7 +65,7 @@ impl AgentSendTool {
         }
     }
 
-    fn db_for(&self, scope: ConversationScope) -> Arc<crate::storage::Database> {
+    fn db_for(&self, scope: ConversationScope) -> Arc<egopulse_storage::storage::Database> {
         match scope {
             ConversationScope::Normal => Arc::clone(&self.db),
             ConversationScope::Secret => Arc::clone(
@@ -270,14 +270,13 @@ impl Tool for AgentSendTool {
         // 1. Save to Channel Log
         let message_id = uuid::Uuid::new_v4().to_string();
         let chat_id = context.chat_id;
-        let mut stored = StoredMessage::tool(
+        let mut stored = StoredMessage::agent_send(
             context.channel_log_chat_id.unwrap_or(chat_id),
             context.agent_id.clone(),
             target_id.clone(),
             display_text.clone(),
         );
         stored.id = message_id;
-        stored.message_kind = MessageKind::AgentSend;
 
         if let Err(error) = call_blocking(self.db_for(context.scope), move |db| {
             db.store_message_only(&stored)
@@ -319,13 +318,14 @@ impl Tool for AgentSendTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AgentConfig, AgentId};
-    use crate::test_util::TestChannelRegistry;
-    use crate::test_util::{build_sleep_state, test_config};
+    use crate::test_support::TestChannelRegistry;
+    use crate::test_support::build_sleep_state;
     use crate::tools::Tool;
     use crate::tools::ToolExecutionContext;
     use crate::turn::TurnContext;
-    use crate::turn_contract::deserialize_scheduled_turn;
+    use egopulse_core::config::{AgentConfig, AgentId};
+    use egopulse_core::test_support::test_config;
+    use egopulse_core::turn_contract::deserialize_scheduled_turn;
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -353,14 +353,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(dir.path().to_str().expect("utf8"));
         config.agents = agents;
-        let db = Arc::new(crate::storage::Database::new(&config.db_path()).expect("db"));
+        let db =
+            Arc::new(egopulse_storage::test_support::open_database(&config.db_path()).expect("db"));
         let channels = Arc::new(TestChannelRegistry::new());
         AgentSendTool::new_with_manager(
             db,
             None,
             channels,
-            Arc::new(crate::test_util::TestTurnIntake::new()),
-            Arc::new(crate::config::ConfigManager::new(config, None)),
+            Arc::new(crate::test_support::TestTurnIntake::new()),
+            Arc::new(egopulse_core::config::ConfigManager::new(config, None)),
         )
     }
 
@@ -376,7 +377,7 @@ mod tests {
         // Mirrors `start_channels`, which flips intake on before serving input.
         state.supervisor.start_accepting();
         let state_arc = Arc::new(state);
-        let intake = Arc::new(crate::test_util::TestTurnIntake::new());
+        let intake = Arc::new(crate::test_support::TestTurnIntake::new());
         let tool = AgentSendTool::new_with_manager(
             Arc::clone(&state_arc.db),
             None,
@@ -487,11 +488,9 @@ mod tests {
         );
 
         let mut context = test_context_with_agent("lyre");
-        context.config_snapshot = Some(Arc::new(crate::config::manager::ConfigSnapshot::new(
-            2,
-            snapshot_config,
-            None,
-        )));
+        context.config_snapshot = Some(Arc::new(
+            egopulse_core::config::manager::ConfigSnapshot::new(2, snapshot_config, None),
+        ));
         let result = tool
             .execute(
                 json!({"to": "snapshot-only", "message": "use fixed config"}),
@@ -601,7 +600,7 @@ mod tests {
         // Assert on the durable rows themselves: the second submit's await
         // points let the spawned executor advance the first turn's state, so a
         // resumable-state scan is not a stable view of "how many turns exist".
-        let conn = state.db.get_conn().expect("conn");
+        let conn = egopulse_storage::test_support::connection(&state.db).expect("conn");
         let request_keys: Vec<String> = conn
             .prepare("SELECT request_key FROM turn_runs ORDER BY request_key")
             .expect("prepare")
@@ -686,7 +685,8 @@ mod tests {
     async fn agent_send_no_channel_log_without_app_state() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(dir.path().to_str().expect("utf8"));
-        let db = Arc::new(crate::storage::Database::new(&config.db_path()).expect("db"));
+        let db =
+            Arc::new(egopulse_storage::test_support::open_database(&config.db_path()).expect("db"));
         let channels = Arc::new(TestChannelRegistry::new());
 
         // Create the channel_log chat so messages could be stored
@@ -703,8 +703,8 @@ mod tests {
             Arc::clone(&db),
             None,
             channels,
-            Arc::new(crate::test_util::TestTurnIntake::new()),
-            Arc::new(crate::config::ConfigManager::new(config, None)),
+            Arc::new(crate::test_support::TestTurnIntake::new()),
+            Arc::new(egopulse_core::config::ConfigManager::new(config, None)),
         );
         let ctx = ToolExecutionContext {
             chat_id: 1,
@@ -747,7 +747,8 @@ mod tests {
     async fn agent_send_no_side_effects_without_app_state() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = test_config(dir.path().to_str().expect("utf8"));
-        let db = Arc::new(crate::storage::Database::new(&config.db_path()).expect("db"));
+        let db =
+            Arc::new(egopulse_storage::test_support::open_database(&config.db_path()).expect("db"));
         let channels = Arc::new(TestChannelRegistry::new());
 
         let log_chat_id = call_blocking(Arc::clone(&db), |db| {
@@ -762,8 +763,8 @@ mod tests {
             Arc::clone(&db),
             None,
             channels,
-            Arc::new(crate::test_util::TestTurnIntake::new()),
-            Arc::new(crate::config::ConfigManager::new(config, None)),
+            Arc::new(crate::test_support::TestTurnIntake::new()),
+            Arc::new(egopulse_core::config::ConfigManager::new(config, None)),
         );
         let ctx = ToolExecutionContext {
             chat_id: 1,
@@ -801,18 +802,19 @@ mod tests {
 #[cfg(test)]
 mod integration_tests {
     use super::*;
-    use crate::config::{AgentConfig, AgentId};
-    use crate::storage::{MessageKind, SenderKind, call_blocking};
-    use crate::test_util::TestChannelRegistry;
-    use crate::test_util::{build_sleep_state, test_config};
+    use crate::test_support::TestChannelRegistry;
+    use crate::test_support::build_sleep_state;
     use crate::tools::Tool;
     use crate::turn::TurnContext;
-    use crate::turn_contract::deserialize_scheduled_turn;
+    use egopulse_core::config::{AgentConfig, AgentId};
+    use egopulse_core::test_support::test_config;
+    use egopulse_core::turn_contract::deserialize_scheduled_turn;
+    use egopulse_storage::storage::{MessageKind, SenderKind, call_blocking};
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    fn multi_agent_config(state_root: &str) -> crate::config::Config {
+    fn multi_agent_config(state_root: &str) -> egopulse_core::config::Config {
         let mut config = test_config(state_root);
         config.agents = HashMap::from([
             (
@@ -841,16 +843,20 @@ mod integration_tests {
     }
 
     fn multi_agent_tool(
-        config: &crate::config::Config,
-    ) -> (AgentSendTool, Arc<crate::storage::Database>) {
-        let db = Arc::new(crate::storage::Database::new(&config.db_path()).expect("db"));
+        config: &egopulse_core::config::Config,
+    ) -> (AgentSendTool, Arc<egopulse_storage::storage::Database>) {
+        let db =
+            Arc::new(egopulse_storage::test_support::open_database(&config.db_path()).expect("db"));
         let channels = Arc::new(TestChannelRegistry::new());
         let tool = AgentSendTool::new_with_manager(
             Arc::clone(&db),
             None,
             channels,
-            Arc::new(crate::test_util::TestTurnIntake::new()),
-            Arc::new(crate::config::ConfigManager::new(config.clone(), None)),
+            Arc::new(crate::test_support::TestTurnIntake::new()),
+            Arc::new(egopulse_core::config::ConfigManager::new(
+                config.clone(),
+                None,
+            )),
         );
         (tool, db)
     }
@@ -862,7 +868,7 @@ mod integration_tests {
         let state = build_sleep_state(config.clone(), None);
         state.supervisor.start_accepting();
         let state_arc = Arc::new(state);
-        let intake = Arc::new(crate::test_util::TestTurnIntake::new());
+        let intake = Arc::new(crate::test_support::TestTurnIntake::new());
         let tool = AgentSendTool::new_with_manager(
             Arc::clone(&state_arc.db),
             None,
@@ -910,31 +916,29 @@ mod integration_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let config_path = dir.path().join("egopulse.config.yaml");
         let mut config = multi_agent_config(dir.path().to_str().expect("utf8"));
+        egopulse_core::test_support::set_channel_auth_token(
+            &mut config,
+            &egopulse_core::config::ChannelName::new("web"),
+            "web-test-token",
+        );
         config.default_agent = AgentId::new("lyre");
         config.default_model = Some("old-global-model".to_string());
         config.max_history_messages = 7;
-        let web = config
-            .channels
-            .get_mut(&crate::config::ChannelName::new("web"))
-            .expect("web channel");
-        web.auth_token = Some(crate::config::secret_ref::ResolvedValue::Literal(
-            "web-test-token".to_string(),
-        ));
-        web.file_auth_token = Some(yaml_serde::Value::String("web-test-token".to_string()));
         let provider = config
             .providers
-            .get_mut(&crate::config::ProviderId::new("openai"))
+            .get_mut(&egopulse_core::config::ProviderId::new("openai"))
             .expect("openai provider");
         provider.default_model = "old-provider-model".to_string();
         provider.models.insert(
             "old-provider-model".to_string(),
-            crate::config::ModelConfig::default(),
+            egopulse_core::config::ModelConfig::default(),
         );
-        crate::config::persist::save_config_with_secrets(&config, &config_path)
+        egopulse_core::config::persist::save_config_with_secrets(&config, &config_path)
             .expect("save initial config");
         // Reload resolves LOG_LEVEL from the environment before the file, while
         // the initial state comes from `config`; pin it so reload sees no change.
-        let _log_level = crate::test_util::EnvVarGuard::set("LOG_LEVEL", &config.log_level);
+        let _log_level =
+            egopulse_core::test_support::EnvVarGuard::set("LOG_LEVEL", &config.log_level);
 
         let provider = crate::agent_loop::test_support::RecordingProvider::new(
             vec![Ok(crate::llm::MessagesResponse {
@@ -945,7 +949,7 @@ mod integration_tests {
             })],
             vec![0],
         );
-        let state = crate::test_util::build_state_with_config(
+        let state = crate::test_support::build_state_with_config(
             config.clone(),
             Some(Arc::new(provider.clone())),
             Some(config_path.clone()),
@@ -954,7 +958,7 @@ mod integration_tests {
         );
         state.supervisor.start_accepting();
         let state = Arc::new(state);
-        let intake = Arc::new(crate::test_util::TestTurnIntake::new());
+        let intake = Arc::new(crate::test_support::TestTurnIntake::new());
         let tool = AgentSendTool::new_with_manager(
             Arc::clone(&state.db),
             None,
@@ -969,7 +973,7 @@ mod integration_tests {
             turn_id: "blocker".to_string(),
             origin_id: "blocker-origin".to_string(),
             context: {
-                let mut context = crate::conversation::SurfaceContext::new(
+                let mut context = egopulse_core::conversation::SurfaceContext::new(
                     "discord".to_string(),
                     "scheduler".to_string(),
                     "123".to_string(),
@@ -987,7 +991,7 @@ mod integration_tests {
         };
         assert!(matches!(
             state.turn_scheduler.submit(blocker),
-            crate::turn_contract::ScheduleResult::Started(_)
+            egopulse_core::turn_contract::ScheduleResult::Started(_)
         ));
 
         let mut parent_context = test_context_with_agent("lyre");
@@ -1011,11 +1015,11 @@ mod integration_tests {
         reloaded.max_history_messages = 99;
         reloaded
             .providers
-            .get_mut(&crate::config::ProviderId::new("openai"))
+            .get_mut(&egopulse_core::config::ProviderId::new("openai"))
             .expect("openai provider")
             .default_model = "new-provider-model".to_string();
         reloaded.agents.remove(&AgentId::new("vega"));
-        crate::config::persist::save_config_with_secrets(&reloaded, &config_path)
+        egopulse_core::config::persist::save_config_with_secrets(&reloaded, &config_path)
             .expect("save reloaded config");
         state
             .config_manager
@@ -1040,7 +1044,7 @@ mod integration_tests {
             queued_snapshot
                 .config
                 .providers
-                .get(&crate::config::ProviderId::new("openai"))
+                .get(&egopulse_core::config::ProviderId::new("openai"))
                 .expect("old provider")
                 .default_model,
             "old-provider-model"
@@ -1137,7 +1141,7 @@ mod integration_tests {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].message_kind, MessageKind::AgentSend);
         assert_eq!(messages[0].sender_id, "lyre");
-        assert_eq!(messages[0].sender_kind, SenderKind::Tool);
+        assert_eq!(messages[0].sender_kind, SenderKind::Assistant);
         assert_eq!(messages[0].recipient_agent_id.as_deref(), Some("vega"));
         assert!(messages[0].content.contains("[Lyre → Vega]"));
         assert!(messages[0].content.contains("check this design"));
@@ -1201,15 +1205,15 @@ mod integration_tests {
     async fn existing_tools_not_affected() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = test_config(dir.path().to_str().expect("utf8"));
-        let skills = Arc::new(crate::skills::SkillManager::from_dirs(
+        let skills = Arc::new(egopulse_core::skills::SkillManager::from_dirs(
             config.user_skills_dir().expect("user_skills_dir"),
             config.skills_dir().expect("skills_dir"),
         ));
         let registry = crate::tools::ToolRegistry::new(
             &config,
             skills,
-            crate::test_util::state_root_dotenv(&config),
-            crate::test_util::unisolated_bash(),
+            crate::test_support::state_root_dotenv(&config),
+            crate::test_support::unisolated_bash(),
         );
 
         assert!(registry.is_read_only("read").await);

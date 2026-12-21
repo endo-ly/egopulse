@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/egopulse-runtime", "crates/egopulse-channels"]
+members = [".", "crates/egopulse-core", "crates/egopulse-storage", "crates/egopulse-runtime", "crates/egopulse-channels"]
 resolver = "3"
 
 [package]
@@ -24,6 +24,8 @@ clap = { version = "4.6", features = ["derive"] }
 dialoguer = "0.12.0"
 dirs = "6.0"
 egopulse-channels = { path = "crates/egopulse-channels", default-features = false }
+egopulse-core = { path = "crates/egopulse-core" }
+egopulse-storage = { path = "crates/egopulse-storage" }
 egopulse-runtime = { path = "crates/egopulse-runtime" }
 fs2 = "0.4"
 flate2 = "1.0"
@@ -38,8 +40,6 @@ thiserror = "2.0"
 tokio = { version = "1.52", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 tracing = "0.1"
-url = "2.5"
-uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 yaml_serde = "0.10"
 
@@ -47,9 +47,9 @@ yaml_serde = "0.10"
 libc = "0.2"
 rusqlite = { version = "0.41", features = ["bundled"] }
 secrecy = "0.10"
+egopulse-core = { path = "crates/egopulse-core", features = ["test-support"] }
+egopulse-storage = { path = "crates/egopulse-storage", features = ["test-support"] }
 egopulse-runtime = { path = "crates/egopulse-runtime", features = ["test-support"] }
 serial_test = "3.4"
-tempfile = "3.27"
 tokio = { version = "1.52", features = ["test-util"] }
-tower = { version = "0.5", features = ["util"] }
 wiremock = "0.6"

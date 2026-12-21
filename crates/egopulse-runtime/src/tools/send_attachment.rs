@@ -10,10 +10,10 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 
-use crate::conversation::ConversationScope;
-use crate::llm::ToolDefinition;
-use crate::ports::channel::{ChannelDirectory, PreparedAttachment};
-use crate::storage::{Database, call_blocking};
+use egopulse_core::conversation::ConversationScope;
+use egopulse_core::messages::ToolDefinition;
+use egopulse_core::ports::channel::{ChannelDirectory, PreparedAttachment};
+use egopulse_storage::storage::{Database, call_blocking};
 
 use super::path_guard;
 use super::search::resolve_workspace_path;
@@ -235,13 +235,13 @@ impl Tool for SendAttachmentTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::TestChannelRegistry;
+    use crate::test_support::TestChannelRegistry;
     use async_trait::async_trait;
     use serde_json::json;
     use std::sync::Mutex;
 
-    use crate::attachment::AttachmentInfo;
-    use crate::ports::channel::ChannelAdapter;
+    use egopulse_core::attachment::AttachmentInfo;
+    use egopulse_core::ports::channel::ChannelAdapter;
 
     #[derive(Clone)]
     struct ReceivedAttachment {
@@ -283,7 +283,7 @@ mod tests {
         SendAttachmentTool::new(
             state_root.to_path_buf(),
             Arc::new(TestChannelRegistry::new()),
-            Arc::new(Database::new(&db_path).expect("database")),
+            Arc::new(egopulse_storage::test_support::open_database(&db_path).expect("database")),
             None,
         )
     }
@@ -313,7 +313,7 @@ mod tests {
     async fn execute_requires_attachment_path_even_with_text() {
         let dir = tempfile::tempdir().expect("tempdir");
         let tool = test_tool(dir.path());
-        let context = crate::test_util::test_tool_context();
+        let context = crate::test_support::test_tool_context();
 
         let missing_path = tool.execute(json!({}), &context).await;
         assert!(missing_path.is_error);
@@ -353,7 +353,10 @@ mod tests {
         let mut channels = TestChannelRegistry::new();
         channels.register(adapter);
 
-        let db = Arc::new(Database::new(&dir.path().join("egopulse.db")).expect("database"));
+        let db = Arc::new(
+            egopulse_storage::test_support::open_database(&dir.path().join("egopulse.db"))
+                .expect("database"),
+        );
         let chat_id = db
             .resolve_or_create_chat_id("cli", "cli:attachment", "cli", "default")
             .expect("chat id");
@@ -363,7 +366,7 @@ mod tests {
             Arc::clone(&db),
             None,
         );
-        let mut context = crate::test_util::test_tool_context();
+        let mut context = crate::test_support::test_tool_context();
         context.chat_id = chat_id;
 
         let result = tool
@@ -406,7 +409,10 @@ mod tests {
         let mut channels = TestChannelRegistry::new();
         channels.register(adapter);
 
-        let db = Arc::new(Database::new(&dir.path().join("egopulse.db")).expect("database"));
+        let db = Arc::new(
+            egopulse_storage::test_support::open_database(&dir.path().join("egopulse.db"))
+                .expect("database"),
+        );
         let chat_id = db
             .resolve_or_create_chat_id("cli", "cli:attachment", "cli", "default")
             .expect("chat id");
@@ -416,7 +422,7 @@ mod tests {
             Arc::clone(&db),
             None,
         );
-        let mut context = crate::test_util::test_tool_context();
+        let mut context = crate::test_support::test_tool_context();
         context.chat_id = chat_id;
 
         // Act

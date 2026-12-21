@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::auth;
 use super::stream::{SendRequest, accept_web_input};
 use super::{RunEvent, RunLookupError, WEB_ACTOR, WebState};
-use egopulse_runtime::conversation::{ConversationChanged, ConversationScope};
+use egopulse_core::conversation::{ConversationChanged, ConversationScope};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -229,7 +229,7 @@ pub(super) async fn ws_handler(
     headers: HeaderMap,
     State(state): State<WebState>,
 ) -> impl IntoResponse {
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     if !auth::is_ws_origin_allowed(&headers, &snapshot.config) {
         return (
             StatusCode::FORBIDDEN,
@@ -401,7 +401,7 @@ fn handle_connect(
         .is_err();
     }
 
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     if !auth::is_valid_ws_token(&snapshot.config, payload.auth_token.as_deref()) {
         return send_error(
             context.tx,
@@ -444,7 +444,7 @@ fn spawn_session_event_forwarder(
     tx: mpsc::UnboundedSender<Message>,
     cancel: CancellationToken,
 ) {
-    let events = state.app_state.conversation_events.subscribe();
+    let events = state.turn.conversation_events.subscribe();
     tokio::spawn(forward_session_events(events, tx, cancel));
 }
 
@@ -998,9 +998,10 @@ mod tests {
     use crate::web::RUN_HISTORY_LIMIT;
     use crate::web::RunHub;
     use crate::web::stream::resolve_send_request;
-    use egopulse_runtime::error::LlmError;
-    use egopulse_runtime::llm::{LlmProvider, Message as LlmMessage, MessagesResponse};
-    use egopulse_runtime::test_util::build_state_with_provider;
+    use egopulse_core::error::LlmError;
+    use egopulse_core::messages::Message as LlmMessage;
+    use egopulse_runtime::llm::{LlmProvider, MessagesResponse};
+    use egopulse_runtime::test_support::build_state_with_provider;
 
     fn collect_text_messages(rx: &mut mpsc::UnboundedReceiver<Message>) -> Vec<String> {
         let mut result = Vec::new();
@@ -1044,7 +1045,7 @@ mod tests {
             &self,
             _system: &str,
             _messages: Arc<Vec<LlmMessage>>,
-            _tools: Option<Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, LlmError> {
             Ok(MessagesResponse {
                 content: "stub reply".to_string(),
@@ -1058,7 +1059,7 @@ mod tests {
             &self,
             system: &str,
             messages: Arc<Vec<LlmMessage>>,
-            tools: Option<Arc<Vec<egopulse_runtime::llm::ToolDefinition>>>,
+            tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, LlmError> {
             let _ = on_delta;
@@ -1070,7 +1071,9 @@ mod tests {
         let state_root = dir.path().to_string_lossy().to_string();
         let app_state = build_state_with_provider(&state_root, Box::new(StubLlm));
         WebState {
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::new(app_state.clone()),
+            mcp_manager: None,
+            instance_lock_held: false,
             config_path: None,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
@@ -1636,19 +1639,19 @@ mod tests {
         );
         assert!(matches!(
             state
-                .app_state
+                .turn
                 .turn_scheduler
-                .submit(egopulse_runtime::turn_contract::ScheduledTurn {
+                .submit(egopulse_core::turn_contract::ScheduledTurn {
                     turn_id: "active-turn".to_string(),
                     origin_id: "active-origin".to_string(),
                     context: active_context,
                     input: "active".to_string(),
-                    input_kind: egopulse_runtime::turn_contract::TurnInputKind::Direct,
+                    input_kind: egopulse_core::turn_contract::TurnInputKind::Direct,
                     config_snapshot: None,
                     received_at: None,
-                    response_delivery: egopulse_runtime::turn_contract::ResponseDelivery::Channel,
+                    response_delivery: egopulse_core::turn_contract::ResponseDelivery::Channel,
                 }),
-            egopulse_runtime::turn_contract::ScheduleResult::Started(_)
+            egopulse_core::turn_contract::ScheduleResult::Started(_)
         ));
 
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
@@ -1691,7 +1694,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_web_state(&dir);
         let chat_id = state
-            .app_state
+            .turn
             .db
             .resolve_or_create_chat_id(
                 "web",
@@ -1701,9 +1704,9 @@ mod tests {
             )
             .expect("create chat");
         let turn_id = match state
-            .app_state
+            .turn
             .db
-            .accept_or_get_turn(egopulse_runtime::storage::AcceptTurnParams {
+            .accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                 chat_id,
                 request_key: "active-turn-request",
                 config_revision: 1,
@@ -1714,13 +1717,10 @@ mod tests {
             })
             .expect("accept active turn")
         {
-            egopulse_runtime::storage::AcceptOutcome::Created(run) => run.turn_id,
-            egopulse_runtime::storage::AcceptOutcome::Existing(_) => panic!("expected new turn"),
+            egopulse_storage::storage::AcceptOutcome::Created(run) => run.turn_id,
+            egopulse_storage::storage::AcceptOutcome::Existing(_) => panic!("expected new turn"),
         };
-        state
-            .app_state
-            .db
-            .get_conn()
+        egopulse_storage::test_support::connection(&state.turn.db)
             .expect("connection")
             .execute(
                 "UPDATE turn_runs SET state = 'tools_pending' WHERE turn_id = ?1",
@@ -1774,7 +1774,7 @@ mod tests {
         assert_eq!(response["payload"]["runId"], turn_id);
         assert_eq!(response["payload"]["status"], "queued");
         let staged = state
-            .app_state
+            .turn
             .db
             .list_staged_user_messages(&turn_id)
             .expect("staged message");
@@ -1789,10 +1789,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_web_state(&dir);
         let chat_count = |state: &WebState| {
-            state
-                .app_state
-                .db
-                .get_conn()
+            egopulse_storage::test_support::connection(&state.turn.db)
                 .expect("connection")
                 .query_row("SELECT COUNT(*) FROM chats", [], |row| row.get::<_, i64>(0))
                 .expect("count chats")
@@ -2254,7 +2251,7 @@ mod tests {
     #[tokio::test]
     async fn ws_forwards_normal_scope_session_events() {
         // Arrange
-        let bus = egopulse_runtime::conversation::ConversationEventBus::new(4);
+        let bus = egopulse_core::conversation::ConversationEventBus::new(4);
         let events = bus.subscribe();
         let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
         let cancel = CancellationToken::new();
@@ -2262,11 +2259,11 @@ mod tests {
 
         // Act: a secret-scope event is invisible to the Web UI, while a
         // normal-scope event must be forwarded.
-        bus.publish(egopulse_runtime::conversation::ConversationChanged {
+        bus.publish(egopulse_core::conversation::ConversationChanged {
             scope: ConversationScope::Secret,
             chat_id: 1,
         });
-        bus.publish(egopulse_runtime::conversation::ConversationChanged {
+        bus.publish(egopulse_core::conversation::ConversationChanged {
             scope: ConversationScope::Normal,
             chat_id: 42,
         });
@@ -2294,10 +2291,10 @@ mod tests {
     #[tokio::test]
     async fn ws_requests_resync_when_session_events_lag() {
         // Arrange: leave the receiver behind so the first recv reports the gap.
-        let bus = egopulse_runtime::conversation::ConversationEventBus::new(1);
+        let bus = egopulse_core::conversation::ConversationEventBus::new(1);
         let events = bus.subscribe();
         for chat_id in 0..3 {
-            bus.publish(egopulse_runtime::conversation::ConversationChanged {
+            bus.publish(egopulse_core::conversation::ConversationChanged {
                 scope: ConversationScope::Normal,
                 chat_id,
             });

@@ -7,7 +7,7 @@
 use serde::Serialize;
 use std::sync::Arc;
 
-use crate::attachment::AttachmentInfo;
+use egopulse_core::attachment::AttachmentInfo;
 
 /// Represents internal events emitted while the agent processes a turn.
 ///
@@ -73,7 +73,7 @@ pub enum AgentEvent {
         assistant_message_id: String,
         text: String,
         /// Why the model stopped early, when this is a truncated answer.
-        finish_reason: Option<crate::llm::TruncationReason>,
+        finish_reason: Option<egopulse_core::messages::TruncationReason>,
         terminal: bool,
     },
     /// Error occurred. `terminal` is false when the shared interaction still

@@ -11,18 +11,18 @@ use super::intake::{AcceptedScheduledTurn, accept_scheduled_turn};
 use super::observer::{TurnObserver, TurnOutcome};
 use super::progress::ToolProgressCoordinator;
 use crate::agent_loop::{resume_input_committed_turn, resume_tools_completed_turn};
-use crate::config::manager::ConfigSnapshot;
-use crate::conversation::{ConversationScope, SurfaceContext};
-use crate::error::EgoPulseError;
-use crate::observability::metrics;
-use crate::observability::status::RuntimeStatus;
-use crate::storage::{
-    DISPATCHER_BATCH_LIMIT, DURABLE_PAYLOAD_INVALID_ERROR_KIND, Database, Recovery, RecoverySource,
-    RecoveryState, TurnFailure, TurnRunState, call_blocking,
-};
-use crate::turn_contract::{
+use egopulse_core::config::manager::ConfigSnapshot;
+use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+use egopulse_core::error::EgoPulseError;
+use egopulse_core::observability::metrics;
+use egopulse_core::observability::status::RuntimeStatus;
+use egopulse_core::turn_contract::{
     ORIGIN_TTL, RejectReason, ResponseDelivery, ScheduleResult, ScheduledTurn, StopReason,
     SubmitOutcome, TurnInputKind, deserialize_scheduled_turn,
+};
+use egopulse_storage::storage::{
+    DISPATCHER_BATCH_LIMIT, DURABLE_PAYLOAD_INVALID_ERROR_KIND, Database, Recovery, RecoverySource,
+    RecoveryState, TurnFailure, TurnRunState, call_blocking,
 };
 
 // ---------------------------------------------------------------------------
@@ -450,7 +450,7 @@ async fn dispatch_durable_turns_for_scope(
         .map_err(EgoPulseError::from)?;
 
         let batch_len = batch.len();
-        for crate::storage::DurablePendingTurn {
+        for egopulse_storage::storage::DurablePendingTurn {
             turn_id,
             accepted_at,
             scheduled_request_json: json,
@@ -504,7 +504,7 @@ async fn terminalize_invalid_durable_turn(
                 "terminalized durable turn with invalid payload"
             );
         }
-        Err(crate::error::StorageError::Conflict(_)) => {
+        Err(egopulse_core::error::StorageError::Conflict(_)) => {
             tracing::debug!(
                 scope = %scope,
                 turn_id,
@@ -525,8 +525,8 @@ async fn retry_durable_storage_write<Attempt, WriteFuture, IsAlreadyDone>(
 ) -> Result<(), EgoPulseError>
 where
     Attempt: FnMut() -> WriteFuture,
-    WriteFuture: std::future::Future<Output = Result<(), crate::error::StorageError>>,
-    IsAlreadyDone: Fn(&crate::error::StorageError) -> bool,
+    WriteFuture: std::future::Future<Output = Result<(), egopulse_core::error::StorageError>>,
+    IsAlreadyDone: Fn(&egopulse_core::error::StorageError) -> bool,
 {
     let mut backoff = Duration::from_millis(50);
     const MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -591,7 +591,7 @@ where
 /// Returns [`EgoPulseError`] only when shutdown begins mid-retry.
 async fn persist_turn_rejection(
     state: &TurnContext,
-    scope: crate::conversation::ConversationScope,
+    scope: egopulse_core::conversation::ConversationScope,
     turn_id: &str,
     reason: &str,
     note: &str,
@@ -626,7 +626,7 @@ async fn persist_turn_rejection(
                         TurnFailure::with_public(
                             &reason,
                             &note,
-                            crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE,
+                            egopulse_core::error::TURN_UNCERTAIN_PUBLIC_MESSAGE,
                         ),
                     ),
                 }
@@ -635,7 +635,8 @@ async fn persist_turn_rejection(
         |error| {
             matches!(
                 error,
-                crate::error::StorageError::NotFound(_) | crate::error::StorageError::Conflict(_)
+                egopulse_core::error::StorageError::NotFound(_)
+                    | egopulse_core::error::StorageError::Conflict(_)
             )
         },
     )
@@ -656,7 +657,7 @@ async fn persist_turn_rejection(
 /// Returns [`EgoPulseError`] only when shutdown begins mid-retry.
 async fn persist_origin_terminal_reason(
     state: &TurnContext,
-    scope: crate::conversation::ConversationScope,
+    scope: egopulse_core::conversation::ConversationScope,
     origin_id: &str,
     reason: StopReason,
 ) -> Result<(), EgoPulseError> {
@@ -816,7 +817,7 @@ pub enum ObservedTurnSubmission {
         turn_id: String,
     },
     Existing {
-        run: Box<crate::storage::TurnRun>,
+        run: Box<egopulse_storage::storage::TurnRun>,
         observer: Option<TurnObserver>,
     },
 }
@@ -1087,7 +1088,7 @@ async fn load_durable_turn_state(
         .await
         {
             Ok(state) => return DurableTurnStateLookup::Found(state),
-            Err(crate::error::StorageError::NotFound(_)) => {
+            Err(egopulse_core::error::StorageError::NotFound(_)) => {
                 return DurableTurnStateLookup::Missing;
             }
             Err(error) => {
@@ -1208,7 +1209,7 @@ async fn begin_scheduled_turn(
 async fn truncated_finish_reason(
     state: &TurnContext,
     turn: &ScheduledTurn,
-) -> Option<crate::llm::TruncationReason> {
+) -> Option<egopulse_core::messages::TruncationReason> {
     let turn_id = turn.turn_id.clone();
     call_blocking(state.db_for(turn.context.scope), move |db| {
         db.get_turn_final_finish_reason(&turn_id)
@@ -1217,7 +1218,7 @@ async fn truncated_finish_reason(
     .ok()
     .flatten()
     .as_deref()
-    .and_then(crate::llm::TruncationReason::from_stored)
+    .and_then(egopulse_core::messages::TruncationReason::from_stored)
 }
 
 fn observer_key(turn: &ScheduledTurn) -> Option<&str> {
@@ -1281,7 +1282,7 @@ async fn execute_and_publish_scheduled_turn(
 
     let started_at = chrono::Utc::now().to_rfc3339();
     let started = std::time::Instant::now();
-    let runtime = state.turn_dependencies();
+    let runtime = state.turn_services();
     let turn_result = match current_state {
         Some(TurnRunState::InputCommitted) => {
             resume_input_committed_turn(
@@ -1514,7 +1515,7 @@ async fn drain_next_queued_turn(state: &TurnContext, session_key: &str) {
 /// Executes one agent turn while recording runtime activity and telemetry.
 ///
 /// The crate-visible helper accepts the shared [`TurnContext`], a
-/// [`crate::conversation::SurfaceContext`], and the user `input`, returning the
+/// [`egopulse_core::conversation::SurfaceContext`], and the user `input`, returning the
 /// generated response as `Result<String, EgoPulseError>`. It touches channel
 /// activity, records the completed turn, and records an error plus the
 /// `turn_failure` metric when execution fails.
@@ -1533,7 +1534,7 @@ pub async fn execute_observed_turn(
         .touch_channel_activity(&context.channel);
     let started_at = chrono::Utc::now().to_rfc3339();
     let started = std::time::Instant::now();
-    let runtime = state.turn_dependencies();
+    let runtime = state.turn_services();
     let result =
         crate::agent_loop::process_turn_with_events(&runtime, context, input, |_| {}).await;
     let duration = started.elapsed().as_secs_f64();
@@ -1575,7 +1576,7 @@ async fn execute_turn_with_progress_and_snapshot(
     let event_sender = evt_tx.clone();
     let observer_registry = Arc::clone(&state.turn_observers);
     let observer_key = observer_key.map(str::to_owned);
-    let runtime = state.turn_dependencies();
+    let runtime = state.turn_services();
     let result = crate::agent_loop::process_turn_with_events_and_snapshot_and_received_at(
         &runtime,
         context,
@@ -1601,7 +1602,7 @@ async fn execute_turn_with_progress_and_snapshot(
             .timeout(Duration::from_secs(15))
             .build()
             .unwrap_or_default();
-        crate::config::codex_auth::force_refresh_codex_token(&http).await;
+        egopulse_core::config::codex_auth::force_refresh_codex_token(&http).await;
     }
 
     // `evt_tx` を全て drop してから await する（さもないと coordinator が EOF を検出できずハングする）。
@@ -1629,7 +1630,7 @@ fn finish_observer(state: &TurnContext, turn: &ScheduledTurn, message: String) {
 }
 
 /// 当該チャネルで進捗表示が有効かを設定からルックアップする。
-fn tool_progress_enabled(config: &crate::config::Config, context: &SurfaceContext) -> bool {
+fn tool_progress_enabled(config: &egopulse_core::config::Config, context: &SurfaceContext) -> bool {
     let channel_config = config.channels.get(context.channel.as_str());
     match context.channel.as_str() {
         "discord" => channel_config
@@ -1668,12 +1669,12 @@ fn tool_progress_enabled(config: &crate::config::Config, context: &SurfaceContex
 async fn failure_text_for_delivery(state: &TurnContext, turn: &ScheduledTurn) -> String {
     persisted_failure_message(state, turn)
         .await
-        .unwrap_or_else(|| crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE.to_string())
+        .unwrap_or_else(|| egopulse_core::error::TURN_UNCERTAIN_PUBLIC_MESSAGE.to_string())
 }
 
 /// Reads the conversation entry the failure was recorded as.
 async fn persisted_failure_message(state: &TurnContext, turn: &ScheduledTurn) -> Option<String> {
-    let message_id = crate::storage::turn_failure_message_id(&turn.turn_id);
+    let message_id = egopulse_storage::storage::turn_failure_message_id(&turn.turn_id);
     call_blocking(state.db_for(turn.context.scope), move |db| {
         db.get_message_content(&message_id)
     })
@@ -1683,7 +1684,7 @@ async fn persisted_failure_message(state: &TurnContext, turn: &ScheduledTurn) ->
 }
 
 async fn send_turn_failure_to_channel(
-    adapter: Option<&dyn crate::ports::channel::ChannelAdapter>,
+    adapter: Option<&dyn egopulse_core::ports::channel::ChannelAdapter>,
     external_chat_id: &str,
     summary: &str,
 ) {
@@ -1750,7 +1751,7 @@ mod tests {
                         usage: None,
                     })
                 } else {
-                    Err(crate::error::LlmError::InvalidResponse(format!(
+                    Err(egopulse_core::error::LlmError::InvalidResponse(format!(
                         "follow-up {index} failed"
                     )))
                 }
@@ -1758,13 +1759,13 @@ mod tests {
             .collect();
         let provider = RecordingProvider::new(responses, vec![0, 0]);
         let provider_observer = provider.clone();
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
         ));
-        let mut context = crate::test_util::cli_context("terminal-follow-up-events");
+        let mut context = egopulse_core::test_support::cli_context("terminal-follow-up-events");
         context.request_key = "terminal-follow-up-client".to_string();
-        let chat_id = crate::agent_loop::resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = crate::agent_loop::resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("resolve chat");
         let scheduled = ScheduledTurn {
@@ -1783,11 +1784,11 @@ mod tests {
             .expect("observer should be registered");
         let mut events = observer.events;
         let completion = observer.completion;
-        let scheduled_json =
-            crate::turn_contract::serialize_scheduled_turn(&scheduled).expect("serialize route");
+        let scheduled_json = egopulse_core::turn_contract::serialize_scheduled_turn(&scheduled)
+            .expect("serialize route");
         let target_turn_id = call_blocking(Arc::clone(&state.db), {
             let scheduled_json = scheduled_json.clone();
-            move |db| match db.accept_or_get_turn(crate::storage::AcceptTurnParams {
+            move |db| match db.accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                 chat_id,
                 request_key: "original-request",
                 config_revision: 1,
@@ -1796,9 +1797,9 @@ mod tests {
                 origin_id: Some("original-origin"),
                 scheduled_request_json: Some(&scheduled_json),
             })? {
-                crate::storage::AcceptOutcome::Created(run) => Ok(run.turn_id),
-                crate::storage::AcceptOutcome::Existing(_) => {
-                    Err(crate::error::StorageError::Conflict(
+                egopulse_storage::storage::AcceptOutcome::Created(run) => Ok(run.turn_id),
+                egopulse_storage::storage::AcceptOutcome::Existing(_) => {
+                    Err(egopulse_core::error::StorageError::Conflict(
                         "expected target Turn to be new".to_string(),
                     ))
                 }
@@ -1809,7 +1810,7 @@ mod tests {
         call_blocking(Arc::clone(&state.db), {
             let target_turn_id = target_turn_id.clone();
             move |db| {
-                db.get_conn()?.execute(
+                egopulse_storage::test_support::connection(db)?.execute(
                     "UPDATE turn_runs SET state = 'tools_pending' WHERE turn_id = ?1",
                     rusqlite::params![&target_turn_id],
                 )?;
@@ -1829,18 +1830,19 @@ mod tests {
                     "recovered follow-up 2",
                     "2026-08-28T12:34:57Z",
                 )?;
-                db.get_conn()?.execute(
+                egopulse_storage::test_support::connection(db)?.execute(
                     "UPDATE turn_runs SET state = 'failed' WHERE turn_id = ?1",
                     rusqlite::params![&target_turn_id],
                 )?;
-                Ok::<(), crate::error::StorageError>(())
+                Ok::<(), egopulse_core::error::StorageError>(())
             }
         })
         .await
         .expect("seed terminal staged rows");
 
         let mut terminal_turn =
-            crate::turn_contract::deserialize_scheduled_turn(&scheduled_json).expect("decode");
+            egopulse_core::turn_contract::deserialize_scheduled_turn(&scheduled_json)
+                .expect("decode");
         terminal_turn.turn_id = target_turn_id;
         assert!(
             retain_observer_for_staged_follow_up(&state, &terminal_turn)
@@ -1899,9 +1901,7 @@ mod tests {
         let child_ids = ["cli:staged-follow-up-1", "cli:staged-follow-up-2"]
             .iter()
             .map(|request_key| {
-                state
-                    .db
-                    .get_conn()
+                egopulse_storage::test_support::connection(&state.db)
                     .expect("conn")
                     .query_row(
                         "SELECT turn_id FROM turn_runs WHERE request_key = ?1",
@@ -1920,7 +1920,7 @@ mod tests {
             ("cli:staged-follow-up-1", "recovered follow-up 1"),
             ("cli:staged-follow-up-2", "recovered follow-up 2"),
         ]) {
-            let conn = state.db.get_conn().expect("conn");
+            let conn = egopulse_storage::test_support::connection(&state.db).expect("conn");
             let stamped: Option<String> = conn
                 .query_row(
                     "SELECT input_message_id FROM turn_runs WHERE turn_id = ?1",
@@ -1996,7 +1996,7 @@ mod tests {
     fn record_turn_observation_uses_surface_trace_id_for_failures() {
         // Arrange
         let status = RuntimeStatus::new();
-        let mut context = crate::test_util::cli_context("trace-id");
+        let mut context = egopulse_core::test_support::cli_context("trace-id");
         context.trace_id = "trace-123".to_string();
         let result = Err(EgoPulseError::Internal("turn failed".to_string()));
 
@@ -2014,16 +2014,16 @@ mod tests {
     async fn execute_scheduled_turn_generates_trace_id() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         );
-        let context = crate::test_util::cli_context("sched-trace");
+        let context = egopulse_core::test_support::cli_context("sched-trace");
         assert!(context.trace_id.is_empty());
         let capture = TraceCapture::new();
         let _guard =
             tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
-        let turn = crate::turn_contract::ScheduledTurn {
+        let turn = egopulse_core::turn_contract::ScheduledTurn {
             turn_id: "turn-1".to_string(),
             context,
             input: "scheduled turn".to_string(),
@@ -2045,13 +2045,14 @@ mod tests {
 
     #[test]
     fn tool_progress_enabled_reads_channel_config_flag() {
-        use crate::config::{ChannelConfig, ChannelName, DiscordChannelConfig};
-        use crate::conversation::SurfaceContext;
+        use egopulse_core::config::{ChannelConfig, ChannelName, DiscordChannelConfig};
+        use egopulse_core::conversation::SurfaceContext;
         use std::collections::HashMap;
 
         // Arrange: discord channel 123 has tool_progress on, 456 off
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let mut config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         let mut discord_channels = HashMap::new();
         discord_channels.insert(
             123u64,
@@ -2117,11 +2118,11 @@ mod tests {
         // the failure path is important because it must also close the event
         // stream.
         let success_dir = tempfile::tempdir().expect("tempdir");
-        let success_state = crate::test_util::build_state_with_provider(
+        let success_state = crate::test_support::build_state_with_provider(
             success_dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         );
-        let success_context = crate::test_util::cli_context("progress-success");
+        let success_context = egopulse_core::test_support::cli_context("progress-success");
         let success_result = tokio::time::timeout(
             Duration::from_secs(10),
             execute_turn_with_progress_and_snapshot(
@@ -2140,16 +2141,16 @@ mod tests {
 
         let failure_dir = tempfile::tempdir().expect("tempdir");
         let failure_provider = RecordingProvider::new(
-            vec![Err(crate::error::LlmError::InvalidResponse(
+            vec![Err(egopulse_core::error::LlmError::InvalidResponse(
                 "stub failure".to_string(),
             ))],
             vec![0],
         );
-        let failure_state = crate::test_util::build_state_with_provider(
+        let failure_state = crate::test_support::build_state_with_provider(
             failure_dir.path().to_str().expect("utf8"),
             Box::new(failure_provider),
         );
-        let failure_context = crate::test_util::cli_context("progress-failure");
+        let failure_context = egopulse_core::test_support::cli_context("progress-failure");
         let failure_result = tokio::time::timeout(
             Duration::from_secs(10),
             execute_turn_with_progress_and_snapshot(
@@ -2175,7 +2176,7 @@ mod tests {
         let retry_provider = RecordingProvider::new(
             (0..retry_count)
                 .map(|_| {
-                    Err(crate::error::LlmError::ApiError {
+                    Err(egopulse_core::error::LlmError::ApiError {
                         status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
                         body_preview: "test failure".to_string(),
                         retry_after_secs: None,
@@ -2185,11 +2186,11 @@ mod tests {
             vec![0; retry_count],
         );
         let retry_observer = retry_provider.clone();
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(retry_provider),
         );
-        let context = crate::test_util::cli_context("retryable-failure");
+        let context = egopulse_core::test_support::cli_context("retryable-failure");
 
         // Act
         let result = execute_turn_with_progress_and_snapshot(
@@ -2212,7 +2213,7 @@ mod tests {
             retry_count,
             "LLM must be retried up to MAX_ATTEMPTS within the same iteration"
         );
-        let conn = state.db.get_conn().expect("connection");
+        let conn = egopulse_storage::test_support::connection(&state.db).expect("connection");
         let user_messages: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM messages WHERE sender_kind = 'user'",
@@ -2234,7 +2235,7 @@ mod tests {
     /// Reads the terminal state, the operator diagnostic, and the conversation
     /// entry a failed Turn recorded.
     fn read_failure(state: &TurnContext) -> FailureFacts {
-        let conn = state.db.get_conn().expect("connection");
+        let conn = egopulse_storage::test_support::connection(&state.db).expect("connection");
         let (turn_state, diagnostic): (String, String) = conn
             .query_row("SELECT state, error_message FROM turn_runs", [], |row| {
                 Ok((row.get(0)?, row.get(1)?))
@@ -2266,7 +2267,7 @@ mod tests {
         let provider = RecordingProvider::new(
             (0..retry_count)
                 .map(|_| {
-                    Err(crate::error::LlmError::ApiError {
+                    Err(egopulse_core::error::LlmError::ApiError {
                         status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
                         body_preview: "test failure".to_string(),
                         retry_after_secs: None,
@@ -2280,11 +2281,11 @@ mod tests {
         } else {
             provider
         };
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
         );
-        let mut context = crate::test_util::cli_context(request_key);
+        let mut context = egopulse_core::test_support::cli_context(request_key);
         context.channel = "web".to_string();
         context.chat_type = "web".to_string();
 
@@ -2320,7 +2321,7 @@ mod tests {
         let request_key = context.request_key.clone();
         let run = match state
             .db
-            .accept_or_get_turn(crate::storage::AcceptTurnParams {
+            .accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                 chat_id,
                 request_key: &request_key,
                 config_revision: 1,
@@ -2331,8 +2332,8 @@ mod tests {
             })
             .expect("accept")
         {
-            crate::storage::AcceptOutcome::Created(run)
-            | crate::storage::AcceptOutcome::Existing(run) => run,
+            egopulse_storage::storage::AcceptOutcome::Created(run)
+            | egopulse_storage::storage::AcceptOutcome::Existing(run) => run,
         };
         let turn_id = run.turn_id.clone();
         state
@@ -2356,11 +2357,11 @@ mod tests {
     async fn delivery_text_prefers_the_entry_and_falls_back_neutral() {
         // Arrange: a failed Turn whose conversation entry already exists.
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         );
-        let context = crate::test_util::cli_context("delivery-text");
+        let context = egopulse_core::test_support::cli_context("delivery-text");
         let turn = seed_failed_turn(
             &state,
             &context,
@@ -2382,7 +2383,10 @@ mod tests {
         let fallback = failure_text_for_delivery(&state, &missing).await;
 
         // Assert: an unknown outcome must not invite a retry.
-        assert_eq!(fallback, crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE);
+        assert_eq!(
+            fallback,
+            egopulse_core::error::TURN_UNCERTAIN_PUBLIC_MESSAGE
+        );
     }
 
     #[tokio::test]
@@ -2426,7 +2430,7 @@ mod tests {
             failure.content,
             format!(
                 "{}\nEgoPulse will try to continue automatically in about 5 minutes.",
-                crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE
+                egopulse_core::error::TURN_UNCERTAIN_PUBLIC_MESSAGE
             )
         );
     }
@@ -2435,8 +2439,8 @@ mod tests {
     #[serial_test::serial]
     async fn scheduled_turn_logs_route_by_conversation_scope() {
         use crate::llm::MessagesResponse;
-        use crate::storage::call_blocking;
-        use crate::turn_contract::ScheduledTurn;
+        use egopulse_core::turn_contract::ScheduledTurn;
+        use egopulse_storage::storage::call_blocking;
 
         // Arrange: state with secret DB + recording provider
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2449,17 +2453,17 @@ mod tests {
             })],
             vec![0],
         );
-        let mut state = crate::test_util::build_state_with_provider(
+        let mut state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
         );
         let secret_path = dir.path().join("runtime").join("secret.db");
         state.secret_db = Some(Arc::new(
-            Database::new_secret(&secret_path).expect("secret db"),
+            egopulse_storage::test_support::open_secret_database(&secret_path).expect("secret db"),
         ));
 
         let log_chat_id: i64 = 9999;
-        let mut context = crate::test_util::cli_context("scheduled-secret-routing");
+        let mut context = egopulse_core::test_support::cli_context("scheduled-secret-routing");
         context.scope = ConversationScope::Secret;
         context.channel_log_chat_id = Some(log_chat_id);
 
@@ -2509,17 +2513,18 @@ mod tests {
 
     #[tokio::test]
     async fn recover_durable_state_fails_closed_on_storage_error() {
-        use crate::conversation::ConversationScope;
+        use egopulse_core::conversation::ConversationScope;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         ));
         // Inject a permanent storage fault so every recovery read fails.
-        state
-            .db_for(ConversationScope::Normal)
-            .fault_inject_next_get_conn(u32::MAX);
+        egopulse_storage::test_support::fault_inject_next_get_conn(
+            state.db_for(ConversationScope::Normal).as_ref(),
+            u32::MAX,
+        );
         let result = recover_durable_state(&state).await;
         assert!(
             result.is_err(),
@@ -2532,10 +2537,10 @@ mod tests {
     async fn dispatcher_rejection_does_not_invite_a_retry_after_execution_started() {
         // Arrange: a Turn that already began its model iteration, so a response
         // or Tool side effect may exist.
-        use crate::conversation::ConversationScope;
+        use egopulse_core::conversation::ConversationScope;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         );
@@ -2545,7 +2550,7 @@ mod tests {
             .expect("chat");
         let run = match state
             .db
-            .accept_or_get_turn(crate::storage::AcceptTurnParams {
+            .accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                 chat_id,
                 request_key: "rejection-text",
                 config_revision: 1,
@@ -2556,11 +2561,14 @@ mod tests {
             })
             .expect("accept")
         {
-            crate::storage::AcceptOutcome::Created(run)
-            | crate::storage::AcceptOutcome::Existing(run) => run,
+            egopulse_storage::storage::AcceptOutcome::Created(run)
+            | egopulse_storage::storage::AcceptOutcome::Existing(run) => run,
         };
-        let mut input =
-            crate::storage::StoredMessage::user(chat_id, "user".to_string(), "hello".to_string());
+        let mut input = egopulse_storage::storage::StoredMessage::user(
+            chat_id,
+            "user".to_string(),
+            "hello".to_string(),
+        );
         input.turn_id = Some(run.turn_id.clone());
         state
             .db
@@ -2584,21 +2592,18 @@ mod tests {
 
         // Assert: the operator keeps the stop reason, while the conversation
         // asks the user to check the result instead of retrying.
-        let (turn_state, error_message): (String, String) = state
-            .db
-            .get_conn()
-            .expect("connection")
-            .query_row(
-                "SELECT state, error_message FROM turn_runs WHERE turn_id = ?1",
-                rusqlite::params![run.turn_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .expect("turn run");
+        let (turn_state, error_message): (String, String) =
+            egopulse_storage::test_support::connection(&state.db)
+                .expect("connection")
+                .query_row(
+                    "SELECT state, error_message FROM turn_runs WHERE turn_id = ?1",
+                    rusqlite::params![run.turn_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("turn run");
         assert_eq!(turn_state, "uncertain");
         assert_eq!(error_message, "origin chain terminated");
-        let content: String = state
-            .db
-            .get_conn()
+        let content: String = egopulse_storage::test_support::connection(&state.db)
             .expect("connection")
             .query_row(
                 "SELECT content FROM messages WHERE message_kind = 'turn_failure'",
@@ -2606,23 +2611,24 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("failure entry must be persisted");
-        assert_eq!(content, crate::error::TURN_UNCERTAIN_PUBLIC_MESSAGE);
+        assert_eq!(content, egopulse_core::error::TURN_UNCERTAIN_PUBLIC_MESSAGE);
     }
 
     #[tokio::test]
     async fn persist_turn_rejection_retries_until_db_recovers() {
-        use crate::conversation::ConversationScope;
+        use egopulse_core::conversation::ConversationScope;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         );
         // Two transient failures, then recovery. The retry loop must keep
         // trying until the DB heals, then succeed.
-        state
-            .db_for(ConversationScope::Normal)
-            .fault_inject_next_get_conn(2);
+        egopulse_storage::test_support::fault_inject_next_get_conn(
+            state.db_for(ConversationScope::Normal).as_ref(),
+            2,
+        );
         let result = persist_turn_rejection(
             &state,
             ConversationScope::Normal,
@@ -2640,10 +2646,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn db_failure_during_dispatch_retries_and_preserves_turn_order() {
-        use crate::conversation::ConversationScope;
         use crate::llm::MessagesResponse;
-        use crate::turn_contract::ScheduleResult;
-        use crate::turn_contract::ScheduledTurn;
+        use egopulse_core::conversation::ConversationScope;
+        use egopulse_core::turn_contract::ScheduleResult;
+        use egopulse_core::turn_contract::ScheduledTurn;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = RecordingProvider::new(
@@ -2663,13 +2669,13 @@ mod tests {
             ],
             vec![0, 0],
         );
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider.clone()),
         ));
 
         // Two turns for the same session: A first, B queued behind it.
-        let mut ctx = crate::test_util::cli_context("fix1-session");
+        let mut ctx = egopulse_core::test_support::cli_context("fix1-session");
         ctx.origin_id = uuid::Uuid::new_v4().to_string();
         let turn_a = ScheduledTurn {
             turn_id: "A".to_string(),
@@ -2709,9 +2715,10 @@ mod tests {
         // Three transient failures during the state lookup, then recovery.
         // The retry loop must keep retrying until the DB heals; B must NOT
         // start while A is blocked.
-        state
-            .db_for(ConversationScope::Normal)
-            .fault_inject_next_get_conn(3);
+        egopulse_storage::test_support::fault_inject_next_get_conn(
+            state.db_for(ConversationScope::Normal).as_ref(),
+            3,
+        );
 
         execute_scheduled_turn(&state, turn_a).await;
 
@@ -2730,23 +2737,23 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn dispatch_re_scans_capacity_rejected_turn_after_capacity_frees() {
-        use crate::conversation::ConversationScope;
-        use crate::storage::call_blocking;
-        use crate::turn_contract::ScheduledTurn;
-        use crate::turn_contract::SubmitOutcome;
+        use egopulse_core::conversation::ConversationScope;
+        use egopulse_core::turn_contract::ScheduledTurn;
+        use egopulse_core::turn_contract::SubmitOutcome;
+        use egopulse_storage::storage::call_blocking;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         ));
         state.supervisor.start_accepting();
 
         let session_key = "cli:session-blk1:agent:default";
-        let max_queued = crate::turn_contract::MAX_QUEUED_TURNS_PER_SESSION;
+        let max_queued = egopulse_core::turn_contract::MAX_QUEUED_TURNS_PER_SESSION;
         // Fill the per-session queue: 1 started + max_queued queued.
         for i in 0..=max_queued {
-            let mut ctx = crate::test_util::cli_context("session-blk1");
+            let mut ctx = egopulse_core::test_support::cli_context("session-blk1");
             ctx.origin_id = format!("fill-{i}");
             let turn = ScheduledTurn {
                 turn_id: format!("fill-{i}"),
@@ -2768,7 +2775,7 @@ mod tests {
 
         // Durably accept turn A for the same (full) session: the scheduler
         // rejects it (SessionQueueFull) and it stays `accepted` in the DB.
-        let mut ctx_a = crate::test_util::cli_context("session-blk1");
+        let mut ctx_a = egopulse_core::test_support::cli_context("session-blk1");
         ctx_a.origin_id = "origin-blk1".to_string();
         let turn_a = ScheduledTurn {
             turn_id: String::new(),
@@ -2838,17 +2845,18 @@ mod tests {
 
     #[tokio::test]
     async fn persist_origin_terminal_reason_retries_until_db_recovers() {
-        use crate::conversation::ConversationScope;
-        use crate::turn_contract::StopReason;
+        use egopulse_core::conversation::ConversationScope;
+        use egopulse_core::turn_contract::StopReason;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         ));
-        state
-            .db_for(ConversationScope::Normal)
-            .fault_inject_next_get_conn(2);
+        egopulse_storage::test_support::fault_inject_next_get_conn(
+            state.db_for(ConversationScope::Normal).as_ref(),
+            2,
+        );
         let result = persist_origin_terminal_reason(
             &state,
             ConversationScope::Normal,
@@ -2865,9 +2873,9 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn permanent_db_failure_keeps_session_blocked() {
-        use crate::conversation::ConversationScope;
-        use crate::turn_contract::ScheduleResult;
-        use crate::turn_contract::ScheduledTurn;
+        use egopulse_core::conversation::ConversationScope;
+        use egopulse_core::turn_contract::ScheduleResult;
+        use egopulse_core::turn_contract::ScheduledTurn;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = crate::agent_loop::test_support::RecordingProvider::new(
@@ -2879,12 +2887,12 @@ mod tests {
             })],
             vec![0],
         );
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider.clone()),
         );
 
-        let mut ctx = crate::test_util::cli_context("major-session");
+        let mut ctx = egopulse_core::test_support::cli_context("major-session");
         ctx.origin_id = uuid::Uuid::new_v4().to_string();
         let turn_a = ScheduledTurn {
             turn_id: "A".to_string(),
@@ -2917,9 +2925,10 @@ mod tests {
 
         // Permanent DB failure: the retry loop must keep the session blocked.
         // B must NOT be drained.
-        state
-            .db_for(ConversationScope::Normal)
-            .fault_inject_next_get_conn(u32::MAX);
+        egopulse_storage::test_support::fault_inject_next_get_conn(
+            state.db_for(ConversationScope::Normal).as_ref(),
+            u32::MAX,
+        );
 
         let timed_out = tokio::time::timeout(
             std::time::Duration::from_millis(300),
@@ -2945,7 +2954,7 @@ mod tests {
     #[serial_test::serial]
     async fn dispatch_invalid_durable_payloads_terminalizes_without_execution() {
         use crate::llm::MessagesResponse;
-        use crate::storage::{AcceptOutcome, AcceptTurnParams};
+        use egopulse_storage::storage::{AcceptOutcome, AcceptTurnParams};
 
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2958,7 +2967,7 @@ mod tests {
             })],
             vec![0],
         );
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider.clone()),
         ));
@@ -3036,13 +3045,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = final_provider_for(2);
         let provider_observer = provider.clone();
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
         ));
-        let mut context = crate::test_util::cli_context("terminal-follow-up");
+        let mut context = egopulse_core::test_support::cli_context("terminal-follow-up");
         context.request_key = "original-client-request".to_string();
-        let chat_id = crate::agent_loop::resolve_chat_id(&state.turn_dependencies(), &context)
+        let chat_id = crate::agent_loop::resolve_chat_id(&state.turn_services(), &context)
             .await
             .expect("resolve chat");
         let scheduled = ScheduledTurn {
@@ -3061,11 +3070,11 @@ mod tests {
             .expect("observer should be registered");
         let mut events = observer.events;
         let completion = observer.completion;
-        let scheduled_json =
-            crate::turn_contract::serialize_scheduled_turn(&scheduled).expect("serialize route");
+        let scheduled_json = egopulse_core::turn_contract::serialize_scheduled_turn(&scheduled)
+            .expect("serialize route");
         let target_turn_id = call_blocking(Arc::clone(&state.db), {
             let scheduled_json = scheduled_json.clone();
-            move |db| match db.accept_or_get_turn(crate::storage::AcceptTurnParams {
+            move |db| match db.accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                 chat_id,
                 request_key: "original-request",
                 config_revision: 1,
@@ -3074,9 +3083,9 @@ mod tests {
                 origin_id: Some("original-origin"),
                 scheduled_request_json: Some(&scheduled_json),
             })? {
-                crate::storage::AcceptOutcome::Created(run) => Ok(run.turn_id),
-                crate::storage::AcceptOutcome::Existing(_) => {
-                    Err(crate::error::StorageError::Conflict(
+                egopulse_storage::storage::AcceptOutcome::Created(run) => Ok(run.turn_id),
+                egopulse_storage::storage::AcceptOutcome::Existing(_) => {
+                    Err(egopulse_core::error::StorageError::Conflict(
                         "expected target Turn to be new".to_string(),
                     ))
                 }
@@ -3087,7 +3096,7 @@ mod tests {
         call_blocking(Arc::clone(&state.db), {
             let target_turn_id = target_turn_id.clone();
             move |db| {
-                db.get_conn()?.execute(
+                egopulse_storage::test_support::connection(db)?.execute(
                     "UPDATE turn_runs SET state = 'tools_pending' WHERE turn_id = ?1",
                     rusqlite::params![&target_turn_id],
                 )?;
@@ -3107,18 +3116,19 @@ mod tests {
                     "recovered follow-up 2",
                     "2026-08-28T12:34:57Z",
                 )?;
-                db.get_conn()?.execute(
+                egopulse_storage::test_support::connection(db)?.execute(
                     "UPDATE turn_runs SET state = 'failed' WHERE turn_id = ?1",
                     rusqlite::params![&target_turn_id],
                 )?;
-                Ok::<(), crate::error::StorageError>(())
+                Ok::<(), egopulse_core::error::StorageError>(())
             }
         })
         .await
         .expect("seed terminal staged row");
 
         let mut terminal_turn =
-            crate::turn_contract::deserialize_scheduled_turn(&scheduled_json).expect("decode");
+            egopulse_core::turn_contract::deserialize_scheduled_turn(&scheduled_json)
+                .expect("decode");
         terminal_turn.turn_id = target_turn_id.clone();
         assert!(
             retain_observer_for_staged_follow_up(&state, &terminal_turn)
@@ -3163,7 +3173,7 @@ mod tests {
         assert_eq!(turn_boundaries, ["input", "response", "input", "response"]);
         assert_eq!(provider_observer.seen_messages().len(), 2);
         let promoted = call_blocking(Arc::clone(&state.db), move |db| {
-            let conn = db.get_conn()?;
+            let conn = egopulse_storage::test_support::connection(db)?;
             let mut statement = conn.prepare(
                 "SELECT t.turn_id, t.request_key, m.content, m.sender_id, m.timestamp
                  FROM turn_runs t
@@ -3183,7 +3193,9 @@ mod tests {
                     ))
                 })?
                 .collect::<Result<Vec<(String, String, String, String, String)>, _>>()?;
-            Ok::<Vec<(String, String, String, String, String)>, crate::error::StorageError>(rows)
+            Ok::<Vec<(String, String, String, String, String)>, egopulse_core::error::StorageError>(
+                rows,
+            )
         })
         .await
         .expect("promoted Turns and messages");
@@ -3312,11 +3324,11 @@ mod tests {
     async fn staged_follow_up_read_failure_keeps_client_observer_for_retry() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         ));
-        let mut context = crate::test_util::cli_context("staged-read-failure");
+        let mut context = egopulse_core::test_support::cli_context("staged-read-failure");
         context.request_key = "staged-read-failure-client".to_string();
         let _observer = state
             .turn_observers
@@ -3332,7 +3344,7 @@ mod tests {
             config_snapshot: None,
             response_delivery: ResponseDelivery::ClientOwned,
         };
-        state.db.fault_inject_next_get_conn(1);
+        egopulse_storage::test_support::fault_inject_next_get_conn(&state.db, 1);
 
         // Act
         let result = retain_observer_for_staged_follow_up(&state, &turn).await;
@@ -3349,11 +3361,11 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn dispatch_retries_invalid_payload_after_storage_read_failure() {
-        use crate::storage::{AcceptOutcome, AcceptTurnParams};
+        use egopulse_storage::storage::{AcceptOutcome, AcceptTurnParams};
 
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = Arc::new(crate::test_util::build_state_with_provider(
+        let state = Arc::new(crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(final_provider()),
         ));
@@ -3378,7 +3390,7 @@ mod tests {
         // The dispatcher performs a terminal-staged promotion scan before
         // reading the durable turn backlog. Make that first read fail; the
         // pending turn must remain untouched and be retried on the next tick.
-        state.db.fault_inject_next_get_conn(1);
+        egopulse_storage::test_support::fault_inject_next_get_conn(&state.db, 1);
 
         // Act: the first tick cannot read the database; the next tick retries
         // the still-pending row and can terminalize it.
@@ -3411,9 +3423,9 @@ mod tests {
     async fn resume_input_committed_turn_restarts_model_loop() {
         use crate::agent_loop::resume_input_committed_turn;
         use crate::llm::MessagesResponse;
-        use crate::storage::{AcceptOutcome, StoredMessage, TurnRunState};
-        use crate::turn_contract::ScheduledTurn;
-        use crate::turn_contract::serialize_scheduled_turn;
+        use egopulse_core::turn_contract::ScheduledTurn;
+        use egopulse_core::turn_contract::serialize_scheduled_turn;
+        use egopulse_storage::storage::{AcceptOutcome, StoredMessage, TurnRunState};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let provider = RecordingProvider::new(
@@ -3425,13 +3437,13 @@ mod tests {
             })],
             vec![0],
         );
-        let state = crate::test_util::build_state_with_provider(
+        let state = crate::test_support::build_state_with_provider(
             dir.path().to_str().expect("utf8"),
             Box::new(provider),
         );
-        let runtime = state.turn_dependencies();
+        let runtime = state.turn_services();
 
-        let mut context = crate::test_util::cli_context("resume-input-committed");
+        let mut context = egopulse_core::test_support::cli_context("resume-input-committed");
         context.scope = ConversationScope::Normal;
         let chat_id = crate::agent_loop::resolve_chat_id(&runtime, &context)
             .await
@@ -3453,7 +3465,7 @@ mod tests {
         let accepted = call_blocking(state.db_for(ConversationScope::Normal), {
             let scheduled_json = scheduled_json.clone();
             move |db| {
-                db.accept_or_get_turn(crate::storage::AcceptTurnParams {
+                db.accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                     chat_id,
                     request_key: "resume-k",
                     config_revision: 1,
@@ -3482,7 +3494,7 @@ mod tests {
             move |db| {
                 db.commit_turn_input_with_conversation(
                     &msg,
-                    &crate::test_util::session_envelope("[]"),
+                    &egopulse_storage::test_support::session_envelope("[]"),
                     None,
                     &turn_id,
                     0,
@@ -3531,8 +3543,8 @@ mod tests {
 
         use super::super::*;
         use crate::agent_loop::test_support::RecordingProvider;
-        use crate::error::LlmError;
         use crate::llm::MessagesResponse;
+        use egopulse_core::error::LlmError;
 
         fn server_error() -> Result<MessagesResponse, LlmError> {
             Err(LlmError::ApiError {
@@ -3563,7 +3575,7 @@ mod tests {
         }
 
         fn make_recoveries_due(db: &Database) {
-            db.get_conn()
+            egopulse_storage::test_support::connection(db)
                 .expect("conn")
                 .execute(
                     "UPDATE recoveries SET due_at = '2000-01-01T00:00:00+00:00'",
@@ -3573,7 +3585,7 @@ mod tests {
         }
 
         fn recovery_row(db: &Database) -> (String, Option<String>, Option<String>) {
-            db.get_conn()
+            egopulse_storage::test_support::connection(db)
                 .expect("conn")
                 .query_row(
                     "SELECT state, recovery_run_id, closed_reason FROM recoveries",
@@ -3586,7 +3598,7 @@ mod tests {
         async fn wait_for_completed(db: &Database, turn_id: &str) {
             for _ in 0..200 {
                 if db.get_turn_run(turn_id).expect("turn").state
-                    == crate::storage::TurnRunState::Completed
+                    == egopulse_storage::storage::TurnRunState::Completed
                 {
                     return;
                 }
@@ -3600,12 +3612,12 @@ mod tests {
             // Arrange: a root Turn fails on a transient provider error.
             let dir = tempfile::tempdir().expect("tempdir");
             let provider = failing_then(&["recovered answer"]);
-            let state = Arc::new(crate::test_util::build_state_with_provider(
+            let state = Arc::new(crate::test_support::build_state_with_provider(
                 dir.path().to_str().expect("utf8"),
                 Box::new(provider.clone()),
             ));
-            let context = crate::test_util::cli_context("recovery-continues");
-            crate::agent_loop::process_turn(&state.turn_dependencies(), &context, "summarize it")
+            let context = egopulse_core::test_support::cli_context("recovery-continues");
+            crate::agent_loop::process_turn(&state.turn_services(), &context, "summarize it")
                 .await
                 .expect_err("the first turn fails");
             make_recoveries_due(&state.db);
@@ -3664,12 +3676,12 @@ mod tests {
             // Arrange: the user sends another message after the failure.
             let dir = tempfile::tempdir().expect("tempdir");
             let provider = failing_then(&["answer to the next message"]);
-            let state = Arc::new(crate::test_util::build_state_with_provider(
+            let state = Arc::new(crate::test_support::build_state_with_provider(
                 dir.path().to_str().expect("utf8"),
                 Box::new(provider),
             ));
-            let context = crate::test_util::cli_context("recovery-superseded");
-            let runtime = state.turn_dependencies();
+            let context = egopulse_core::test_support::cli_context("recovery-superseded");
+            let runtime = state.turn_services();
             crate::agent_loop::process_turn(&runtime, &context, "first")
                 .await
                 .expect_err("the first turn fails");
@@ -3690,9 +3702,7 @@ mod tests {
                     Some("conversation_moved_on".to_string())
                 )
             );
-            let recovery_turns: i64 = state
-                .db
-                .get_conn()
+            let recovery_turns: i64 = egopulse_storage::test_support::connection(&state.db)
                 .expect("conn")
                 .query_row(
                     "SELECT COUNT(*) FROM turn_runs WHERE request_key LIKE 'recovery:%'",
@@ -3707,12 +3717,12 @@ mod tests {
         async fn recovery_waits_until_it_is_due() {
             // Arrange
             let dir = tempfile::tempdir().expect("tempdir");
-            let state = Arc::new(crate::test_util::build_state_with_provider(
+            let state = Arc::new(crate::test_support::build_state_with_provider(
                 dir.path().to_str().expect("utf8"),
                 Box::new(failing_then(&[])),
             ));
-            let context = crate::test_util::cli_context("recovery-not-due");
-            crate::agent_loop::process_turn(&state.turn_dependencies(), &context, "first")
+            let context = egopulse_core::test_support::cli_context("recovery-not-due");
+            crate::agent_loop::process_turn(&state.turn_services(), &context, "first")
                 .await
                 .expect_err("the first turn fails");
 

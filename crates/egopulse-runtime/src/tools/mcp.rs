@@ -26,11 +26,13 @@ use rmcp::transport::{
     streamable_http_client::StreamableHttpClientTransportConfig,
 };
 
-use crate::config::secret_ref::{DotenvFile, ResolvedValue, StringOrRef, resolve_string_or_ref};
-use crate::config::{AgentId, Config, default_state_root};
-use crate::error::{ConfigError, EgoPulseError, McpError};
-use crate::llm::ToolDefinition;
 use crate::tools::is_plausible_secret_value;
+use egopulse_core::config::secret_ref::{
+    DotenvFile, ResolvedValue, StringOrRef, resolve_string_or_ref,
+};
+use egopulse_core::config::{AgentId, Config, default_state_root};
+use egopulse_core::error::{ConfigError, EgoPulseError, McpError};
+use egopulse_core::messages::ToolDefinition;
 
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_CONNECTION_TIMEOUT_SECS: u64 = 30;
@@ -1229,8 +1231,8 @@ async fn connect_http(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::secret_ref::SecretSource;
-    use crate::test_util::EnvVarGuard;
+    use egopulse_core::config::secret_ref::SecretSource;
+    use egopulse_core::test_support::EnvVarGuard;
     use serial_test::serial;
 
     fn tool(name: &str) -> Tool {
@@ -1443,10 +1445,11 @@ mod tests {
     fn scope_for_agent_reads_the_agent_allowlist() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut config = crate::test_util::test_config(dir.path().to_str().expect("utf8"));
+        let mut config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         config.agents.insert(
             AgentId::new("reviewer"),
-            crate::config::AgentConfig {
+            egopulse_core::config::AgentConfig {
                 label: "Reviewer".to_string(),
                 mcp_servers: Some(vec!["github".to_string()]),
                 ..Default::default()

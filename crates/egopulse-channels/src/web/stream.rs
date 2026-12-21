@@ -11,21 +11,21 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use egopulse_core::attachment::AttachmentInfo;
+use egopulse_core::config::AgentId;
+use egopulse_core::conversation::SurfaceContext;
+use egopulse_core::error::EgoPulseError;
+use egopulse_core::turn_contract::SubmitOutcome;
 use egopulse_runtime::agent_loop::resolve_chat_id;
-use egopulse_runtime::attachment::AttachmentInfo;
-use egopulse_runtime::config::AgentId;
-use egopulse_runtime::conversation::SurfaceContext;
-use egopulse_runtime::error::EgoPulseError;
 use egopulse_runtime::turn::{
     ObservedTurnSubmission, session_has_unfinished_turn, submit_observed_agent_turn_with_identity,
     try_stage_tool_followup_with_turn_id,
 };
-use egopulse_runtime::turn_contract::SubmitOutcome;
 
 use super::sessions::parse_chat_id_from_session_key;
 use super::{RUN_TTL_SECONDS, RunHub, RunLookupError, WEB_ACTOR, WebState, web_session_key};
 use egopulse_runtime::agent_loop::event::AgentEvent;
-use egopulse_runtime::storage::{TurnRun, TurnRunState, call_blocking};
+use egopulse_storage::storage::{TurnRun, TurnRunState, call_blocking};
 
 #[derive(Debug, Serialize)]
 struct StatusPayload {
@@ -253,7 +253,7 @@ async fn resolve_new_web_session(
     actor: &str,
 ) -> Result<(String, SurfaceContext), (StatusCode, String)> {
     let context = web_context_for_session(state, raw_session_key, agent_id, actor)?;
-    let chat_id = resolve_chat_id(&state.app_state.turn_dependencies(), &context)
+    let chat_id = resolve_chat_id(&state.turn.turn_services(), &context)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok((format!("chat:{chat_id}"), context))
@@ -265,7 +265,7 @@ fn web_context_for_session(
     requested_agent_id: Option<&str>,
     actor: &str,
 ) -> Result<SurfaceContext, (StatusCode, String)> {
-    let snapshot = state.app_state.config_manager.current_blocking();
+    let snapshot = state.turn.config_manager.current_blocking();
     let raw_agent_id = requested_agent_id
         .filter(|agent_id| !agent_id.trim().is_empty())
         .ok_or_else(|| {
@@ -304,7 +304,7 @@ pub(super) async fn resolve_send_request(
     let raw_session_key = request.session_key.as_deref().unwrap_or("main");
     let parsed_chat_id = parse_chat_id_from_session_key(raw_session_key);
     let (session_key, mut context) = if let Some(chat_id) = parsed_chat_id {
-        let db = Arc::clone(&state.app_state.db);
+        let db = Arc::clone(&state.turn.db);
         let chat_info = call_blocking(db, move |db| db.get_chat_by_id(chat_id))
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -348,7 +348,7 @@ fn parse_web_message_id(raw: Option<&str>) -> Result<String, ()> {
 }
 
 fn surface_context_from_chat_info(
-    info: egopulse_runtime::storage::ChatInfo,
+    info: egopulse_storage::storage::ChatInfo,
     actor: &str,
 ) -> SurfaceContext {
     let surface_thread = SurfaceContext::surface_thread_from_session_key(
@@ -519,17 +519,17 @@ pub(super) async fn accept_web_input(
         session_key,
         context,
     } = resolve_send_request(&state, &request, actor).await?;
-    let chat_id = resolve_chat_id(&state.app_state.turn_dependencies(), &context)
+    let chat_id = resolve_chat_id(&state.turn.turn_services(), &context)
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let _session_lock = state
-        .app_state
+        .turn
         .turn_scheduler
         .lock_session(context.scope, chat_id)
         .await;
 
     if egopulse_runtime::slash_commands::is_slash_command(&message) {
-        if session_has_unfinished_turn(&state.app_state.turn, &context)
+        if session_has_unfinished_turn(&state.turn, &context)
             .await
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
         {
@@ -541,19 +541,16 @@ pub(super) async fn accept_web_input(
         return execute_web_slash_command(state, session_key, context, message, actor).await;
     }
 
-    if let Some(turn_id) = try_stage_tool_followup_with_turn_id(
-        &state.app_state.turn,
-        context.clone(),
-        message.clone(),
-    )
-    .await
-    .map_err(web_input_error)?
+    if let Some(turn_id) =
+        try_stage_tool_followup_with_turn_id(&state.turn, context.clone(), message.clone())
+            .await
+            .map_err(web_input_error)?
     {
         let run = load_turn_run(&state, context.scope, &turn_id).await?;
         let observer = (!run.state.is_terminal())
             .then(|| {
                 state
-                    .app_state
+                    .turn
                     .turn_observers
                     .register_if_absent(run.request_key.clone())
             })
@@ -563,17 +560,15 @@ pub(super) async fn accept_web_input(
     }
 
     let scope = context.scope;
-    match submit_observed_agent_turn_with_identity(&state.app_state.turn, context, message)
+    match submit_observed_agent_turn_with_identity(&state.turn, context, message)
         .await
         .map_err(|reason| {
             let status = match reason {
-                egopulse_runtime::turn_contract::RejectReason::SessionQueueFull
-                | egopulse_runtime::turn_contract::RejectReason::GlobalQueueFull => {
+                egopulse_core::turn_contract::RejectReason::SessionQueueFull
+                | egopulse_core::turn_contract::RejectReason::GlobalQueueFull => {
                     StatusCode::TOO_MANY_REQUESTS
                 }
-                egopulse_runtime::turn_contract::RejectReason::RequestConflict => {
-                    StatusCode::CONFLICT
-                }
+                egopulse_core::turn_contract::RejectReason::RequestConflict => StatusCode::CONFLICT,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             (status, reason.message().to_string())
@@ -611,12 +606,15 @@ pub(super) async fn accept_web_input(
 
 fn web_input_error(error: EgoPulseError) -> (StatusCode, String) {
     let status = match &error {
-        EgoPulseError::Storage(egopulse_runtime::error::StorageError::Conflict(_)) => {
+        EgoPulseError::Storage(egopulse_core::error::StorageError::Conflict(_)) => {
             StatusCode::CONFLICT
         }
+        EgoPulseError::Storage(egopulse_core::error::StorageError::InvalidInput(_)) => {
+            StatusCode::BAD_REQUEST
+        }
         EgoPulseError::Storage(
-            egopulse_runtime::error::StorageError::ToolFollowupSessionCapacityFull
-            | egopulse_runtime::error::StorageError::ToolFollowupScopeCapacityFull,
+            egopulse_core::error::StorageError::ToolFollowupSessionCapacityFull
+            | egopulse_core::error::StorageError::ToolFollowupScopeCapacityFull,
         ) => StatusCode::TOO_MANY_REQUESTS,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -625,11 +623,11 @@ fn web_input_error(error: EgoPulseError) -> (StatusCode, String) {
 
 async fn load_turn_run(
     state: &WebState,
-    scope: egopulse_runtime::conversation::ConversationScope,
+    scope: egopulse_core::conversation::ConversationScope,
     turn_id: &str,
 ) -> Result<TurnRun, (StatusCode, String)> {
     let turn_id = turn_id.to_string();
-    call_blocking(state.app_state.db_for(scope), move |db| {
+    call_blocking(state.turn.db_for(scope), move |db| {
         db.get_turn_run(&turn_id)
     })
     .await
@@ -639,7 +637,7 @@ async fn load_turn_run(
 async fn accept_existing_web_run(
     state: &WebState,
     session_key: String,
-    scope: egopulse_runtime::conversation::ConversationScope,
+    scope: egopulse_core::conversation::ConversationScope,
     run: TurnRun,
     observer: Option<egopulse_runtime::turn::TurnObserver>,
     actor: &str,
@@ -679,7 +677,7 @@ async fn accept_existing_web_run(
 
 async fn publish_terminal_web_run(
     state: &WebState,
-    scope: egopulse_runtime::conversation::ConversationScope,
+    scope: egopulse_core::conversation::ConversationScope,
     run: &TurnRun,
     actor: &str,
 ) -> Result<&'static str, (StatusCode, String)> {
@@ -696,18 +694,17 @@ async fn publish_terminal_web_run(
                 )
             })?;
             let lookup_id = message_id.clone();
-            let (response, finish_reason) =
-                call_blocking(state.app_state.db_for(scope), move |db| {
-                    db.get_message_delivery(&lookup_id)
-                })
-                .await
-                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-                .ok_or_else(|| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "completed turn final response is missing".to_string(),
-                    )
-                })?;
+            let (response, finish_reason) = call_blocking(state.turn.db_for(scope), move |db| {
+                db.get_message_delivery(&lookup_id)
+            })
+            .await
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+            .ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "completed turn final response is missing".to_string(),
+                )
+            })?;
             (
                 "done",
                 serde_json::to_string(&DonePayload {
@@ -766,9 +763,8 @@ async fn execute_web_slash_command(
         .run_hub
         .create(&run_id, actor.to_string(), session_key.clone())
         .await;
-    let slash = state.app_state.slash_deps();
     match egopulse_runtime::slash_commands::process_slash_command(
-        &slash,
+        &state.turn,
         &context,
         &message,
         Some(actor),
@@ -853,18 +849,20 @@ mod tests {
 
     fn test_web_state_with_agents(dir: &tempfile::TempDir) -> WebState {
         let state_root = dir.path().to_string_lossy().to_string();
-        let mut config = egopulse_runtime::test_util::test_config(&state_root);
+        let mut config = egopulse_core::test_support::test_config(&state_root);
         config.agents.insert(
-            egopulse_runtime::config::AgentId::new("ace"),
-            egopulse_runtime::config::AgentConfig {
+            egopulse_core::config::AgentId::new("ace"),
+            egopulse_core::config::AgentConfig {
                 label: "Ace".to_string(),
                 ..Default::default()
             },
         );
         let app_state =
-            egopulse_runtime::test_util::build_state_with_config(config, None, None, None, None);
+            egopulse_runtime::test_support::build_state_with_config(config, None, None, None, None);
         WebState {
-            app_state: Arc::new(crate::web::test_support::deps_from_turn(&app_state)),
+            turn: Arc::new(app_state.clone()),
+            mcp_manager: None,
+            instance_lock_held: false,
             config_path: None,
             run_hub: super::super::RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -896,7 +894,7 @@ mod tests {
         );
         assert!(
             state
-                .app_state
+                .turn
                 .db
                 .get_chat_by_channel_external_and_agent(
                     "web",
@@ -929,12 +927,7 @@ mod tests {
         assert_eq!(error.0, StatusCode::BAD_REQUEST);
         assert!(error.1.contains("agent_id is required"));
         assert_eq!(
-            state
-                .app_state
-                .db
-                .list_sessions()
-                .expect("list sessions")
-                .len(),
+            state.turn.db.list_sessions().expect("list sessions").len(),
             0
         );
     }
@@ -960,12 +953,7 @@ mod tests {
         assert_eq!(error.0, StatusCode::BAD_REQUEST);
         assert!(error.1.contains("unknown agent: missing"));
         assert_eq!(
-            state
-                .app_state
-                .db
-                .list_sessions()
-                .expect("list sessions")
-                .len(),
+            state.turn.db.list_sessions().expect("list sessions").len(),
             0
         );
     }
@@ -976,7 +964,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_web_state_with_agents(&dir);
         let chat_id = state
-            .app_state
+            .turn
             .db
             .resolve_or_create_chat_id("web", "web:existing-session:agent:ace", "web", "ace")
             .expect("create chat");
@@ -1000,7 +988,7 @@ mod tests {
     #[test]
     fn stored_chat_context_preserves_stored_identity() {
         // Arrange
-        let info = egopulse_runtime::storage::ChatInfo {
+        let info = egopulse_storage::storage::ChatInfo {
             chat_id: 42,
             channel: "web".to_string(),
             external_chat_id: "web:stored-thread".to_string(),
@@ -1021,7 +1009,7 @@ mod tests {
     #[test]
     fn agent_scoped_web_context_round_trips_to_same_session_key() {
         // Arrange
-        let info = egopulse_runtime::storage::ChatInfo {
+        let info = egopulse_storage::storage::ChatInfo {
             chat_id: 42,
             channel: "web".to_string(),
             external_chat_id: "web:stored-thread:agent:non-default-agent".to_string(),
@@ -1043,7 +1031,7 @@ mod tests {
     #[test]
     fn agent_scoped_discord_context_round_trips_to_same_session_key() {
         // Arrange
-        let info = egopulse_runtime::storage::ChatInfo {
+        let info = egopulse_storage::storage::ChatInfo {
             chat_id: 18,
             channel: "discord".to_string(),
             external_chat_id: "discord:999:agent:lyre".to_string(),
@@ -1206,7 +1194,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state_with_agents(&dir);
         let chat_id = web_state
-            .app_state
+            .turn
             .db
             .resolve_or_create_chat_id("web", "web:ids", "web", "default")
             .expect("chat");
@@ -1258,7 +1246,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state_with_agents(&dir);
         let chat_id = web_state
-            .app_state
+            .turn
             .db
             .resolve_or_create_chat_id("web", "web:staged", "web", "default")
             .expect("chat");
@@ -1307,7 +1295,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state_with_agents(&dir);
         let chat_id = web_state
-            .app_state
+            .turn
             .db
             .resolve_or_create_chat_id("web", "web:partial", "web", "default")
             .expect("chat");
@@ -1360,7 +1348,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let web_state = test_web_state_with_agents(&dir);
         let chat_id = web_state
-            .app_state
+            .turn
             .db
             .resolve_or_create_chat_id("web", "web:followup", "web", "default")
             .expect("chat");
@@ -1543,19 +1531,19 @@ mod tests {
         .expect("resolve active input");
         assert!(matches!(
             state
-                .app_state
+                .turn
                 .turn_scheduler
-                .submit(egopulse_runtime::turn_contract::ScheduledTurn {
+                .submit(egopulse_core::turn_contract::ScheduledTurn {
                     turn_id: "active-turn".to_string(),
                     origin_id: "active-origin".to_string(),
                     context: active.context,
                     input: "active".to_string(),
-                    input_kind: egopulse_runtime::turn_contract::TurnInputKind::Direct,
+                    input_kind: egopulse_core::turn_contract::TurnInputKind::Direct,
                     config_snapshot: None,
                     received_at: None,
-                    response_delivery: egopulse_runtime::turn_contract::ResponseDelivery::Channel,
+                    response_delivery: egopulse_core::turn_contract::ResponseDelivery::Channel,
                 }),
-            egopulse_runtime::turn_contract::ScheduleResult::Started(_)
+            egopulse_core::turn_contract::ScheduleResult::Started(_)
         ));
 
         let first = accept_web_input(
@@ -1634,11 +1622,11 @@ mod tests {
         assert_eq!(left.started.run_id, right.started.run_id);
         assert!(
             state
-                .app_state
+                .turn
                 .turn_observers
                 .has_live_observer("web:44444444-4444-4444-4444-444444444444")
         );
-        assert_eq!(state.app_state.db.count_durable_pending().unwrap(), 3);
+        assert_eq!(state.turn.db.count_durable_pending().unwrap(), 3);
     }
 
     #[tokio::test]
@@ -1658,17 +1646,17 @@ mod tests {
         )
         .await
         .expect("resolve completed request");
-        let chat_id = resolve_chat_id(&state.app_state.turn_dependencies(), &resolved.context)
+        let chat_id = resolve_chat_id(&state.turn.turn_services(), &resolved.context)
             .await
             .expect("resolve completed chat");
-        let payload_hash = egopulse_runtime::turn_contract::canonical_request_hash(
+        let payload_hash = egopulse_core::turn_contract::canonical_request_hash(
             &resolved.context,
             &resolved.message,
         );
         let run_id = match state
-            .app_state
+            .turn
             .db
-            .accept_or_get_turn(egopulse_runtime::storage::AcceptTurnParams {
+            .accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                 chat_id,
                 request_key: "web:55555555-5555-5555-5555-555555555555",
                 config_revision: 1,
@@ -1679,11 +1667,12 @@ mod tests {
             })
             .expect("accept completed request")
         {
-            egopulse_runtime::storage::AcceptOutcome::Created(run) => run.turn_id,
-            egopulse_runtime::storage::AcceptOutcome::Existing(_) => panic!("expected new turn"),
+            egopulse_storage::storage::AcceptOutcome::Created(run) => run.turn_id,
+            egopulse_storage::storage::AcceptOutcome::Existing(_) => panic!("expected new turn"),
         };
         let final_message_id = "web:completed-response";
-        let conn = state.app_state.db.get_conn().expect("database connection");
+        let conn = egopulse_storage::test_support::connection(&state.turn.db)
+            .expect("database connection");
         conn.execute(
             "INSERT INTO messages
                  (id, chat_id, sender_id, content, sender_kind, timestamp,
@@ -1699,7 +1688,7 @@ mod tests {
         )
         .expect("mark model completed");
         state
-            .app_state
+            .turn
             .db
             .complete_turn(&run_id, final_message_id)
             .expect("complete turn");
@@ -1752,17 +1741,17 @@ mod tests {
         )
         .await
         .expect("resolve recovery request");
-        let chat_id = resolve_chat_id(&state.app_state.turn_dependencies(), &resolved.context)
+        let chat_id = resolve_chat_id(&state.turn.turn_services(), &resolved.context)
             .await
             .expect("resolve recovery chat");
-        let payload_hash = egopulse_runtime::turn_contract::canonical_request_hash(
+        let payload_hash = egopulse_core::turn_contract::canonical_request_hash(
             &resolved.context,
             &resolved.message,
         );
         let run = match state
-            .app_state
+            .turn
             .db
-            .accept_or_get_turn(egopulse_runtime::storage::AcceptTurnParams {
+            .accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                 chat_id,
                 request_key: "web:66666666-6666-6666-6666-666666666666",
                 config_revision: 1,
@@ -1773,16 +1762,17 @@ mod tests {
             })
             .expect("accept recovery request")
         {
-            egopulse_runtime::storage::AcceptOutcome::Created(run) => run,
-            egopulse_runtime::storage::AcceptOutcome::Existing(_) => panic!("expected new turn"),
+            egopulse_storage::storage::AcceptOutcome::Created(run) => run,
+            egopulse_storage::storage::AcceptOutcome::Existing(_) => panic!("expected new turn"),
         };
         let observer = state
-            .app_state
+            .turn
             .turn_observers
             .register_if_absent(run.request_key.clone())
             .expect("register recovery observer");
         let final_message_id = "web:recovery-race-response";
-        let conn = state.app_state.db.get_conn().expect("database connection");
+        let conn = egopulse_storage::test_support::connection(&state.turn.db)
+            .expect("database connection");
         conn.execute(
             "INSERT INTO messages
                  (id, chat_id, sender_id, content, sender_kind, timestamp,
@@ -1803,7 +1793,7 @@ mod tests {
         )
         .expect("mark recovery turn model completed");
         state
-            .app_state
+            .turn
             .db
             .complete_turn(&run.turn_id, final_message_id)
             .expect("complete recovery turn");
@@ -1842,14 +1832,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_web_state_with_agents(&dir);
         let chat_id = state
-            .app_state
+            .turn
             .db
             .resolve_or_create_chat_id("web", "web:tool-session:agent:default", "web", "default")
             .expect("create chat");
         let turn_id = match state
-            .app_state
+            .turn
             .db
-            .accept_or_get_turn(egopulse_runtime::storage::AcceptTurnParams {
+            .accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                 chat_id,
                 request_key: "tool-turn",
                 config_revision: 1,
@@ -1860,13 +1850,10 @@ mod tests {
             })
             .expect("accept turn")
         {
-            egopulse_runtime::storage::AcceptOutcome::Created(run) => run.turn_id,
-            egopulse_runtime::storage::AcceptOutcome::Existing(_) => panic!("expected new turn"),
+            egopulse_storage::storage::AcceptOutcome::Created(run) => run.turn_id,
+            egopulse_storage::storage::AcceptOutcome::Existing(_) => panic!("expected new turn"),
         };
-        state
-            .app_state
-            .db
-            .get_conn()
+        egopulse_storage::test_support::connection(&state.turn.db)
             .expect("connection")
             .execute(
                 "UPDATE turn_runs SET state = 'tools_pending' WHERE turn_id = ?1",
@@ -1906,7 +1893,7 @@ mod tests {
         assert_eq!(rest.status, "queued");
         assert_eq!(websocket.status, "queued");
         let staged = state
-            .app_state
+            .turn
             .db
             .list_staged_user_messages(&turn_id)
             .expect("staged follow-ups");
@@ -1920,14 +1907,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_web_state_with_agents(&dir);
         let chat_id = state
-            .app_state
+            .turn
             .db
             .resolve_or_create_chat_id("web", "web:busy-session:agent:default", "web", "default")
             .expect("create chat");
         state
-            .app_state
+            .turn
             .db
-            .accept_or_get_turn(egopulse_runtime::storage::AcceptTurnParams {
+            .accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
                 chat_id,
                 request_key: "busy-turn",
                 config_revision: 1,
@@ -1987,27 +1974,27 @@ mod tests {
         )
         .await
         .expect("resolve locked session");
-        let chat_id = resolve_chat_id(&state.app_state.turn_dependencies(), &resolved.context)
+        let chat_id = resolve_chat_id(&state.turn.turn_services(), &resolved.context)
             .await
             .expect("resolve locked chat");
         assert!(matches!(
             state
-                .app_state
+                .turn
                 .turn_scheduler
-                .submit(egopulse_runtime::turn_contract::ScheduledTurn {
+                .submit(egopulse_core::turn_contract::ScheduledTurn {
                     turn_id: "lock-holder".to_string(),
                     origin_id: "lock-holder-origin".to_string(),
                     context: resolved.context.clone(),
                     input: "lock holder".to_string(),
-                    input_kind: egopulse_runtime::turn_contract::TurnInputKind::Direct,
+                    input_kind: egopulse_core::turn_contract::TurnInputKind::Direct,
                     config_snapshot: None,
                     received_at: None,
-                    response_delivery: egopulse_runtime::turn_contract::ResponseDelivery::Channel,
+                    response_delivery: egopulse_core::turn_contract::ResponseDelivery::Channel,
                 }),
-            egopulse_runtime::turn_contract::ScheduleResult::Started(_)
+            egopulse_core::turn_contract::ScheduleResult::Started(_)
         ));
         let session_lock = state
-            .app_state
+            .turn
             .turn_scheduler
             .lock_session(resolved.context.scope, chat_id)
             .await;
@@ -2073,13 +2060,13 @@ mod tests {
 
         // Assert: the canonical id flows verbatim into the durable Turn.
         assert_eq!(accepted.status, "accepted");
-        let row_exists = call_blocking(Arc::clone(&state.app_state.db), move |db| {
-            let count: i64 = db.get_conn()?.query_row(
+        let row_exists = call_blocking(Arc::clone(&state.turn.db), move |db| {
+            let count: i64 = egopulse_storage::test_support::connection(db)?.query_row(
                 "SELECT COUNT(*) FROM turn_runs WHERE request_key = ?1",
                 rusqlite::params!["web:12345678-1234-1234-1234-123456789012"],
                 |row| row.get(0),
             )?;
-            Ok::<bool, egopulse_runtime::error::StorageError>(count == 1)
+            Ok::<bool, egopulse_core::error::StorageError>(count == 1)
         })
         .await
         .expect("durable row");

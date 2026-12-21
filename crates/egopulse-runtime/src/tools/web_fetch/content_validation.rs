@@ -6,7 +6,7 @@
 
 use std::sync::LazyLock;
 
-use crate::config::web_fetch::WebFetchContentValidationConfig;
+use egopulse_core::config::web_fetch::WebFetchContentValidationConfig;
 
 // ---------------------------------------------------------------------------
 // Compiled rule set (once per process)

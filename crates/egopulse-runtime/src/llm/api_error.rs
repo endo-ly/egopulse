@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use reqwest::StatusCode;
 
-use crate::error::LlmError;
+use egopulse_core::error::LlmError;
 
 /// Statuses a provider may use to reject an oversized prompt.
 const OVERFLOW_STATUSES: &[u16] = &[400, 413, 422];

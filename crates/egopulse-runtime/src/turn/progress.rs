@@ -16,7 +16,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::warn;
 
 use crate::agent_loop::event::AgentEvent;
-use crate::ports::channel::{ToolProgressHandle, ToolProgressSink};
+use egopulse_core::ports::channel::{ToolProgressHandle, ToolProgressSink};
 
 /// ターンがこの時間を超えて実行されると進捗表示を開始する。
 const DELAY: Duration = Duration::from_secs(5);
@@ -1114,7 +1114,7 @@ mod tests {
             .await;
 
         // Build a real OpenAiProvider pointed at the wiremock server.
-        let provider = OpenAiProvider::new(&crate::test_util::llm_config(
+        let provider = OpenAiProvider::new(&egopulse_core::test_support::llm_config(
             "test",
             "gpt-4o-mini",
             format!("{}/v1", server.uri()),
@@ -1146,7 +1146,7 @@ mod tests {
 
         // Act: run a full turn through the real provider and forward each event.
         let reply = process_turn_with_events(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             &crate::agent_loop::test_support::cli_context("narration-e2e"),
             "please read note.txt",
             move |event| {

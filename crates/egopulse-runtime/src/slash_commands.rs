@@ -5,56 +5,15 @@
 
 use std::sync::Arc;
 
-use crate::agent_loop::TurnDependencies;
 use crate::agent_loop::compaction::{
     CompactionOutcome, CompactionReason, CompactionRequest, PromptContext, compact,
 };
 use crate::agent_loop::session::{load_messages_for_turn_with_limit, resolve_chat_id};
-use crate::config::ConfigManager;
-use crate::config::{AgentId, ChannelName, Config, ProviderId};
-use crate::conversation::{ConversationScope, SurfaceContext};
-use crate::error::EgoPulseError;
-use crate::skills::SkillManager;
-use crate::storage::Database;
-use crate::storage::call_blocking;
 use crate::turn::TurnContext;
-
-/// Dependency surface used by slash command handlers.
-pub trait SlashContext: Send + Sync {
-    fn db_for(&self, scope: ConversationScope) -> Arc<Database>;
-    fn config_manager(&self) -> &Arc<ConfigManager>;
-    fn skills(&self) -> &Arc<SkillManager>;
-    fn turn_dependencies(&self) -> TurnDependencies;
-}
-
-/// Concrete context assembled by the composition root.
-pub struct SlashDeps {
-    turn: Arc<TurnContext>,
-}
-
-impl SlashDeps {
-    pub fn new(turn: Arc<TurnContext>) -> Self {
-        Self { turn }
-    }
-}
-
-impl SlashContext for SlashDeps {
-    fn db_for(&self, scope: ConversationScope) -> Arc<Database> {
-        self.turn.db_for(scope)
-    }
-
-    fn config_manager(&self) -> &Arc<ConfigManager> {
-        &self.turn.config_manager
-    }
-
-    fn skills(&self) -> &Arc<SkillManager> {
-        &self.turn.skills
-    }
-
-    fn turn_dependencies(&self) -> TurnDependencies {
-        self.turn.turn_dependencies()
-    }
-}
+use egopulse_core::config::{AgentId, ChannelName, Config, ProviderId};
+use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+use egopulse_core::error::{ConfigError, EgoPulseError};
+use egopulse_storage::storage::call_blocking;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -108,7 +67,7 @@ pub enum SlashCommandOutcome {
 /// * `text` — ユーザー入力テキスト
 /// * `sender_id` — 送信者 ID（`/status` で表示）
 pub async fn process_slash_command(
-    state: &dyn SlashContext,
+    state: &TurnContext,
     context: &SurfaceContext,
     text: &str,
     sender_id: Option<&str>,
@@ -127,7 +86,7 @@ pub async fn process_slash_command(
         return SlashCommandOutcome::Respond(response);
     }
 
-    match resolve_chat_id(&state.turn_dependencies(), context).await {
+    match resolve_chat_id(&state.turn_services(), context).await {
         Ok(chat_id) => {
             let response = handle_slash_command(state, chat_id, context, text, sender_id)
                 .await
@@ -155,7 +114,7 @@ fn extract_command_name(text: &str) -> Option<&str> {
 ///
 /// コマンドが未知または空の場合は `None` を返す。
 pub(crate) async fn handle_slash_command(
-    state: &dyn SlashContext,
+    state: &TurnContext,
     chat_id: i64,
     context: &SurfaceContext,
     command_text: &str,
@@ -234,11 +193,7 @@ pub fn unknown_command_response() -> String {
 // Command handlers
 // ---------------------------------------------------------------------------
 
-async fn handle_new(
-    state: &dyn SlashContext,
-    scope: ConversationScope,
-    chat_id: i64,
-) -> Option<String> {
+async fn handle_new(state: &TurnContext, scope: ConversationScope, chat_id: i64) -> Option<String> {
     match call_blocking(state.db_for(scope), move |db| {
         let snapshot = db.load_session_snapshot(chat_id, 1)?;
         let session_revision = match snapshot.session_revision {
@@ -265,13 +220,13 @@ async fn handle_new(
 }
 
 async fn handle_compact(
-    state: &dyn SlashContext,
+    state: &TurnContext,
     chat_id: i64,
     context: &SurfaceContext,
     instructions: &str,
 ) -> Option<String> {
-    let config_snapshot = state.config_manager().current_blocking();
-    let runtime = state.turn_dependencies();
+    let config_snapshot = state.config_manager.current_blocking();
+    let runtime = state.turn_services();
     let loaded = match load_messages_for_turn_with_limit(
         &runtime,
         context.scope,
@@ -353,14 +308,14 @@ async fn handle_compact(
 }
 
 async fn handle_status(
-    state: &dyn SlashContext,
+    state: &TurnContext,
     chat_id: i64,
     context: &SurfaceContext,
     sender_id: Option<&str>,
 ) -> Option<String> {
-    let snapshot = state.config_manager().current_blocking();
+    let snapshot = state.config_manager.current_blocking();
     let config = &snapshot.config;
-    let agent_id = crate::config::AgentId::new(&context.agent_id);
+    let agent_id = egopulse_core::config::AgentId::new(&context.agent_id);
     let resolved = match config.resolve_llm_for_agent_channel(&agent_id, &context.channel) {
         Ok(r) => r,
         Err(e) => return Some(format!("Failed to resolve LLM: {e}")),
@@ -394,8 +349,8 @@ async fn handle_status(
     Some(status)
 }
 
-fn handle_skills(state: &dyn SlashContext) -> String {
-    state.skills().list_skills_formatted()
+fn handle_skills(state: &TurnContext) -> String {
+    state.skills.list_skills_formatted()
 }
 
 fn handle_restart() -> String {
@@ -403,7 +358,7 @@ fn handle_restart() -> String {
 }
 
 async fn handle_llm_profile(
-    state: &dyn SlashContext,
+    state: &TurnContext,
     context: &SurfaceContext,
     input: &str,
 ) -> Option<String> {
@@ -529,7 +484,7 @@ impl std::fmt::Display for ProfileScope {
 }
 
 async fn handle_command(
-    state: &dyn SlashContext,
+    state: &TurnContext,
     context: &SurfaceContext,
     input: &str,
 ) -> Result<Option<String>, EgoPulseError> {
@@ -546,7 +501,7 @@ async fn handle_command(
 
     match command {
         "/providers" => {
-            let snapshot = state.config_manager().current_blocking();
+            let snapshot = state.config_manager.current_blocking();
             let config = &snapshot.config;
             let scope = command_scope(context);
             let effective = resolved_for_scope(config, &scope)?;
@@ -571,14 +526,14 @@ async fn handle_command(
             .await
             .map(Some),
         "/models" => {
-            let snapshot = state.config_manager().current_blocking();
+            let snapshot = state.config_manager.current_blocking();
             let config = &snapshot.config;
             let scope = parse_scope(&parts[1..], command_scope(context), config)?;
             let resolved = resolved_for_scope(config, &scope)?;
             let provider = config
                 .providers
                 .get(resolved.provider.as_str())
-                .ok_or_else(|| EgoPulseError::Internal("provider not found".to_string()))?;
+                .ok_or_else(|| EgoPulseError::Config(ConfigError::MissingProvider))?;
             let lines = provider
                 .models
                 .keys()
@@ -595,11 +550,11 @@ async fn handle_command(
 }
 
 async fn handle_provider_command(
-    state: &dyn SlashContext,
+    state: &TurnContext,
     context: &SurfaceContext,
     parts: &[&str],
 ) -> Result<String, EgoPulseError> {
-    let snapshot = state.config_manager().current_blocking();
+    let snapshot = state.config_manager.current_blocking();
     let config = &snapshot.config;
     let scope = parse_scope(&parts[1..], command_scope(context), config)?;
 
@@ -621,7 +576,7 @@ async fn handle_provider_command(
                 ProfileScope::Global => unreachable!("global reset is returned above"),
                 ProfileScope::Agent { agent_id, .. } => {
                     let agent = candidate.agents.get_mut(agent_id).ok_or_else(|| {
-                        crate::error::ConfigError::AgentNotFound {
+                        egopulse_core::error::ConfigError::AgentNotFound {
                             agent_id: agent_id.to_string(),
                         }
                     })?;
@@ -649,7 +604,7 @@ async fn handle_provider_command(
             }
             ProfileScope::Agent { agent_id, .. } => {
                 let agent = candidate.agents.get_mut(agent_id).ok_or_else(|| {
-                    crate::error::ConfigError::AgentNotFound {
+                    egopulse_core::error::ConfigError::AgentNotFound {
                         agent_id: agent_id.to_string(),
                     }
                 })?;
@@ -666,11 +621,11 @@ async fn handle_provider_command(
 }
 
 async fn handle_model_command(
-    state: &dyn SlashContext,
+    state: &TurnContext,
     context: &SurfaceContext,
     parts: &[&str],
 ) -> Result<String, EgoPulseError> {
-    let snapshot = state.config_manager().current_blocking();
+    let snapshot = state.config_manager.current_blocking();
     let config = &snapshot.config;
     let scope = parse_scope(&parts[1..], command_scope(context), config)?;
     let resolved = resolved_for_scope(config, &scope)?;
@@ -696,7 +651,7 @@ async fn handle_model_command(
                 ProfileScope::Global => unreachable!("global reset is returned above"),
                 ProfileScope::Agent { agent_id, .. } => {
                     let agent = candidate.agents.get_mut(agent_id).ok_or_else(|| {
-                        crate::error::ConfigError::AgentNotFound {
+                        egopulse_core::error::ConfigError::AgentNotFound {
                             agent_id: agent_id.to_string(),
                         }
                     })?;
@@ -716,9 +671,10 @@ async fn handle_model_command(
                 if let Some(provider) = candidate.providers.get_mut(&default_provider)
                     && !provider.models.contains_key(value)
                 {
-                    provider
-                        .models
-                        .insert(value.to_string(), crate::config::ModelConfig::default());
+                    provider.models.insert(
+                        value.to_string(),
+                        egopulse_core::config::ModelConfig::default(),
+                    );
                 }
             }
             ProfileScope::Agent { agent_id, channel } => {
@@ -726,7 +682,7 @@ async fn handle_model_command(
                     .resolve_llm_for_agent_channel(agent_id, channel.as_str())?
                     .provider;
                 let agent = candidate.agents.get_mut(agent_id).ok_or_else(|| {
-                    crate::error::ConfigError::AgentNotFound {
+                    egopulse_core::error::ConfigError::AgentNotFound {
                         agent_id: agent_id.to_string(),
                     }
                 })?;
@@ -734,9 +690,10 @@ async fn handle_model_command(
                 if let Some(provider) = candidate.providers.get_mut(provider_name.as_str())
                     && !provider.models.contains_key(value)
                 {
-                    provider
-                        .models
-                        .insert(value.to_string(), crate::config::ModelConfig::default());
+                    provider.models.insert(
+                        value.to_string(),
+                        egopulse_core::config::ModelConfig::default(),
+                    );
                 }
             }
         }
@@ -749,14 +706,14 @@ async fn handle_model_command(
 }
 
 fn apply_profile_candidate<F>(
-    state: &dyn SlashContext,
-    snapshot: &crate::config::manager::ConfigSnapshot,
+    state: &TurnContext,
+    snapshot: &egopulse_core::config::manager::ConfigSnapshot,
     scope: &ProfileScope,
     mutate: F,
 ) -> Result<
     (
-        Arc<crate::config::manager::ConfigSnapshot>,
-        crate::config::ResolvedLlmConfig,
+        Arc<egopulse_core::config::manager::ConfigSnapshot>,
+        egopulse_core::config::ResolvedLlmConfig,
     ),
     EgoPulseError,
 >
@@ -766,7 +723,7 @@ where
     let mut candidate = snapshot.config.clone();
     mutate(&mut candidate)?;
     let updated = state
-        .config_manager()
+        .config_manager
         .apply_candidate(candidate, Some(&snapshot.fingerprint))?;
     let resolved = resolved_for_scope(&updated.config, scope)?;
     Ok((updated, resolved))
@@ -787,9 +744,7 @@ fn parse_scope(
     let mut iter = args.iter().copied();
     while let Some(arg) = iter.next() {
         if arg == "--scope" {
-            let value = iter
-                .next()
-                .ok_or_else(|| EgoPulseError::Internal("missing scope value".to_string()))?;
+            let value = iter.next().ok_or(ConfigError::MissingProfileScopeValue)?;
             return normalize_scope(value, fallback, config);
         }
     }
@@ -836,13 +791,16 @@ fn normalize_scope(
             channel,
         });
     }
-    Err(EgoPulseError::Internal(format!("invalid scope: {scope}")))
+    Err(ConfigError::InvalidProfileScope {
+        scope: scope.to_string(),
+    }
+    .into())
 }
 
 fn resolved_for_scope(
     config: &Config,
     scope: &ProfileScope,
-) -> Result<crate::config::ResolvedLlmConfig, EgoPulseError> {
+) -> Result<egopulse_core::config::ResolvedLlmConfig, EgoPulseError> {
     match scope {
         ProfileScope::Global => Ok(config.resolve_global_llm()),
         ProfileScope::Agent { agent_id, channel } => {
@@ -856,29 +814,6 @@ fn resolved_for_scope(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod test_support {
-    use super::*;
-
-    impl SlashContext for TurnContext {
-        fn db_for(&self, scope: ConversationScope) -> Arc<Database> {
-            TurnContext::db_for(self, scope)
-        }
-
-        fn config_manager(&self) -> &Arc<ConfigManager> {
-            &self.config_manager
-        }
-
-        fn skills(&self) -> &Arc<SkillManager> {
-            &self.skills
-        }
-
-        fn turn_dependencies(&self) -> TurnDependencies {
-            self.turn_dependencies()
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use crate::turn::TurnContext;
     use std::sync::Arc;
@@ -886,11 +821,12 @@ mod tests {
     use async_trait::async_trait;
 
     use crate::agent_loop::test_support::{build_state, build_state_for_config_file, test_config};
-    use crate::config::{AgentId, Config};
-    use crate::conversation::{ConversationScope, SurfaceContext};
-    use crate::error::LlmError;
-    use crate::llm::{LlmProvider, Message, MessagesResponse};
-    use crate::storage::{MessageKind, SenderKind, StoredMessage, call_blocking};
+    use crate::llm::{LlmProvider, MessagesResponse};
+    use egopulse_core::config::{AgentId, Config};
+    use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+    use egopulse_core::error::LlmError;
+    use egopulse_core::messages::{Message, MessageRole};
+    use egopulse_storage::storage::{MessageKind, SenderKind, StoredMessage, call_blocking};
 
     use super::{
         SLASH_COMMANDS, SlashCommandOutcome, all_commands, completion_candidates,
@@ -938,7 +874,7 @@ mod tests {
             &self,
             _system: &str,
             _messages: Arc<Vec<Message>>,
-            _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            _tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, LlmError> {
             Ok(MessagesResponse {
                 content: "summary".to_string(),
@@ -952,7 +888,7 @@ mod tests {
             &self,
             system: &str,
             messages: Arc<Vec<Message>>,
-            tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, LlmError> {
             let _ = on_delta;
@@ -977,7 +913,7 @@ mod tests {
             &self,
             _system: &str,
             _messages: Arc<Vec<Message>>,
-            _tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            _tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
         ) -> Result<MessagesResponse, LlmError> {
             Err(LlmError::ApiError {
                 status: reqwest::StatusCode::BAD_REQUEST,
@@ -990,7 +926,7 @@ mod tests {
             &self,
             system: &str,
             messages: Arc<Vec<Message>>,
-            tools: Option<std::sync::Arc<Vec<crate::llm::ToolDefinition>>>,
+            tools: Option<std::sync::Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, LlmError> {
             let _ = on_delta;
@@ -1008,9 +944,9 @@ mod tests {
     /// Seeds a session long enough that manual compaction has a boundary.
     async fn seed_compactable_session(state: &TurnContext, chat_id: i64) {
         let messages = vec![
-            Message::text("user", "old question"),
-            Message::text("assistant", "old answer ".repeat(10_000)),
-            Message::text("user", "fresh question"),
+            Message::user("old question"),
+            Message::assistant("old answer ".repeat(10_000)),
+            Message::user("fresh question"),
         ];
         crate::agent_loop::session::save_test_session(&state.assets, &state.db, chat_id, messages);
     }
@@ -1066,7 +1002,9 @@ mod tests {
                         parent_message_id: None,
                         finish_reason: None,
                     },
-                    &crate::test_util::session_envelope(r#"[{"role":"user","content":"hello"}]"#),
+                    &egopulse_storage::test_support::session_envelope(
+                        r#"[{"role":"user","content":"hello"}]"#,
+                    ),
                     None,
                 )
             }
@@ -1105,7 +1043,7 @@ mod tests {
         .expect("valid cleared snapshot");
         assert_eq!(
             cleared["version"],
-            serde_json::json!(crate::storage::SESSION_SNAPSHOT_VERSION),
+            serde_json::json!(egopulse_storage::storage::SESSION_SNAPSHOT_VERSION),
             "the cleared snapshot must keep the envelope version"
         );
         assert_eq!(
@@ -1116,7 +1054,7 @@ mod tests {
 
         // The following Turn must be able to restore this snapshot.
         let loaded = crate::agent_loop::session::load_messages_for_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             chat_id,
         )
@@ -1144,7 +1082,7 @@ mod tests {
         assert_eq!(response, "Compacted 3 messages to 2.");
 
         let loaded = crate::agent_loop::session::load_messages_for_turn(
-            &state.turn_dependencies(),
+            &state.turn_services(),
             ConversationScope::Normal,
             chat_id,
         )
@@ -1153,7 +1091,7 @@ mod tests {
         let checkpoint = loaded.context.checkpoint.expect("saved checkpoint");
         assert!(checkpoint.summary.contains("summary"));
         assert_eq!(loaded.context.messages.len(), 2);
-        assert_eq!(loaded.context.messages[0].role, "assistant");
+        assert_eq!(loaded.context.messages[0].role, MessageRole::Assistant);
         assert_eq!(
             loaded.context.messages[1].content.as_text_lossy(),
             "fresh question"

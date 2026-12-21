@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::error::LlmError;
+use egopulse_core::error::LlmError;
 
 use super::MessagesResponse;
 

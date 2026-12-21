@@ -64,6 +64,19 @@ pub enum PromptFileWriteError {
     #[error("failed to access prompt file: {0}")]
     Io(#[from] io::Error),
 }
+impl egopulse_core::error::ClassifiedError for PromptFileWriteError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::UnsafeAgentId => "prompt_file_unsafe_agent_id",
+            Self::UnsupportedScope => "prompt_file_unsupported_scope",
+            Self::Conflict => "prompt_file_conflict",
+            Self::TooLarge => "prompt_file_too_large",
+            Self::UnsafePath => "prompt_file_unsafe_path",
+            Self::Symlink => "prompt_file_symlink",
+            Self::Io(_) => "prompt_file_io_failed",
+        }
+    }
+}
 
 pub struct SoulAgentsLoader {
     state_root: PathBuf,
@@ -78,7 +91,7 @@ pub struct SoulAgentsLoader {
 }
 
 impl SoulAgentsLoader {
-    pub fn new(config: &crate::config::Config) -> Self {
+    pub fn new(config: &egopulse_core::config::Config) -> Self {
         Self {
             state_root: PathBuf::from(&config.state_root),
             soul_path: config.soul_path(),

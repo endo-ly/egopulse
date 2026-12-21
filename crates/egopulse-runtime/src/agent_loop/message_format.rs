@@ -1,9 +1,11 @@
 //! メッセージのフォーマット、サニタイズ、表示用テキスト変換。
 
 use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
-use crate::error::FailureClass;
-use crate::llm::{Message, MessageContent, MessageContentPart, ToolCall};
-use crate::storage::StoredMessage;
+use egopulse_core::messages::MessageRole;
+
+use egopulse_core::error::FailureClass;
+use egopulse_core::messages::{Message, MessageContent, MessageContentPart, ToolCall};
+use egopulse_storage::storage::StoredMessage;
 
 /// Formats a user input in the representation shared by initial turns and
 /// same-Turn follow-ups.
@@ -114,37 +116,27 @@ pub fn extract_tool_result_text(payload: &str) -> String {
 pub(crate) fn tool_message_content(
     payload: &str,
     result: &crate::tools::ToolResult,
-) -> crate::llm::MessageContent {
+) -> egopulse_core::messages::MessageContent {
     match &result.llm_content {
-        crate::llm::MessageContent::Text(_) => crate::llm::MessageContent::text(payload),
-        crate::llm::MessageContent::Parts(parts) => {
+        egopulse_core::messages::MessageContent::Text(_) => {
+            egopulse_core::messages::MessageContent::text(payload)
+        }
+        egopulse_core::messages::MessageContent::Parts(parts) => {
             let mut content = Vec::with_capacity(parts.len() + 1);
-            content.push(crate::llm::MessageContentPart::InputText {
+            content.push(egopulse_core::messages::MessageContentPart::Text {
                 text: payload.to_string(),
             });
             content.extend(parts.iter().filter_map(|part| match part {
-                crate::llm::MessageContentPart::InputText { .. } => None,
-                crate::llm::MessageContentPart::InputImage { image_url, detail } => {
-                    Some(crate::llm::MessageContentPart::InputImage {
+                egopulse_core::messages::MessageContentPart::Text { .. } => None,
+                egopulse_core::messages::MessageContentPart::Image { image_url, detail } => {
+                    Some(egopulse_core::messages::MessageContentPart::Image {
                         image_url: image_url.clone(),
                         detail: detail.clone(),
                     })
                 }
             }));
-            crate::llm::MessageContent::parts(content)
+            egopulse_core::messages::MessageContent::parts(content)
         }
-    }
-}
-
-pub(crate) fn summarize_tool_calls_with_content(content: &str, tool_calls: &[ToolCall]) -> String {
-    let names = tool_calls
-        .iter()
-        .map(|tool_call| tool_call.name.as_str())
-        .collect::<Vec<_>>();
-    if content.trim().is_empty() {
-        format!("{TOOL_CALL_PREFIX}{}", names.join(", "))
-    } else {
-        format!("{} {TOOL_CALL_PREFIX}{}", content.trim(), names.join(", "))
     }
 }
 
@@ -154,7 +146,7 @@ pub(crate) fn message_to_text(message: &Message) -> String {
     }
 
     render_message_with_tool_calls(
-        format_content_for_display(message, should_strip_thinking_for_role(&message.role)),
+        format_content_for_display(message, should_strip_thinking_for_role(message.role)),
         &message.tool_calls,
     )
 }
@@ -198,8 +190,8 @@ pub(crate) fn sanitize_assistant_response_text(content: &str) -> String {
     strip_thinking(content.trim())
 }
 
-pub(crate) fn should_strip_thinking_for_role(role: &str) -> bool {
-    matches!(role, "assistant" | "tool")
+pub(crate) fn should_strip_thinking_for_role(role: MessageRole) -> bool {
+    matches!(role, MessageRole::Assistant | MessageRole::Tool)
 }
 
 pub(crate) fn message_to_archive_text(message: &Message) -> String {
@@ -208,7 +200,7 @@ pub(crate) fn message_to_archive_text(message: &Message) -> String {
     }
 
     render_message_with_tool_calls(
-        format_content_for_archive(message, should_strip_thinking_for_role(&message.role)),
+        format_content_for_archive(message, should_strip_thinking_for_role(message.role)),
         &message.tool_calls,
     )
 }
@@ -221,7 +213,7 @@ fn render_tool_message_text(message: &Message, truncate: bool) -> String {
 
 fn render_tool_body(payload: &str, truncate: bool) -> String {
     if truncate {
-        return crate::util::text::truncate_by_chars(
+        return egopulse_core::util::text::truncate_by_chars(
             &strip_thinking(&tool_result_body(payload)),
             MAX_TOOL_RESULT_TEXT_CHARS,
         );
@@ -230,38 +222,8 @@ fn render_tool_body(payload: &str, truncate: bool) -> String {
     strip_thinking(payload)
 }
 
-const TOOL_CALL_PREFIX: &str = "[tool_call] ";
 const TOOL_RESULT_PREFIX: &str = "[tool_result]: ";
 const TOOL_ERROR_PREFIX: &str = "[tool_error]: ";
-
-/// Returns `true` when `content` is a tool preview message persisted for
-/// text-only channels (`[tool_call] {name}`, `[tool_result]: ...`, or
-/// `[tool_error]: ...`).
-///
-/// These previews are emitted by `summarize_tool_calls_with_content` and
-/// `render_tool_message_text`. Structured UIs that render tool results from
-/// the `tool_calls` table can use this to skip the duplicate preview.
-pub fn is_tool_preview_message(content: &str) -> bool {
-    content.starts_with(TOOL_CALL_PREFIX)
-        || content.starts_with(TOOL_RESULT_PREFIX)
-        || content.starts_with(TOOL_ERROR_PREFIX)
-}
-
-/// Returns the narration part of a persisted tool-call preview.
-///
-/// Previews are stored as `{narration} [tool_call] {names}` (or the bare
-/// `[tool_call] {names}` form when the model emitted no narration).
-/// Structured UIs render the tool calls from the `tool_calls` table, so the
-/// history projection shows only the narration — the same text the client
-/// streamed live under this message id. Content without the marker is
-/// returned unchanged.
-pub fn tool_preview_narration(content: &str) -> &str {
-    const MARKER: &str = " [tool_call] ";
-    match content.rfind(MARKER) {
-        Some(index) => content[..index].trim_end(),
-        None => content,
-    }
-}
 
 fn tool_message_prefix(message: &Message) -> &'static str {
     if is_tool_error_message(message) {
@@ -314,11 +276,11 @@ fn format_message_part(
     include_image_payload: bool,
 ) -> Option<String> {
     match part {
-        MessageContentPart::InputText { text } => {
+        MessageContentPart::Text { text } => {
             let text = sanitize_message_text(text, should_strip);
             (!text.is_empty()).then_some(text)
         }
-        MessageContentPart::InputImage { image_url, detail } => {
+        MessageContentPart::Image { image_url, detail } => {
             Some(match (include_image_payload, detail) {
                 (false, _) => "[image]".to_string(),
                 (true, Some(detail)) => format!("[image: {image_url} detail={detail}]"),
@@ -338,11 +300,13 @@ fn sanitize_message_text(text: &str, should_strip: bool) -> String {
 
 pub(crate) fn tool_result_payload(message: &Message) -> Option<&str> {
     match &message.content {
-        crate::llm::MessageContent::Text(text) => Some(text.as_str()),
-        crate::llm::MessageContent::Parts(parts) => parts.iter().find_map(|part| match part {
-            crate::llm::MessageContentPart::InputText { text } => Some(text.as_str()),
-            crate::llm::MessageContentPart::InputImage { .. } => None,
-        }),
+        egopulse_core::messages::MessageContent::Text(text) => Some(text.as_str()),
+        egopulse_core::messages::MessageContent::Parts(parts) => {
+            parts.iter().find_map(|part| match part {
+                egopulse_core::messages::MessageContentPart::Text { text } => Some(text.as_str()),
+                egopulse_core::messages::MessageContentPart::Image { .. } => None,
+            })
+        }
     }
 }
 
@@ -391,7 +355,8 @@ pub(crate) fn format_channel_log_message(msg: &StoredMessage) -> String {
 mod tests {
     use super::*;
     use crate::agent_loop::test_support::tool_result_message;
-    use crate::llm::{Message, MessageContent, MessageContentPart, ToolCall};
+
+    use egopulse_core::messages::{Message, MessageContent, MessageContentPart, ToolCall};
 
     #[test]
     fn direct_input_uses_the_durable_acceptance_time_and_timezone() {
@@ -413,7 +378,7 @@ mod tests {
             invalid_arguments: None,
         };
         let result = crate::tools::ToolResult::success("Attachment sent successfully".to_string())
-            .with_attachments(vec![crate::attachment::AttachmentInfo {
+            .with_attachments(vec![egopulse_core::attachment::AttachmentInfo {
                 id: "00000000-0000-4000-8000-000000000000.mp3".to_string(),
                 filename: "reply.mp3".to_string(),
                 content_type: "audio/mpeg".to_string(),
@@ -431,21 +396,21 @@ mod tests {
 
     #[test]
     fn message_to_text_preserves_plain_text() {
-        let message = Message::text("assistant", "hello world");
+        let message = Message::assistant("hello world");
 
         assert_eq!(message_to_text(&message), "hello world");
     }
 
     #[test]
     fn message_to_text_strips_hidden_reasoning_from_text() {
-        let message = Message::text("assistant", "hello <thought>secret</thought> world");
+        let message = Message::assistant("hello <thought>secret</thought> world");
 
         assert_eq!(message_to_text(&message), "hello  world");
     }
 
     #[test]
     fn message_to_text_preserves_user_literal_thinking_tags() {
-        let message = Message::text("user", "hello <think>literal</think> world");
+        let message = Message::user("hello <think>literal</think> world");
 
         assert_eq!(
             message_to_text(&message),
@@ -456,12 +421,12 @@ mod tests {
     #[test]
     fn message_to_text_renders_multimodal_images() {
         let message = Message {
-            role: "user".to_string(),
+            role: MessageRole::User,
             content: MessageContent::parts(vec![
-                MessageContentPart::InputText {
+                MessageContentPart::Text {
                     text: "hello".to_string(),
                 },
-                MessageContentPart::InputImage {
+                MessageContentPart::Image {
                     image_url: "data:image/png;base64,abc".to_string(),
                     detail: None,
                 },
@@ -478,8 +443,8 @@ mod tests {
     #[test]
     fn message_to_text_strips_hidden_reasoning_from_input_text_and_tool_results() {
         let message = Message {
-            role: "tool".to_string(),
-            content: MessageContent::parts(vec![MessageContentPart::InputText {
+            role: MessageRole::Tool,
+            content: MessageContent::parts(vec![MessageContentPart::Text {
                 text: "prefix <think>secret</think> suffix".to_string(),
             }]),
             reasoning_content: None,
@@ -494,7 +459,7 @@ mod tests {
     #[test]
     fn message_to_text_renders_tool_use() {
         let message = Message {
-            role: "assistant".to_string(),
+            role: MessageRole::Assistant,
             content: MessageContent::text(""),
             reasoning_content: None,
             tool_calls: vec![ToolCall {
@@ -558,12 +523,12 @@ mod tests {
     #[test]
     fn message_to_archive_text_renders_full_image_and_text_content() {
         let message = Message {
-            role: "assistant".to_string(),
+            role: MessageRole::Assistant,
             content: MessageContent::parts(vec![
-                MessageContentPart::InputText {
+                MessageContentPart::Text {
                     text: "hello <thinking>internal</thinking> world".to_string(),
                 },
-                MessageContentPart::InputImage {
+                MessageContentPart::Image {
                     image_url: "data:image/png;base64,abc".to_string(),
                     detail: Some("high".to_string()),
                 },
@@ -587,7 +552,7 @@ mod tests {
 
     #[test]
     fn message_to_archive_text_preserves_user_literal_thinking_tags() {
-        let message = Message::text("user", "hello <thought>literal</thought> world");
+        let message = Message::user("hello <thought>literal</thought> world");
 
         assert_eq!(
             message_to_archive_text(&message),
@@ -598,7 +563,7 @@ mod tests {
     #[test]
     fn message_to_text_falls_back_to_raw_payload_when_result_is_missing() {
         let message = Message {
-            role: "tool".to_string(),
+            role: MessageRole::Tool,
             content: MessageContent::text(r#"{"tool":"read","status":"success"}"#),
             reasoning_content: None,
             tool_calls: Vec::new(),
@@ -653,13 +618,13 @@ mod tests {
         let msg = StoredMessage::system(1, "boot complete".to_string());
         assert_eq!(
             format_channel_log_message(&msg),
-            "[room-event kind=message sender=system recipient=- sender-kind=system]\nboot complete"
+            "[room-event kind=system_event sender=system recipient=- sender-kind=system]\nboot complete"
         );
     }
 
     #[test]
-    fn format_channel_log_message_tool() {
-        let msg = StoredMessage::tool(
+    fn format_channel_log_message_agent_send() {
+        let msg = StoredMessage::agent_send(
             1,
             "lyre".to_string(),
             "vega".to_string(),
@@ -667,47 +632,8 @@ mod tests {
         );
         assert_eq!(
             format_channel_log_message(&msg),
-            "[room-event kind=message sender=lyre recipient=vega sender-kind=tool]\nsent"
+            "[room-event kind=agent_send sender=lyre recipient=vega sender-kind=assistant]\nsent"
         );
-    }
-
-    #[test]
-    fn is_tool_preview_message_detects_generated_prefixes() {
-        assert!(is_tool_preview_message("[tool_call] read"));
-        assert!(is_tool_preview_message("[tool_result]: done"));
-        assert!(is_tool_preview_message("[tool_error]: boom"));
-    }
-
-    #[test]
-    fn is_tool_preview_message_rejects_other_messages() {
-        assert!(!is_tool_preview_message(
-            "ファイルを読みます [tool_call] read"
-        ));
-        assert!(!is_tool_preview_message("regular assistant text"));
-        assert!(!is_tool_preview_message(""));
-    }
-
-    #[test]
-    fn tool_preview_narration_strips_the_call_suffix() {
-        assert_eq!(
-            tool_preview_narration("ファイルを読みます [tool_call] read"),
-            "ファイルを読みます"
-        );
-        assert_eq!(
-            tool_preview_narration("checking [tool_call] read, shell"),
-            "checking"
-        );
-        // Bare previews and unrelated text pass through; bare ones are
-        // skipped by the projection before this helper runs.
-        assert_eq!(
-            tool_preview_narration("[tool_call] read"),
-            "[tool_call] read"
-        );
-        assert_eq!(
-            tool_preview_narration("regular assistant text"),
-            "regular assistant text"
-        );
-        assert_eq!(tool_preview_narration(""), "");
     }
 
     #[test]
