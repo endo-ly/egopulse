@@ -99,3 +99,59 @@ impl egopulse_core::error::ClassifiedError for SleepBatchError {
 
 pub use orchestrator::{SKIP_THRESHOLD, recover_memory_publication};
 pub use orchestrator::{run_events_extract, run_sleep_batch};
+
+#[cfg(test)]
+mod tests {
+    use egopulse_core::error::{ClassifiedError, StorageError};
+    use egopulse_storage::memory::MemoryError;
+
+    use super::SleepBatchError;
+
+    #[test]
+    fn classified_failures_expose_stable_variant_codes() {
+        let cases = [
+            (
+                SleepBatchError::NoAttemptsConfigured,
+                "sleep_batch_no_attempts",
+            ),
+            (
+                SleepBatchError::RendererNoOutput {
+                    renderer: "episodic",
+                },
+                "sleep_batch_renderer_no_output",
+            ),
+            (
+                SleepBatchError::ChunkBudgetTooSmall {
+                    context: "session wrapper",
+                    budget: 8,
+                },
+                "sleep_batch_chunk_budget_too_small",
+            ),
+            (
+                SleepBatchError::IncompleteSnapshotSet {
+                    run_id: "run-1".to_string(),
+                },
+                "sleep_batch_incomplete_snapshot_set",
+            ),
+            (
+                SleepBatchError::TaskPanicked {
+                    task: "sleep finalization",
+                    message: "panic".to_string(),
+                },
+                "sleep_batch_task_panicked",
+            ),
+            (
+                SleepBatchError::Memory(MemoryError::UnsafeAgentId("bad".to_string())),
+                "sleep_batch_memory_failed",
+            ),
+            (
+                SleepBatchError::Storage(StorageError::CorruptData("bad".to_string())),
+                "sleep_batch_storage_failed",
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(error.error_code(), expected);
+        }
+    }
+}

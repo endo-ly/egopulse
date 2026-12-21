@@ -1307,6 +1307,82 @@ mod tests {
     }
 
     #[test]
+    fn classified_domains_expose_stable_variant_codes() {
+        assert_eq!(
+            ConfigError::ConfigSerializeFailed {
+                path: std::path::PathBuf::from("/tmp/config.yaml"),
+                detail: "serialize".to_string(),
+            }
+            .error_code(),
+            "config_serialize_failed"
+        );
+        assert_eq!(
+            ConfigError::ConfigPersistRollbackFailed {
+                cause: Box::new(ConfigError::ConfigWriteFailed {
+                    path: std::path::PathBuf::from("/tmp/.env"),
+                    source: std::io::Error::other("write"),
+                }),
+                yaml_error: None,
+                env_error: None,
+            }
+            .error_code(),
+            "config_persist_rollback_failed"
+        );
+        assert_eq!(
+            StorageError::InvalidInput("bad scope".to_string()).error_code(),
+            "storage_invalid_input"
+        );
+        assert_eq!(
+            StorageError::CorruptData("bad row".to_string()).error_code(),
+            "storage_corrupt_data"
+        );
+        assert_eq!(
+            StorageError::InvariantViolation("vanished".to_string()).error_code(),
+            "storage_invariant_violation"
+        );
+        assert_eq!(
+            StorageError::PoolUnavailable {
+                detail: "pool".to_string(),
+            }
+            .error_code(),
+            "storage_pool_unavailable"
+        );
+        assert_eq!(
+            LocalApiError::ConnectionClosed.error_code(),
+            "local_api_connection_closed"
+        );
+        assert_eq!(
+            TurnContractError::MissingVersion.error_code(),
+            "scheduled_turn_missing_version"
+        );
+        assert_eq!(
+            StartupRecoveryError::MemoryFailed {
+                run_id: "run-1".to_string(),
+                detail: "boom".to_string(),
+            }
+            .error_code(),
+            "memory_recovery_failed"
+        );
+
+        let local_api = EgoPulseError::LocalApi(LocalApiError::ServerError {
+            message: "failed".to_string(),
+        });
+        assert_eq!(local_api.error_kind(), "runtime_local_api");
+        assert_eq!(local_api.error_code(), "local_api_server_error");
+
+        let contract = EgoPulseError::TurnContract(TurnContractError::UnsupportedVersion {
+            found: 2,
+            supported: 1,
+        });
+        assert_eq!(contract.error_kind(), "turn_contract");
+        assert_eq!(contract.error_code(), "scheduled_turn_unsupported_version");
+
+        let iteration = EgoPulseError::IterationLimitExceeded { limit: 50 };
+        assert_eq!(iteration.error_kind(), "iteration_limit");
+        assert_eq!(iteration.error_code(), "iteration_limit_exceeded");
+    }
+
+    #[test]
     fn activation_timeout_summary_uses_the_largest_whole_unit() {
         assert_eq!(
             EgoPulseError::ActivationTimeout { secs: 2700 }.user_facing_summary(),
