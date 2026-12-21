@@ -504,12 +504,12 @@ Discord / Telegram Bot トークンは SecretRef（`source: env`）経由で解�
 | Q2 | Provider | 27 プリセット + `Custom`（`Custom` 時のみ `base_url` を追加入力） | `default_provider`（非一致は `Custom`） |
 | Q3 | Model | preset は select（`Custom model...` で自由入力可）、`Custom` は text | `providers.<id>.default_model` |
 | Q4 | API Key | password（非 localhost の空欄時は確認プロンプト） | YAML 上で平文文字列の場合のみ |
-| Q5 | Web Channel | confirm（既定 `yes`、無効時は YAML 出力なし）。`auth_token` は自動生成・非表示 | `channels.web.enabled` |
+| Q5 | Web Channel | confirm（既定 `yes`）。`auth_token` は未設定時のみ自動生成・非表示 | `channels.web.enabled` |
 | Q6 | Discord | confirm（既定 `no`、`yes` のみ Bot Token を入力・空は拒否） | `channels.discord.enabled` |
 | Q7 | Telegram | confirm（既定 `no`、`yes` のみ Bot Token を入力・空は拒否） | `channels.telegram.enabled` |
 
 - 確認画面で `no` を選ぶと「最初からやり直す / 中止 / そのまま保存」を選べる。
-- 既存 YAML がパース不能な場合は警告後に空の既定値で続行するか確認する。`WEB_AUTH_TOKEN` と `state_root` は prefill 対象外だが上書きされない。
+- 既存 YAML がパース不能な場合は警告後に空の既定値で続行するか確認する。質問しない既存設定は上書きされず、無効にしたチャネルの設定も `enabled: false` で残る。
 
 ---
 

@@ -6,7 +6,7 @@ use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use egopulse_core::observability::metrics;
 use egopulse_core::observability::status::{AuditError, ChannelHealth, TurnRecord};
@@ -19,14 +19,14 @@ use super::WebState;
 // Response structs
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct HealthProbeResponse {
     ok: bool,
 }
 
-/// Authenticated runtime diagnostic response within the crate's API boundary.
-#[derive(Serialize, Deserialize)]
-pub struct DetailedStatusResponse {
+/// Body of the authenticated `/api/status` endpoint.
+#[derive(Serialize)]
+pub(super) struct DetailedStatusResponse {
     ok: bool,
     version: String,
     uptime_secs: u64,
@@ -45,36 +45,28 @@ pub struct DetailedStatusResponse {
     instance_lock: InstanceLockStatus,
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct DbHealth {
+#[derive(Serialize)]
+struct DbHealth {
     ok: bool,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct TelemetryResponse {
+#[derive(Serialize)]
+pub(super) struct TelemetryResponse {
     metrics: BTreeMap<String, Vec<MetricEntry>>,
     recent_turns: Vec<TurnRecord>,
     recent_errors: Vec<AuditError>,
 }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct MetricEntry {
+#[derive(Serialize)]
+struct MetricEntry {
     labels: BTreeMap<String, String>,
     value: f64,
 }
 
 /// Runtime instance lock state exposed by the detailed status endpoint.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct InstanceLockStatus {
+#[derive(Serialize)]
+struct InstanceLockStatus {
     held: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct GatewayStatusResponse {
-    #[serde(flatten)]
-    pub health: DetailedStatusResponse,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub telemetry: Option<TelemetryResponse>,
 }
 
 // ---------------------------------------------------------------------------

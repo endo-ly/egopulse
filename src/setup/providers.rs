@@ -1,13 +1,25 @@
-#[derive(Clone, Copy)]
-pub(crate) struct ProviderPreset {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub default_base_url: &'static str,
-    pub default_model: &'static str,
-    pub models: &'static [&'static str],
+//! LLM providers the wizard offers by name.
+
+/// Suggested settings for a known provider.
+#[derive(Debug)]
+pub(super) struct ProviderPreset {
+    pub(super) id: &'static str,
+    pub(super) label: &'static str,
+    pub(super) default_base_url: &'static str,
+    pub(super) default_model: &'static str,
+    pub(super) models: &'static [&'static str],
 }
 
-pub(crate) const PROVIDER_PRESETS: &[ProviderPreset] = &[
+impl ProviderPreset {
+    /// Finds the preset for a provider id, ignoring case.
+    pub(super) fn find(id: &str) -> Option<&'static Self> {
+        PROVIDER_PRESETS
+            .iter()
+            .find(|preset| preset.id.eq_ignore_ascii_case(id))
+    }
+}
+
+pub(super) const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "openai",
         label: "OpenAI",
@@ -230,46 +242,3 @@ pub(crate) const PROVIDER_PRESETS: &[ProviderPreset] = &[
         models: &["google/gemma-4-e4b"],
     },
 ];
-
-pub(crate) fn find_provider_preset(provider: &str) -> Option<&'static ProviderPreset> {
-    PROVIDER_PRESETS
-        .iter()
-        .find(|preset| preset.id.eq_ignore_ascii_case(provider))
-}
-
-pub(crate) fn provider_default_base_url(provider: &str) -> Option<&'static str> {
-    find_provider_preset(provider)
-        .map(|preset| preset.default_base_url)
-        .filter(|value| !value.is_empty())
-}
-
-pub(crate) fn provider_default_model(provider: &str) -> Option<&'static str> {
-    find_provider_preset(provider).map(|preset| preset.default_model)
-}
-
-pub(crate) fn provider_label_for(provider: &str) -> String {
-    find_provider_preset(provider)
-        .map(|preset| preset.label.to_string())
-        .unwrap_or_else(|| provider.to_string())
-}
-
-pub(crate) fn normalize_provider_id(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if find_provider_preset(trimmed).is_some() {
-        return trimmed.to_ascii_lowercase();
-    }
-    trimmed.to_string()
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn provider_preset_lookup_handles_known_and_unknown_ids() {
-        assert!(super::find_provider_preset("openai").is_some());
-        assert!(super::find_provider_preset("lmstudio").is_some());
-        assert!(super::find_provider_preset("nonexistent").is_none());
-    }
-}

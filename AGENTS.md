@@ -4,21 +4,19 @@ Self-hosted AI agent runtime (Rust/Tokio). TUI / Web UI / Discord / Telegram in 
 
 ## モジュール構成（責務別）
 
-リポジトリは `src/`(Rust 単一バイナリ) / `web/`(React Web UI) / `docs/`(仕様書) / `scripts/`(セットアップ) からなる。以下は `src/` の主要モジュール。
+リポジトリは `src/`(CLI と全体の組み立て) / `crates/`(ランタイム本体。`egopulse-{core,storage,runtime,channels}`) / `web/`(React Web UI) / `docs/`(仕様書) / `scripts/`(セットアップ) からなり、単一バイナリになる。以下は主要モジュール。
 
 - **Agent-First 設計**: `agent_id` を支配的識別子とし、同一ランタイム上に複数のエージェントが独立した記憶を持って並立・委譲し合う。チャネルもツールもすべてエージェントに紐づく
-- `main.rs` / `lib.rs` - CLI エントリポイント（引数なしの TUI / `-p` headless / `run` / `setup` / `gateway`）とモジュール公開インターフェース
-- `runtime/` - AppState 構築・チャネル起動・ライフサイクル管理。Web / Discord / Telegram を tokio task として同時起動し、graceful shutdownで安全停止。TurnScheduler による同時実行制御と暴走防止も担う
+- `src/` - CLI・起動と停止・systemd 管理・セットアップ。詳細は [src/AGENTS.md](./src/AGENTS.md)
 - `conversation.rs` - ConversationScope / SurfaceContext。チャネル・Runtime・Agent Loop が共有する会話識別コンテキスト
-- `runtime/turn/` - Scheduled Turn の durable 表現、scheduler、dispatch、Tool Progress を束ねる Runtime subsystem
+- `turn/` - Scheduled Turn の durable 表現、scheduler（同時実行制御と暴走防止）、dispatch、Tool Progress を束ねる Runtime subsystem
 - `agent_loop/` - 会話ターン処理。`turn/` が durable Turn を調停し、`loop_runner.rs` が最大 50 イテレーションの Agent Loop、`model_step.rs` が LLM の 1 step、`tool_execution.rs` が Tool 実行を担う。Prompt 関連は `prompt/` に集約する
-- `channels/` - チャネル実装。Web（Axum + SSE/WebSocket）/ Discord / Telegram / TUI を統一インターフェース（ChannelAdapter）で扱い、CLI headless は root の `-p` から runtime へ接続する
+- `channels/` - チャネル実装。Web（Axum + SSE/WebSocket）/ Discord / Telegram / TUI を統一インターフェース（ChannelAdapter）で扱い、CLI の非対話モード（`-p`）は root から runtime へ接続する
 - `channels/tui/` - Inline viewport TUI。composer / transcript / markdown / sessions / draw を分離し、確定済み会話は端末スクロールバックへ、アクティブ turn は viewport へ描画する
 - `llm/` - LLM プロバイダー抽象化（OpenAI 互換 API）と Codex 認証の解決
 - `config/` - YAML 設定（`~/.egopulse/egopulse.config.yaml`）の読み込み・永続化・モデル/チャネル解決。SecretRef による秘密参照もここ
 - `storage/` - SQLite（WAL モード）永続化。会話・メッセージ・セッション・ツール呼び出し・LLM 利用量を保存。マイグレーション管理も含む。失敗した Turn / Pulse の回復台帳と回復方針（`recovery.rs`）もここ。回復は失敗と同じ transaction で予約し、Turn は TurnDispatcher、Pulse は Pulse scan が同じ会話に新しい実行として起動する
 - `tools/` - ツールシステム。ファイル操作・シェル実行・検索・メッセージ送信などの built-in ツールに加え、MCP クライアントで外部ツールサーバーを接続。コマンド検閲・機密パスブロックも担う
-- `setup/` - 初回セットアップウィザード
 - `sleep/` - Sleep バッチ。会話履歴を episode_events に符号化し、episodic（エピソード）/ semantic（意味）の記憶ファイルへ蒸留して長期記憶へ昇格。手動実行とスケジューラ双方に対応
 - `pulse/` - Pulse。時間・記憶・外界からの signal を受け取り、いま意識へ上げるべきものを選んで短く活性化
 - `recall/` - 記憶想起エンジン（`RecallEngine`）。エピソード・ロールアップ・会話履歴の検索、日付範囲解決、スコア合成、文脈再構成を担う
@@ -35,8 +33,8 @@ Self-hosted AI agent runtime (Rust/Tokio). TUI / Web UI / Discord / Telegram in 
 # --- ローカル反復（実装中・軽量）---
 # 目的: 変更箇所に絞ってビルド範囲を最小化し
 cargo fmt --check
-cargo clippy --lib              # 変更が main.rs 周りなら --bin egopulse に切替
-cargo test --lib <test_name>    # テスト名 or モジュールパス(tools::files::) で絞り。全体は PR 前へ
+cargo clippy -p <crate>         # src/ の変更なら -p egopulse
+cargo test -p <crate> <test_name>  # テスト名 or モジュールパス(tools::files::) で絞り。全体は PR 前へ
 
 # --- PR前 / CI（低頻度・フル）---
 cargo fmt --check
@@ -89,7 +87,7 @@ coderabbit --prompt-only -t committed --base main
 ### ドキュメント
 
 - 文書作成時はどんな時でも **MECE** を意識する（セクション構成、要件定義、設計書、PR詳細などすべて）
-- 実装後、関連内容が `docs/` にある場合は必ず反映する
+- 実装後、古い記述が`docs/`にある場合は必ず反映する。ただしコードの詳細を述べるような内容は書いてはならない。
 - **メタ記述は一切書かない(重要)**。（直近の文脈に引っ張られた記述、ユーザーの指摘された修正理由や、過去の状態、「phaseNでは~」のようなその時の計画だけの文脈 など）。コードコメントも同じ。
 - 文書を書く際は、視野を広く、大局観を意識。あとから見て違和感なく読めるように。
 

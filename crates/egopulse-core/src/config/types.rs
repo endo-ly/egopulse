@@ -399,10 +399,8 @@ impl ResolvedLlmConfig {
 
     /// Cache key that mixes in the `ConfigSnapshot` revision.
     ///
-    /// When `revision` is `0` this produces the same value as the old
-    /// revision-less cache key.  Used by `ConfigManager` so that a
-    /// credential change (new revision) does not reuse a provider created
-    /// under an old config generation.
+    /// A credential change produces a new revision, so it never reuses a
+    /// provider created under an old config generation.
     pub fn cache_key_with_revision(&self, revision: u64) -> u64 {
         use std::hash::{Hash, Hasher};
 
@@ -830,6 +828,43 @@ fn is_local_url(base_url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::llm_config;
+
+    #[test]
+    fn cache_key_covers_every_part_of_the_llm_config() {
+        // Arrange
+        const URL: &str = "https://api.openai.com/v1";
+        let base = llm_config("openai", "gpt-4o", URL, Some("sk-test"));
+        let mut reasoning_effort = base.clone();
+        reasoning_effort.reasoning_effort = Some("high".to_string());
+        let mut headers = base.clone();
+        headers.headers.insert(
+            "x-session".to_string(),
+            ProviderHeaderValue::Literal("other".to_string()),
+        );
+
+        // Act
+        let key = base.cache_key_with_revision(0);
+
+        // Assert
+        assert_eq!(key, base.clone().cache_key_with_revision(0));
+        assert_ne!(key, base.cache_key_with_revision(1));
+        for different in [
+            llm_config("anthropic", "gpt-4o", URL, Some("sk-test")),
+            llm_config("openai", "gpt-4o-mini", URL, Some("sk-test")),
+            llm_config(
+                "openai",
+                "gpt-4o",
+                "https://proxy.example/v1",
+                Some("sk-test"),
+            ),
+            llm_config("openai", "gpt-4o", URL, Some("sk-other")),
+            reasoning_effort,
+            headers,
+        ] {
+            assert_ne!(key, different.cache_key_with_revision(0), "{different:?}");
+        }
+    }
 
     #[test]
     fn parse_duration_seconds() {

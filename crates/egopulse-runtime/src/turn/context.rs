@@ -71,7 +71,7 @@ impl TurnContext {
     }
 
     /// Returns every initialized conversation scope with its database handle.
-    pub(crate) fn scoped_databases(
+    pub fn scoped_databases(
         &self,
     ) -> impl Iterator<Item = (ConversationScope, Arc<Database>)> + '_ {
         std::iter::once((ConversationScope::Normal, Arc::clone(&self.db))).chain(
@@ -103,5 +103,46 @@ impl TurnContext {
             usage_calibrator: Arc::clone(&self.usage_calibrator),
             conversation_events: Arc::clone(&self.conversation_events),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egopulse_core::test_support::test_config;
+
+    use super::*;
+    use crate::test_support::build_sleep_state;
+
+    fn context(state_root: &tempfile::TempDir) -> TurnContext {
+        let config = test_config(state_root.path().to_str().expect("utf8 path"));
+        build_sleep_state(config, None)
+    }
+
+    #[test]
+    fn each_scope_is_routed_to_its_own_database() {
+        // Arrange
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut context = context(&root);
+        let secret_db = Arc::new(
+            egopulse_storage::test_support::open_secret_database(&root.path().join("secret.db"))
+                .expect("secret db"),
+        );
+        context.secret_db = Some(Arc::clone(&secret_db));
+
+        // Act
+        let normal = context.db_for(ConversationScope::Normal);
+        let secret = context.db_for(ConversationScope::Secret);
+
+        // Assert
+        assert!(Arc::ptr_eq(&normal, &context.db));
+        assert!(Arc::ptr_eq(&secret, &secret_db));
+    }
+
+    #[test]
+    #[should_panic(expected = "secret db required but not initialized")]
+    fn secret_scope_never_falls_back_to_the_normal_database() {
+        let root = tempfile::tempdir().expect("tempdir");
+
+        context(&root).db_for(ConversationScope::Secret);
     }
 }
