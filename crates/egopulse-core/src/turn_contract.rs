@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::conversation::SurfaceContext;
-use crate::error::EgoPulseError;
+use crate::error::TurnContractError;
 
 /// A turn submitted to the runtime scheduler for ordered execution.
 ///
@@ -172,8 +172,8 @@ const SCHEDULED_TURN_VERSION: u32 = 1;
 ///
 /// # Errors
 ///
-/// Returns [`EgoPulseError::Internal`] when JSON serialization fails.
-pub fn serialize_scheduled_turn(turn: &ScheduledTurn) -> Result<String, EgoPulseError> {
+/// Returns [`TurnContractError`] when JSON serialization fails.
+pub fn serialize_scheduled_turn(turn: &ScheduledTurn) -> Result<String, TurnContractError> {
     let payload = PersistedScheduledTurnV1 {
         version: SCHEDULED_TURN_VERSION,
         context: turn.context.clone(),
@@ -182,32 +182,30 @@ pub fn serialize_scheduled_turn(turn: &ScheduledTurn) -> Result<String, EgoPulse
         received_at: turn.received_at.clone(),
         response_delivery: (&turn.response_delivery).into(),
     };
-    serde_json::to_string(&payload)
-        .map_err(|e| EgoPulseError::Internal(format!("serialize scheduled turn: {e}")))
+    serde_json::to_string(&payload).map_err(|source| TurnContractError::SerializeFailed { source })
 }
 
 /// Rebuilds a [`ScheduledTurn`] from its durable persisted payload.
 ///
 /// # Errors
 ///
-/// Returns [`EgoPulseError::Internal`] when JSON deserialization fails, the
+/// Returns [`TurnContractError`] when JSON deserialization fails, the
 /// payload is malformed, or its version is not `SCHEDULED_TURN_VERSION`.
-pub fn deserialize_scheduled_turn(json: &str) -> Result<ScheduledTurn, EgoPulseError> {
+pub fn deserialize_scheduled_turn(json: &str) -> Result<ScheduledTurn, TurnContractError> {
     let value: serde_json::Value = serde_json::from_str(json)
-        .map_err(|e| EgoPulseError::Internal(format!("deserialize scheduled turn: {e}")))?;
+        .map_err(|source| TurnContractError::DeserializeFailed { source })?;
     let version = value
         .get("version")
         .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| {
-            EgoPulseError::Internal("scheduled turn payload missing version field".to_string())
-        })? as u32;
+        .ok_or(TurnContractError::MissingVersion)? as u32;
     if version != SCHEDULED_TURN_VERSION {
-        return Err(EgoPulseError::Internal(format!(
-            "unsupported scheduled turn version {version} (supported {SCHEDULED_TURN_VERSION})"
-        )));
+        return Err(TurnContractError::UnsupportedVersion {
+            found: version,
+            supported: SCHEDULED_TURN_VERSION,
+        });
     }
     let payload: PersistedScheduledTurnV1 = serde_json::from_value(value)
-        .map_err(|e| EgoPulseError::Internal(format!("deserialize scheduled turn: {e}")))?;
+        .map_err(|source| TurnContractError::DeserializeFailed { source })?;
     Ok(ScheduledTurn {
         turn_id: String::new(),
         context: payload.context.clone(),

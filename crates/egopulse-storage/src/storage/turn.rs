@@ -2484,7 +2484,7 @@ mod tests {
             .expect_err("storage failure");
 
         // Assert
-        assert!(matches!(error, StorageError::InitFailed(_)));
+        assert!(matches!(error, StorageError::PoolUnavailable { .. }));
         assert_eq!(state(&db, &run.turn_id), TurnRunState::Accepted);
     }
 

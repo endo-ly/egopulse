@@ -399,9 +399,10 @@ fn truncate_message_line(
     let open = message_open_tag(msg);
     let overhead = open.chars().count() + MESSAGE_CLOSE_TAG.chars().count();
     if overhead > max_line_chars {
-        return Err(SleepBatchError::Internal(format!(
-            "event extraction chunk budget is too small for message tags ({max_line_chars} chars)"
-        )));
+        return Err(SleepBatchError::ChunkBudgetTooSmall {
+            context: "message tags",
+            budget: max_line_chars,
+        });
     }
     let body_budget = max_line_chars - overhead;
     let mut line = open;
@@ -489,9 +490,10 @@ fn build_session_fragments(
     );
     let wrapper_chars = open.chars().count() + "</session>".chars().count() + 3;
     if max_chars <= wrapper_chars {
-        return Err(SleepBatchError::Internal(format!(
-            "event extraction chunk budget {max_chars} is too small for session wrapper"
-        )));
+        return Err(SleepBatchError::ChunkBudgetTooSmall {
+            context: "session wrapper",
+            budget: max_chars,
+        });
     }
     let max_line_chars = max_chars - wrapper_chars;
     let lines = messages_to_extract_lines(&session.messages);
@@ -620,8 +622,11 @@ pub(super) fn to_episode_events(
             let source_refs_json = if source_refs.is_empty() {
                 None
             } else {
-                Some(serde_json::to_string(&source_refs).map_err(|error| {
-                    SleepBatchError::Internal(format!("serialize source_refs_json: {error}"))
+                Some(serde_json::to_string(&source_refs).map_err(|source| {
+                    SleepBatchError::SerializationFailed {
+                        context: "source_refs_json",
+                        source,
+                    }
                 })?)
             };
             Ok(EpisodeEvent {

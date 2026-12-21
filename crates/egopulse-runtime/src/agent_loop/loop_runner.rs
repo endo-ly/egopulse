@@ -504,9 +504,9 @@ impl<'a> AgentLoop<'a> {
             iteration += 1;
         }
 
-        Err(EgoPulseError::Internal(format!(
-            "tool loop exceeded max iterations ({MAX_TOOL_ITERATIONS})"
-        )))
+        Err(EgoPulseError::IterationLimitExceeded {
+            limit: MAX_TOOL_ITERATIONS,
+        })
     }
 
     /// Builds the messages that belong to the upcoming request but not to the

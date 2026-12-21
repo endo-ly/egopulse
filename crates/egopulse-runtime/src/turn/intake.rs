@@ -173,7 +173,9 @@ pub async fn try_stage_tool_followup_with_turn_id(
     .await?;
     Ok(match result {
         StageToolFollowupOutcome::Accepted(message) => Some(message.turn_id.ok_or_else(|| {
-            EgoPulseError::Internal("staged follow-up has no owning Turn".to_string())
+            EgoPulseError::Storage(egopulse_core::error::StorageError::CorruptData(
+                "staged follow-up has no owning Turn".to_string(),
+            ))
         })?),
         StageToolFollowupOutcome::NoToolPhase => None,
     })

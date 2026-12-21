@@ -19,7 +19,7 @@ use crate::pulse::capsule::HomeSurface;
 use crate::pulse::runner::{ActivationResult, ToolPhase};
 use crate::turn::TurnContext;
 use egopulse_core::conversation::{ConversationChanged, ConversationScope, SystemEventKind};
-use egopulse_core::error::EgoPulseError;
+use egopulse_core::error::{ChannelError, EgoPulseError};
 use egopulse_core::messages::Message;
 use egopulse_core::util::text::truncate_by_chars;
 use egopulse_storage::pulse_core::definition::{TemporalIntention, format_schedule};
@@ -192,10 +192,12 @@ async fn handle_notify(
                 channel = %home_surface.channel,
                 "pulse channel adapter not found, marking run as failed"
             );
-            let error_msg = format!("channel adapter not found: {}", home_surface.channel);
-            let error_for_return = error_msg.clone();
-            mark_pulse_run_failed_or_log(&state.db, pulse_run_id, &error_msg).await;
-            return Err(EgoPulseError::Internal(error_for_return));
+            let error = ChannelError::NotFound(format!(
+                "channel adapter not found: {}",
+                home_surface.channel
+            ));
+            mark_pulse_run_failed_or_log(&state.db, pulse_run_id, &error.to_string()).await;
+            return Err(EgoPulseError::Channel(error));
         }
     };
 
@@ -209,11 +211,9 @@ async fn handle_notify(
             channel = %home_surface.channel,
             "pulse send failed"
         );
-        let error_msg = format!("channel send failed: {e}");
-        mark_pulse_run_failed_or_log(&state.db, pulse_run_id, &error_msg).await;
-        return Err(EgoPulseError::Internal(format!(
-            "pulse channel send failed: {e}"
-        )));
+        let error = ChannelError::SendFailed(format!("pulse channel send failed: {e}"));
+        mark_pulse_run_failed_or_log(&state.db, pulse_run_id, &error.to_string()).await;
+        return Err(EgoPulseError::Channel(error));
     }
 
     // Delivery succeeded — persist the notification to session.

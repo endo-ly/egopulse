@@ -13,7 +13,7 @@ use crate::slash_commands::SlashCommandOutcome;
 use crate::turn::context::TurnContext;
 use crate::turn::{ToolFollowupOutcome, submit_observed_agent_turn, try_stage_tool_followup};
 use egopulse_core::conversation::SurfaceContext;
-use egopulse_core::error::EgoPulseError;
+use egopulse_core::error::{EgoPulseError, LocalApiError, StorageError};
 use egopulse_storage::storage::{SessionSummary as StoredSessionSummary, call_blocking};
 use tokio_util::sync::CancellationToken;
 
@@ -33,7 +33,7 @@ pub(crate) async fn handle_connection(
     let line = tokio::select! {
         _ = shutdown.cancelled() => return Ok(()),
         line = lines.next_line() => line
-            .map_err(|error| EgoPulseError::RuntimeLocalApi(error.to_string()))?,
+            .map_err(|source| LocalApiError::ConnectionReadFailed { source })?,
     };
     let Some(line) = line else {
         return Ok(());
@@ -195,7 +195,9 @@ async fn execute_turn(
     let resolved = resolve_session(state.as_ref(), reference).await?;
     let observer = submit_observed_agent_turn(state, resolved.context, prompt)
         .await
-        .map_err(|reason| EgoPulseError::RuntimeLocalApi(reason.message().to_string()))?;
+        .map_err(|reason| LocalApiError::TurnRejected {
+            reason: reason.message(),
+        })?;
     let mut events_rx = observer.events;
     let mut completion_rx = observer.completion;
 
@@ -238,11 +240,19 @@ async fn resolve_session(
             let summary = sessions
                 .into_iter()
                 .find(|summary| summary.chat_id == *chat_id)
-                .ok_or_else(|| EgoPulseError::Internal("session chat was not found".to_string()))?;
+                .ok_or_else(|| {
+                    EgoPulseError::Storage(StorageError::NotFound(
+                        "session chat was not found".to_string(),
+                    ))
+                })?;
             let chat_id = *chat_id;
             let chat = call_blocking(Arc::clone(&state.db), move |db| db.get_chat_by_id(chat_id))
                 .await?
-                .ok_or_else(|| EgoPulseError::Internal("session chat was not found".to_string()))?;
+                .ok_or_else(|| {
+                    EgoPulseError::Storage(StorageError::NotFound(
+                        "session chat was not found".to_string(),
+                    ))
+                })?;
             let agent_id = if chat.agent_id.is_empty() {
                 if summary.agent_id.is_empty() {
                     state.current_config().default_agent.to_string()
@@ -433,16 +443,16 @@ async fn write_response(
         response,
     };
     let mut bytes = serde_json::to_vec(&envelope)
-        .map_err(|error| EgoPulseError::RuntimeLocalApi(error.to_string()))?;
+        .map_err(|source| LocalApiError::SerializeFailed { source })?;
     bytes.push(b'\n');
     writer
         .write_all(&bytes)
         .await
-        .map_err(|error| EgoPulseError::RuntimeLocalApi(error.to_string()))?;
+        .map_err(|source| LocalApiError::ConnectionWriteFailed { source })?;
     writer
         .flush()
         .await
-        .map_err(|error| EgoPulseError::RuntimeLocalApi(error.to_string()))
+        .map_err(|source| LocalApiError::ConnectionWriteFailed { source }.into())
 }
 
 async fn write_error(

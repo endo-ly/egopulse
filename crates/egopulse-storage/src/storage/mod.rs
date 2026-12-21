@@ -213,10 +213,10 @@ fn initialize_database_file(db_path: &Path) -> Result<(), StorageError> {
     configure_connection(&conn)?;
     let journal_mode: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |row| row.get(0))?;
     if !journal_mode.eq_ignore_ascii_case("wal") {
-        return Err(StorageError::InitFailed(format!(
-            "failed to enable sqlite wal mode for {}: journal_mode={journal_mode}",
-            db_path.display(),
-        )));
+        return Err(StorageError::WalModeUnavailable {
+            path: db_path.to_path_buf(),
+            journal_mode,
+        });
     }
     Ok(())
 }
@@ -989,14 +989,14 @@ impl Database {
             let mut fault = self.fault.lock().expect("fault lock");
             if fault.fail_next_get_conn > 0 {
                 fault.fail_next_get_conn -= 1;
-                return Err(StorageError::InitFailed(
-                    "injected storage fault (test)".to_string(),
-                ));
+                return Err(StorageError::PoolUnavailable {
+                    detail: "injected storage fault (test)".to_string(),
+                });
             }
         }
-        self.pool
-            .get()
-            .map_err(|e| StorageError::InitFailed(e.to_string()))
+        self.pool.get().map_err(|e| StorageError::PoolUnavailable {
+            detail: e.to_string(),
+        })
     }
 }
 
@@ -1007,14 +1007,10 @@ fn prepare_db_path(db_path: &Path) -> Result<(), StorageError> {
         .map(|root| root.join("data").join("egopulse.db"))
         .unwrap_or_else(|| Path::new("data").join("egopulse.db"));
     if legacy_db.exists() && !db_path.exists() {
-        return Err(StorageError::InitFailed(format!(
-            "legacy_db_pending_migration: found {}, but {} does not exist. \
-             run 'mv {} {}' to migrate.",
-            legacy_db.display(),
-            db_path.display(),
-            legacy_db.display(),
-            db_path.display(),
-        )));
+        return Err(StorageError::LegacyDatabasePendingMigration {
+            legacy_path: legacy_db,
+            current_path: db_path.to_path_buf(),
+        });
     }
 
     if let Some(parent) = db_path.parent() {
@@ -1028,12 +1024,14 @@ fn build_pool_and_migrate(db_path: &Path) -> Result<Pool, StorageError> {
     let pool = r2d2::Pool::builder()
         .max_size(4)
         .build(manager)
-        .map_err(|e| StorageError::InitFailed(e.to_string()))?;
+        .map_err(|e| StorageError::PoolUnavailable {
+            detail: e.to_string(),
+        })?;
 
     {
-        let conn = pool
-            .get()
-            .map_err(|e| StorageError::InitFailed(e.to_string()))?;
+        let conn = pool.get().map_err(|e| StorageError::PoolUnavailable {
+            detail: e.to_string(),
+        })?;
         migration::run_migrations(&conn)?;
     }
     Ok(pool)
@@ -1044,12 +1042,14 @@ fn build_secret_pool_and_migrate(db_path: &Path) -> Result<Pool, StorageError> {
     let pool = r2d2::Pool::builder()
         .max_size(4)
         .build(manager)
-        .map_err(|e| StorageError::InitFailed(e.to_string()))?;
+        .map_err(|e| StorageError::PoolUnavailable {
+            detail: e.to_string(),
+        })?;
 
     {
-        let conn = pool
-            .get()
-            .map_err(|e| StorageError::InitFailed(e.to_string()))?;
+        let conn = pool.get().map_err(|e| StorageError::PoolUnavailable {
+            detail: e.to_string(),
+        })?;
         migration::run_secret_migrations(&conn)?;
     }
     Ok(pool)

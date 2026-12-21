@@ -12,7 +12,7 @@ use crate::agent_loop::session::{load_messages_for_turn_with_limit, resolve_chat
 use crate::turn::TurnContext;
 use egopulse_core::config::{AgentId, ChannelName, Config, ProviderId};
 use egopulse_core::conversation::{ConversationScope, SurfaceContext};
-use egopulse_core::error::EgoPulseError;
+use egopulse_core::error::{ConfigError, EgoPulseError};
 use egopulse_storage::storage::call_blocking;
 
 // ---------------------------------------------------------------------------
@@ -533,7 +533,7 @@ async fn handle_command(
             let provider = config
                 .providers
                 .get(resolved.provider.as_str())
-                .ok_or_else(|| EgoPulseError::Internal("provider not found".to_string()))?;
+                .ok_or_else(|| EgoPulseError::Config(ConfigError::MissingProvider))?;
             let lines = provider
                 .models
                 .keys()
@@ -744,9 +744,7 @@ fn parse_scope(
     let mut iter = args.iter().copied();
     while let Some(arg) = iter.next() {
         if arg == "--scope" {
-            let value = iter
-                .next()
-                .ok_or_else(|| EgoPulseError::Internal("missing scope value".to_string()))?;
+            let value = iter.next().ok_or(ConfigError::MissingProfileScopeValue)?;
             return normalize_scope(value, fallback, config);
         }
     }
@@ -793,7 +791,10 @@ fn normalize_scope(
             channel,
         });
     }
-    Err(EgoPulseError::Internal(format!("invalid scope: {scope}")))
+    Err(ConfigError::InvalidProfileScope {
+        scope: scope.to_string(),
+    }
+    .into())
 }
 
 fn resolved_for_scope(

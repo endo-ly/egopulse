@@ -8,48 +8,46 @@ use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::turn::TurnContext;
-use egopulse_core::error::EgoPulseError;
+use egopulse_core::error::{EgoPulseError, LocalApiError};
 
 use super::service;
 
 pub fn bind_listener(path: &std::path::Path) -> Result<UnixListener, EgoPulseError> {
     let parent = path.parent().ok_or_else(|| {
-        EgoPulseError::RuntimeLocalApi("runtime socket has no parent directory".to_string())
+        EgoPulseError::from(LocalApiError::SocketPathNoParent {
+            path: path.to_path_buf(),
+        })
     })?;
-    std::fs::create_dir_all(parent).map_err(|error| {
-        EgoPulseError::RuntimeLocalApi(format!(
-            "failed to create runtime socket directory {}: {error}",
-            parent.display()
-        ))
+    std::fs::create_dir_all(parent).map_err(|source| LocalApiError::SocketDirectoryFailed {
+        path: parent.to_path_buf(),
+        source,
     })?;
 
     if let Ok(metadata) = std::fs::symlink_metadata(path) {
         if metadata.file_type().is_socket() {
-            std::fs::remove_file(path).map_err(|error| {
-                EgoPulseError::RuntimeLocalApi(format!(
-                    "failed to remove stale runtime socket {}: {error}",
-                    path.display()
-                ))
+            std::fs::remove_file(path).map_err(|source| {
+                LocalApiError::StaleSocketRemoveFailed {
+                    path: path.to_path_buf(),
+                    source,
+                }
             })?;
         } else {
-            return Err(EgoPulseError::RuntimeLocalApi(format!(
-                "runtime socket path is occupied by a non-socket entry: {}",
-                path.display()
-            )));
+            return Err(LocalApiError::SocketPathOccupied {
+                path: path.to_path_buf(),
+            }
+            .into());
         }
     }
 
-    let listener = UnixListener::bind(path).map_err(|error| {
-        EgoPulseError::RuntimeLocalApi(format!(
-            "failed to bind runtime socket {}: {error}",
-            path.display()
-        ))
+    let listener = UnixListener::bind(path).map_err(|source| LocalApiError::SocketBindFailed {
+        path: path.to_path_buf(),
+        source,
     })?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|error| {
-        EgoPulseError::RuntimeLocalApi(format!(
-            "failed to secure runtime socket {}: {error}",
-            path.display()
-        ))
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|source| {
+        LocalApiError::SocketPermissionsFailed {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
     Ok(listener)
 }
@@ -64,9 +62,8 @@ pub async fn serve(
         tokio::select! {
             _ = shutdown.cancelled() => break,
             accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(|error| {
-                    EgoPulseError::RuntimeLocalApi(format!("runtime socket accept failed: {error}"))
-                })?;
+                let (stream, _) =
+                    accepted.map_err(|source| LocalApiError::SocketAcceptFailed { source })?;
                 let connection_state = Arc::clone(&state);
                 let connection_shutdown = shutdown.clone();
                 tokio::spawn(async move {

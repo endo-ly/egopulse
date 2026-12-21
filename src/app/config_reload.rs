@@ -135,8 +135,10 @@ fn is_retryable_reload_error(error: &EgoPulseError) -> bool {
     matches!(
         error,
         EgoPulseError::Config(
-            ConfigError::ConfigReadFailed { .. } | ConfigError::ConfigSourceChangedDuringReload
-        ) | EgoPulseError::Internal(_)
+            ConfigError::ConfigReadFailed { .. }
+                | ConfigError::ConfigSourceChangedDuringReload
+                | ConfigError::ConfigLockFailed { .. }
+        )
     )
 }
 

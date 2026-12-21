@@ -303,9 +303,9 @@ pub(crate) async fn run_activation_with_snapshot(
         return Ok(guard_denial_fallback(tool_phases));
     }
 
-    Err(EgoPulseError::Internal(format!(
-        "pulse tool loop exceeded max iterations ({MAX_TOOL_ITERATIONS})"
-    )))
+    Err(EgoPulseError::IterationLimitExceeded {
+        limit: MAX_TOOL_ITERATIONS,
+    })
 }
 
 fn activation_result(

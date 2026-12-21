@@ -2,7 +2,7 @@
 
 use crate::agent_loop::TurnServices;
 use egopulse_core::conversation::{ConversationScope, SurfaceContext};
-use egopulse_core::error::EgoPulseError;
+use egopulse_core::error::{EgoPulseError, StorageError};
 use egopulse_core::turn_contract::StopReason;
 use egopulse_core::turn_contract::{ScheduledTurn, deserialize_scheduled_turn};
 use egopulse_core::util::text::truncate_by_chars;
@@ -118,9 +118,9 @@ impl<'a> TurnLifecycle<'a> {
                 TurnRunState::Accepted => Ok(TurnAcceptance::Proceed(Box::new(run))),
                 TurnRunState::Completed => {
                     let final_message_id = run.final_message_id.clone().ok_or_else(|| {
-                        EgoPulseError::Internal(
+                        EgoPulseError::Storage(StorageError::CorruptData(
                             "completed turn_run has no final_message_id".to_string(),
-                        )
+                        ))
                     })?;
                     let lookup_id = final_message_id.clone();
                     let (text, finish_reason) = call_blocking(runtime.db_for(scope), move |db| {
@@ -128,9 +128,9 @@ impl<'a> TurnLifecycle<'a> {
                     })
                     .await?
                     .ok_or_else(|| {
-                        EgoPulseError::Internal(
+                        EgoPulseError::Storage(StorageError::CorruptData(
                             "completed turn_run final message is missing".to_string(),
-                        )
+                        ))
                     })?;
                     Ok(TurnAcceptance::Completed {
                         turn_id: run.turn_id.clone(),
@@ -393,9 +393,9 @@ async fn validate_resume_target(
                 "resume target has no scheduled request",
             )
             .await;
-            return Err(EgoPulseError::Internal(
+            return Err(EgoPulseError::Storage(StorageError::CorruptData(
                 "resume target turn has no scheduled request".to_string(),
-            ));
+            )));
         }
     };
     if reject_published_output && run.output_published {
@@ -407,9 +407,9 @@ async fn validate_resume_target(
             "resume target already published output",
         )
         .await;
-        return Err(EgoPulseError::Internal(
+        return Err(EgoPulseError::Storage(StorageError::CorruptData(
             "resume target turn already published output".to_string(),
-        ));
+        )));
     }
 
     let persisted = match deserialize_scheduled_turn(&scheduled_json) {
@@ -423,9 +423,9 @@ async fn validate_resume_target(
                 "failed to decode scheduled request",
             )
             .await;
-            return Err(EgoPulseError::Internal(format!(
+            return Err(EgoPulseError::Storage(StorageError::CorruptData(format!(
                 "failed to decode scheduled request for resume: {error}"
-            )));
+            ))));
         }
     };
 
@@ -439,9 +439,9 @@ async fn validate_resume_target(
                 "config fingerprint mismatch on resume",
             )
             .await;
-            return Err(EgoPulseError::Internal(
+            return Err(EgoPulseError::Storage(StorageError::CorruptData(
                 "config fingerprint mismatch on resume".to_string(),
-            ));
+            )));
         }
     }
 
@@ -454,9 +454,9 @@ async fn validate_resume_target(
             "resume target input message missing",
         )
         .await;
-        return Err(EgoPulseError::Internal(
+        return Err(EgoPulseError::Storage(StorageError::CorruptData(
             "resume target input message is missing".to_string(),
-        ));
+        )));
     };
     let input_exists = call_blocking(runtime.db_for(scope), {
         let id = input_message_id;
@@ -474,9 +474,9 @@ async fn validate_resume_target(
             "resume target input message missing",
         )
         .await;
-        return Err(EgoPulseError::Internal(
+        return Err(EgoPulseError::Storage(StorageError::CorruptData(
             "resume target input message is missing".to_string(),
-        ));
+        )));
     }
 
     Ok(persisted)

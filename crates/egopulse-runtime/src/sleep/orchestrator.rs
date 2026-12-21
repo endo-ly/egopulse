@@ -13,7 +13,7 @@ use crate::agent_loop::compaction::archive_conversation_blocking;
 use crate::agent_loop::session_snapshot::SessionContext;
 use crate::llm::LlmProvider;
 use crate::turn::TurnContext;
-use egopulse_core::error::EgoPulseError;
+use egopulse_core::error::{EgoPulseError, StartupRecoveryError};
 use egopulse_core::messages::Message;
 use egopulse_storage::memory::{MemoryBundle, MemoryError};
 use egopulse_storage::storage::{
@@ -279,7 +279,7 @@ pub async fn run_events_extract(
                 let headers = state
                     .turn_services()
                     .header_context_for_agent(&resolved, &resolved_agent)
-                    .map_err(|error| SleepBatchError::Internal(error.to_string()))?;
+                    .map_err(|error| SleepBatchError::Llm(error.to_string()))?;
                 state
                     .turn_services()
                     .cached_provider(&resolved, revision, headers.as_ref())
@@ -324,8 +324,11 @@ pub async fn run_events_extract(
         })
         .await?;
 
-        let source_chats_json = serde_json::to_string(&chats).map_err(|error| {
-            SleepBatchError::Internal(format!("serialize source_chats_json: {error}"))
+        let source_chats_json = serde_json::to_string(&chats).map_err(|source| {
+            SleepBatchError::SerializationFailed {
+                context: "source_chats_json",
+                source,
+            }
         })?;
 
         let chunks = event_extraction::build_extract_chunks(&sessions, max_chars)?;
@@ -805,7 +808,7 @@ async fn prepare_batch_context(
         let headers = state
             .turn_services()
             .header_context_for_agent(&resolved, agent_id)
-            .map_err(|error| SleepBatchError::Internal(error.to_string()))?;
+            .map_err(|error| SleepBatchError::Llm(error.to_string()))?;
         state
             .turn_services()
             .cached_provider(&resolved, revision, headers.as_ref())
@@ -1078,7 +1081,9 @@ async fn run_episodic_update_step(
         episodic_renderer::render_episodic_view(db, agent_id, &tz_str, &cw, &current_week_events)
             .await
     else {
-        let error = SleepBatchError::Internal("episodic renderer produced no output".to_string());
+        let error = SleepBatchError::RendererNoOutput {
+            renderer: "episodic",
+        };
         finish_step_failed_with_usage(
             db,
             &ctx.run_id,
@@ -1244,7 +1249,10 @@ async fn run_rollup_logic(
         let week_input_json = serde_json::to_string_pretty(&serde_json::json!({
             "rollup_requests": week_input
         }))
-        .map_err(|e| SleepBatchError::Internal(e.to_string()))?;
+        .map_err(|source| SleepBatchError::SerializationFailed {
+            context: "week_rollup_input",
+            source,
+        })?;
         let week_input_json = event_rollup::redact_secrets(&week_input_json);
 
         let week_system_prompt = event_rollup::build_week_rollup_system_prompt(agent_id);
@@ -1365,7 +1373,10 @@ async fn run_rollup_logic(
         let month_input_json = serde_json::to_string_pretty(&serde_json::json!({
             "rollup_requests": month_input
         }))
-        .map_err(|e| SleepBatchError::Internal(e.to_string()))?;
+        .map_err(|source| SleepBatchError::SerializationFailed {
+            context: "month_rollup_input",
+            source,
+        })?;
         let month_input_json = event_rollup::redact_secrets(&month_input_json);
 
         let month_system_prompt = event_rollup::build_month_rollup_system_prompt(agent_id);
@@ -1663,7 +1674,12 @@ async fn finalize_batch(
     let run_id_for_load = ctx.run_id.clone();
     let run = call_blocking(Arc::clone(db), move |db| db.get_sleep_run(&run_id_for_load))
         .await?
-        .ok_or_else(|| SleepBatchError::Internal(format!("sleep run vanished: {}", ctx.run_id)))?;
+        .ok_or_else(|| {
+            SleepBatchError::Storage(egopulse_core::error::StorageError::CorruptData(format!(
+                "sleep run vanished: {}",
+                ctx.run_id
+            )))
+        })?;
     let groups_dir = ctx.config.groups_dir();
     let secrets = egopulse_core::config::secrets::collect_config_secrets(&ctx.config);
     let provider_name = ctx.provider.provider_name().to_string();
@@ -1686,8 +1702,9 @@ async fn finalize_batch(
         )
     })
     .await
-    .map_err(|join_error| {
-        SleepBatchError::Internal(format!("finalization task panicked: {join_error}"))
+    .map_err(|join_error| SleepBatchError::TaskPanicked {
+        task: "sleep finalization",
+        message: join_error.to_string(),
     })??;
     Ok(())
 }
@@ -1729,8 +1746,11 @@ fn finalize_published_run_blocking(
     }
     let agent_id = run.agent_id.as_str();
     let sessions: Vec<AgentSessionInfo> =
-        serde_json::from_str(&run.source_chats_json).map_err(|e| {
-            SleepBatchError::Internal(format!("decode source_chats_json for run {}: {e}", run.id))
+        serde_json::from_str(&run.source_chats_json).map_err(|error| {
+            SleepBatchError::Storage(egopulse_core::error::StorageError::CorruptData(format!(
+                "decode source_chats_json for run {}: {error}",
+                run.id
+            )))
         })?;
 
     let mut archive_failures: Vec<String> = Vec::new();
@@ -1849,10 +1869,9 @@ async fn publish_memory_bundle(
 
     let Some((before, after)) = build_bundles_from_snapshots(&snapshots) else {
         egopulse_core::observability::metrics::inc_memory_snapshot_incomplete();
-        return Err(SleepBatchError::Internal(format!(
-            "incomplete memory snapshot set for run {}",
-            ctx.run_id
-        )));
+        return Err(SleepBatchError::IncompleteSnapshotSet {
+            run_id: ctx.run_id.clone(),
+        });
     };
 
     // Publication performs several fsyncs; run it on a blocking thread so the
@@ -1873,7 +1892,7 @@ async fn publish_memory_bundle(
         MemoryError::Io { path, source } => {
             SleepBatchError::Io(format!("memory io failed at {}: {source}", path.display()))
         }
-        MemoryError::RecoveryValidation { .. } => SleepBatchError::Internal(e.to_string()),
+        MemoryError::RecoveryValidation { .. } => SleepBatchError::Memory(e),
     })?;
     Ok(())
 }
@@ -1978,10 +1997,12 @@ fn recover_run_publication(state: &TurnContext, run: &SleepRun) -> Result<(), Eg
                         "archive pending after memory recovery; run left Running for retry"
                     );
                 } else {
-                    return Err(EgoPulseError::Internal(format!(
-                        "finalize after memory recovery failed for run {}: {e}",
-                        run.id
-                    )));
+                    return Err(EgoPulseError::StartupRecovery(
+                        StartupRecoveryError::FinalizationFailed {
+                            run_id: run.id.clone(),
+                            detail: e.to_string(),
+                        },
+                    ));
                 }
             }
             tracing::info!(
@@ -2020,13 +2041,15 @@ fn recovery_error(run: &SleepRun, e: MemoryError) -> EgoPulseError {
             agent_id,
             run_id,
             file,
-        } => EgoPulseError::Internal(format!(
-            "memory recovery validation failed: agent={agent_id} run={run_id} file={file}"
-        )),
-        other => EgoPulseError::Internal(format!(
-            "memory recovery failed for run {}: {other}",
-            run.id
-        )),
+        } => EgoPulseError::StartupRecovery(StartupRecoveryError::MemoryValidationFailed {
+            agent_id,
+            run_id,
+            file,
+        }),
+        other => EgoPulseError::StartupRecovery(StartupRecoveryError::MemoryFailed {
+            run_id: run.id.clone(),
+            detail: other.to_string(),
+        }),
     }
 }
 
@@ -2858,10 +2881,13 @@ mod tests {
         std::fs::write(memory_dir.join("semantic.md"), "old sem").unwrap();
 
         let err = recover_memory_publication(&state).expect_err("should halt");
-        assert!(
-            err.to_string()
-                .contains("memory recovery validation failed")
-        );
+        assert!(matches!(
+            err,
+            EgoPulseError::StartupRecovery(
+                egopulse_core::error::StartupRecoveryError::MemoryValidationFailed { .. }
+            )
+        ));
+        assert_eq!(err.error_code(), "memory_recovery_validation_failed");
     }
 
     #[test]

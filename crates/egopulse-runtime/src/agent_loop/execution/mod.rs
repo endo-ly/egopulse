@@ -23,7 +23,7 @@ use crate::llm::LlmProvider;
 use crate::tools::ToolExecutionContext;
 use chrono::Utc;
 use egopulse_core::conversation::{ConversationScope, SurfaceContext, SystemEventKind};
-use egopulse_core::error::EgoPulseError;
+use egopulse_core::error::{EgoPulseError, StorageError};
 use egopulse_core::messages::{Message, ToolDefinition};
 use egopulse_core::turn_contract::{ScheduledTurn, TurnInputKind, serialize_scheduled_turn};
 use egopulse_storage::storage::{TurnRun, call_blocking};
@@ -161,7 +161,7 @@ where
 ///
 /// # Errors
 ///
-/// Returns [`EgoPulseError::Internal`] when the turn is not resumable. A
+/// Returns a storage-corruption error when the turn is not resumable. A
 /// permanent validation failure (missing payload, already-published output,
 /// fingerprint drift, missing input message) marks the turn `failed` so the
 /// dispatcher stops retrying it.
@@ -228,10 +228,10 @@ pub(crate) async fn resume_tools_completed_turn(
         .ok()
         .and_then(|iteration| iteration.checked_add(1))
         .ok_or_else(|| {
-            EgoPulseError::Internal(format!(
+            EgoPulseError::Storage(StorageError::CorruptData(format!(
                 "tools_completed turn has invalid current iteration: {}",
                 run.current_iteration
-            ))
+            )))
         })?;
     let received_at = persisted.received_at.clone();
     let context = persisted.context;

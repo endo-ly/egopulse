@@ -171,7 +171,7 @@ async fn run_agent_with_retry(
         }
     }
 
-    Err(last_error.unwrap_or_else(|| SleepBatchError::Internal("no attempts made".to_string())))
+    Err(last_error.unwrap_or(SleepBatchError::NoAttemptsConfigured))
 }
 
 /// Runs the scheduler loop until the process is shut down.

@@ -25,7 +25,7 @@ use egopulse_channels::web::WebAdapter;
 use egopulse_core::assets::AssetStore;
 use egopulse_core::config::{Config, ConfigManager};
 use egopulse_core::conversation::{ConversationEventBus, ConversationScope};
-use egopulse_core::error::{ChannelError, EgoPulseError};
+use egopulse_core::error::{ChannelError, EgoPulseError, StorageError};
 use egopulse_core::messages::Message;
 use egopulse_core::observability::metrics;
 use egopulse_core::observability::status::{ChannelState, RuntimeStatus};
@@ -73,20 +73,22 @@ impl InstanceGuard {
             .create(true)
             .truncate(false)
             .open(lock_path)
-            .map_err(|e| {
-                EgoPulseError::Internal(format!(
-                    "failed to open runtime instance lock {}: {e}",
-                    lock_path.display()
-                ))
+            .map_err(|source| {
+                EgoPulseError::Storage(StorageError::PathIo {
+                    operation: "open runtime instance lock",
+                    path: lock_path.to_path_buf(),
+                    source,
+                })
             })?;
-        file.try_lock_exclusive().map_err(|e| {
-            if e.kind() == std::io::ErrorKind::WouldBlock {
+        file.try_lock_exclusive().map_err(|source| {
+            if source.kind() == std::io::ErrorKind::WouldBlock {
                 EgoPulseError::RuntimeAlreadyRunning(lock_path.display().to_string())
             } else {
-                EgoPulseError::Internal(format!(
-                    "failed to acquire runtime instance lock {}: {e}",
-                    lock_path.display()
-                ))
+                EgoPulseError::Storage(StorageError::PathIo {
+                    operation: "acquire runtime instance lock",
+                    path: lock_path.to_path_buf(),
+                    source,
+                })
             }
         })?;
         Ok(Arc::new(Self { _file: file }))
@@ -339,8 +341,13 @@ impl AppState {
 }
 
 fn acquire_instance_guard(state_root: &str) -> Result<Arc<InstanceGuard>, EgoPulseError> {
-    std::fs::create_dir_all(Path::new(state_root))
-        .map_err(|e| EgoPulseError::Internal(format!("failed to create state root: {e}")))?;
+    std::fs::create_dir_all(Path::new(state_root)).map_err(|source| {
+        EgoPulseError::Storage(StorageError::PathIo {
+            operation: "create state root",
+            path: Path::new(state_root).to_path_buf(),
+            source,
+        })
+    })?;
     let instance_guard = InstanceGuard::acquire(Path::new(state_root))?;
     metrics::set_instance_lock_held(true);
     Ok(instance_guard)

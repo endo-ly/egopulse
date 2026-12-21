@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines, ReadHalf};
 use tokio::net::UnixStream;
 use tokio::time::{Duration, timeout};
 
-use egopulse_core::error::EgoPulseError;
+use egopulse_core::error::{EgoPulseError, LocalApiError};
 
 use super::PROTOCOL_VERSION;
 use super::protocol::{
@@ -35,8 +35,8 @@ impl LocalRuntimeClient {
     pub async fn runtime_info(&self) -> Result<RuntimeInfo, EgoPulseError> {
         timeout(RUNTIME_INFO_TIMEOUT, self.runtime_info_inner())
             .await
-            .map_err(|_| {
-                EgoPulseError::RuntimeLocalApi("runtime info request timed out".to_string())
+            .map_err(|_| LocalApiError::RequestTimedOut {
+                operation: "runtime_info",
             })?
     }
 
@@ -137,19 +137,19 @@ impl LocalRuntimeClient {
             .map_err(|error| map_connect_error(&self.socket_path, error))?;
         let (read_half, mut write_half) = tokio::io::split(stream);
         let envelope = serde_json::to_vec(&RequestEnvelope::new(request))
-            .map_err(|error| EgoPulseError::RuntimeLocalApi(error.to_string()))?;
+            .map_err(|source| LocalApiError::SerializeFailed { source })?;
         write_half
             .write_all(&envelope)
             .await
-            .map_err(|error| EgoPulseError::RuntimeLocalApi(error.to_string()))?;
+            .map_err(|source| LocalApiError::ConnectionWriteFailed { source })?;
         write_half
             .write_all(b"\n")
             .await
-            .map_err(|error| EgoPulseError::RuntimeLocalApi(error.to_string()))?;
+            .map_err(|source| LocalApiError::ConnectionWriteFailed { source })?;
         write_half
             .flush()
             .await
-            .map_err(|error| EgoPulseError::RuntimeLocalApi(error.to_string()))?;
+            .map_err(|source| LocalApiError::ConnectionWriteFailed { source })?;
         Ok(BufReader::new(read_half).lines())
     }
 }
@@ -172,12 +172,10 @@ async fn read_response(
     let line = lines
         .next_line()
         .await
-        .map_err(|error| EgoPulseError::RuntimeLocalApi(error.to_string()))?
-        .ok_or_else(|| {
-            EgoPulseError::RuntimeLocalApi("runtime closed the connection".to_string())
-        })?;
-    let envelope: ResponseEnvelope = serde_json::from_str(&line)
-        .map_err(|error| EgoPulseError::RuntimeLocalApi(format!("invalid response: {error}")))?;
+        .map_err(|source| LocalApiError::ConnectionReadFailed { source })?
+        .ok_or(LocalApiError::ConnectionClosed)?;
+    let envelope: ResponseEnvelope =
+        serde_json::from_str(&line).map_err(|source| LocalApiError::InvalidResponse { source })?;
     if envelope.protocol_version != PROTOCOL_VERSION {
         return Err(EgoPulseError::RuntimeProtocolMismatch {
             expected: PROTOCOL_VERSION,
@@ -188,7 +186,7 @@ async fn read_response(
         Response::ProtocolMismatch { expected, actual } => {
             Err(EgoPulseError::RuntimeProtocolMismatch { expected, actual })
         }
-        Response::Error { message } => Err(EgoPulseError::RuntimeLocalApi(message)),
+        Response::Error { message } => Err(LocalApiError::ServerError { message }.into()),
         response => Ok(response),
     }
 }
@@ -199,15 +197,20 @@ fn map_connect_error(path: &std::path::Path, error: std::io::Error) -> EgoPulseE
             tracing::debug!(socket = %path.display(), error = %error, "runtime socket unavailable");
             EgoPulseError::RuntimeUnavailable
         }
-        _ => EgoPulseError::RuntimeLocalApi(format!(
-            "failed to connect to {}: {error}",
-            path.display()
-        )),
+        _ => LocalApiError::ConnectFailed {
+            path: path.to_path_buf(),
+            source: error,
+        }
+        .into(),
     }
 }
 
-fn unexpected_response(operation: &str, response: Response) -> EgoPulseError {
-    EgoPulseError::RuntimeLocalApi(format!("unexpected response for {operation}: {response:?}"))
+fn unexpected_response(operation: &'static str, response: Response) -> EgoPulseError {
+    LocalApiError::UnexpectedResponse {
+        operation,
+        detail: format!("{response:?}"),
+    }
+    .into()
 }
 
 #[cfg(test)]

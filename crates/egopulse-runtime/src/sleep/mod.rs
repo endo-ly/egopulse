@@ -22,6 +22,21 @@ pub enum SleepBatchError {
     Internal(String),
     #[error("parse failed: {0}")]
     ParseFailed(String),
+    #[error("no retry attempts configured")]
+    NoAttemptsConfigured,
+    #[error("renderer '{renderer}' produced no output")]
+    RendererNoOutput { renderer: &'static str },
+    #[error("serialization failed for {context}: {source}")]
+    SerializationFailed {
+        context: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("chunk budget too small for {context}: {budget} chars")]
+    ChunkBudgetTooSmall {
+        context: &'static str,
+        budget: usize,
+    },
     #[error("context overflow for agent '{agent_id}'")]
     ContextOverflow { agent_id: String },
     #[error("I/O error: {0}")]
@@ -30,6 +45,12 @@ pub enum SleepBatchError {
     UnsafeAgentId(String),
     #[error("LLM error: {0}")]
     Llm(String),
+    #[error(transparent)]
+    Memory(#[from] egopulse_storage::memory::MemoryError),
+    #[error("incomplete memory snapshot set for run '{run_id}'")]
+    IncompleteSnapshotSet { run_id: String },
+    #[error("task '{task}' panicked: {message}")]
+    TaskPanicked { task: &'static str, message: String },
     /// Memory publication failed but the candidate snapshot set is intact, so
     /// the run is intentionally left `running` (not failed) for a retry — by
     /// the scheduler on the next cycle, or by startup recovery. The caller
@@ -59,10 +80,17 @@ impl egopulse_core::error::ClassifiedError for SleepBatchError {
             Self::Storage(_) => "sleep_batch_storage_failed",
             Self::Internal(_) => "sleep_batch_internal_error",
             Self::ParseFailed(_) => "sleep_batch_parse_failed",
+            Self::NoAttemptsConfigured => "sleep_batch_no_attempts",
+            Self::RendererNoOutput { .. } => "sleep_batch_renderer_no_output",
+            Self::SerializationFailed { .. } => "sleep_batch_serialization_failed",
+            Self::ChunkBudgetTooSmall { .. } => "sleep_batch_chunk_budget_too_small",
             Self::ContextOverflow { .. } => "sleep_batch_context_overflow",
             Self::Io(_) => "sleep_batch_io_failed",
             Self::UnsafeAgentId(_) => "sleep_batch_unsafe_agent_id",
             Self::Llm(_) => "sleep_batch_llm_failed",
+            Self::Memory(_) => "sleep_batch_memory_failed",
+            Self::IncompleteSnapshotSet { .. } => "sleep_batch_incomplete_snapshot_set",
+            Self::TaskPanicked { .. } => "sleep_batch_task_panicked",
             Self::PublicationPending { .. } => "sleep_batch_publication_pending",
             Self::ArchivePending { .. } => "sleep_batch_archive_pending",
         }

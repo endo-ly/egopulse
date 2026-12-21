@@ -50,6 +50,10 @@ pub enum EgoPulseError {
     Pulse(#[from] PulseParseError),
     #[error(transparent)]
     SetupWizard(#[from] SetupWizardError),
+    #[error(transparent)]
+    TurnContract(#[from] TurnContractError),
+    #[error(transparent)]
+    StartupRecovery(#[from] StartupRecoveryError),
     #[error("shutdown_requested")]
     ShutdownRequested,
     /// Another EgoPulse process already holds the exclusive runtime instance
@@ -66,8 +70,8 @@ pub enum EgoPulseError {
     RuntimeUnavailable,
     #[error("runtime_protocol_mismatch: expected={expected} actual={actual}")]
     RuntimeProtocolMismatch { expected: u32, actual: u32 },
-    #[error("runtime_local_api: {0}")]
-    RuntimeLocalApi(String),
+    #[error(transparent)]
+    LocalApi(#[from] LocalApiError),
     #[error("internal_error: {0}")]
     Internal(String),
     /// A Pulse activation did not finish within its time limit.
@@ -82,6 +86,9 @@ pub enum EgoPulseError {
     /// NOT be surfaced as a turn failure or mark the turn terminal.
     #[error("turn already claimed by another executor")]
     TurnConcurrencyConflict,
+    /// A bounded model or tool loop reached its iteration limit.
+    #[error("iteration_limit_exceeded: exceeded max iterations ({limit})")]
+    IterationLimitExceeded { limit: usize },
 }
 
 impl EgoPulseError {
@@ -97,15 +104,18 @@ impl EgoPulseError {
             Self::Mcp(_) => "mcp",
             Self::Pulse(_) => "pulse",
             Self::SetupWizard(_) => "setup",
+            Self::TurnContract(_) => "turn_contract",
+            Self::StartupRecovery(_) => "startup_recovery",
             Self::ShutdownRequested => "shutdown",
             Self::RuntimeAlreadyRunning(_) => "instance_lock",
             Self::RuntimeUnavailable => "runtime_unavailable",
             Self::RuntimeProtocolMismatch { .. } => "runtime_protocol",
-            Self::RuntimeLocalApi(_) => "runtime_local_api",
+            Self::LocalApi(_) => "runtime_local_api",
             Self::TurnConcurrencyConflict => "concurrency",
             Self::Internal(_) => "internal",
             Self::ActivationTimeout { .. } => "activation_timeout",
             Self::ActivationPanicked(_) => "activation_panicked",
+            Self::IterationLimitExceeded { .. } => "iteration_limit",
         }
     }
 
@@ -280,6 +290,162 @@ fn format_dotenv_rollback(error: &Option<Box<ConfigError>>) -> String {
         .unwrap_or_default()
 }
 
+/// Durable scheduled-turn serialization and parsing errors.
+#[derive(Debug, Error)]
+pub enum TurnContractError {
+    #[error("serialize scheduled turn: {source}")]
+    SerializeFailed {
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("deserialize scheduled turn: {source}")]
+    DeserializeFailed {
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("scheduled turn payload missing version field")]
+    MissingVersion,
+    #[error("unsupported scheduled turn version {found} (supported {supported})")]
+    UnsupportedVersion { found: u32, supported: u32 },
+}
+
+impl ClassifiedError for TurnContractError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::SerializeFailed { .. } => "scheduled_turn_serialize_failed",
+            Self::DeserializeFailed { .. } => "scheduled_turn_deserialize_failed",
+            Self::MissingVersion => "scheduled_turn_missing_version",
+            Self::UnsupportedVersion { .. } => "scheduled_turn_unsupported_version",
+        }
+    }
+}
+
+/// Unix-socket local runtime API transport and protocol failures.
+#[derive(Debug, Error)]
+pub enum LocalApiError {
+    #[error("local_api_socket_path_has_no_parent: {path}")]
+    SocketPathNoParent { path: PathBuf },
+    #[error("local_api_socket_directory_failed: {path}: {source}")]
+    SocketDirectoryFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("local_api_stale_socket_remove_failed: {path}: {source}")]
+    StaleSocketRemoveFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("local_api_socket_path_occupied: {path}")]
+    SocketPathOccupied { path: PathBuf },
+    #[error("local_api_socket_bind_failed: {path}: {source}")]
+    SocketBindFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("local_api_socket_permissions_failed: {path}: {source}")]
+    SocketPermissionsFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("local_api_socket_accept_failed: {source}")]
+    SocketAcceptFailed {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("local_api_connect_failed: {path}: {source}")]
+    ConnectFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("local_api_request_timed_out: {operation}")]
+    RequestTimedOut { operation: &'static str },
+    #[error("local_api_serialize_failed: {source}")]
+    SerializeFailed {
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("local_api_connection_write_failed: {source}")]
+    ConnectionWriteFailed {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("local_api_connection_read_failed: {source}")]
+    ConnectionReadFailed {
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("local_api_connection_closed")]
+    ConnectionClosed,
+    #[error("local_api_invalid_response: {source}")]
+    InvalidResponse {
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("local_api_server_error: {message}")]
+    ServerError { message: String },
+    #[error("local_api_unexpected_response: operation={operation} response={detail}")]
+    UnexpectedResponse {
+        operation: &'static str,
+        detail: String,
+    },
+    #[error("local_api_turn_rejected: {reason}")]
+    TurnRejected { reason: &'static str },
+}
+
+impl ClassifiedError for LocalApiError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::SocketPathNoParent { .. } => "local_api_socket_path_has_no_parent",
+            Self::SocketDirectoryFailed { .. } => "local_api_socket_directory_failed",
+            Self::StaleSocketRemoveFailed { .. } => "local_api_stale_socket_remove_failed",
+            Self::SocketPathOccupied { .. } => "local_api_socket_path_occupied",
+            Self::SocketBindFailed { .. } => "local_api_socket_bind_failed",
+            Self::SocketPermissionsFailed { .. } => "local_api_socket_permissions_failed",
+            Self::SocketAcceptFailed { .. } => "local_api_socket_accept_failed",
+            Self::ConnectFailed { .. } => "local_api_connect_failed",
+            Self::RequestTimedOut { .. } => "local_api_request_timed_out",
+            Self::SerializeFailed { .. } => "local_api_serialize_failed",
+            Self::ConnectionWriteFailed { .. } => "local_api_connection_write_failed",
+            Self::ConnectionReadFailed { .. } => "local_api_connection_read_failed",
+            Self::ConnectionClosed => "local_api_connection_closed",
+            Self::InvalidResponse { .. } => "local_api_invalid_response",
+            Self::ServerError { .. } => "local_api_server_error",
+            Self::UnexpectedResponse { .. } => "local_api_unexpected_response",
+            Self::TurnRejected { .. } => "local_api_turn_rejected",
+        }
+    }
+}
+
+/// Failures while recovering a durable Sleep run during startup.
+#[derive(Debug, Error)]
+pub enum StartupRecoveryError {
+    #[error("memory_recovery_validation_failed: agent={agent_id} run={run_id} file={file}")]
+    MemoryValidationFailed {
+        agent_id: String,
+        run_id: String,
+        file: String,
+    },
+    #[error("memory_recovery_failed: run={run_id}: {detail}")]
+    MemoryFailed { run_id: String, detail: String },
+    #[error("recovery_finalization_failed: run={run_id}: {detail}")]
+    FinalizationFailed { run_id: String, detail: String },
+}
+
+impl ClassifiedError for StartupRecoveryError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::MemoryValidationFailed { .. } => "memory_recovery_validation_failed",
+            Self::MemoryFailed { .. } => "memory_recovery_failed",
+            Self::FinalizationFailed { .. } => "recovery_finalization_failed",
+        }
+    }
+}
+
 /// Configuration loading and validation errors.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -390,6 +556,10 @@ pub enum ConfigError {
     MissingProviderApiKey { provider: String },
     #[error("invalid_compaction_config: {0}")]
     InvalidCompactionConfig(String),
+    #[error("missing_profile_scope_value")]
+    MissingProfileScopeValue,
+    #[error("invalid_profile_scope: {scope}")]
+    InvalidProfileScope { scope: String },
     #[error("invalid_agent_id: {id}")]
     InvalidAgentId { id: String },
     #[error("default_agent_not_found: {agent_id}")]
@@ -720,12 +890,30 @@ pub enum LoggingError {
 /// SQLite storage and session persistence errors.
 #[derive(Debug, Error)]
 pub enum StorageError {
-    #[error("storage_init_failed: {0}")]
-    InitFailed(String),
     #[error("storage_invalid_asset: {0}")]
     InvalidAsset(String),
     #[error("storage_io_failed: {0}")]
     Io(#[from] std::io::Error),
+    #[error("storage_pool_unavailable: {detail}")]
+    PoolUnavailable { detail: String },
+    #[error(
+        "storage_legacy_db_pending_migration: found {legacy_path}, but {current_path} does not exist; move the database to the current path"
+    )]
+    LegacyDatabasePendingMigration {
+        legacy_path: PathBuf,
+        current_path: PathBuf,
+    },
+    #[error(
+        "storage_wal_mode_unavailable: failed to enable WAL mode for {path}: journal_mode={journal_mode}"
+    )]
+    WalModeUnavailable { path: PathBuf, journal_mode: String },
+    #[error("storage_path_io_failed: failed to {operation} ({path}): {source}")]
+    PathIo {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("storage_sqlite_failed: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("storage_task_join_failed: {0}")]
@@ -831,15 +1019,18 @@ impl ClassifiedError for EgoPulseError {
             Self::Mcp(error) => error.error_code(),
             Self::Pulse(error) => error.error_code(),
             Self::SetupWizard(error) => error.error_code(),
+            Self::TurnContract(error) => error.error_code(),
+            Self::StartupRecovery(error) => error.error_code(),
             Self::ShutdownRequested => "shutdown_requested",
             Self::RuntimeAlreadyRunning(_) => "runtime_already_running",
             Self::RuntimeUnavailable => "runtime_unavailable",
             Self::RuntimeProtocolMismatch { .. } => "runtime_protocol_mismatch",
-            Self::RuntimeLocalApi(_) => "runtime_local_api",
+            Self::LocalApi(error) => error.error_code(),
             Self::Internal(_) => "internal_error",
             Self::ActivationTimeout { .. } => "activation_timeout",
             Self::ActivationPanicked(_) => "activation_panicked",
             Self::TurnConcurrencyConflict => "turn_concurrency_conflict",
+            Self::IterationLimitExceeded { .. } => "iteration_limit_exceeded",
         }
     }
 }
@@ -879,6 +1070,8 @@ impl ClassifiedError for ConfigError {
             Self::VoiceRequiresWebChannel => "voice_channel_requires_web_channel",
             Self::MissingProviderApiKey { .. } => "missing_provider_api_key",
             Self::InvalidCompactionConfig(_) => "invalid_compaction_config",
+            Self::MissingProfileScopeValue => "missing_profile_scope_value",
+            Self::InvalidProfileScope { .. } => "invalid_profile_scope",
             Self::InvalidAgentId { .. } => "invalid_agent_id",
             Self::DefaultAgentNotFound { .. } => "default_agent_not_found",
             Self::AgentNotFound { .. } => "agent_not_found",
@@ -983,9 +1176,12 @@ impl ClassifiedError for LoggingError {
 impl ClassifiedError for StorageError {
     fn error_code(&self) -> &'static str {
         match self {
-            Self::InitFailed(_) => "storage_init_failed",
             Self::InvalidAsset(_) => "storage_invalid_asset",
             Self::Io(_) => "storage_io_failed",
+            Self::PathIo { .. } => "storage_path_io_failed",
+            Self::PoolUnavailable { .. } => "storage_pool_unavailable",
+            Self::LegacyDatabasePendingMigration { .. } => "storage_legacy_db_pending_migration",
+            Self::WalModeUnavailable { .. } => "storage_wal_mode_unavailable",
             Self::Sqlite(_) => "storage_sqlite_failed",
             Self::TaskJoin(_) => "storage_task_join_failed",
             Self::SessionSerialize(_) => "storage_session_serialize_failed",
