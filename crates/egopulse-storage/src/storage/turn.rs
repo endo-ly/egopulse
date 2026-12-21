@@ -141,7 +141,7 @@ const TURN_RUN_COLUMNS: &str = "turn_id, chat_id, request_key, state, current_it
 
 /// Loads and parses the current state of a Turn inside a transaction.
 /// Returns [`StorageError::NotFound`] when the row is missing, or
-/// [`StorageError::Conflict`] when the persisted state string is invalid.
+/// [`StorageError::CorruptData`] when the persisted state string is invalid.
 fn read_state_locked(
     tx: &rusqlite::Transaction<'_>,
     turn_id: &str,
@@ -156,7 +156,7 @@ fn read_state_locked(
         .ok_or_else(|| StorageError::NotFound(format!("turn_run:{turn_id}")))?;
     state_str
         .parse()
-        .map_err(|e| StorageError::Conflict(format!("invalid turn_runs.state: {e}")))
+        .map_err(|e| StorageError::CorruptData(format!("invalid turn_runs.state: {e}")))
 }
 
 fn transition_locked(
@@ -405,7 +405,7 @@ impl Database {
             params![chat_id, request_key],
         )?
         .ok_or_else(|| {
-            StorageError::Conflict(format!(
+            StorageError::InvariantViolation(format!(
                 "turn_runs row vanished after upsert for chat_id={chat_id} request_key={request_key}"
             ))
         })?;
@@ -904,7 +904,7 @@ impl Database {
         failure: super::TurnFailure,
     ) -> Result<(), StorageError> {
         if !matches!(to, TurnRunState::Failed | TurnRunState::Uncertain) {
-            return Err(StorageError::Conflict(format!(
+            return Err(StorageError::InvalidInput(format!(
                 "fail target must be failed or uncertain, got {to}"
             )));
         }
@@ -969,7 +969,7 @@ impl Database {
         terminal_reason: &str,
     ) -> Result<(), StorageError> {
         if !matches!(to, TurnRunState::Failed | TurnRunState::Uncertain) {
-            return Err(StorageError::Conflict(format!(
+            return Err(StorageError::InvalidInput(format!(
                 "fail target must be failed or uncertain, got {to}"
             )));
         }
@@ -1220,7 +1220,7 @@ impl Database {
             let from: TurnRunState = row
                 .state
                 .parse()
-                .map_err(|e| StorageError::Conflict(format!("invalid turn_runs.state: {e}")))?;
+                .map_err(|e| StorageError::CorruptData(format!("invalid turn_runs.state: {e}")))?;
 
             // A durably accepted, input_committed, or tools_completed turn (its
             // full request is persisted) is left for the turn dispatcher to
@@ -2233,7 +2233,7 @@ mod tests {
             .expect_err("non-failure target");
 
         // Assert
-        assert!(matches!(error, StorageError::Conflict(_)));
+        assert!(matches!(error, StorageError::InvalidInput(_)));
     }
 
     #[test]

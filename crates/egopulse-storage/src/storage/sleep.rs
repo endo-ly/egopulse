@@ -51,7 +51,7 @@ fn require_success_result(
     result: &SleepStepResult<'_>,
 ) -> Result<(), StorageError> {
     if result.status != SleepStepStatus::Success {
-        return Err(StorageError::Conflict(format!(
+        return Err(StorageError::InvalidInput(format!(
             "{operation} requires success status, got {}",
             result.status
         )));
@@ -494,7 +494,7 @@ impl Database {
                 || checkpoint.agent_id != agent_id
                 || checkpoint.source_kind != CheckpointSourceKind::Messages
             {
-                return Err(StorageError::Conflict(format!(
+                return Err(StorageError::InvalidInput(format!(
                     "invalid event extraction checkpoint scope: agent={} step={} source={}",
                     checkpoint.agent_id, checkpoint.step_name, checkpoint.source_kind,
                 )));
@@ -505,7 +505,7 @@ impl Database {
 
         for event in events {
             if event.sleep_run_id != sleep_run_id || event.agent_id != agent_id {
-                return Err(StorageError::Conflict(format!(
+                return Err(StorageError::InvalidInput(format!(
                     "event scope does not match run={sleep_run_id} agent={agent_id}",
                 )));
             }
@@ -546,10 +546,9 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns `StorageError::Conflict` when `result` is not success, when the
-    /// checkpoint is not the agent's `semantic_update` / `episode_events`
-    /// cursor, when the checkpoint does not advance, or when the step is not
-    /// running.
+    /// Returns [`StorageError::InvalidInput`] when `result` is not success or the
+    /// checkpoint scope does not match, and [`StorageError::Conflict`] when the
+    /// checkpoint does not advance or the step is not running.
     pub fn commit_semantic_update_success(
         &self,
         sleep_run_id: &str,
@@ -565,7 +564,7 @@ impl Database {
             || checkpoint.agent_id != agent_id
             || checkpoint.source_id != agent_id
         {
-            return Err(StorageError::Conflict(format!(
+            return Err(StorageError::InvalidInput(format!(
                 "invalid semantic update checkpoint scope: agent={} step={} source={}:{}",
                 checkpoint.agent_id,
                 checkpoint.step_name,
@@ -1828,7 +1827,7 @@ mod tests {
                     result(),
                 )
                 .expect_err("foreign checkpoint must be rejected");
-            assert!(matches!(error, StorageError::Conflict(_)));
+            assert!(matches!(error, StorageError::InvalidInput(_)));
         }
 
         let snapshots = db.get_snapshots_for_run(&run_id).expect("snapshots");

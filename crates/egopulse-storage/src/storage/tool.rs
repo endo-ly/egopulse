@@ -530,7 +530,7 @@ fn claim_locked(
     let state: ToolState = row
         .state
         .parse()
-        .map_err(|e| StorageError::Conflict(format!("invalid tool_calls.state: {e}")))?;
+        .map_err(|e| StorageError::CorruptData(format!("invalid tool_calls.state: {e}")))?;
 
     let outcome = match state {
         ToolState::Succeeded => ClaimOutcome::Reused {
@@ -580,7 +580,7 @@ fn require_state(
     };
     let state: ToolState = state_str
         .parse()
-        .map_err(|e| StorageError::Conflict(format!("invalid tool_calls.state: {e}")))?;
+        .map_err(|e| StorageError::CorruptData(format!("invalid tool_calls.state: {e}")))?;
     if state != expected {
         return Err(StorageError::Conflict(format!(
             "tool state transition rejected: expected {expected} but was {state}"

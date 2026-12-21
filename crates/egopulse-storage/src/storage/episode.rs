@@ -80,10 +80,10 @@ impl Database {
         end_exclusive: &str,
     ) -> Result<Vec<EpisodeEvent>, StorageError> {
         let start_ts = parse_experienced_at(start).ok_or_else(|| {
-            StorageError::Conflict(format!("range start '{start}' is not RFC3339"))
+            StorageError::InvalidInput(format!("range start '{start}' is not RFC3339"))
         })?;
         let end_ts = parse_experienced_at(end_exclusive).ok_or_else(|| {
-            StorageError::Conflict(format!("range end '{end_exclusive}' is not RFC3339"))
+            StorageError::InvalidInput(format!("range end '{end_exclusive}' is not RFC3339"))
         })?;
 
         let conn = self.get_conn()?;
@@ -277,14 +277,14 @@ impl Database {
         let from_ts = from
             .map(|value| {
                 parse_experienced_at(value).ok_or_else(|| {
-                    StorageError::Conflict(format!("range start '{value}' is not RFC3339"))
+                    StorageError::InvalidInput(format!("range start '{value}' is not RFC3339"))
                 })
             })
             .transpose()?;
         let to_ts = to
             .map(|value| {
                 parse_experienced_at(value).ok_or_else(|| {
-                    StorageError::Conflict(format!("range end '{value}' is not RFC3339"))
+                    StorageError::InvalidInput(format!("range end '{value}' is not RFC3339"))
                 })
             })
             .transpose()?;
@@ -323,20 +323,20 @@ impl Database {
         for event in events {
             if event.sleep_run_id != sleep_run_id {
                 tx.rollback()?;
-                return Err(StorageError::Conflict(format!(
+                return Err(StorageError::InvalidInput(format!(
                     "event sleep_run_id '{}' does not match expected '{sleep_run_id}'",
                     event.sleep_run_id,
                 )));
             }
             if event.agent_id != agent_id {
                 tx.rollback()?;
-                return Err(StorageError::Conflict(format!(
+                return Err(StorageError::InvalidInput(format!(
                     "event agent_id '{}' does not match expected '{agent_id}'",
                     event.agent_id,
                 )));
             }
             let event_ts = parse_experienced_at(&event.experienced_at).ok_or_else(|| {
-                StorageError::Conflict(format!(
+                StorageError::InvalidInput(format!(
                     "event experienced_at '{}' is not RFC3339",
                     event.experienced_at,
                 ))
@@ -344,7 +344,7 @@ impl Database {
             if let Some(start) = from_ts.as_ref() {
                 if event_ts < *start {
                     tx.rollback()?;
-                    return Err(StorageError::Conflict(format!(
+                    return Err(StorageError::InvalidInput(format!(
                         "event experienced_at '{}' is before range start '{}'",
                         event.experienced_at,
                         from.unwrap_or_default(),
@@ -354,7 +354,7 @@ impl Database {
             if let Some(end) = to_ts.as_ref() {
                 if event_ts >= *end {
                     tx.rollback()?;
-                    return Err(StorageError::Conflict(format!(
+                    return Err(StorageError::InvalidInput(format!(
                         "event experienced_at '{}' is at or beyond range end '{}'",
                         event.experienced_at,
                         to.unwrap_or_default(),

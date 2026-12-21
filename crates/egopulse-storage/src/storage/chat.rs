@@ -475,7 +475,7 @@ impl Database {
             }
             [turn_id] => turn_id.clone(),
             _ => {
-                return Err(StorageError::Conflict(format!(
+                return Err(StorageError::CorruptData(format!(
                     "multiple tools_pending turns for chat_id={chat_id}"
                 )));
             }
@@ -659,7 +659,7 @@ impl Database {
                 params![&message.id, chat_id, seq],
             )?;
             if updated != 1 {
-                return Err(StorageError::Conflict(format!(
+                return Err(StorageError::InvariantViolation(format!(
                     "staged follow-up disappeared during commit: {}",
                     message.id
                 )));
@@ -2155,7 +2155,7 @@ mod tests {
         );
 
         // Assert
-        assert!(matches!(outcome, Err(StorageError::Conflict(_))));
+        assert!(matches!(outcome, Err(StorageError::CorruptData(_))));
         assert!(db.get_all_messages(chat_id).expect("history").is_empty());
     }
 

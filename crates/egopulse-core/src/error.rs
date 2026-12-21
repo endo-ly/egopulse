@@ -694,6 +694,12 @@ pub enum StorageError {
     SessionSnapshotConflict,
     #[error("storage_not_found: {0}")]
     NotFound(String),
+    #[error("storage_invalid_input: {0}")]
+    InvalidInput(String),
+    #[error("storage_corrupt_data: {0}")]
+    CorruptData(String),
+    #[error("storage_invariant_violation: {0}")]
+    InvariantViolation(String),
     #[error("storage_conflict: {0}")]
     Conflict(String),
     /// The per-session durable-pending queue (`turn_runs` in
@@ -935,6 +941,9 @@ impl ClassifiedError for StorageError {
             Self::InvalidSnapshot(_) => "session_snapshot_invalid",
             Self::SessionSnapshotConflict => "storage_session_snapshot_conflict",
             Self::NotFound(_) => "storage_not_found",
+            Self::InvalidInput(_) => "storage_invalid_input",
+            Self::CorruptData(_) => "storage_corrupt_data",
+            Self::InvariantViolation(_) => "storage_invariant_violation",
             Self::Conflict(_) => "storage_conflict",
             Self::TurnSessionQueueFull => "storage_turn_session_queue_full",
             Self::TurnGlobalQueueFull => "storage_turn_global_queue_full",

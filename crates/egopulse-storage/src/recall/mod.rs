@@ -352,7 +352,7 @@ impl RecallEngine {
         }
 
         let anchor = parse_instant(&event.experienced_at).ok_or_else(|| {
-            RecallError::Storage(StorageError::Conflict(format!(
+            RecallError::Storage(StorageError::CorruptData(format!(
                 "event '{}' has invalid experienced_at",
                 event.id
             )))

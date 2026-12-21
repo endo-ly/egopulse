@@ -609,6 +609,9 @@ fn web_input_error(error: EgoPulseError) -> (StatusCode, String) {
         EgoPulseError::Storage(egopulse_core::error::StorageError::Conflict(_)) => {
             StatusCode::CONFLICT
         }
+        EgoPulseError::Storage(egopulse_core::error::StorageError::InvalidInput(_)) => {
+            StatusCode::BAD_REQUEST
+        }
         EgoPulseError::Storage(
             egopulse_core::error::StorageError::ToolFollowupSessionCapacityFull
             | egopulse_core::error::StorageError::ToolFollowupScopeCapacityFull,
