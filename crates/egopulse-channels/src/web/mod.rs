@@ -30,7 +30,7 @@ mod agents;
 mod attachments;
 pub(crate) mod auth;
 mod config;
-pub mod health;
+pub(crate) mod health;
 mod metrics;
 mod pulse;
 mod sessions;

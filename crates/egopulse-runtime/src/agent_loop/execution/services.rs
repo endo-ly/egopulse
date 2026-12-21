@@ -95,7 +95,7 @@ impl TurnServices {
     /// Returns [`EgoPulseError`] when resolving the agent/channel provider for
     /// `context` fails, or when constructing the cached provider for the
     /// resolved configuration fails.
-    pub fn llm_for_context_with_snapshot(
+    pub(crate) fn llm_for_context_with_snapshot(
         &self,
         context: &egopulse_core::conversation::SurfaceContext,
         snapshot: &egopulse_core::config::manager::ConfigSnapshot,
@@ -121,7 +121,7 @@ impl TurnServices {
     /// # Errors
     ///
     /// Returns [`EgoPulseError`] when the installation identity cannot be read.
-    pub fn header_context_for_surface(
+    pub(crate) fn header_context_for_surface(
         &self,
         resolved: &ResolvedLlmConfig,
         context: &egopulse_core::conversation::SurfaceContext,
@@ -211,7 +211,7 @@ impl TurnServices {
         )))
     }
 
-    pub fn cached_provider(
+    pub(crate) fn cached_provider(
         &self,
         resolved: &ResolvedLlmConfig,
         config_revision: u64,
@@ -234,5 +234,185 @@ impl TurnServices {
             Arc::from(crate::llm::create_provider_rendered(provider_config)?);
         cache.insert(key, Arc::clone(&provider));
         Ok(provider)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egopulse_core::config::ProviderHeaderValue;
+    use egopulse_core::test_support::{cli_context, llm_config, test_config};
+    use rusqlite::OptionalExtension;
+
+    use super::*;
+    use crate::llm::{HeaderContext, rendered_config};
+    use crate::test_support::{build_state_with_config, build_state_with_provider};
+
+    const BASE_URL: &str = "https://api.openai.com/v1";
+
+    fn services(state_root: &tempfile::TempDir) -> TurnServices {
+        let config = test_config(state_root.path().to_str().expect("utf8 path"));
+        build_state_with_config(config, None, None, None, None).turn_services()
+    }
+
+    fn plain_config() -> ResolvedLlmConfig {
+        llm_config("openai", "gpt-4o", BASE_URL, Some("sk-test"))
+    }
+
+    fn config_with_generated_header() -> ResolvedLlmConfig {
+        let mut config = plain_config();
+        config
+            .headers
+            .insert("x-session".to_string(), ProviderHeaderValue::Generated);
+        config
+    }
+
+    fn cached_providers(services: &TurnServices) -> usize {
+        services.llm_cache.lock().expect("llm_cache lock").len()
+    }
+
+    #[tokio::test]
+    async fn conversation_reuses_its_cached_provider() {
+        // Arrange
+        let root = tempfile::tempdir().expect("tempdir");
+        let services = services(&root);
+        let context = cli_context("cache-test");
+        let snapshot = services.config_manager.current_blocking();
+
+        // Act
+        let first = services.llm_for_context_with_snapshot(&context, &snapshot);
+        let second = services.llm_for_context_with_snapshot(&context, &snapshot);
+
+        // Assert
+        assert!(Arc::ptr_eq(
+            &first.expect("provider"),
+            &second.expect("provider")
+        ));
+    }
+
+    #[tokio::test]
+    async fn provider_cache_is_keyed_by_revision_and_header_scope() {
+        // Arrange
+        let root = tempfile::tempdir().expect("tempdir");
+        let services = services(&root);
+        let config = config_with_generated_header();
+        let musa = HeaderContext::for_agent("installation", "musa");
+        let lyre = HeaderContext::for_agent("installation", "lyre");
+        let provider = |revision, headers| {
+            services
+                .cached_provider(&config, revision, Some(headers))
+                .expect("provider")
+        };
+
+        // Act
+        let base = provider(1, &musa);
+
+        // Assert
+        assert!(Arc::ptr_eq(&base, &provider(1, &musa)));
+        assert!(!Arc::ptr_eq(&base, &provider(1, &lyre)));
+        assert!(!Arc::ptr_eq(&base, &provider(2, &musa)));
+        assert_eq!(cached_providers(&services), 3);
+    }
+
+    #[tokio::test]
+    async fn provider_override_bypasses_the_cache() {
+        // Arrange
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = llm_config("override", "model-x", BASE_URL, Some("sk-test"));
+        let provider = crate::llm::create_provider(&config, &HeaderContext::process_global())
+            .expect("provider");
+        let services =
+            build_state_with_provider(root.path().to_str().expect("utf8 path"), provider)
+                .turn_services();
+        let snapshot = services.config_manager.current_blocking();
+
+        // Act
+        let resolved = services
+            .llm_for_context_with_snapshot(&cli_context("override-test"), &snapshot)
+            .expect("provider");
+
+        // Assert
+        assert_eq!(resolved.provider_name(), "override");
+        assert_eq!(resolved.model_name(), "model-x");
+        assert_eq!(cached_providers(&services), 0);
+    }
+
+    #[tokio::test]
+    async fn generated_header_uses_the_stored_session_override() {
+        // Arrange
+        let root = tempfile::tempdir().expect("tempdir");
+        let services = services(&root);
+        let context = cli_context("override-test");
+        let chat_id = services
+            .db
+            .resolve_or_create_chat_id(
+                &context.channel,
+                &context.session_key(),
+                &context.chat_type,
+                &context.agent_id,
+            )
+            .expect("create chat");
+        let session_id = "11111111-2222-4333-8444-555555555555";
+        services
+            .db
+            .set_upstream_session_id(chat_id, session_id)
+            .expect("store override");
+        let config = config_with_generated_header();
+
+        // Act
+        let headers = services
+            .header_context_for_surface(&config, &context)
+            .expect("header context")
+            .expect("generated header");
+
+        // Assert
+        assert_eq!(
+            rendered_config(&config, &headers).headers.get("x-session"),
+            Some(&ProviderHeaderValue::Literal(session_id.to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn header_context_separates_storage_scopes() {
+        // Arrange
+        let root = tempfile::tempdir().expect("tempdir");
+        let services = services(&root);
+        let config = config_with_generated_header();
+        let normal = cli_context("scope-test");
+        let mut secret = normal.clone();
+        secret.scope = ConversationScope::Secret;
+
+        // Act
+        let normal = services.header_context_for_surface(&config, &normal);
+        let secret = services.header_context_for_surface(&config, &secret);
+
+        // Assert
+        let normal = normal.expect("normal context");
+        assert!(normal.is_some());
+        assert_ne!(normal, secret.expect("secret context"));
+    }
+
+    #[tokio::test]
+    async fn installation_identity_is_not_created_without_generated_headers() {
+        // Arrange
+        let root = tempfile::tempdir().expect("tempdir");
+        let services = services(&root);
+
+        // Act
+        let headers = services
+            .header_context_for_surface(&plain_config(), &cli_context("no-generated"))
+            .expect("header context");
+
+        // Assert
+        assert!(headers.is_none());
+        let conn = egopulse_storage::test_support::connection(&services.db).expect("connection");
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT value FROM db_meta WHERE key = 'installation_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .expect("query");
+        assert_eq!(stored, None);
     }
 }

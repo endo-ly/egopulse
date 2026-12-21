@@ -1,157 +1,136 @@
-//! EgoPulse ランタイム全体の依存を組み立てるモジュール。
-//!
-//! `AppState` の構築、単発 LLM 実行、各チャネルの起動と監視を提供する。
+//! Composition root: wires the runtime together and keeps it running.
 
-pub(crate) mod config_reload;
-pub(crate) mod gateway;
-pub(crate) mod supervisor;
+mod config_reload;
+mod supervisor;
 
-pub(crate) use supervisor::Criticality;
-pub(crate) use supervisor::RuntimeSupervisor;
-pub(crate) use supervisor::TaskKind;
-pub(crate) use supervisor::TaskSpec;
-
-use fs2::FileExt;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tracing::{info, warn};
 
 use egopulse_channels::ChannelRegistry;
 use egopulse_channels::voice::VoiceAdapter;
-use egopulse_channels::web::WebAdapter;
+use egopulse_channels::web::{self, WebAdapter};
 use egopulse_core::assets::AssetStore;
+use egopulse_core::builtin_skills::expand_builtin_skills;
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
+use egopulse_core::config::BotId;
 use egopulse_core::config::{Config, ConfigManager};
-use egopulse_core::conversation::{ConversationEventBus, ConversationScope};
-use egopulse_core::error::{ChannelError, EgoPulseError, StorageError};
-use egopulse_core::messages::Message;
+use egopulse_core::conversation::ConversationEventBus;
+use egopulse_core::error::{ChannelError, EgoPulseError};
 use egopulse_core::observability::metrics;
 use egopulse_core::observability::status::{ChannelState, RuntimeStatus};
-use egopulse_core::ports::CalibrationObservation;
-use egopulse_core::ports::TurnSupervisor;
 use egopulse_core::ports::channel::ChannelDirectory;
+use egopulse_core::ports::{CalibrationObservation, TurnSupervisor};
 use egopulse_core::skills::SkillManager;
 use egopulse_core::turn_contract::{RejectReason, ScheduledTurn, SubmitOutcome, TurnSubmitter};
 use egopulse_runtime::agent_loop::prompt::SoulAgentsLoader;
 use egopulse_runtime::llm::calibration::{CalibrationKey, UsageCalibrator};
-use egopulse_runtime::llm::create_provider;
-use egopulse_runtime::tools::ToolRegistry;
-use egopulse_runtime::turn::TurnContext;
+use egopulse_runtime::llm::{PROVIDER_CACHE_CAP, ProviderCache};
+use egopulse_runtime::tools::mcp::{self, McpManager};
+use egopulse_runtime::tools::{
+    AgentSendTool, BashSandbox, MemoryRecallTool, ProtectedPaths, PulseTool, SendAttachmentTool,
+    ToolRegistry,
+};
+use egopulse_runtime::turn::{
+    ActiveTurnTracker, TurnContext, TurnObserverRegistry, TurnScheduler, TurnTracker, dispatch,
+};
+use egopulse_runtime::{backup_scheduler, local_api, pulse, sleep};
 use egopulse_storage::memory::MemoryLoader;
-use egopulse_storage::storage::Database;
-use egopulse_storage::storage::call_blocking;
+use egopulse_storage::storage::{BackupSettings, Database, call_blocking};
+use tokio::sync::RwLock;
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
+use tokio_util::sync::CancellationToken;
+use tracing::{info, warn};
 
-// ---------------------------------------------------------------------------
-// Shared state and dependency construction
-// ---------------------------------------------------------------------------
+use self::supervisor::{InstanceGuard, RuntimeSupervisor, TaskKind};
 
-const INSTANCE_LOCK_FILE_NAME: &str = "runtime-instance.lock";
+type SharedMcpManager = Arc<RwLock<McpManager>>;
 
-/// Holds an exclusive advisory lock for a single state root.
-///
-/// The lock is bound to the underlying file descriptor, which stays open for
-/// as long as this guard is alive. Dropping the guard — or the process
-/// exiting, normally or abnormally — closes the descriptor and releases the
-/// lock.
-#[derive(Debug)]
-pub(crate) struct InstanceGuard {
-    _file: std::fs::File,
-}
-
-impl InstanceGuard {
-    /// Acquires the exclusive instance lock for `state_root`.
-    pub(crate) fn acquire(state_root: &Path) -> Result<Arc<Self>, EgoPulseError> {
-        let lock_path = state_root.join(INSTANCE_LOCK_FILE_NAME);
-        Self::open_and_lock(&lock_path)
-    }
-
-    fn open_and_lock(lock_path: &Path) -> Result<Arc<Self>, EgoPulseError> {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)
-            .map_err(|source| {
-                EgoPulseError::Storage(StorageError::PathIo {
-                    operation: "open runtime instance lock",
-                    path: lock_path.to_path_buf(),
-                    source,
-                })
-            })?;
-        file.try_lock_exclusive().map_err(|source| {
-            if source.kind() == std::io::ErrorKind::WouldBlock {
-                EgoPulseError::RuntimeAlreadyRunning(lock_path.display().to_string())
-            } else {
-                EgoPulseError::Storage(StorageError::PathIo {
-                    operation: "acquire runtime instance lock",
-                    path: lock_path.to_path_buf(),
-                    source,
-                })
-            }
-        })?;
-        Ok(Arc::new(Self { _file: file }))
-    }
-}
-
-/// Holds the shared runtime state used across all channels.
+/// Everything a running EgoPulse process owns.
 pub(crate) struct AppState {
-    pub(crate) db: Arc<Database>,
-    /// Secret DB for isolated secret-mode storage. `None` when no secret channels are configured.
-    pub(crate) secret_db: Option<Arc<Database>>,
-    pub(crate) config: Config,
-    pub(crate) config_manager: Arc<ConfigManager>,
-    pub(crate) config_path: Option<PathBuf>,
-    pub(crate) llm_override: Option<Arc<dyn egopulse_runtime::llm::LlmProvider>>,
-    pub(crate) channels: Arc<ChannelRegistry>,
-    pub(crate) skills: Arc<SkillManager>,
-    pub(crate) tools: Arc<ToolRegistry>,
-    pub(crate) mcp_manager:
-        Option<Arc<tokio::sync::RwLock<egopulse_runtime::tools::mcp::McpManager>>>,
-    pub(crate) assets: Arc<AssetStore>,
-    pub(crate) soul_agents: Arc<SoulAgentsLoader>,
-    pub(crate) memory_loader: Arc<MemoryLoader>,
-    pub(crate) llm_cache: Arc<Mutex<egopulse_runtime::llm::ProviderCache>>,
-    /// Tracks in-flight conversation turns per agent for scheduler active-agent detection.
-    pub(crate) active_turns: Arc<egopulse_runtime::turn::ActiveTurnTracker>,
-    /// Per-session turn scheduler for concurrency control and ordered execution.
-    pub(crate) turn_scheduler: Arc<egopulse_runtime::turn::TurnScheduler>,
-    /// Per-origin turn counter for runaway prevention.
-    pub(crate) turn_tracker: Arc<egopulse_runtime::turn::TurnTracker>,
-    /// Live client observers for turns submitted through a transport adapter.
-    pub(crate) turn_observers: Arc<egopulse_runtime::turn::TurnObserverRegistry>,
-    /// In-memory runtime health summary for observability.
-    pub(crate) runtime_status: Arc<RuntimeStatus>,
-    /// In-process fan-out for durable conversation changes.
-    pub(crate) conversation_events: Arc<ConversationEventBus>,
-    /// Owns long-lived tasks and in-flight turns; orchestrates shutdown.
-    pub(crate) supervisor: Arc<RuntimeSupervisor>,
-    /// Learns prompt-token estimate correction factors from observed LLM usage.
-    pub(crate) usage_calibrator: Arc<UsageCalibrator>,
-    _sealed: (),
+    /// Dependencies shared with turns, channels, and schedulers.
+    pub(crate) turn: Arc<TurnContext>,
+    supervisor: Arc<RuntimeSupervisor>,
+    /// Absent when the process executes no agent tools.
+    mcp_manager: Option<SharedMcpManager>,
 }
 
-pub(crate) struct AppStateParts {
-    pub(crate) db: Arc<Database>,
-    pub(crate) secret_db: Option<Arc<Database>>,
-    pub(crate) config: Config,
-    pub(crate) config_manager: Arc<ConfigManager>,
-    pub(crate) config_path: Option<PathBuf>,
-    pub(crate) llm_override: Option<Arc<dyn egopulse_runtime::llm::LlmProvider>>,
-    pub(crate) channels: Arc<ChannelRegistry>,
-    pub(crate) skills: Arc<SkillManager>,
-    pub(crate) tools: Arc<ToolRegistry>,
-    pub(crate) mcp_manager:
-        Option<Arc<tokio::sync::RwLock<egopulse_runtime::tools::mcp::McpManager>>>,
-    pub(crate) assets: Arc<AssetStore>,
-    pub(crate) soul_agents: Arc<SoulAgentsLoader>,
-    pub(crate) memory_loader: Arc<MemoryLoader>,
-    pub(crate) runtime_status: Arc<RuntimeStatus>,
-    pub(crate) instance_guard: Arc<InstanceGuard>,
+// ---------------------------------------------------------------------------
+// Composition
+// ---------------------------------------------------------------------------
+
+impl AppState {
+    /// Builds the full runtime: recovers interrupted work, then starts turn
+    /// dispatch and MCP reconnection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EgoPulseError::RuntimeAlreadyRunning`] when another process
+    /// holds the state root, and other errors when storage, MCP configuration,
+    /// or recovery fails.
+    pub(crate) async fn build(
+        config: Config,
+        config_path: Option<PathBuf>,
+    ) -> Result<Self, EgoPulseError> {
+        metrics::init_metrics();
+        let foundation = Foundation::open(config, config_path)?;
+        if let Err(error) = foundation.soul_agents.provision_default_soul() {
+            warn!(%error, "failed to provision default SOUL.md");
+        }
+
+        let workspace_dir = foundation.config.workspace_dir()?;
+        let mcp = McpManager::new(&workspace_dir, foundation.config_manager.dotenv()).await?;
+        let mcp_secrets = mcp.secrets();
+        let mcp_manager = Arc::new(RwLock::new(mcp));
+        warn_unknown_agent_mcp_servers(&foundation.config, &workspace_dir);
+
+        let channels: Arc<dyn ChannelDirectory> =
+            Arc::new(build_channel_registry(&foundation.config_manager));
+        let state = foundation.into_state(
+            Arc::clone(&channels),
+            Some(Arc::clone(&mcp_manager)),
+            |foundation, turn| {
+                let mut tools = foundation.base_tools();
+                tools.set_mcp_manager(mcp_manager, mcp_secrets);
+                foundation.register_runtime_tools(&mut tools, &workspace_dir, channels, turn);
+                tools
+            },
+        );
+
+        state.recover().await?;
+        state.spawn_turn_dispatcher();
+        state.spawn_mcp_reconnect(workspace_dir);
+        Ok(state)
+    }
+
+    /// Builds the state for a manual sleep batch, which uses neither channels
+    /// nor agent tools and therefore connects no MCP server.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Self::build`], except that MCP is not involved.
+    pub(crate) fn build_for_sleep(
+        config: Config,
+        config_path: Option<PathBuf>,
+    ) -> Result<Self, EgoPulseError> {
+        let state = Foundation::open(config, config_path)?.into_state(
+            Arc::new(ChannelRegistry::new()),
+            None,
+            |foundation, _| foundation.base_tools(),
+        );
+        sleep::recover_memory_publication(&state.turn)?;
+        Ok(state)
+    }
 }
 
-struct RuntimeResources {
+/// Dependencies every process opens the same way, whatever it goes on to do.
+struct Foundation {
+    config: Config,
+    config_path: Option<PathBuf>,
+    config_manager: Arc<ConfigManager>,
+    runtime_status: Arc<RuntimeStatus>,
+    supervisor: Arc<RuntimeSupervisor>,
     db: Arc<Database>,
     secret_db: Option<Arc<Database>>,
     assets: Arc<AssetStore>,
@@ -160,852 +139,308 @@ struct RuntimeResources {
     memory_loader: Arc<MemoryLoader>,
 }
 
-struct RuntimeTooling {
-    tools: Arc<ToolRegistry>,
-    mcp_manager: Arc<tokio::sync::RwLock<egopulse_runtime::tools::mcp::McpManager>>,
-    agent_send_intake: Arc<TurnIntake>,
-    workspace_dir: PathBuf,
-}
+impl Foundation {
+    fn open(config: Config, config_path: Option<PathBuf>) -> Result<Self, EgoPulseError> {
+        // Lock before touching storage, so a rejected process has no side effects.
+        let instance_guard = InstanceGuard::acquire(Path::new(&config.state_root))?;
+        metrics::set_instance_lock_held(true);
+        let runtime_status = Arc::new(RuntimeStatus::new());
+        let supervisor = RuntimeSupervisor::new(Arc::clone(&runtime_status), instance_guard);
 
-impl AppState {
-    pub(crate) fn from_parts(parts: AppStateParts) -> Self {
-        let llm_cache = Arc::new(Mutex::new(egopulse_runtime::llm::ProviderCache::new(
-            egopulse_runtime::llm::PROVIDER_CACHE_CAP,
-        )));
-        let active_turns = Arc::new(egopulse_runtime::turn::ActiveTurnTracker::new());
-        let turn_scheduler = Arc::new(egopulse_runtime::turn::TurnScheduler::new());
-        let turn_tracker = Arc::new(egopulse_runtime::turn::TurnTracker::new());
-        let turn_observers = Arc::new(egopulse_runtime::turn::TurnObserverRegistry::new());
-        let conversation_events = Arc::new(ConversationEventBus::default());
-        let usage_calibrator = Arc::new(UsageCalibrator::new());
-        let runtime_status = parts.runtime_status;
-        let supervisor = Arc::new(RuntimeSupervisor::with_instance_guard(
-            Arc::clone(&runtime_status),
-            Arc::clone(&parts.instance_guard),
-        ));
-        Self {
-            db: parts.db,
-            secret_db: parts.secret_db,
-            config: parts.config,
-            config_manager: parts.config_manager,
-            config_path: parts.config_path,
-            llm_override: parts.llm_override,
-            channels: parts.channels,
-            skills: parts.skills,
-            tools: parts.tools,
-            mcp_manager: parts.mcp_manager,
-            assets: parts.assets,
-            soul_agents: parts.soul_agents,
-            memory_loader: parts.memory_loader,
-            llm_cache,
-            active_turns,
-            turn_scheduler,
-            turn_tracker,
-            turn_observers,
+        let backup = BackupSettings {
+            enabled: config.db.backup.enabled,
+            dest_dir: config.backup_dir(),
+            max_generations: config.db.backup.max_generations,
+            tz: config.timezone.clone(),
+            now: chrono::Utc::now(),
+        };
+        let db = Database::new_with_backup(&config.db_path(), &backup)?;
+        let secret_db = config
+            .needs_secret_db()
+            .then(|| Database::new_secret_with_backup(&config.secret_db_path(), &backup))
+            .transpose()?;
+
+        if let Err(error) = expand_builtin_skills(Path::new(&config.state_root)) {
+            warn!(%error, "failed to expand built-in skills");
+        }
+        let skills = SkillManager::from_dirs(config.user_skills_dir()?, config.skills_dir()?);
+
+        Ok(Self {
+            config_manager: Arc::new(ConfigManager::new(config.clone(), config_path.as_deref())),
             runtime_status,
-            conversation_events,
-            supervisor,
-            usage_calibrator,
-            _sealed: (),
-        }
+            supervisor: Arc::new(supervisor),
+            db: Arc::new(db),
+            secret_db: secret_db.map(Arc::new),
+            assets: Arc::new(AssetStore::new(&config.assets_dir())?),
+            skills: Arc::new(skills),
+            soul_agents: Arc::new(SoulAgentsLoader::new(&config)),
+            memory_loader: Arc::new(MemoryLoader::new(config.agents_dir())),
+            config,
+            config_path,
+        })
     }
 
-    /// Builds the shared turn-service context from this state.
-    pub(crate) fn turn_context(&self) -> Arc<TurnContext> {
-        let channels: Arc<dyn ChannelDirectory> = self.channels.clone();
-        let supervisor: Arc<dyn TurnSupervisor> = self.supervisor.clone();
-        Arc::new(TurnContext {
-            db: Arc::clone(&self.db),
-            secret_db: self.secret_db.clone(),
-            config: self.config.clone(),
-            config_manager: Arc::clone(&self.config_manager),
-            config_path: self.config_path.clone(),
-            llm_override: self.llm_override.clone(),
-            llm_cache: Arc::clone(&self.llm_cache),
-            tools: Arc::clone(&self.tools),
-            skills: Arc::clone(&self.skills),
-            soul_agents: Arc::clone(&self.soul_agents),
-            memory_loader: Arc::clone(&self.memory_loader),
-            assets: Arc::clone(&self.assets),
-            usage_calibrator: Arc::clone(&self.usage_calibrator),
-            active_turns: Arc::clone(&self.active_turns),
-            conversation_events: Arc::clone(&self.conversation_events),
-            turn_scheduler: Arc::clone(&self.turn_scheduler),
-            turn_tracker: Arc::clone(&self.turn_tracker),
-            turn_observers: Arc::clone(&self.turn_observers),
-            runtime_status: Arc::clone(&self.runtime_status),
+    /// Completes the state. `build_tools` receives a weak handle to the context
+    /// under construction, for tools that submit turns back to it.
+    fn into_state(
+        self,
+        channels: Arc<dyn ChannelDirectory>,
+        mcp_manager: Option<SharedMcpManager>,
+        build_tools: impl FnOnce(&Self, Weak<TurnContext>) -> ToolRegistry,
+    ) -> AppState {
+        let supervisor = Arc::clone(&self.supervisor);
+        let turn = Arc::new_cyclic(|turn| TurnContext {
+            tools: Arc::new(build_tools(&self, Weak::clone(turn))),
+            db: self.db,
+            secret_db: self.secret_db,
+            config: self.config,
+            config_manager: self.config_manager,
+            config_path: self.config_path,
+            llm_override: None,
+            llm_cache: Arc::new(Mutex::new(ProviderCache::new(PROVIDER_CACHE_CAP))),
+            skills: self.skills,
+            soul_agents: self.soul_agents,
+            memory_loader: self.memory_loader,
+            assets: self.assets,
+            usage_calibrator: Arc::new(UsageCalibrator::new()),
+            active_turns: Arc::new(ActiveTurnTracker::new()),
+            conversation_events: Arc::new(ConversationEventBus::default()),
+            turn_scheduler: Arc::new(TurnScheduler::new()),
+            turn_tracker: Arc::new(TurnTracker::new()),
+            turn_observers: Arc::new(TurnObserverRegistry::new()),
+            runtime_status: self.runtime_status,
             channels,
-            supervisor,
-        })
-    }
-
-    /// Builds a narrow dependency bundle for agent-loop turn execution.
-    pub(crate) fn turn_services(&self) -> egopulse_runtime::agent_loop::TurnServices {
-        self.turn_context().turn_services()
-    }
-
-    /// Returns an owned handle to the appropriate database for `scope`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `scope` is `Secret` but `secret_db` was not initialized
-    /// (i.e., no secret channels in config).
-    pub(crate) fn db_for(&self, scope: ConversationScope) -> Arc<Database> {
-        match scope {
-            ConversationScope::Normal => Arc::clone(&self.db),
-            ConversationScope::Secret => Arc::clone(
-                self.secret_db
-                    .as_ref()
-                    .expect("secret db required but not initialized"),
-            ),
-        }
-    }
-
-    /// Returns every initialized conversation scope with its database handle.
-    ///
-    /// Keeping scope enumeration here prevents startup and dispatcher code
-    /// from growing separate normal/secret branches whenever a new database
-    /// operation is added.
-    pub(crate) fn scoped_databases(
-        &self,
-    ) -> impl Iterator<Item = (ConversationScope, Arc<Database>)> + '_ {
-        std::iter::once((ConversationScope::Normal, Arc::clone(&self.db))).chain(
-            self.secret_db
-                .iter()
-                .map(|db| (ConversationScope::Secret, Arc::clone(db))),
-        )
-    }
-
-    /// Rebuilds calibration factors from persisted usage observations.
-    ///
-    /// Loads recent observations from both normal and secret databases and
-    /// replays them through the calibrator so learned factors survive restarts.
-    /// Observations are merged in chronological order so shared
-    /// `CalibrationKey`s replay their
-    /// true history. Load failures fall back to whatever was loaded (possibly
-    /// empty), leaving unmeasured keys at `DEFAULT_FACTOR`.
-    pub(crate) async fn warm_up_calibrator(&self) {
-        const REPLAY_LIMIT_PER_KEY: usize = 30;
-        let mut observations = Vec::new();
-        for (scope, db) in self.scoped_databases() {
-            match call_blocking(db, |db| {
-                db.load_calibration_observations(REPLAY_LIMIT_PER_KEY)
-            })
-            .await
-            {
-                Ok(o) => observations.extend(o),
-                Err(e) => {
-                    warn!(scope = %scope, error = %e, "calibration load failed; using defaults")
-                }
-            }
-        }
-        // Each database already applied the per-key cap; re-cap after merging
-        // so a key present in both databases still replays at most N.
-        Self::cap_observations_per_key(&mut observations, REPLAY_LIMIT_PER_KEY);
-        self.usage_calibrator.replay(&observations).await;
-    }
-
-    /// Keeps at most `limit_per_key` observations per [`CalibrationKey`], then
-    /// restores oldest-first order for chronological EMA replay. Applied after
-    /// merging normal and secret observations so a key present in both still
-    /// replays at most N entries.
-    fn cap_observations_per_key(
-        observations: &mut Vec<CalibrationObservation>,
-        limit_per_key: usize,
-    ) {
-        use std::collections::HashMap;
-        observations.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        let mut counts: HashMap<CalibrationKey, usize> = HashMap::new();
-        observations.retain(|o| {
-            let key = CalibrationKey {
-                provider: o.provider.clone(),
-                model: o.model.clone(),
-                request_kind: o.request_kind.clone(),
-                has_tools: o.has_tools,
-            };
-            let count = counts.entry(key).or_insert(0);
-            if *count < limit_per_key {
-                *count += 1;
-                true
-            } else {
-                false
-            }
+            supervisor: self.supervisor,
         });
-        observations.reverse();
+        AppState {
+            turn,
+            supervisor,
+            mcp_manager,
+        }
     }
 
-    /// 現在の設定スナップショットを返す。
-    pub(crate) fn current_config(&self) -> Arc<Config> {
-        Arc::new(self.config_manager.current_blocking().config.clone())
+    fn base_tools(&self) -> ToolRegistry {
+        let dotenv = self.config_manager.dotenv();
+        let bash_sandbox = BashSandbox::detect(ProtectedPaths {
+            runtime_dir: self.config.runtime_dir(),
+            secrets_file: dotenv.path().map(Path::to_path_buf),
+        });
+        let mut tools =
+            ToolRegistry::new(&self.config, Arc::clone(&self.skills), dotenv, bash_sandbox);
+        tools.set_config_manager(Arc::clone(&self.config_manager));
+        tools
+    }
+
+    /// Registers the tools that reach beyond the workspace into the runtime.
+    fn register_runtime_tools(
+        &self,
+        tools: &mut ToolRegistry,
+        workspace_dir: &Path,
+        channels: Arc<dyn ChannelDirectory>,
+        turn: Weak<TurnContext>,
+    ) {
+        tools.register_tool(Box::new(SendAttachmentTool::new(
+            workspace_dir.to_path_buf(),
+            Arc::clone(&channels),
+            Arc::clone(&self.db),
+            self.secret_db.clone(),
+        )));
+        tools.register_tool(Box::new(AgentSendTool::new_with_manager(
+            Arc::clone(&self.db),
+            self.secret_db.clone(),
+            channels,
+            Arc::new(TurnIntake(turn)),
+            Arc::clone(&self.config_manager),
+        )));
+        tools.register_tool(Box::new(PulseTool::new(
+            Arc::clone(&self.config_manager),
+            Arc::clone(&self.db),
+        )));
+        tools.register_tool(Box::new(MemoryRecallTool::new(
+            Arc::clone(&self.config_manager),
+            Arc::clone(&self.db),
+            self.secret_db.clone(),
+        )));
     }
 }
 
-fn acquire_instance_guard(state_root: &str) -> Result<Arc<InstanceGuard>, EgoPulseError> {
-    std::fs::create_dir_all(Path::new(state_root)).map_err(|source| {
-        EgoPulseError::Storage(StorageError::PathIo {
-            operation: "create state root",
-            path: Path::new(state_root).to_path_buf(),
-            source,
-        })
-    })?;
-    let instance_guard = InstanceGuard::acquire(Path::new(state_root))?;
-    metrics::set_instance_lock_held(true);
-    Ok(instance_guard)
-}
+/// Lets tools submit turns to the runtime that owns them.
+///
+/// The reference is weak because the context owns the tool registry.
+struct TurnIntake(Weak<TurnContext>);
 
-fn build_channel_registry(
-    config: &Config,
-    config_manager: &Arc<ConfigManager>,
-) -> Arc<ChannelRegistry> {
-    let _ = config_manager;
-    let mut channels = ChannelRegistry::new();
-    // Web delivery is conversation persistence, so the adapter only makes sense
-    // while the Web UI is enabled. Registering it unconditionally would let
-    // Pulse resolve web sessions on a runtime where nobody can read them.
-    if config.web_enabled() {
-        channels.register(Arc::new(WebAdapter::new(config.attachments_dir())));
+#[async_trait::async_trait]
+impl TurnSubmitter for TurnIntake {
+    async fn submit_turn(&self, turn: ScheduledTurn) -> SubmitOutcome {
+        match self.0.upgrade() {
+            Some(context) => dispatch::submit_scheduled_turn(&context, turn).await,
+            None => SubmitOutcome::Rejected(RejectReason::Internal),
+        }
     }
-    if config.voice_enabled() {
-        channels.register(Arc::new(VoiceAdapter));
-    }
-
-    #[cfg(feature = "channel-discord")]
-    if !config.discord_bots().is_empty() {
-        channels.register(Arc::new(
-            egopulse_channels::discord::DiscordAdapter::new_for_bots_with_manager(Arc::clone(
-                config_manager,
-            )),
-        ));
-    }
-
-    #[cfg(feature = "channel-telegram")]
-    if !config.telegram_bots().is_empty() {
-        channels.register(Arc::new(
-            egopulse_channels::telegram::TelegramAdapter::new_multi_with_manager(Arc::clone(
-                config_manager,
-            )),
-        ));
-    }
-
-    Arc::new(channels)
-}
-
-async fn build_runtime_tooling(
-    config: &Config,
-    resources: &RuntimeResources,
-    config_manager: &Arc<ConfigManager>,
-    channels: &Arc<ChannelRegistry>,
-) -> Result<RuntimeTooling, EgoPulseError> {
-    let workspace_dir = config.workspace_dir()?;
-    let mcp =
-        egopulse_runtime::tools::mcp::McpManager::new(&workspace_dir, config_manager.dotenv())
-            .await?;
-    let mcp_secrets = mcp.secrets();
-    let mcp_manager = Arc::new(tokio::sync::RwLock::new(mcp));
-    warn_unknown_agent_mcp_servers(config, &workspace_dir);
-
-    let mut tools = build_tool_registry(config, &resources.skills, config_manager);
-    tools.set_mcp_manager(Arc::clone(&mcp_manager), mcp_secrets);
-    let channel_directory: Arc<dyn ChannelDirectory> = channels.clone();
-    tools.register_tool(Box::new(egopulse_runtime::tools::SendAttachmentTool::new(
-        workspace_dir.clone(),
-        Arc::clone(&channel_directory),
-        Arc::clone(&resources.db),
-        resources.secret_db.clone(),
-    )));
-
-    let agent_send_intake = Arc::new(TurnIntake::new());
-    tools.register_tool(Box::new(
-        egopulse_runtime::tools::AgentSendTool::new_with_manager(
-            Arc::clone(&resources.db),
-            resources.secret_db.clone(),
-            Arc::clone(&channel_directory),
-            Arc::clone(&agent_send_intake) as Arc<dyn TurnSubmitter>,
-            Arc::clone(config_manager),
-        ),
-    ));
-
-    tools.register_tool(Box::new(egopulse_runtime::tools::PulseTool::new(
-        Arc::clone(config_manager),
-        Arc::clone(&resources.db),
-    )));
-
-    tools.register_tool(Box::new(egopulse_runtime::tools::MemoryRecallTool::new(
-        Arc::clone(config_manager),
-        Arc::clone(&resources.db),
-        resources.secret_db.clone(),
-    )));
-
-    Ok(RuntimeTooling {
-        tools: Arc::new(tools),
-        mcp_manager,
-        agent_send_intake,
-        workspace_dir,
-    })
 }
 
 /// Logs `agents.<id>.mcp_servers` entries that match no configured server.
 ///
-/// A typo would otherwise silently remove tools from an agent. The runtime
-/// keeps running because MCP configuration problems are never fatal.
+/// A typo would otherwise silently remove tools from an agent. It is only a
+/// warning because MCP configuration problems are never fatal.
 fn warn_unknown_agent_mcp_servers(config: &Config, workspace_dir: &Path) {
-    let known: HashSet<String> =
-        match egopulse_runtime::tools::mcp::configured_server_definitions(workspace_dir) {
-            Ok(definitions) => definitions.into_iter().map(|(name, _)| name).collect(),
-            Err(error) => {
-                warn!(
-                    %error,
-                    "failed to read MCP server definitions for allowlist validation"
-                );
-                return;
-            }
-        };
-    for (agent_id, server) in unknown_mcp_server_references(config, &known) {
+    let known: HashSet<String> = match mcp::configured_server_definitions(workspace_dir) {
+        Ok(definitions) => definitions.into_iter().map(|(name, _)| name).collect(),
+        Err(error) => {
+            warn!(%error, "failed to read MCP server definitions for allowlist validation");
+            return;
+        }
+    };
+    for (agent_id, server) in unknown_mcp_servers(config, &known) {
         warn!(
-            agent_id = %agent_id,
-            server = %server,
-            known = ?known,
+            agent_id,
+            server,
+            ?known,
             "agent references an unknown MCP server"
         );
     }
 }
 
-/// Returns every `(agent_id, server)` pair whose server is not configured.
-fn unknown_mcp_server_references(
-    config: &Config,
-    known: &HashSet<String>,
-) -> Vec<(String, String)> {
-    let mut unknown: Vec<(String, String)> = config
+/// Returns the sorted `(agent_id, server)` pairs whose server is not in `known`.
+fn unknown_mcp_servers<'a>(config: &'a Config, known: &HashSet<String>) -> Vec<(&'a str, &'a str)> {
+    let mut unknown: Vec<_> = config
         .agents
         .iter()
         .flat_map(|(agent_id, agent)| {
-            agent
-                .mcp_servers
-                .iter()
-                .flatten()
-                .filter(|server| !known.contains(*server))
-                .map(move |server| (agent_id.to_string(), server.clone()))
+            let servers = agent.mcp_servers.iter().flatten();
+            servers.map(|server| (agent_id.as_str(), server.as_str()))
         })
+        .filter(|(_, server)| !known.contains(*server))
         .collect();
-    unknown.sort();
+    unknown.sort_unstable();
     unknown.dedup();
     unknown
 }
 
-fn build_tool_registry(
-    config: &Config,
-    skills: &Arc<SkillManager>,
-    config_manager: &Arc<ConfigManager>,
-) -> ToolRegistry {
-    let dotenv = config_manager.dotenv();
-    let bash_sandbox =
-        egopulse_runtime::tools::BashSandbox::detect(egopulse_runtime::tools::ProtectedPaths {
-            runtime_dir: config.runtime_dir(),
-            secrets_file: dotenv.path().map(std::path::Path::to_path_buf),
-        });
-    let mut tools = ToolRegistry::new(config, Arc::clone(skills), dotenv, bash_sandbox);
-    tools.set_config_manager(Arc::clone(config_manager));
-    tools
-}
-
-/// Builds the application state and keeps the config path for later saves.
-///
-/// # Errors
-/// Returns `EgoPulseError` when any startup dependency fails:
-/// - the exclusive instance lock cannot be acquired ([`egopulse_core::error::EgoPulseError::RuntimeAlreadyRunning`]),
-///   checked before the database is opened;
-/// - storage initialization or migration fails;
-/// - configuration, soul-file, or skill loading fails;
-/// - an LLM provider cannot be resolved.
-pub(crate) async fn build_app_state_with_path(
-    config: Config,
-    config_path: Option<PathBuf>,
-) -> Result<Arc<AppState>, EgoPulseError> {
-    metrics::init_metrics();
-
-    // Acquire the lock before opening storage so concurrent runtimes are
-    // rejected before any database side effects occur.
-    let instance_guard = acquire_instance_guard(&config.state_root)?;
-
-    let resources = provision_runtime_resources(&config, ProvisionDefaultSoul::Yes)?;
-    let config_manager = Arc::new(ConfigManager::new(config.clone(), config_path.as_deref()));
-    let channels = build_channel_registry(&config, &config_manager);
-    let tooling = build_runtime_tooling(&config, &resources, &config_manager, &channels).await?;
-
-    let runtime_status = Arc::new(RuntimeStatus::new());
-
-    let state = Arc::new(AppState::from_parts(AppStateParts {
-        db: resources.db,
-        secret_db: resources.secret_db,
-        config,
-        config_manager,
-        config_path,
-        llm_override: None,
-        channels,
-        skills: resources.skills,
-        tools: tooling.tools,
-        mcp_manager: Some(Arc::clone(&tooling.mcp_manager)),
-        assets: resources.assets,
-        soul_agents: resources.soul_agents,
-        memory_loader: resources.memory_loader,
-        runtime_status: Arc::clone(&runtime_status),
-        instance_guard: Arc::clone(&instance_guard),
-    }));
-
-    tooling.agent_send_intake.bind(&state);
-    recover_runtime_state(&state).await?;
-    spawn_runtime_background_tasks(&state, tooling.workspace_dir);
-
-    Ok(state)
-}
-
 // ---------------------------------------------------------------------------
-// Startup recovery and background services
+// Startup recovery
 // ---------------------------------------------------------------------------
 
-async fn recover_runtime_state(state: &Arc<AppState>) -> Result<(), EgoPulseError> {
-    state.warm_up_calibrator().await;
-    let turn = state.turn_context();
-    egopulse_runtime::turn::dispatch::recover_durable_state(&turn).await?;
-    egopulse_runtime::turn::dispatch::rehydrate_origin_tracker(&turn)?;
-    egopulse_runtime::sleep::recover_memory_publication(&turn)?;
-    Ok(())
+impl AppState {
+    async fn recover(&self) -> Result<(), EgoPulseError> {
+        warm_up_calibrator(&self.turn).await;
+        dispatch::recover_durable_state(&self.turn).await?;
+        dispatch::rehydrate_origin_tracker(&self.turn)?;
+        sleep::recover_memory_publication(&self.turn)
+    }
 }
 
-fn spawn_runtime_background_tasks(state: &Arc<AppState>, workspace_dir: PathBuf) {
-    // Spawn order is part of the startup contract: recovered turns must be
-    // dispatched before MCP reconnect work begins.
-    state.supervisor.spawn_long_lived(
-        TaskSpec::new(
-            TaskKind::TurnDispatcher,
-            "turn-dispatcher",
-            Criticality::Critical,
-        ),
-        egopulse_runtime::turn::dispatch::run_turn_dispatcher(
-            state.turn_context(),
-            state.supervisor.shutdown_token(),
-        ),
-    );
-
-    let mcp_manager = state
-        .mcp_manager
-        .as_ref()
-        .expect("mcp manager initialized")
-        .clone();
-    state.supervisor.spawn_long_lived(
-        TaskSpec::new(
-            TaskKind::McpReconnect,
-            "mcp-reconnect",
-            Criticality::NonCritical,
-        ),
-        egopulse_runtime::tools::mcp::run_reconnect_loop(
-            mcp_manager,
-            workspace_dir,
-            state.supervisor.shutdown_token(),
-        ),
-    );
-}
-
-/// Builds the minimal application state needed for manual sleep batch execution.
+/// Replays recent usage observations so learned factors survive restarts.
 ///
-/// Sleep batch does not execute agent tools or channels, so this intentionally
-/// avoids MCP initialization and the reconnect loop.
-pub(crate) fn build_sleep_app_state_with_path(
-    config: Config,
-    config_path: Option<PathBuf>,
-) -> Result<AppState, EgoPulseError> {
-    let instance_guard = acquire_instance_guard(&config.state_root)?;
+/// A database that cannot be read is skipped; its keys start from the default
+/// factor.
+async fn warm_up_calibrator(turn: &TurnContext) {
+    const LIMIT_PER_KEY: usize = 30;
 
-    let resources = provision_runtime_resources(&config, ProvisionDefaultSoul::No)?;
-    let channels = Arc::new(ChannelRegistry::new());
-    let config_manager = Arc::new(ConfigManager::new(config.clone(), config_path.as_deref()));
-    let tools = Arc::new(build_tool_registry(
-        &config,
-        &resources.skills,
-        &config_manager,
-    ));
+    let mut observations = Vec::new();
+    for (scope, db) in turn.scoped_databases() {
+        match call_blocking(db, |db| db.load_calibration_observations(LIMIT_PER_KEY)).await {
+            Ok(loaded) => observations.extend(loaded),
+            Err(error) => warn!(%scope, %error, "calibration load failed; using defaults"),
+        }
+    }
+    let observations = newest_per_key(observations, LIMIT_PER_KEY);
+    turn.usage_calibrator.replay(&observations).await;
+}
 
-    let runtime_status = Arc::new(RuntimeStatus::new());
-
-    let state = AppState::from_parts(AppStateParts {
-        db: resources.db,
-        secret_db: resources.secret_db,
-        config,
-        config_manager,
-        config_path,
-        llm_override: None,
-        channels,
-        skills: resources.skills,
-        tools,
-        mcp_manager: None,
-        assets: resources.assets,
-        soul_agents: resources.soul_agents,
-        memory_loader: resources.memory_loader,
-        runtime_status,
-        instance_guard,
+/// Keeps the newest `limit` observations of each key, oldest first.
+///
+/// Each database applies the limit on its own, so a key present in both can
+/// exceed it once merged.
+fn newest_per_key(
+    mut observations: Vec<CalibrationObservation>,
+    limit: usize,
+) -> Vec<CalibrationObservation> {
+    let mut kept: HashMap<CalibrationKey, usize> = HashMap::new();
+    observations.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    observations.retain(|observation| {
+        let key = CalibrationKey {
+            provider: observation.provider.clone(),
+            model: observation.model.clone(),
+            request_kind: observation.request_kind.clone(),
+            has_tools: observation.has_tools,
+        };
+        let count = kept.entry(key).or_default();
+        *count += 1;
+        *count <= limit
     });
-    // Re-drive memory publication for sleep runs interrupted mid-publication
-    // before any new batch starts. The instance lock guarantees this process
-    // is the sole writer.
-    let context = state.turn_context();
-    egopulse_runtime::sleep::recover_memory_publication(&context)?;
-    Ok(state)
-}
-
-enum ProvisionDefaultSoul {
-    Yes,
-    No,
-}
-
-fn provision_runtime_resources(
-    config: &Config,
-    provision_default_soul: ProvisionDefaultSoul,
-) -> Result<RuntimeResources, EgoPulseError> {
-    let backup_settings = egopulse_storage::storage::BackupSettings {
-        enabled: config.db.backup.enabled,
-        dest_dir: config.backup_dir(),
-        max_generations: config.db.backup.max_generations,
-        tz: config.timezone.clone(),
-        now: chrono::Utc::now(),
-    };
-    let db = Arc::new(Database::new_with_backup(
-        &config.db_path(),
-        &backup_settings,
-    )?);
-
-    let secret_db = if config.needs_secret_db() {
-        Some(Arc::new(Database::new_secret_with_backup(
-            &config.secret_db_path(),
-            &backup_settings,
-        )?))
-    } else {
-        None
-    };
-    let assets = Arc::new(AssetStore::new(&config.assets_dir())?);
-
-    if let Err(error) =
-        egopulse_core::builtin_skills::expand_builtin_skills(Path::new(&config.state_root))
-    {
-        tracing::warn!("failed to expand built-in skills: {error}");
-    }
-
-    let skills = Arc::new(SkillManager::from_dirs(
-        config.user_skills_dir()?,
-        config.skills_dir()?,
-    ));
-    let soul_agents = Arc::new(SoulAgentsLoader::new(config));
-    if matches!(provision_default_soul, ProvisionDefaultSoul::Yes) {
-        if let Err(error) = soul_agents.provision_default_soul() {
-            tracing::warn!("failed to provision default SOUL.md: {error}");
-        }
-    }
-    let memory_loader = Arc::new(MemoryLoader::new(config.agents_dir()));
-
-    Ok(RuntimeResources {
-        db,
-        secret_db,
-        assets,
-        skills,
-        soul_agents,
-        memory_loader,
-    })
+    observations.reverse();
+    observations
 }
 
 // ---------------------------------------------------------------------------
-// Public entry points and channel lifecycle
+// Serving and shutdown
 // ---------------------------------------------------------------------------
 
-/// Total time a one-shot `ask` may take, including retries and waits.
-///
-/// This preserves the command's pre-existing response cap; retries share it
-/// instead of extending the worst case. The transport allows a longer request
-/// for Sleep, so the policy deadline is what bounds ask.
-const ASK_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-
-/// Sends a single prompt to the configured LLM without session state.
-pub(crate) async fn ask(config: Config, prompt: &str) -> Result<String, EgoPulseError> {
-    let llm = create_provider(
-        &config.resolve_global_llm(),
-        &egopulse_runtime::llm::HeaderContext::process_global(),
-    )?;
-    let messages = Arc::new(vec![Message::user(prompt)]);
-    // Bound the whole request (attempts and waits included) so retries restore
-    // transient failures without extending the command's worst case.
-    let policy =
-        egopulse_runtime::llm::RetryPolicy::new(tokio::time::Instant::now() + ASK_REQUEST_TIMEOUT);
-
-    tokio::select! {
-        response = egopulse_runtime::llm::complete_response(
-            policy,
-            || llm.send_message("", Arc::clone(&messages), None),
-            |attempt, delay, error| {
-                tracing::warn!(
-                    attempt,
-                    delay_ms = delay.as_millis() as u64,
-                    error = %error,
-                    "ask LLM request failed; retrying"
-                );
-            },
-        ) => Ok(response.map_err(egopulse_runtime::llm::RetryFailure::into_llm_error)?.content),
-        _ = tokio::signal::ctrl_c() => Err(EgoPulseError::ShutdownRequested),
-    }
-}
-
-/// Returns the logical session names ordered from most recently updated to oldest.
-///
-/// # Errors
-/// Returns [`EgoPulseError`] when the session database cannot be queried.
-pub(crate) async fn list_session_names(state: &AppState) -> Result<Vec<String>, EgoPulseError> {
-    let sessions = call_blocking(Arc::clone(&state.db), |db| db.list_sessions()).await?;
-    Ok(sessions
-        .into_iter()
-        .map(|session| session.surface_thread)
-        .collect())
-}
-
-/// Runs a manual or backfill sleep batch against an initialized state.
-pub(crate) async fn run_sleep_batch(
-    state: &AppState,
-    agent_id: Option<&str>,
-    trigger: egopulse_storage::storage::SleepRunTrigger,
-) -> Result<(), egopulse_runtime::sleep::SleepBatchError> {
-    let context = state.turn_context();
-    egopulse_runtime::sleep::run_sleep_batch(&context, agent_id, trigger).await
-}
-
-/// Runs event extraction for a time window against an initialized state.
-pub(crate) async fn run_events_extract(
-    state: &AppState,
-    agent_id: Option<&str>,
-    from: Option<&str>,
-    to: Option<&str>,
-) -> Result<(), egopulse_runtime::sleep::SleepBatchError> {
-    let context = state.turn_context();
-    egopulse_runtime::sleep::run_events_extract(&context, agent_id, from, to).await
-}
-
-/// Resolves the local runtime socket without loading the full configuration.
-pub(crate) fn resolve_runtime_socket_path(
-    config_path: Option<&Path>,
-) -> Result<PathBuf, egopulse_core::error::ConfigError> {
-    egopulse_runtime::local_api::resolve_socket_path(config_path)
-}
-
-fn spawn_web_channel(state: &Arc<AppState>) {
-    if !state.config.web_enabled() {
-        return;
+impl AppState {
+    /// Starts every enabled channel and scheduler, then serves until SIGINT,
+    /// SIGTERM, or the exit of a critical task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the local API socket cannot be bound or when a
+    /// critical task exits. A shutdown signal is a successful end.
+    pub(crate) async fn serve(&self) -> Result<(), EgoPulseError> {
+        self.spawn_channels()?;
+        self.spawn_config_reload();
+        self.reap_orphaned_pulse_runs().await;
+        self.spawn_schedulers();
+        self.supervise().await
     }
 
-    state
-        .runtime_status
-        .update_channel("web", ChannelState::Starting);
-    let turn = state.turn_context();
-    let mcp_manager = state.mcp_manager.clone();
-    let instance_lock_held = state.supervisor.instance_lock_held();
-    let host = state.config.web_host().to_owned();
-    let port = state.config.web_port();
-    let token = state.supervisor.shutdown_token();
-    info!("Starting Web UI server on {host}:{port}");
-    state.supervisor.spawn_long_lived(
-        TaskSpec::new(TaskKind::Channel, "web", Criticality::Critical),
-        async move {
-            egopulse_channels::web::run_server(
-                turn,
-                mcp_manager,
-                instance_lock_held,
-                &host,
-                port,
-                token,
-            )
-            .await
-        },
-    );
-}
+    /// Channels never listen for OS signals themselves, so their exit during
+    /// shutdown is never mistaken for a failure.
+    async fn supervise(&self) -> Result<(), EgoPulseError> {
+        const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-#[cfg(feature = "channel-discord")]
-fn spawn_discord_channels(state: &Arc<AppState>) {
-    let bot_configs: Vec<_> = state
-        .config
-        .discord_bots()
-        .into_iter()
-        .map(|bot| (bot.bot_id.clone(), bot.token.to_string()))
-        .collect();
+        self.supervisor.start_accepting();
+        info!("Runtime active; waiting for a shutdown signal or channel failure");
+        let shutdown_signal = os_shutdown_signal();
+        tokio::pin!(shutdown_signal);
 
-    if bot_configs.is_empty() {
-        tracing::warn!(
-            "Discord channel is enabled but no bots have a token configured. \
-             Set channels.discord.bots.<id>.token in egopulse.config.yaml."
-        );
-        return;
-    }
+        loop {
+            if let Some(exit) = self.supervisor.reap_critical_exit() {
+                let summary = exit.to_string();
+                self.turn
+                    .runtime_status
+                    .record_critical_task_failure(&summary);
+                warn!(%summary, "critical task exited; initiating shutdown");
+                self.shutdown().await;
+                let detail = format!("critical task '{}' exited unexpectedly", exit.name());
+                return Err(ChannelError::SendFailed(detail).into());
+            }
 
-    state
-        .runtime_status
-        .update_channel("discord", ChannelState::Starting);
-    let shared_chain_state = Arc::new(egopulse_channels::discord::BotChainState::new());
-    let discord_turn = state.turn_context();
-    for (bot_id, token) in bot_configs {
-        info!("Starting Discord bot '{bot_id}'...");
-        let bot_id_for_task = bot_id.clone();
-        let chain_state = Arc::clone(&shared_chain_state);
-        let context = Arc::clone(&discord_turn);
-        let shutdown = state.supervisor.shutdown_token();
-        let handle_name = format!("discord[{bot_id}]");
-        state.supervisor.spawn_long_lived(
-            TaskSpec::new(TaskKind::Channel, handle_name, Criticality::Critical),
-            async move {
-                egopulse_channels::discord::start_discord_bot_for_bot(
-                    context,
-                    &token,
-                    &bot_id_for_task,
-                    chain_state,
-                    shutdown,
-                )
-                .await
-                .map_err(|error| {
-                    EgoPulseError::Channel(ChannelError::SendFailed(format!(
-                        "discord bot ({bot_id_for_task}) failed: {error}",
-                    )))
-                })
-            },
-        );
-    }
-}
-
-#[cfg(feature = "channel-telegram")]
-fn spawn_telegram_channels(state: &Arc<AppState>) {
-    let bot_configs: Vec<_> = state
-        .config
-        .telegram_bots()
-        .into_iter()
-        .map(|bot| (bot.bot_id.clone(), bot.token.to_string()))
-        .collect();
-
-    if bot_configs.is_empty() {
-        if state.config.channel_enabled("telegram") {
-            tracing::warn!(
-                "Telegram channel is enabled but no bots have a token configured. \
-                 Set channels.telegram.bots.<id>.token in egopulse.config.yaml."
-            );
+            tokio::select! {
+                () = &mut shutdown_signal => {
+                    info!("shutdown signal received");
+                    self.shutdown().await;
+                    return Ok(());
+                }
+                () = tokio::time::sleep(POLL_INTERVAL) => {}
+            }
         }
-        return;
     }
 
-    state
-        .runtime_status
-        .update_channel("telegram", ChannelState::Starting);
-    let shared_chain_state = Arc::new(egopulse_channels::telegram::BotChainState::new());
-    let telegram_turn = state.turn_context();
-    for (bot_id, token) in bot_configs {
-        info!("Starting Telegram bot '{bot_id}'...");
-        let bot_id_for_task = bot_id.clone();
-        let chain_state = Arc::clone(&shared_chain_state);
-        let context = Arc::clone(&telegram_turn);
-        let shutdown = state.supervisor.shutdown_token();
-        let handle_name = format!("telegram[{bot_id}]");
-        state.supervisor.spawn_long_lived(
-            TaskSpec::new(TaskKind::Channel, handle_name, Criticality::Critical),
-            async move {
-                egopulse_channels::telegram::start_telegram_bot_for_bot(
-                    context,
-                    &token,
-                    &bot_id_for_task,
-                    chain_state,
-                    shutdown,
-                )
-                .await
-                .map_err(|error| {
-                    EgoPulseError::Channel(ChannelError::SendFailed(format!(
-                        "telegram bot ({bot_id_for_task}) failed: {error}",
-                    )))
-                })
-            },
-        );
+    /// MCP servers close last because draining turns may still call their tools.
+    async fn shutdown(&self) {
+        self.supervisor.shutdown().await;
+        if let Some(mcp_manager) = &self.mcp_manager {
+            mcp_manager.write().await.shutdown().await;
+        }
     }
 }
 
-async fn spawn_runtime_services(state: &Arc<AppState>) {
-    if state.config_path.is_some() {
-        let reload_state = Arc::clone(state);
-        let token = state.supervisor.shutdown_token();
-        state.supervisor.spawn_long_lived(
-            TaskSpec::new(
-                TaskKind::ConfigReload,
-                "config-reload",
-                Criticality::NonCritical,
-            ),
-            async move { config_reload::run_config_reload_loop(reload_state, token).await },
-        );
-    }
-
-    let scheduler_state = Arc::clone(state);
-    let token = state.supervisor.shutdown_token();
-    info!("Starting sleep batch scheduler");
-    state.supervisor.spawn_long_lived(
-        TaskSpec::new(
-            TaskKind::SleepScheduler,
-            "sleep-scheduler",
-            Criticality::NonCritical,
-        ),
-        async move {
-            let context = scheduler_state.turn_context();
-            egopulse_runtime::sleep::scheduler::run_scheduler_loop(context, token).await
-        },
-    );
-
-    match call_blocking(state.db_for(ConversationScope::Normal), |db| {
-        db.reap_orphaned_pulse_runs()
-    })
-    .await
-    {
-        Ok(n) if n > 0 => info!("reaped {n} orphaned pulse_runs on startup"),
-        Ok(_) => {}
-        Err(error) => tracing::warn!(%error, "failed to reap orphaned pulse_runs on startup"),
-    }
-
-    let pulse_state = Arc::clone(state);
-    let token = state.supervisor.shutdown_token();
-    info!("Starting pulse scheduler");
-    state.supervisor.spawn_long_lived(
-        TaskSpec::new(
-            TaskKind::PulseScheduler,
-            "pulse-scheduler",
-            Criticality::NonCritical,
-        ),
-        async move {
-            let context = pulse_state.turn_context();
-            egopulse_runtime::pulse::scheduler::run_pulse_scheduler(context, token).await;
-            Ok(())
-        },
-    );
-
-    if state.config.db.backup.scheduler_enabled() {
-        let backup_state = Arc::clone(state);
-        let token = state.supervisor.shutdown_token();
-        info!("Starting backup scheduler");
-        state.supervisor.spawn_long_lived(
-            TaskSpec::new(
-                TaskKind::BackupScheduler,
-                "backup-scheduler",
-                Criticality::NonCritical,
-            ),
-            async move {
-                let context = backup_state.turn_context();
-                egopulse_runtime::backup_scheduler::run_backup_scheduler_loop(context, token).await
-            },
-        );
-    }
-}
-
-async fn supervise_runtime(state: &AppState) -> Result<(), EgoPulseError> {
-    supervise_runtime_until(state, os_shutdown_signal()).await
-}
-
-/// Waits for SIGINT (Ctrl-C) or, on Unix, SIGTERM (sent by `systemctl stop`).
+/// Resolves on SIGINT (Ctrl-C) or SIGTERM (`systemctl stop`).
 async fn os_shutdown_signal() {
     #[cfg(unix)]
     let terminate = async {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
             Ok(mut signal) => {
                 signal.recv().await;
             }
@@ -1019,860 +454,571 @@ async fn os_shutdown_signal() {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {},
-        _ = terminate => {},
+        _ = tokio::signal::ctrl_c() => {}
+        () = terminate => {}
     }
 }
 
-/// Stops the supervisor, then closes MCP servers.
-///
-/// MCP servers are closed after in-flight turns have drained because those
-/// turns may still call MCP tools.
-async fn shutdown_runtime(state: &AppState) {
-    state.turn_context().supervisor.shutdown().await;
-    if let Some(mcp_manager) = &state.mcp_manager {
-        mcp_manager.write().await.shutdown().await;
+// ---------------------------------------------------------------------------
+// Channels
+// ---------------------------------------------------------------------------
+
+fn build_channel_registry(config_manager: &Arc<ConfigManager>) -> ChannelRegistry {
+    let snapshot = config_manager.current_blocking();
+    let config = &snapshot.config;
+    let mut channels = ChannelRegistry::new();
+
+    // Delivering to web only stores the message, so without the Web UI Pulse
+    // would resolve sessions that nobody can read.
+    if config.web_enabled() {
+        channels.register(Arc::new(WebAdapter::new(config.attachments_dir())));
     }
-}
-
-/// Runs the supervision loop until `shutdown_signal` resolves or a critical
-/// task exits.
-///
-/// A shutdown signal is the only graceful stop trigger: channels do not listen
-/// for OS signals themselves and stop through the supervisor's cancellation
-/// token, so their exit during shutdown is never mistaken for a failure.
-async fn supervise_runtime_until(
-    state: &AppState,
-    shutdown_signal: impl std::future::Future<Output = ()>,
-) -> Result<(), EgoPulseError> {
-    state.turn_context().supervisor.start_accepting();
-    info!("Runtime active; waiting for a shutdown signal or channel failure");
-    tokio::pin!(shutdown_signal);
-
-    loop {
-        if let Some(outcome) = state.supervisor.poll_long_lived() {
-            let summary = outcome.failure_summary();
-            state.runtime_status.record_critical_task_failure(&summary);
-            tracing::warn!(
-                task = %outcome.name(),
-                result = ?outcome.result(),
-                "critical task exited; initiating shutdown"
-            );
-            shutdown_runtime(state).await;
-            return Err(EgoPulseError::Channel(ChannelError::SendFailed(format!(
-                "critical task '{}' exited unexpectedly",
-                outcome.name()
-            ))));
-        }
-
-        tokio::select! {
-            _ = &mut shutdown_signal => {
-                info!("shutdown signal received");
-                shutdown_runtime(state).await;
-                return Ok(());
-            },
-            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-        }
+    if config.voice_enabled() {
+        channels.register(Arc::new(VoiceAdapter));
     }
-}
-
-/// Starts all enabled channels and supervises them until shutdown or failure.
-///
-/// Every long-lived task (channel listeners, schedulers) is owned by the
-/// runtime supervisor. The run loop watches for critical task failures and
-/// Ctrl-C; on either trigger it runs `RuntimeSupervisor::shutdown`, which
-/// stops accepting input, drains in-flight turns, then drains long-lived tasks
-/// within bounded deadlines.
-/// Starts the local API listener owned by the runtime supervisor.
-pub(crate) fn start_local_api(state: &Arc<AppState>) -> Result<(), EgoPulseError> {
-    let path = egopulse_runtime::local_api::socket_path(Path::new(&state.config.state_root));
-    let listener = egopulse_runtime::local_api::server::bind_listener(&path)?;
-    let shutdown = state.supervisor.shutdown_started_token();
-    let context = state.turn_context();
-    state.supervisor.spawn_long_lived(
-        TaskSpec::new(TaskKind::LocalApi, "local-api", Criticality::Critical),
-        egopulse_runtime::local_api::server::serve(listener, path, context, shutdown),
-    );
-    Ok(())
-}
-
-pub(crate) async fn start_channels(state: Arc<AppState>) -> Result<(), EgoPulseError> {
-    start_local_api(&state)?;
-
-    spawn_web_channel(&state);
-
     #[cfg(feature = "channel-discord")]
-    {
-        spawn_discord_channels(&state);
+    if !config.discord_bots().is_empty() {
+        use egopulse_channels::discord::DiscordAdapter;
+        channels.register(Arc::new(DiscordAdapter::new_for_bots_with_manager(
+            Arc::clone(config_manager),
+        )));
     }
     #[cfg(feature = "channel-telegram")]
+    if !config.telegram_bots().is_empty() {
+        use egopulse_channels::telegram::TelegramAdapter;
+        channels.register(Arc::new(TelegramAdapter::new_multi_with_manager(
+            Arc::clone(config_manager),
+        )));
+    }
+
+    channels
+}
+
+impl AppState {
+    fn spawn_channels(&self) -> Result<(), EgoPulseError> {
+        self.spawn_local_api()?;
+        self.spawn_web();
+        #[cfg(feature = "channel-discord")]
+        self.spawn_discord_bots();
+        #[cfg(feature = "channel-telegram")]
+        self.spawn_telegram_bots();
+        Ok(())
+    }
+
+    fn spawn_local_api(&self) -> Result<(), EgoPulseError> {
+        let path = local_api::socket_path(Path::new(&self.turn.config.state_root));
+        let listener = local_api::server::bind_listener(&path)?;
+        self.supervisor.spawn_task(
+            TaskKind::LocalApi,
+            "local-api",
+            local_api::server::serve(
+                listener,
+                path,
+                Arc::clone(&self.turn),
+                self.supervisor.intake_token(),
+            ),
+        );
+        Ok(())
+    }
+
+    fn spawn_web(&self) {
+        // Composing an `AppState` requires the lock, so a served one holds it.
+        const INSTANCE_LOCK_HELD: bool = true;
+
+        let config = &self.turn.config;
+        if !config.web_enabled() {
+            return;
+        }
+        let host = config.web_host().to_owned();
+        let port = config.web_port();
+        info!("Starting Web UI server on {host}:{port}");
+        self.mark_starting("web");
+
+        let turn = Arc::clone(&self.turn);
+        let mcp_manager = self.mcp_manager.clone();
+        let shutdown = self.supervisor.shutdown_token();
+        self.supervisor
+            .spawn_task(TaskKind::Channel, "web", async move {
+                web::run_server(turn, mcp_manager, INSTANCE_LOCK_HELD, &host, port, shutdown).await
+            });
+    }
+
+    #[cfg(feature = "channel-discord")]
+    fn spawn_discord_bots(&self) {
+        use egopulse_channels::discord::{BotChainState, start_discord_bot_for_bot};
+
+        let bots = self.turn.config.discord_bots();
+        let bots = bots.iter().map(|bot| (bot.bot_id, bot.token)).collect();
+        let chain = Arc::new(BotChainState::new());
+        let token_key = "channels.discord.bots.<id>.token";
+        self.spawn_bots("discord", token_key, bots, |turn, bot_id, token, shutdown| {
+            let chain = Arc::clone(&chain);
+            async move { start_discord_bot_for_bot(turn, &token, &bot_id, chain, shutdown).await }
+        });
+    }
+
+    #[cfg(feature = "channel-telegram")]
+    fn spawn_telegram_bots(&self) {
+        use egopulse_channels::telegram::{BotChainState, start_telegram_bot_for_bot};
+
+        let bots = self.turn.config.telegram_bots();
+        let bots = bots.iter().map(|bot| (bot.bot_id, bot.token)).collect();
+        let chain = Arc::new(BotChainState::new());
+        let token_key = "channels.telegram.telegram_bots.<id>.token";
+        self.spawn_bots("telegram", token_key, bots, |turn, bot_id, token, shutdown| {
+            let chain = Arc::clone(&chain);
+            async move { start_telegram_bot_for_bot(turn, &token, &bot_id, chain, shutdown).await }
+        });
+    }
+
+    /// Runs one supervised task per bot of `channel`, whose tokens are
+    /// configured at `token_key`.
+    #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
+    fn spawn_bots<Run>(
+        &self,
+        channel: &'static str,
+        token_key: &str,
+        bots: Vec<(&BotId, &str)>,
+        start: impl Fn(Arc<TurnContext>, BotId, String, CancellationToken) -> Run,
+    ) where
+        Run: Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send + 'static,
     {
-        spawn_telegram_channels(&state);
-    }
+        if !self.turn.config.channel_enabled(channel) {
+            return;
+        }
+        if bots.is_empty() {
+            warn!(
+                "{channel} channel is enabled but no bots have a token configured. \
+                 Set {token_key} in egopulse.config.yaml."
+            );
+            return;
+        }
 
-    spawn_runtime_services(&state).await;
-    supervise_runtime(&state).await
-}
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
-/// Runtime-owned implementation of the turn submitter port.
-///
-/// Held by tools that submit turns. Binding happens once after `AppState` is
-/// constructed; the weak back-reference avoids an ownership cycle through the
-/// tool registry.
-pub(crate) struct TurnIntake {
-    runtime: std::sync::OnceLock<std::sync::Weak<AppState>>,
-}
-
-impl TurnIntake {
-    pub(crate) fn new() -> Self {
-        Self {
-            runtime: std::sync::OnceLock::new(),
+        self.mark_starting(channel);
+        for (bot_id, token) in bots {
+            info!("Starting {channel} bot '{bot_id}'...");
+            let bot_id = bot_id.clone();
+            let bot = start(
+                Arc::clone(&self.turn),
+                bot_id.clone(),
+                token.to_owned(),
+                self.supervisor.shutdown_token(),
+            );
+            self.supervisor.spawn_task(
+                TaskKind::Channel,
+                format!("{channel}[{bot_id}]"),
+                async move {
+                    bot.await.map_err(|error| {
+                        let detail = format!("{channel} bot ({bot_id}) failed: {error}");
+                        ChannelError::SendFailed(detail).into()
+                    })
+                },
+            );
         }
     }
 
-    pub(crate) fn bind(&self, state: &Arc<AppState>) {
-        self.runtime
-            .set(Arc::downgrade(state))
-            .expect("TurnIntake must be bound exactly once");
+    fn mark_starting(&self, channel: &str) {
+        self.turn
+            .runtime_status
+            .update_channel(channel, ChannelState::Starting);
     }
 }
 
-#[async_trait::async_trait]
-impl TurnSubmitter for TurnIntake {
-    async fn submit_turn(&self, turn: ScheduledTurn) -> SubmitOutcome {
-        match self.runtime.get().and_then(std::sync::Weak::upgrade) {
-            Some(state) => {
-                egopulse_runtime::turn::submit_scheduled_turn(&state.turn_context(), turn).await
-            }
-            None => SubmitOutcome::Rejected(RejectReason::Internal),
+// ---------------------------------------------------------------------------
+// Background services
+// ---------------------------------------------------------------------------
+
+impl AppState {
+    fn spawn_turn_dispatcher(&self) {
+        self.supervisor.spawn_task(
+            TaskKind::TurnDispatcher,
+            "turn-dispatcher",
+            dispatch::run_turn_dispatcher(Arc::clone(&self.turn), self.supervisor.shutdown_token()),
+        );
+    }
+
+    fn spawn_mcp_reconnect(&self, workspace_dir: PathBuf) {
+        let Some(mcp_manager) = self.mcp_manager.clone() else {
+            return;
+        };
+        self.supervisor.spawn_task(
+            TaskKind::McpReconnect,
+            "mcp-reconnect",
+            mcp::run_reconnect_loop(mcp_manager, workspace_dir, self.supervisor.shutdown_token()),
+        );
+    }
+
+    fn spawn_config_reload(&self) {
+        let Some(path) = self.turn.config_path.clone() else {
+            return;
+        };
+        self.supervisor.spawn_task(
+            TaskKind::ConfigReload,
+            "config-reload",
+            config_reload::run_config_reload_loop(
+                path,
+                Arc::clone(&self.turn.config_manager),
+                self.supervisor.shutdown_token(),
+            ),
+        );
+    }
+
+    fn spawn_schedulers(&self) {
+        info!("Starting sleep batch scheduler");
+        self.supervisor.spawn_task(
+            TaskKind::SleepScheduler,
+            "sleep-scheduler",
+            sleep::scheduler::run_scheduler_loop(
+                Arc::clone(&self.turn),
+                self.supervisor.shutdown_token(),
+            ),
+        );
+
+        info!("Starting pulse scheduler");
+        let turn = Arc::clone(&self.turn);
+        let shutdown = self.supervisor.shutdown_token();
+        self.supervisor
+            .spawn_task(TaskKind::PulseScheduler, "pulse-scheduler", async move {
+                pulse::scheduler::run_pulse_scheduler(turn, shutdown).await;
+                Ok(())
+            });
+
+        if self.turn.config.db.backup.scheduler_enabled() {
+            info!("Starting backup scheduler");
+            self.supervisor.spawn_task(
+                TaskKind::BackupScheduler,
+                "backup-scheduler",
+                backup_scheduler::run_backup_scheduler_loop(
+                    Arc::clone(&self.turn),
+                    self.supervisor.shutdown_token(),
+                ),
+            );
         }
     }
-}
 
-/// Sends a one-shot prompt within a named persistent session on an initialized state.
-///
-/// # Errors
-/// Returns [`EgoPulseError`] when the turn cannot be processed or Ctrl-C interrupts it.
-pub(crate) async fn ask_in_session_with_state(
-    state: &AppState,
-    session: &str,
-    prompt: &str,
-) -> Result<String, EgoPulseError> {
-    let context = egopulse_core::conversation::SurfaceContext {
-        channel: "cli".to_string(),
-        surface_user: "local_user".to_string(),
-        surface_thread: session.to_string(),
-        chat_type: "cli".to_string(),
-        agent_id: state.current_config().default_agent.to_string(),
-        channel_log_chat_id: None,
-        chain_depth: 0,
-        origin_id: String::new(),
-        trace_id: String::new(),
-        scope: ConversationScope::Normal,
-        request_key: String::new(),
-    };
-    let runtime = state.turn_services();
-    tokio::select! {
-        response = egopulse_runtime::agent_loop::process_turn(&runtime, &context, prompt) => response,
-        _ = tokio::signal::ctrl_c() => Err(EgoPulseError::ShutdownRequested),
+    async fn reap_orphaned_pulse_runs(&self) {
+        let db = Arc::clone(&self.turn.db);
+        match call_blocking(db, |db| db.reap_orphaned_pulse_runs()).await {
+            Ok(0) => {}
+            Ok(count) => info!("reaped {count} orphaned pulse_runs on startup"),
+            Err(error) => warn!(%error, "failed to reap orphaned pulse_runs on startup"),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use rusqlite::OptionalExtension;
+    use egopulse_core::config::{AgentConfig, AgentId, ChannelName};
+    use egopulse_core::test_support::test_config;
+    use egopulse_runtime::tools::mcp::McpScope;
 
     use super::*;
-    use egopulse_core::config::ResolvedLlmConfig;
-    use egopulse_core::conversation::ConversationScope;
 
-    fn test_config_for_runtime(state_root: String) -> egopulse_core::config::Config {
-        egopulse_core::test_support::test_config(&state_root)
+    fn config_in(state_root: &tempfile::TempDir) -> Config {
+        test_config(state_root.path().to_str().expect("utf8 path"))
     }
 
     #[test]
-    fn unknown_mcp_server_references_reports_only_unconfigured_names() {
+    fn unknown_mcp_servers_reports_only_unconfigured_names() {
         // Arrange
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = test_config_for_runtime(dir.path().to_string_lossy().to_string());
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut config = config_in(&root);
         config.agents.insert(
-            egopulse_core::config::AgentId::new("reviewer"),
-            egopulse_core::config::AgentConfig {
-                label: "Reviewer".to_string(),
+            AgentId::new("reviewer"),
+            AgentConfig {
                 mcp_servers: Some(vec!["github".to_string(), "ghost".to_string()]),
                 ..Default::default()
             },
         );
-        let known: HashSet<String> = HashSet::from(["github".to_string()]);
+        let known = HashSet::from(["github".to_string()]);
 
         // Act
-        let unknown = unknown_mcp_server_references(&config, &known);
+        let unknown = unknown_mcp_servers(&config, &known);
 
         // Assert
-        assert_eq!(unknown, vec![("reviewer".to_string(), "ghost".to_string())]);
+        assert_eq!(unknown, [("reviewer", "ghost")]);
     }
 
     #[test]
-    fn channel_registry_includes_web_only_when_the_web_ui_is_enabled() {
+    fn sleep_state_connects_no_mcp_server() {
         // Arrange
-        let dir = tempfile::TempDir::new().unwrap();
-        let state_root = dir.path().to_string_lossy().to_string();
-        let enabled = test_config_for_runtime(state_root.clone());
-        let mut disabled = test_config_for_runtime(state_root);
-        disabled
-            .channels
-            .get_mut(&egopulse_core::config::ChannelName::new("web"))
-            .expect("web channel")
-            .enabled = Some(false);
-        let enabled_manager = Arc::new(ConfigManager::new(enabled.clone(), None));
-        let disabled_manager = Arc::new(ConfigManager::new(disabled.clone(), None));
+        let root = tempfile::tempdir().expect("tempdir");
+        let config_path = root.path().join("egopulse.config.yaml");
 
         // Act
-        let enabled_channels = build_channel_registry(&enabled, &enabled_manager);
-        let disabled_channels = build_channel_registry(&disabled, &disabled_manager);
+        let state = AppState::build_for_sleep(config_in(&root), Some(config_path.clone()))
+            .expect("sleep state");
 
         // Assert
-        assert!(enabled_channels.get("web").is_some());
-        assert!(disabled_channels.get("web").is_none());
-    }
-
-    #[test]
-    fn second_acquisition_on_same_state_root_fails() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let _g1 = InstanceGuard::acquire(dir.path()).unwrap();
-        let err = InstanceGuard::acquire(dir.path()).unwrap_err();
-        assert!(
-            matches!(err, EgoPulseError::RuntimeAlreadyRunning(_)),
-            "second runtime must be rejected: {err}"
-        );
-    }
-
-    #[test]
-    fn lock_is_released_after_drop() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let g1 = InstanceGuard::acquire(dir.path()).unwrap();
-        drop(g1);
-        let _g2 = InstanceGuard::acquire(dir.path())
-            .expect("lock should be reacquirable after the first guard is dropped");
-    }
-
-    #[test]
-    fn distinct_state_roots_do_not_conflict() {
-        let a = tempfile::TempDir::new().unwrap();
-        let b = tempfile::TempDir::new().unwrap();
-        let _g1 = InstanceGuard::acquire(a.path()).unwrap();
-        let _g2 = InstanceGuard::acquire(b.path()).unwrap();
+        assert!(state.mcp_manager.is_none());
+        assert_eq!(state.turn.config_path, Some(config_path));
     }
 
     #[tokio::test]
-    #[cfg(target_os = "linux")]
-    async fn sigterm_drains_runtime_and_closes_mcp_process_groups() {
-        const CHILD_ROOT: &str = "EGOPULSE_SIGTERM_TEST_ROOT";
-        if let Some(root) = std::env::var_os(CHILD_ROOT) {
-            // Child process: run the real signal handler and shutdown path.
-            let root = std::path::PathBuf::from(root);
-            let mut state = build_sleep_app_state_with_path(
-                test_config_for_runtime(root.to_str().unwrap().to_string()),
-                None,
-            )
-            .expect("build sleep state");
-            state.mcp_manager = Some(Arc::new(tokio::sync::RwLock::new(
-                egopulse_runtime::tools::mcp::McpManager::new(&root, Default::default())
-                    .await
-                    .unwrap(),
-            )));
-            assert_eq!(
-                state
-                    .mcp_manager
-                    .as_ref()
-                    .unwrap()
-                    .read()
-                    .await
-                    .status_snapshot()
-                    .connected
-                    .len(),
-                2
-            );
-            let token = state.supervisor.shutdown_token();
-            let turn_supervisor = Arc::clone(&state.supervisor);
-            let drain_root = root.clone();
-            state.supervisor.spawn_long_lived(
-                TaskSpec::new(
-                    supervisor::TaskKind::Channel,
-                    "test-channel",
-                    Criticality::Critical,
-                ),
-                async move {
-                    token.cancelled().await;
-                    Ok(())
-                },
-            );
-            state.supervisor.spawn_turn(async move {
-                while !turn_supervisor.is_shutting_down() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                std::fs::write(drain_root.join("turn.drained"), "drained").unwrap();
-            });
-            // Signal registration happens when supervise_runtime is first polled.
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                std::fs::write(root.join("runtime.ready"), "ready").unwrap();
-            });
-            supervise_runtime(&state)
-                .await
-                .expect("SIGTERM is graceful shutdown");
+    async fn runtime_registers_its_own_tools() {
+        // Arrange
+        let root = tempfile::tempdir().expect("tempdir");
+
+        // Act
+        let state = AppState::build(config_in(&root), None)
+            .await
+            .expect("app state");
+        let definitions = state.turn.tools.definitions_async(&McpScope::all()).await;
+
+        // Assert
+        for name in ["send_attachment", "agent_send", "pulse", "memory_recall"] {
             assert!(
-                state
-                    .runtime_status
-                    .snapshot()
-                    .critical_task_failure
-                    .is_none()
-            );
-            return;
-        }
-
-        // Arrange: isolated runtime subprocess with a graceful server and an
-        // orphan server whose launcher exits first.
-        let dir = tempfile::tempdir().unwrap();
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_stdio_server.py");
-        let mut servers = serde_json::Map::new();
-        for mode in ["early", "graceful"] {
-            servers.insert(
-                mode.to_string(),
-                serde_json::json!({
-                    "transport":"stdio", "command":"python3", "args":[fixture, dir.path(), mode]
-                }),
+                definitions.iter().any(|definition| definition.name == name),
+                "{name} must be registered"
             );
         }
-        std::fs::write(
-            dir.path().join("mcp.json"),
-            serde_json::to_vec(&serde_json::json!({"mcpServers":servers})).unwrap(),
-        )
-        .unwrap();
-        struct Cleanup(std::path::PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                for mode in ["early", "graceful"] {
-                    if let Ok(text) =
-                        std::fs::read_to_string(self.0.join(format!("{mode}.launcher")))
-                    {
-                        if let Ok(pid) = text.trim().parse::<i32>() {
-                            // SAFETY: only dedicated test server groups are targeted.
-                            unsafe {
-                                libc::kill(-pid, libc::SIGKILL);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let _cleanup = Cleanup(dir.path().to_path_buf());
-        let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
-        child
-            .args([
-                "--exact",
-                "app::tests::sigterm_drains_runtime_and_closes_mcp_process_groups",
-                "--nocapture",
-            ])
-            .env(CHILD_ROOT, dir.path())
-            .env("HOME", dir.path())
-            .kill_on_drop(true);
-        let mut child = child.spawn().unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !dir.path().join("runtime.ready").exists() {
-                assert!(
-                    child.try_wait().unwrap().is_none(),
-                    "runtime exited before becoming ready"
-                );
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("runtime must become ready");
-        let pids = ["early", "graceful"].map(|mode| {
-            std::fs::read_to_string(dir.path().join(format!("{mode}.pid")))
-                .unwrap()
-                .trim()
-                .parse::<u32>()
-                .unwrap()
-        });
-
-        // Act: SIGTERM must resolve the real supervisor loop, not kill the runtime.
-        // SAFETY: child.id is the PID of the test runtime subprocess.
-        assert_eq!(
-            unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) },
-            0
-        );
-        let status = tokio::time::timeout(Duration::from_secs(6), child.wait())
-            .await
-            .expect("runtime shutdown must finish")
-            .unwrap();
-
-        // Assert: clean process exit, drain-before-MCP-close, and no living server.
-        assert!(status.success(), "{status}");
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join("graceful.closed")).unwrap(),
-            "drained"
-        );
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let any_alive = pids.iter().any(|pid| {
-                    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                        .ok()
-                        .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| rest.starts_with('Z')))
-                        .is_some_and(|zombie| !zombie)
-                });
-                if !any_alive {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("MCP descendants must not outlive runtime");
     }
 
     #[test]
-    fn build_sleep_app_state_skips_mcp_initialization() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
-        let config_path = dir.path().join("egopulse.config.yaml");
-
-        let state = build_sleep_app_state_with_path(config, Some(config_path.clone()))
-            .expect("build sleep state");
-
-        assert!(
-            state.mcp_manager.is_none(),
-            "sleep state must not connect MCP servers"
-        );
-        assert_eq!(state.config_path.as_deref(), Some(config_path.as_path()));
-        let snapshot = state.runtime_status.snapshot();
-        assert!(!snapshot.version.is_empty());
-    }
-
-    fn resolved_config(provider: &str, model: &str, base_url: &str) -> ResolvedLlmConfig {
-        egopulse_core::test_support::llm_config(provider, model, base_url, Some("sk-test"))
-    }
-
-    #[test]
-    fn cache_key_separates_provider_model_url_and_api_key() {
-        let base = resolved_config("openai", "gpt-4o", "https://api.openai.com/v1");
-        let mut different_api_key = base.clone();
-        different_api_key.api_key = Some(secrecy::SecretString::new(
-            "sk-other".to_string().into_boxed_str(),
-        ));
-        let mut different_headers = base.clone();
-        different_headers.headers.insert(
-            "x-opencode-session".to_string(),
-            egopulse_core::config::ProviderHeaderValue::Literal("other".to_string()),
-        );
-
-        for different in [
-            resolved_config("anthropic", "gpt-4o", "https://api.openai.com/v1"),
-            resolved_config("openai", "gpt-4o-mini", "https://api.openai.com/v1"),
-            resolved_config("openai", "gpt-4o", "https://proxy.example.com/v1"),
-            different_api_key,
-            different_headers,
-        ] {
-            assert_ne!(
-                base.cache_key_with_revision(0),
-                different.cache_key_with_revision(0)
-            );
-        }
-
-        let identical = resolved_config("openai", "gpt-4o", "https://api.openai.com/v1");
-        assert_eq!(
-            base.cache_key_with_revision(0),
-            identical.cache_key_with_revision(0)
-        );
-
-        let mut different_reasoning_effort = base.clone();
-        different_reasoning_effort.reasoning_effort = Some("high".to_string());
-        assert_ne!(
-            base.cache_key_with_revision(0),
-            different_reasoning_effort.cache_key_with_revision(0)
-        );
-    }
-
-    #[tokio::test]
-    async fn llm_for_context_reuses_cached_provider() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
-        let state = build_app_state_with_path(config, None)
-            .await
-            .expect("build state");
-        let context = egopulse_core::test_support::cli_context("cache-test");
-
-        let runtime = state.turn_services();
-        let snapshot = state.config_manager.current_blocking();
-        let a = runtime
-            .llm_for_context_with_snapshot(&context, &snapshot)
-            .expect("llm");
-        let b = runtime
-            .llm_for_context_with_snapshot(&context, &snapshot)
-            .expect("llm");
-
-        assert!(Arc::ptr_eq(&a, &b));
-    }
-
-    #[tokio::test]
-    async fn llm_cache_separates_providers_per_conversation() {
+    fn newest_per_key_limits_merged_observations() {
         // Arrange
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
-        let state = build_app_state_with_path(config, None)
-            .await
-            .expect("build state");
-        let mut resolved = resolved_config("openai", "gpt-4o", "https://api.openai.com/v1");
-        resolved.headers.insert(
-            "x-session".to_string(),
-            egopulse_core::config::ProviderHeaderValue::Generated,
-        );
-        let runtime = state.turn_services();
-
-        let musa = egopulse_runtime::llm::HeaderContext::for_agent("installation", "musa");
-        let lyre = egopulse_runtime::llm::HeaderContext::for_agent("installation", "lyre");
-
-        // Act
-        let musa_provider = runtime
-            .cached_provider(&resolved, 1, Some(&musa))
-            .expect("musa provider");
-        let musa_provider_again = runtime
-            .cached_provider(&resolved, 1, Some(&musa))
-            .expect("musa provider");
-        let lyre_provider = runtime
-            .cached_provider(&resolved, 1, Some(&lyre))
-            .expect("lyre provider");
-
-        // Assert
-        assert!(Arc::ptr_eq(&musa_provider, &musa_provider_again));
-        assert!(!Arc::ptr_eq(&musa_provider, &lyre_provider));
-        assert_eq!(state.llm_cache.lock().expect("cache lock").len(), 2);
-    }
-
-    #[tokio::test]
-    async fn header_context_uses_the_stored_upstream_session_override() {
-        // Arrange
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
-        let state = build_app_state_with_path(config, None)
-            .await
-            .expect("build state");
-        let context = egopulse_core::test_support::cli_context("override-test");
-        let mut resolved = resolved_config("openai", "gpt-4o", "https://api.openai.com/v1");
-        resolved.headers.insert(
-            "x-session".to_string(),
-            egopulse_core::config::ProviderHeaderValue::Generated,
-        );
-        let chat_id = state
-            .db
-            .resolve_or_create_chat_id(
-                &context.channel,
-                &context.session_key(),
-                &context.chat_type,
-                &context.agent_id,
-            )
-            .expect("create chat");
-        let override_value = "11111111-2222-4333-8444-555555555555";
-        state
-            .db
-            .set_upstream_session_id(chat_id, override_value)
-            .expect("set override");
-        let runtime = state.turn_services();
-
-        // Act
-        let header_context = runtime
-            .header_context_for_surface(&resolved, &context)
-            .expect("header context")
-            .expect("generated header context");
-        let rendered = egopulse_runtime::llm::rendered_config(&resolved, &header_context);
-
-        // Assert
-        assert_eq!(
-            rendered.headers.get("x-session"),
-            Some(&egopulse_core::config::ProviderHeaderValue::Literal(
-                override_value.to_string()
-            ))
-        );
-    }
-
-    #[tokio::test]
-    async fn llm_cache_shares_a_provider_across_conversations_without_auto_headers() {
-        // Arrange
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
-        let state = build_app_state_with_path(config, None)
-            .await
-            .expect("build state");
-        let resolved = resolved_config("openai", "gpt-4o", "https://api.openai.com/v1");
-        let runtime = state.turn_services();
-
-        // Act
-        let musa = runtime
-            .cached_provider(&resolved, 1, None)
-            .expect("musa provider");
-        let lyre = runtime
-            .cached_provider(&resolved, 1, None)
-            .expect("lyre provider");
-
-        // Assert
-        assert!(Arc::ptr_eq(&musa, &lyre));
-        assert_eq!(state.llm_cache.lock().expect("cache lock").len(), 1);
-    }
-
-    #[tokio::test]
-    async fn header_context_separates_storage_scopes() {
-        // Arrange
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
-        let state = build_app_state_with_path(config, None)
-            .await
-            .expect("build state");
-        let runtime = state.turn_services();
-        let mut resolved = resolved_config("openai", "gpt-4o", "https://api.openai.com/v1");
-        resolved.headers.insert(
-            "x-session".to_string(),
-            egopulse_core::config::ProviderHeaderValue::Generated,
-        );
-        let mut normal = egopulse_core::test_support::cli_context("scope-test");
-        normal.scope = egopulse_core::conversation::ConversationScope::Normal;
-        let mut secret = normal.clone();
-        secret.scope = egopulse_core::conversation::ConversationScope::Secret;
-
-        // Act
-        let normal = runtime
-            .header_context_for_surface(&resolved, &normal)
-            .expect("normal context");
-        let secret = runtime
-            .header_context_for_surface(&resolved, &secret)
-            .expect("secret context");
-
-        // Assert
-        assert!(normal.is_some());
-        assert_ne!(normal, secret);
-    }
-
-    #[tokio::test]
-    async fn header_context_skips_the_installation_identity_when_unused() {
-        // Arrange
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
-        let state = build_app_state_with_path(config, None)
-            .await
-            .expect("build state");
-        let runtime = state.turn_services();
-        let resolved = resolved_config("openai", "gpt-4o", "https://api.openai.com/v1");
-        let context = egopulse_core::test_support::cli_context("no-generated");
-
-        // Act
-        let headers = runtime
-            .header_context_for_surface(&resolved, &context)
-            .expect("context");
-
-        // Assert
-        assert!(headers.is_none(), "no generated header needs no scope");
-        let conn = egopulse_storage::test_support::connection(&state.db).expect("conn");
-        let stored: Option<String> = conn
-            .query_row(
-                "SELECT value FROM db_meta WHERE key = 'installation_id'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .expect("query");
-        assert!(
-            stored.is_none(),
-            "an unused installation identity must not be written"
-        );
-    }
-
-    #[tokio::test]
-    async fn llm_cache_keeps_providers_for_each_config_revision() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
-        let state = build_app_state_with_path(config, None)
-            .await
-            .expect("build state");
-        let resolved = resolved_config("openai", "gpt-4o", "https://api.openai.com/v1");
-        let runtime = state.turn_services();
-
-        let headers = egopulse_runtime::llm::HeaderContext::process_global();
-        let newer = runtime
-            .cached_provider(&resolved, 2, Some(&headers))
-            .expect("newer revision provider");
-        let older = runtime
-            .cached_provider(&resolved, 1, Some(&headers))
-            .expect("older revision provider");
-
-        assert!(!Arc::ptr_eq(&newer, &older));
-        assert_eq!(state.llm_cache.lock().expect("cache lock").len(), 2);
-    }
-
-    #[tokio::test]
-    async fn llm_override_bypasses_cache() {
-        let dir = tempfile::tempdir().expect("tempdir");
-
-        let expected_provider = "override";
-        let expected_model = "model-x";
-
-        let state = egopulse_runtime::test_support::build_state_with_provider(
-            dir.path().to_str().expect("utf8"),
-            egopulse_runtime::llm::create_provider(
-                &resolved_config(expected_provider, expected_model, "https://example.com/v1"),
-                &egopulse_runtime::llm::HeaderContext::process_global(),
-            )
-            .expect("provider"),
-        );
-        let context = egopulse_core::test_support::cli_context("override-test");
-
-        let snapshot = state.config_manager.current_blocking();
-        let result = state
-            .turn_services()
-            .llm_for_context_with_snapshot(&context, &snapshot)
-            .expect("llm");
-        assert_eq!(result.provider_name(), expected_provider);
-        assert_eq!(result.model_name(), expected_model);
-
-        let cache = state.llm_cache.lock().expect("lock");
-        assert_eq!(cache.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn build_app_state_includes_runtime_status() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
-        let state = build_app_state_with_path(config, None)
-            .await
-            .expect("build state");
-        let snap = state.runtime_status.snapshot();
-        assert!(!snap.version.is_empty());
-        assert!(snap.pid > 0);
-        assert!(!snap.started_at.is_empty());
-    }
-
-    #[test]
-    fn cap_observations_per_key_keeps_newest_n_for_shared_keys() {
-        let mk = |created_at: &str, input: i64| CalibrationObservation {
+        let observation = |model: &str, input_tokens: i64| CalibrationObservation {
             provider: "p".into(),
-            model: "m".into(),
+            model: model.into(),
             request_kind: "agent_loop".into(),
             has_tools: true,
             estimated_tokens: 100,
-            input_tokens: input,
-            created_at: created_at.into(),
+            input_tokens,
+            created_at: format!("2026-01-01T00:00:0{input_tokens}Z"),
         };
-        // Simulate two databases each contributing observations for one key,
-        // already individually capped but exceeding N once merged.
-        let mut observations = vec![
-            mk("2026-01-01T00:00:01Z", 1),
-            mk("2026-01-01T00:00:02Z", 2),
-            mk("2026-01-01T00:00:03Z", 3),
-            mk("2026-01-01T00:00:04Z", 4),
-            mk("2026-01-01T00:00:05Z", 5),
-            mk("2026-01-01T00:00:06Z", 6),
+        let merged = vec![
+            observation("a", 1),
+            observation("a", 3),
+            observation("a", 5),
+            observation("a", 2),
+            observation("a", 4),
+            observation("b", 0),
         ];
 
-        AppState::cap_observations_per_key(&mut observations, 3);
+        // Act
+        let kept = newest_per_key(merged, 3);
 
-        // Assert: only the 3 newest (4, 5, 6), oldest-first
-        assert_eq!(observations.len(), 3);
-        assert_eq!(observations[0].input_tokens, 4);
-        assert_eq!(observations[1].input_tokens, 5);
-        assert_eq!(observations[2].input_tokens, 6);
-    }
-
-    fn build_sleep_state(dir: &tempfile::TempDir) -> AppState {
-        let config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
-        build_sleep_app_state_with_path(config, None).expect("build sleep state")
+        // Assert
+        let kept: Vec<_> = kept
+            .iter()
+            .map(|observation| (observation.model.as_str(), observation.input_tokens))
+            .collect();
+        assert_eq!(kept, [("b", 0), ("a", 3), ("a", 4), ("a", 5)]);
     }
 
     #[test]
-    fn db_for_routes_normal_and_secret_scopes() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut state = build_sleep_state(&dir);
-        let secret_path = dir.path().join("runtime").join("secret.db");
-        let secret_db = Arc::new(
-            egopulse_storage::test_support::open_secret_database(&secret_path).expect("secret db"),
-        );
-        state.secret_db = Some(Arc::clone(&secret_db));
+    fn web_adapter_is_registered_only_while_the_web_ui_is_enabled() {
+        let root = tempfile::tempdir().expect("tempdir");
+        for enabled in [true, false] {
+            // Arrange
+            let mut config = config_in(&root);
+            let web = config.channels.get_mut(&ChannelName::new("web"));
+            web.expect("web channel").enabled = Some(enabled);
 
-        let normal_db = state.db_for(ConversationScope::Normal);
-        let secret_result = state.db_for(ConversationScope::Secret);
+            // Act
+            let channels = build_channel_registry(&Arc::new(ConfigManager::new(config, None)));
 
-        assert!(
-            Arc::ptr_eq(&normal_db, &state.db),
-            "Normal scope must return the primary database"
-        );
-        assert!(
-            Arc::ptr_eq(&secret_result, &secret_db),
-            "Secret scope must return the isolated secret database"
-        );
-        assert!(
-            !Arc::ptr_eq(&normal_db, &secret_result),
-            "Normal and Secret scopes must return different databases"
-        );
+            // Assert
+            assert_eq!(channels.get("web").is_some(), enabled);
+        }
     }
 
     #[tokio::test]
-    async fn runtime_starts_with_local_api_when_external_channels_are_disabled() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
+    async fn local_api_is_served_without_external_channels_until_shutdown() {
+        // Arrange
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut config = config_in(&root);
         config.channels.clear();
-        let socket_path =
-            egopulse_runtime::local_api::socket_path(std::path::Path::new(&config.state_root));
+        let socket_path = local_api::socket_path(root.path());
+        let state = Arc::new(AppState::build(config, None).await.expect("app state"));
 
-        let state = build_app_state_with_path(config, None)
-            .await
-            .expect("build state");
-
-        let runtime = tokio::spawn(start_channels(state.clone()));
-        for _ in 0..20 {
+        // Act
+        let serving = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move { state.serve().await }
+        });
+        for _ in 0..100 {
             if socket_path.exists() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let served = socket_path.exists();
+        state.shutdown().await;
+        serving.abort();
 
-        assert!(socket_path.exists(), "runtime should expose the local API");
-
-        state.supervisor.shutdown().await;
-        runtime.abort();
-        let _ = runtime.await;
-        assert!(
-            !socket_path.exists(),
-            "runtime shutdown should remove socket"
-        );
+        // Assert
+        assert!(served, "the runtime must expose the local API");
+        assert!(!socket_path.exists(), "shutdown must remove the socket");
     }
 
-    #[tokio::test]
-    async fn runtime_registers_memory_recall_in_the_tool_registry() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = test_config_for_runtime(dir.path().to_str().expect("utf8").to_string());
-        let state = build_app_state_with_path(config, None)
-            .await
-            .expect("build state");
-        let definitions = state
-            .tools
-            .definitions_async(&egopulse_runtime::tools::mcp::McpScope::all())
+    /// End-to-end check that SIGTERM drains turns, then closes MCP servers.
+    #[cfg(target_os = "linux")]
+    mod sigterm {
+        use super::*;
+
+        const CHILD_ROOT: &str = "EGOPULSE_SIGTERM_TEST_ROOT";
+        /// `early` leaves an orphan behind its launcher; `graceful` stops on request.
+        const SERVER_MODES: [&str; 2] = ["early", "graceful"];
+
+        #[tokio::test]
+        async fn drains_turns_and_closes_mcp_process_groups() {
+            if let Some(root) = std::env::var_os(CHILD_ROOT) {
+                return run_child_runtime(PathBuf::from(root)).await;
+            }
+
+            // Arrange
+            let root = tempfile::tempdir().expect("tempdir");
+            write_mcp_config(root.path());
+            let _cleanup = KillServers(root.path());
+            let mut runtime = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::drains_turns_and_closes_mcp_process_groups"
+                    )
+                    .split_once("::")
+                    .expect("crate prefix")
+                    .1,
+                    "--nocapture",
+                ])
+                .env(CHILD_ROOT, root.path())
+                .env("HOME", root.path())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            wait_until("the runtime is ready", Duration::from_secs(10), || {
+                assert!(
+                    runtime.try_wait().unwrap().is_none(),
+                    "runtime exited before becoming ready"
+                );
+                root.path().join("runtime.ready").exists()
+            })
             .await;
+            let servers =
+                SERVER_MODES.map(|mode| read_pid(&root.path().join(format!("{mode}.pid"))));
 
-        assert!(definitions.iter().any(|def| def.name == "memory_recall"));
-        assert!(state.tools.is_read_only("memory_recall").await);
-    }
+            // Act
+            // SAFETY: the PID belongs to the subprocess spawned above.
+            let sent = unsafe { libc::kill(runtime.id().unwrap() as i32, libc::SIGTERM) };
+            let status = tokio::time::timeout(Duration::from_secs(6), runtime.wait())
+                .await
+                .expect("runtime shutdown must finish")
+                .unwrap();
 
-    #[test]
-    #[should_panic(expected = "secret db required but not initialized")]
-    fn db_for_panics_when_secret_db_uninitialized() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state = build_sleep_state(&dir);
-        let _ = state.db_for(ConversationScope::Secret);
+            // Assert
+            assert_eq!(sent, 0);
+            assert!(status.success(), "{status}");
+            assert_eq!(
+                std::fs::read_to_string(root.path().join("graceful.closed")).unwrap(),
+                "drained",
+                "MCP servers must close after turns have drained"
+            );
+            wait_until(
+                "every MCP server has exited",
+                Duration::from_secs(2),
+                || !servers.iter().any(|pid| is_running(*pid)),
+            )
+            .await;
+        }
+
+        /// Runs the real signal handler and shutdown path in the subprocess.
+        async fn run_child_runtime(root: PathBuf) {
+            let mut state =
+                AppState::build_for_sleep(test_config(root.to_str().unwrap()), None).unwrap();
+            let mcp = McpManager::new(&root, Default::default()).await.unwrap();
+            assert_eq!(mcp.status_snapshot().connected.len(), SERVER_MODES.len());
+            state.mcp_manager = Some(Arc::new(RwLock::new(mcp)));
+
+            let shutdown = state.supervisor.shutdown_token();
+            state
+                .supervisor
+                .spawn_task(TaskKind::Channel, "test-channel", async move {
+                    shutdown.cancelled().await;
+                    Ok(())
+                });
+            let draining = state.supervisor.intake_token();
+            let drained = root.join("turn.drained");
+            state.supervisor.spawn_turn(Box::pin(async move {
+                draining.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                std::fs::write(drained, "drained").unwrap();
+            }));
+            // `supervise` registers the signal handler on its first poll.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                std::fs::write(root.join("runtime.ready"), "ready").unwrap();
+            });
+
+            state.supervise().await.expect("SIGTERM is graceful");
+            let snapshot = state.turn.runtime_status.snapshot();
+            assert!(snapshot.critical_task_failure.is_none());
+        }
+
+        fn write_mcp_config(root: &Path) {
+            let fixture =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_stdio_server.py");
+            let servers: serde_json::Map<_, _> = SERVER_MODES
+                .iter()
+                .map(|mode| {
+                    let server = serde_json::json!({
+                        "transport": "stdio",
+                        "command": "python3",
+                        "args": [fixture, root, mode],
+                    });
+                    (mode.to_string(), server)
+                })
+                .collect();
+            let config = serde_json::json!({ "mcpServers": servers });
+            std::fs::write(root.join("mcp.json"), config.to_string()).unwrap();
+        }
+
+        /// Kills the dedicated server process groups even when the test fails.
+        struct KillServers<'a>(&'a Path);
+
+        impl Drop for KillServers<'_> {
+            fn drop(&mut self) {
+                for mode in SERVER_MODES {
+                    let launcher = self.0.join(format!("{mode}.launcher"));
+                    let pid = std::fs::read_to_string(launcher)
+                        .ok()
+                        .and_then(|text| text.trim().parse::<i32>().ok());
+                    if let Some(pid) = pid {
+                        // SAFETY: only process groups created by this test are targeted.
+                        unsafe { libc::kill(-pid, libc::SIGKILL) };
+                    }
+                }
+            }
+        }
+
+        async fn wait_until(condition: &str, timeout: Duration, mut is_met: impl FnMut() -> bool) {
+            tokio::time::timeout(timeout, async {
+                while !is_met() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting until {condition}"));
+        }
+
+        fn read_pid(path: &Path) -> u32 {
+            std::fs::read_to_string(path)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        }
+
+        /// A zombie has exited and only awaits reaping.
+        fn is_running(pid: u32) -> bool {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(") ")
+                        .map(|(_, rest)| !rest.starts_with('Z'))
+                })
+                .unwrap_or(false)
+        }
     }
 }

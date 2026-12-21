@@ -1,63 +1,35 @@
-//! Runtime supervisor.
+//! Ownership and ordered shutdown of everything the runtime runs.
 //!
-//! Owns the long-lived tasks (channel listeners, workers, schedulers, MCP
-//! reconnect loop) and in-flight turn tasks started by the runtime, and
-//! orchestrates an ordered, deadline-bounded graceful shutdown.
-//!
-//! ## Ownership model
-//!
-//! Every task whose lifetime spans the runtime is spawned through the
-//! supervisor instead of being fired-and-forgotten via `tokio::spawn`. The
-//! supervisor records each task's kind, name, criticality, and terminal
-//! outcome (ok / error / panic) into [`RuntimeStatus`] so an abnormal exit is
-//! never silently lost.
-//!
-//! ## Shutdown
-//!
-//! [`RuntimeSupervisor::shutdown`] flips `accepting_inputs` off, cancels the
-//! shutdown-started token so listeners stop accepting work, drains in-flight
-//! turns, then cancels the root [`CancellationToken`] and drains long-lived
-//! tasks. Each drain has a deadline, and anything still alive after it is
-//! aborted so shutdown can never hang on a single stuck task.
-//!
-//! New turns are not started once shutdown has begun: the intake path refuses
-//! submissions and a completing turn does not start the next queued turn.
-//!
-//! ## Single-instance guarantee
-//!
-//! The runtime acquires the [`InstanceGuard`] before opening the database, and
-//! the supervisor retains a shared handle for the whole process. The lock
-//! ensures no second EgoPulse process mutates the same state root at once. The
-//! OS releases it automatically when the process exits, so a crashed runtime
-//! cannot block the next startup.
+//! Every task that outlives a single call is spawned through
+//! [`RuntimeSupervisor`], which records how it ended in [`RuntimeStatus`] so an
+//! abnormal exit is never lost. The supervisor also holds the
+//! [`InstanceGuard`], so no second process can use the state root while any
+//! supervised work may still be running.
 
+use std::fmt;
+use std::fs::File;
 use std::future::Future;
+use std::io;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use egopulse_core::error::{EgoPulseError, StorageError};
+use egopulse_core::observability::metrics;
+use egopulse_core::observability::status::RuntimeStatus;
+use egopulse_core::ports::TurnSupervisor;
+use fs2::FileExt;
 use futures_util::future::FutureExt;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::app::InstanceGuard;
-use egopulse_core::error::EgoPulseError;
-use egopulse_core::observability::metrics;
-use egopulse_core::observability::status::RuntimeStatus;
-
-/// Default deadline for draining in-flight turns during shutdown.
-const DEFAULT_TURN_DRAIN_SECS: u64 = 30;
-/// Default deadline for draining long-lived tasks during shutdown.
-const DEFAULT_TASK_DRAIN_SECS: u64 = 15;
-
-/// Classification of a supervised long-lived task, used for metrics labels and
-/// status reporting.
+/// Kind of a long-lived task: its metrics label and its importance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TaskKind {
+pub(super) enum TaskKind {
     Channel,
     LocalApi,
     TurnDispatcher,
@@ -81,639 +53,485 @@ impl TaskKind {
             Self::BackupScheduler => "backup_scheduler",
         }
     }
-}
 
-/// Whether an abnormal exit of this task should stop the runtime from
-/// accepting new input.
-///
-/// Critical tasks are ones whose absence makes serving new turns impossible or
-/// unsafe (e.g. a required channel listener, the agent turn worker). Their
-/// failure is recorded as a critical task failure and surfaced to the run loop
-/// so it can begin shutdown. Non-critical tasks (periodic schedulers, optional
-/// reconnect loops) only log on failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Criticality {
-    Critical,
-    NonCritical,
-}
-
-/// Description of a long-lived task to spawn through the supervisor.
-#[derive(Clone, Debug)]
-pub(crate) struct TaskSpec {
-    kind: TaskKind,
-    name: String,
-    criticality: Criticality,
-}
-
-impl TaskSpec {
-    pub(crate) fn new(kind: TaskKind, name: impl Into<String>, criticality: Criticality) -> Self {
-        Self {
-            kind,
-            name: name.into(),
-            criticality,
+    /// Whether the runtime cannot keep serving turns without this task.
+    ///
+    /// A critical task runs until shutdown, so any earlier exit stops the
+    /// runtime. Other tasks only have their failure recorded.
+    fn is_critical(self) -> bool {
+        match self {
+            Self::Channel | Self::LocalApi | Self::TurnDispatcher => true,
+            Self::McpReconnect
+            | Self::ConfigReload
+            | Self::SleepScheduler
+            | Self::PulseScheduler
+            | Self::BackupScheduler => false,
         }
     }
 }
 
-/// Terminal outcome of a long-lived task, returned from its supervised future
-/// so the run-loop monitor can detect critical failures without re-deriving
-/// them from [`RuntimeStatus`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum TaskResult {
-    Ok,
-    Err(String),
-    Panic,
+enum TaskResult {
+    Completed,
+    Failed(String),
+    Panicked,
 }
 
-/// A completed long-lived task surfaced to the monitor loop.
+/// A long-lived task that has ended. Displays as an operator-facing summary.
 #[derive(Clone, Debug)]
-pub(crate) struct TaskOutcome {
-    spec: TaskSpec,
+pub(super) struct TaskExit {
+    kind: TaskKind,
+    name: String,
     result: TaskResult,
 }
 
-impl TaskOutcome {
-    pub(crate) fn name(&self) -> &str {
-        &self.spec.name
+impl TaskExit {
+    pub(super) fn name(&self) -> &str {
+        &self.name
     }
 
-    pub(crate) fn result(&self) -> &TaskResult {
-        &self.result
-    }
-
-    /// Formats the failure summary consumed by runtime frontends.
-    pub(crate) fn failure_summary(&self) -> String {
-        match &self.result {
-            TaskResult::Ok => format!("critical task '{}' exited unexpectedly", self.name()),
-            TaskResult::Err(message) => {
-                format!("critical task '{}' failed: {message}", self.name())
+    fn record(&self, status: &RuntimeStatus) {
+        let kind = self.kind.as_str();
+        let (error_kind, detail) = match &self.result {
+            TaskResult::Completed => {
+                info!(task = %self.name, kind, "long-lived task exited normally");
+                return;
             }
-            TaskResult::Panic => format!("critical task '{}' panicked", self.name()),
+            TaskResult::Failed(message) => ("task_failure", message.clone()),
+            TaskResult::Panicked => ("task_panic", format!("task '{}' panicked", self.name)),
+        };
+
+        warn!(task = %self.name, kind, error = %detail, "long-lived task failed");
+        status.push_error("", error_kind, "", kind, &detail);
+        metrics::inc_runtime_task_failures(kind);
+        if self.kind.is_critical() {
+            status.record_critical_task_failure(&self.to_string());
+        }
+    }
+}
+
+impl fmt::Display for TaskExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.kind.is_critical() {
+            f.write_str("critical ")?;
+        }
+        write!(f, "task '{}' ({}) ", self.name, self.kind.as_str())?;
+        match &self.result {
+            TaskResult::Completed => f.write_str("exited unexpectedly"),
+            TaskResult::Failed(message) => write!(f, "failed: {message}"),
+            TaskResult::Panicked => f.write_str("panicked"),
+        }
+    }
+}
+
+/// How long shutdown waits for work to finish before aborting it.
+#[derive(Clone, Copy, Debug)]
+struct DrainDeadlines {
+    turns: Duration,
+    tasks: Duration,
+}
+
+impl Default for DrainDeadlines {
+    fn default() -> Self {
+        Self {
+            turns: Duration::from_secs(30),
+            tasks: Duration::from_secs(15),
         }
     }
 }
 
 /// Owns runtime tasks and orchestrates graceful shutdown.
-pub(crate) struct RuntimeSupervisor {
-    root_token: CancellationToken,
-    shutdown_started_token: CancellationToken,
-    long_lived: Mutex<JoinSet<TaskOutcome>>,
+pub(super) struct RuntimeSupervisor {
+    runtime_status: Arc<RuntimeStatus>,
+    tasks: Mutex<JoinSet<TaskExit>>,
     turns: Mutex<JoinSet<()>>,
     accepting_inputs: AtomicBool,
     shutdown_started: AtomicBool,
-    runtime_status: Arc<RuntimeStatus>,
-    /// Exclusive OS advisory lock for this state root; held for the process lifetime.
-    instance_guard: Option<Arc<InstanceGuard>>,
-    turn_drain: Duration,
-    task_drain: Duration,
+    /// Cancelled when shutdown begins, while in-flight turns still drain.
+    intake_token: CancellationToken,
+    /// Cancelled once turns have drained, telling long-lived tasks to stop.
+    task_token: CancellationToken,
+    deadlines: DrainDeadlines,
+    _instance_guard: InstanceGuard,
 }
 
 impl RuntimeSupervisor {
-    /// Creates a new supervisor bound to the given [`RuntimeStatus`].
-    /// The supervisor retains the exclusive instance lock acquired before the
-    /// database was opened for the lifetime of the runtime.
-    pub(crate) fn with_instance_guard(
-        runtime_status: Arc<RuntimeStatus>,
-        instance_guard: Arc<InstanceGuard>,
-    ) -> Self {
-        let mut supervisor = Self::with_drain(
-            runtime_status,
-            Duration::from_secs(DEFAULT_TURN_DRAIN_SECS),
-            Duration::from_secs(DEFAULT_TASK_DRAIN_SECS),
-        );
-        supervisor.instance_guard = Some(instance_guard);
-        supervisor
-    }
-
-    /// Whether this process holds the exclusive instance lock for its state root.
-    pub(crate) fn instance_lock_held(&self) -> bool {
-        self.instance_guard.is_some()
-    }
-
-    fn with_drain(
-        runtime_status: Arc<RuntimeStatus>,
-        turn_drain: Duration,
-        task_drain: Duration,
-    ) -> Self {
+    pub(super) fn new(runtime_status: Arc<RuntimeStatus>, instance_guard: InstanceGuard) -> Self {
         Self {
-            root_token: CancellationToken::new(),
-            shutdown_started_token: CancellationToken::new(),
-            long_lived: Mutex::new(JoinSet::new()),
-            turns: Mutex::new(JoinSet::new()),
+            runtime_status,
+            tasks: Mutex::default(),
+            turns: Mutex::default(),
             accepting_inputs: AtomicBool::new(true),
             shutdown_started: AtomicBool::new(false),
-            runtime_status,
-            instance_guard: None,
-            turn_drain,
-            task_drain,
+            intake_token: CancellationToken::new(),
+            task_token: CancellationToken::new(),
+            deadlines: DrainDeadlines::default(),
+            _instance_guard: instance_guard,
         }
     }
 
-    /// Returns a child cancellation token linked to the runtime root.
-    ///
-    /// Long-lived tasks select on this token to stop gracefully when shutdown
-    /// begins.
-    pub(crate) fn shutdown_token(&self) -> CancellationToken {
-        self.root_token.clone()
+    /// Token for listeners that must stop taking work as soon as shutdown
+    /// begins, before in-flight turns have drained.
+    pub(super) fn intake_token(&self) -> CancellationToken {
+        self.intake_token.clone()
     }
 
-    /// Returns a token cancelled as soon as graceful shutdown begins.
-    pub(crate) fn shutdown_started_token(&self) -> CancellationToken {
-        self.shutdown_started_token.clone()
-    }
-
-    /// Whether the runtime is currently accepting new external input.
-    pub(crate) fn accepting_inputs(&self) -> bool {
-        self.accepting_inputs.load(Ordering::Acquire)
-    }
-
-    /// Whether shutdown has begun.
-    pub(crate) fn is_shutting_down(&self) -> bool {
-        self.shutdown_started.load(Ordering::Acquire)
-    }
-
-    /// Marks the runtime as accepting external input.
-    ///
-    /// Called once startup recovery is complete and channels are about to start
-    /// serving requests.
-    pub(crate) fn start_accepting(&self) {
-        self.accepting_inputs.store(true, Ordering::Release);
-        self.runtime_status.set_accepting_inputs(true);
-    }
-
-    /// Spawns a long-lived task owned by the supervisor.
-    ///
-    /// The future is wrapped so its terminal outcome (ok / error / panic) is
-    /// always recorded into [`RuntimeStatus`] and metrics, and returned to the
-    /// monitor loop via [`RuntimeSupervisor::poll_long_lived`].
-    pub(crate) fn spawn_long_lived<F>(&self, spec: TaskSpec, fut: F)
+    /// Spawns a task that runs until shutdown and records how it ends.
+    pub(super) fn spawn_task<F>(&self, kind: TaskKind, name: impl Into<String>, task: F)
     where
         F: Future<Output = Result<(), EgoPulseError>> + Send + 'static,
     {
+        let name = name.into();
         let status = Arc::clone(&self.runtime_status);
-        let mut set = self.long_lived.lock().expect("supervisor long_lived lock");
-        set.spawn(async move {
-            let task_result = match AssertUnwindSafe(fut).catch_unwind().await {
-                Ok(Ok(())) => TaskResult::Ok,
-                Ok(Err(error)) => TaskResult::Err(error.to_string()),
-                Err(_) => TaskResult::Panic,
-            };
-            record_completion(&status, &spec, &task_result);
-            TaskOutcome {
-                spec,
-                result: task_result,
-            }
-        });
-        drop(set);
+        self.tasks
+            .lock()
+            .expect("supervisor tasks lock")
+            .spawn(async move {
+                let result = match AssertUnwindSafe(task).catch_unwind().await {
+                    Ok(Ok(())) => TaskResult::Completed,
+                    Ok(Err(error)) => TaskResult::Failed(error.to_string()),
+                    Err(_) => TaskResult::Panicked,
+                };
+                let exit = TaskExit { kind, name, result };
+                exit.record(&status);
+                exit
+            });
         self.sync_owned_count();
     }
 
-    /// Spawns an in-flight turn task owned by the supervisor.
-    ///
-    /// Turn tasks are not cancellation-aware: they complete naturally and are
-    /// drained within the shutdown deadline. A panicking turn is recorded as an
-    /// error but does not trigger runtime shutdown (it is a per-turn bug, not a
-    /// runtime-fatal condition).
-    pub(crate) fn spawn_turn<F>(&self, fut: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        let status = Arc::clone(&self.runtime_status);
-        let mut set = self.turns.lock().expect("supervisor turns lock");
-        set.spawn(async move {
-            if let Err(payload) = AssertUnwindSafe(fut).catch_unwind().await {
-                status.push_error(
-                    "",
-                    "turn_panic",
-                    "",
-                    "",
-                    "agent turn task panicked; suppressed",
-                );
-                metrics::inc_runtime_task_failures("turn");
-                drop(payload);
-            }
-        });
-    }
-
-    /// Non-blocking drain of completed long-lived tasks.
-    ///
-    /// Returns the first critical failure observed so the run loop can begin
-    /// shutdown. Non-critical completions and normal exits are consumed
-    /// silently (their outcome was already recorded inside the task).
-    pub(crate) fn poll_long_lived(&self) -> Option<TaskOutcome> {
-        let mut critical_failure = None;
-        loop {
-            let mut set = self.long_lived.lock().expect("supervisor long_lived lock");
-            match set.try_join_next() {
-                None => break,
-                Some(Ok(outcome)) => {
-                    // Any exit of a critical task during operation is unexpected
-                    // (channels and the agent turn worker run until shutdown),
-                    // so surface it regardless of Ok/Err/Panic.
-                    if outcome.spec.criticality == Criticality::Critical
-                        && critical_failure.is_none()
-                    {
-                        critical_failure = Some(outcome);
+    /// Reaps finished tasks and returns the first critical one, if any.
+    pub(super) fn reap_critical_exit(&self) -> Option<TaskExit> {
+        let mut critical_exit = None;
+        {
+            let mut tasks = self.tasks.lock().expect("supervisor tasks lock");
+            while let Some(joined) = tasks.try_join_next() {
+                match joined {
+                    Ok(exit) if exit.kind.is_critical() => {
+                        critical_exit.get_or_insert(exit);
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        warn!(%error, "long-lived task join failed");
+                        metrics::inc_runtime_task_failures("join_error");
                     }
                 }
-                Some(Err(join_error)) => {
-                    warn!(error = %join_error, "long-lived task join failed");
-                    metrics::inc_runtime_task_failures("join_error");
-                }
             }
         }
         self.sync_owned_count();
-        critical_failure
-    }
-
-    /// Begins graceful shutdown.
-    ///
-    /// Order (per the shutdown protocol):
-    /// 1. Stop accepting input (`accepting_inputs = false`, `shutdown_started`).
-    /// 2. Drain in-flight turns within the turn deadline, then abort stragglers.
-    ///    Workers and channels are still running at this point so turns can
-    ///    complete their external side effects.
-    /// 3. Cancel the root token so cancellation-aware tasks stop gracefully.
-    /// 4. Drain long-lived tasks within the task deadline, then abort stragglers.
-    ///
-    /// Idempotent: a second call is a no-op.
-    pub(crate) async fn shutdown(&self) {
-        if self.shutdown_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        self.accepting_inputs.store(false, Ordering::Release);
-        self.runtime_status.set_accepting_inputs(false);
-        self.runtime_status.set_shutdown_started(true);
-        self.shutdown_started_token.cancel();
-        info!("runtime supervisor: shutdown begun");
-
-        // Drain in-flight turns first, while workers/channels are still up to
-        // support their completion.
-        let turn_aborts = self.drain_set(&self.turns, self.turn_drain).await;
-        if turn_aborts > 0 {
-            warn!(
-                aborted = turn_aborts,
-                "runtime supervisor: aborted turns after deadline"
-            );
-            metrics::inc_runtime_shutdown_aborts(turn_aborts);
-        }
-
-        // Cancel the root token so cancellation-aware tasks stop, then drain
-        // long-lived tasks.
-        self.root_token.cancel();
-        let task_aborts = self.drain_set(&self.long_lived, self.task_drain).await;
-        if task_aborts > 0 {
-            warn!(
-                aborted = task_aborts,
-                "runtime supervisor: aborted tasks after deadline"
-            );
-            metrics::inc_runtime_shutdown_aborts(task_aborts);
-        }
-        self.sync_owned_count();
-        info!("runtime supervisor: shutdown complete");
-    }
-
-    /// Drains a `JoinSet` up to `deadline`, aborting whatever remains.
-    ///
-    /// Takes ownership of the set via [`std::mem::take`] so the mutex is not
-    /// held across awaits — new spawns during shutdown land in the fresh empty
-    /// set and are not drained (acceptable: shutdown has stopped intake).
-    async fn drain_set<T: 'static>(&self, slot: &Mutex<JoinSet<T>>, deadline: Duration) -> usize {
-        let mut owned = {
-            let mut set = slot.lock().expect("supervisor set lock");
-            std::mem::take(&mut *set)
-        };
-        if owned.is_empty() {
-            return 0;
-        }
-        let _ = tokio::time::timeout(deadline, async {
-            while owned.join_next().await.is_some() {}
-        })
-        .await;
-        let remaining = owned.len();
-        if remaining > 0 {
-            owned.abort_all();
-            // Reap aborted tasks so their resources are released.
-            while owned.join_next().await.is_some() {}
-        }
-        remaining
+        critical_exit
     }
 
     fn sync_owned_count(&self) {
-        let count = {
-            let set = self.long_lived.lock().expect("supervisor long_lived lock");
-            set.len()
-        };
+        let count = self.tasks.lock().expect("supervisor tasks lock").len();
         self.runtime_status.set_owned_task_count(count);
         metrics::set_runtime_owned_tasks(count);
     }
 }
 
-fn record_completion(status: &RuntimeStatus, spec: &TaskSpec, result: &TaskResult) {
-    match result {
-        TaskResult::Ok => info!(
-            task = %spec.name,
-            kind = spec.kind.as_str(),
-            "long-lived task exited normally"
-        ),
-        TaskResult::Err(msg) => {
-            warn!(
-                task = %spec.name,
-                kind = spec.kind.as_str(),
-                error = %msg,
-                "long-lived task failed"
-            );
-            record_task_failure(status, spec, "task_failure", msg, || {
-                format!(
-                    "critical task '{}' ({}) failed: {}",
-                    spec.name,
-                    spec.kind.as_str(),
-                    msg
-                )
-            });
-        }
-        TaskResult::Panic => {
-            warn!(
-                task = %spec.name,
-                kind = spec.kind.as_str(),
-                "long-lived task panicked"
-            );
-            let detail = format!("task '{}' panicked", spec.name);
-            record_task_failure(status, spec, "task_panic", &detail, || {
-                format!(
-                    "critical task '{}' ({}) panicked",
-                    spec.name,
-                    spec.kind.as_str(),
-                )
-            });
-        }
-    }
-}
-
-fn record_task_failure(
-    status: &RuntimeStatus,
-    spec: &TaskSpec,
-    error_kind: &str,
-    detail: &str,
-    critical_summary: impl FnOnce() -> String,
-) {
-    status.push_error("", error_kind, "", spec.kind.as_str(), detail);
-    metrics::inc_runtime_task_failures(spec.kind.as_str());
-    if spec.criticality == Criticality::Critical {
-        status.record_critical_task_failure(&critical_summary());
-    }
-}
-
 #[async_trait::async_trait]
-impl egopulse_core::ports::TurnSupervisor for RuntimeSupervisor {
+impl TurnSupervisor for RuntimeSupervisor {
     fn is_shutting_down(&self) -> bool {
-        RuntimeSupervisor::is_shutting_down(self)
+        self.shutdown_started.load(Ordering::Acquire)
     }
 
     fn accepting_inputs(&self) -> bool {
-        RuntimeSupervisor::accepting_inputs(self)
+        self.accepting_inputs.load(Ordering::Acquire)
     }
 
     fn start_accepting(&self) {
-        RuntimeSupervisor::start_accepting(self);
+        self.accepting_inputs.store(true, Ordering::Release);
+        self.runtime_status.set_accepting_inputs(true);
     }
 
-    fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
-        RuntimeSupervisor::shutdown_token(self)
+    fn shutdown_token(&self) -> CancellationToken {
+        self.task_token.clone()
     }
 
-    fn spawn_turn(&self, future: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>) {
-        RuntimeSupervisor::spawn_turn(self, future);
+    /// A panicking turn is recorded but does not stop the runtime.
+    fn spawn_turn(&self, turn: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        let status = Arc::clone(&self.runtime_status);
+        self.turns
+            .lock()
+            .expect("supervisor turns lock")
+            .spawn(async move {
+                if AssertUnwindSafe(turn).catch_unwind().await.is_err() {
+                    status.push_error(
+                        "",
+                        "turn_panic",
+                        "",
+                        "",
+                        "agent turn task panicked; suppressed",
+                    );
+                    metrics::inc_runtime_task_failures("turn");
+                }
+            });
     }
 
+    /// Refuses new input, drains in-flight turns, then stops long-lived tasks.
+    ///
+    /// Turns drain first because they still need channels and workers to
+    /// deliver their results. Whatever outlives its deadline is aborted, so a
+    /// stuck task cannot block shutdown. Later calls are no-ops.
     async fn shutdown(&self) {
-        RuntimeSupervisor::shutdown(self).await;
+        if self.shutdown_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        info!("runtime supervisor: shutdown begun");
+        self.accepting_inputs.store(false, Ordering::Release);
+        self.runtime_status.set_accepting_inputs(false);
+        self.runtime_status.set_shutdown_started(true);
+
+        self.intake_token.cancel();
+        drain("turns", &self.turns, self.deadlines.turns).await;
+        self.task_token.cancel();
+        drain("tasks", &self.tasks, self.deadlines.tasks).await;
+
+        self.sync_owned_count();
+        info!("runtime supervisor: shutdown complete");
     }
+}
+
+/// Waits for `slot` to finish within `deadline`, then aborts the rest.
+///
+/// The set is taken out so the lock is not held while waiting. Anything
+/// spawned meanwhile is not drained; intake has already stopped by then.
+async fn drain<T: 'static>(label: &'static str, slot: &Mutex<JoinSet<T>>, deadline: Duration) {
+    let mut owned = std::mem::take(&mut *slot.lock().expect("supervisor drain lock"));
+    let finished = tokio::time::timeout(deadline, async {
+        while owned.join_next().await.is_some() {}
+    })
+    .await
+    .is_ok();
+    if finished {
+        return;
+    }
+
+    let aborted = owned.len();
+    owned.shutdown().await;
+    if aborted > 0 {
+        warn!(
+            aborted,
+            "runtime supervisor: aborted {label} after deadline"
+        );
+        metrics::inc_runtime_shutdown_aborts(aborted);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Instance lock
+// ---------------------------------------------------------------------------
+
+/// Exclusive OS lock on a state root, released when dropped or when the
+/// process ends for any reason.
+#[derive(Debug)]
+pub(super) struct InstanceGuard {
+    _file: File,
+}
+
+impl InstanceGuard {
+    const FILE_NAME: &str = "runtime-instance.lock";
+
+    pub(super) fn acquire(state_root: &Path) -> Result<Self, EgoPulseError> {
+        std::fs::create_dir_all(state_root)
+            .map_err(|source| lock_io_error("create state root", state_root, source))?;
+
+        let lock_path = state_root.join(Self::FILE_NAME);
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|source| lock_io_error("open runtime instance lock", &lock_path, source))?;
+
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(source) if source.kind() == io::ErrorKind::WouldBlock => Err(
+                EgoPulseError::RuntimeAlreadyRunning(lock_path.display().to_string()),
+            ),
+            Err(source) => Err(lock_io_error(
+                "acquire runtime instance lock",
+                &lock_path,
+                source,
+            )),
+        }
+    }
+}
+
+fn lock_io_error(operation: &'static str, path: &Path, source: io::Error) -> EgoPulseError {
+    StorageError::PathIo {
+        operation,
+        path: path.to_path_buf(),
+        source,
+    }
+    .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
-    fn make_supervisor() -> Arc<RuntimeSupervisor> {
-        Arc::new(RuntimeSupervisor::with_drain(
-            Arc::new(RuntimeStatus::new()),
-            Duration::from_secs(DEFAULT_TURN_DRAIN_SECS),
-            Duration::from_secs(DEFAULT_TASK_DRAIN_SECS),
-        ))
+    const SETTLE: Duration = Duration::from_millis(50);
+
+    fn supervisor() -> RuntimeSupervisor {
+        let state_root = tempfile::tempdir().expect("tempdir");
+        let guard = InstanceGuard::acquire(state_root.path()).expect("instance lock");
+        RuntimeSupervisor::new(Arc::new(RuntimeStatus::new()), guard)
+    }
+
+    fn flag() -> (Arc<AtomicBool>, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        (Arc::clone(&flag), flag)
     }
 
     #[tokio::test]
-    async fn spawn_turn_completes_and_is_drained() {
-        let supervisor = make_supervisor();
-        let flag = Arc::new(AtomicUsize::new(0));
-        let flag_clone = Arc::clone(&flag);
-        supervisor.spawn_turn(async move {
-            flag_clone.store(1, Ordering::SeqCst);
-        });
-        // Turn runs to completion.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(flag.load(Ordering::SeqCst), 1);
-        // Shutdown drains the (already-empty) turn set without aborting.
-        supervisor.shutdown().await;
-        assert!(supervisor.is_shutting_down());
-        assert!(!supervisor.accepting_inputs());
-    }
+    async fn panicking_turn_is_recorded_without_stopping_the_runtime() {
+        // Arrange
+        let supervisor = supervisor();
 
-    #[tokio::test]
-    async fn spawn_turn_panic_is_recorded_not_propagated() {
-        let supervisor = make_supervisor();
-        supervisor.spawn_turn(async move {
-            panic!("boom");
-        });
-        // Let the panicked task be reaped.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Act
+        supervisor.spawn_turn(Box::pin(async { panic!("boom") }));
+        tokio::time::sleep(SETTLE).await;
+
+        // Assert
         let errors = supervisor.runtime_status.recent_errors();
-        assert!(
-            errors.iter().any(|e| e.error_kind == "turn_panic"),
-            "turn panic should be recorded: {errors:?}"
-        );
-        // Supervisor did not begin shutdown just because a turn panicked.
+        assert!(errors.iter().any(|error| error.error_kind == "turn_panic"));
         assert!(!supervisor.is_shutting_down());
     }
 
     #[tokio::test]
-    async fn critical_task_failure_surfaces_via_poll() {
-        let supervisor = make_supervisor();
-        supervisor.spawn_long_lived(
-            TaskSpec::new(TaskKind::Channel, "test-channel", Criticality::Critical),
-            async move { Err(EgoPulseError::Internal("channel died".to_string())) },
-        );
-        // Wait for the task to finish.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let outcome = supervisor.poll_long_lived();
-        let outcome = outcome.expect("critical failure should be surfaced");
-        assert_eq!(outcome.spec.kind, TaskKind::Channel);
-        assert!(matches!(outcome.result, TaskResult::Err(_)));
-        let snap = supervisor.runtime_status.snapshot();
-        assert!(snap.critical_task_failure.is_some());
-    }
+    async fn critical_failure_is_reaped_and_published() {
+        // Arrange
+        let supervisor = supervisor();
 
-    #[tokio::test]
-    async fn critical_task_normal_exit_also_surfaces_via_poll() {
-        let supervisor = make_supervisor();
-        supervisor.spawn_long_lived(
-            TaskSpec::new(TaskKind::Channel, "web", Criticality::Critical),
-            async move { Ok(()) },
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let outcome = supervisor.poll_long_lived();
-        let outcome = outcome.expect("critical Ok-exit should surface during operation");
-        assert_eq!(outcome.result(), &TaskResult::Ok);
-    }
-
-    #[tokio::test]
-    async fn non_critical_failure_does_not_surface_critical_flag() {
-        let supervisor = make_supervisor();
-        supervisor.spawn_long_lived(
-            TaskSpec::new(
-                TaskKind::BackupScheduler,
-                "backup",
-                Criticality::NonCritical,
-            ),
-            async move { Err(EgoPulseError::Internal("backup failed".to_string())) },
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let outcome = supervisor.poll_long_lived();
-        assert!(
-            outcome.is_none(),
-            "non-critical failure must not surface as critical"
-        );
-        let snap = supervisor.runtime_status.snapshot();
-        assert!(snap.critical_task_failure.is_none());
-        // Still recorded as a task_failure error.
-        assert!(
-            supervisor
-                .runtime_status
-                .recent_errors()
-                .iter()
-                .any(|e| e.error_kind == "task_failure"),
-            "non-critical failure should still be recorded"
-        );
-    }
-
-    #[tokio::test]
-    async fn shutdown_token_cancels_cancellation_aware_task() {
-        let supervisor = make_supervisor();
-        let token = supervisor.shutdown_token();
-        let started = Arc::new(AtomicUsize::new(0));
-        let stopped = Arc::new(AtomicUsize::new(0));
-        let started_c = Arc::clone(&started);
-        let stopped_c = Arc::clone(&stopped);
-        supervisor.spawn_long_lived(
-            TaskSpec::new(TaskKind::McpReconnect, "mcp", Criticality::NonCritical),
-            async move {
-                started_c.store(1, Ordering::SeqCst);
-                tokio::select! {
-                    _ = token.cancelled() => {}
-                    _ = std::future::pending::<()>() => {}
-                }
-                stopped_c.store(1, Ordering::SeqCst);
-                Ok(())
-            },
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(started.load(Ordering::SeqCst), 1);
-        supervisor.shutdown().await;
-        assert_eq!(
-            stopped.load(Ordering::SeqCst),
-            1,
-            "cancellation-aware task should stop on shutdown"
-        );
-    }
-
-    #[tokio::test]
-    async fn shutdown_aborts_unresponsive_task_after_deadline() {
-        let supervisor = Arc::new(RuntimeSupervisor::with_drain(
-            Arc::new(RuntimeStatus::new()),
-            Duration::from_millis(50),
-            Duration::from_millis(50),
-        ));
-        // A task that never completes and is not cancellation-aware.
-        supervisor.spawn_long_lived(
-            TaskSpec::new(TaskKind::Channel, "stuck", Criticality::Critical),
-            async move {
-                std::future::pending::<()>().await;
-                Ok(())
-            },
-        );
-        let s = Arc::clone(&supervisor);
-        let shutdown = tokio::time::timeout(Duration::from_secs(2), async move {
-            s.shutdown().await;
-        })
-        .await;
-        assert!(shutdown.is_ok(), "shutdown must not hang on a stuck task");
-        assert!(supervisor.is_shutting_down());
-    }
-
-    #[tokio::test]
-    async fn shutdown_is_idempotent() {
-        let supervisor = make_supervisor();
-        supervisor.shutdown().await;
-        // Second call returns promptly without hanging.
-        let second = tokio::time::timeout(Duration::from_millis(100), supervisor.shutdown()).await;
-        assert!(second.is_ok(), "second shutdown call should be a no-op");
-    }
-
-    #[tokio::test]
-    async fn in_flight_turn_drains_to_completion_before_abort() {
-        let supervisor = Arc::new(RuntimeSupervisor::with_drain(
-            Arc::new(RuntimeStatus::new()),
-            Duration::from_millis(500),
-            Duration::from_millis(50),
-        ));
-        let completed = Arc::new(AtomicUsize::new(0));
-        let completed_c = Arc::clone(&completed);
-        supervisor.spawn_turn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            completed_c.store(1, Ordering::SeqCst);
+        // Act
+        supervisor.spawn_task(TaskKind::Channel, "web", async {
+            Err(EgoPulseError::Internal("channel died".to_string()))
         });
-        let s = Arc::clone(&supervisor);
-        s.shutdown().await;
-        assert_eq!(
-            completed.load(Ordering::SeqCst),
-            1,
-            "in-flight turn should complete within the deadline"
+        tokio::time::sleep(SETTLE).await;
+        let exit = supervisor.reap_critical_exit().expect("critical exit");
+
+        // Assert
+        let summary = "critical task 'web' (channel) failed: internal_error: channel died";
+        assert_eq!(exit.to_string(), summary);
+        let published = supervisor.runtime_status.snapshot().critical_task_failure;
+        assert_eq!(published.as_deref(), Some(summary));
+    }
+
+    #[tokio::test]
+    async fn critical_task_returning_ok_is_still_an_unexpected_exit() {
+        // Arrange
+        let supervisor = supervisor();
+
+        // Act
+        supervisor.spawn_task(TaskKind::Channel, "web", async { Ok(()) });
+        tokio::time::sleep(SETTLE).await;
+        let exit = supervisor.reap_critical_exit().expect("critical exit");
+
+        // Assert
+        assert_eq!(exit.result, TaskResult::Completed);
+    }
+
+    #[tokio::test]
+    async fn non_critical_failure_is_recorded_but_not_surfaced() {
+        // Arrange
+        let supervisor = supervisor();
+
+        // Act
+        supervisor.spawn_task(TaskKind::BackupScheduler, "backup-scheduler", async {
+            Err(EgoPulseError::Internal("backup failed".to_string()))
+        });
+        tokio::time::sleep(SETTLE).await;
+
+        // Assert
+        assert!(supervisor.reap_critical_exit().is_none());
+        let snapshot = supervisor.runtime_status.snapshot();
+        assert!(snapshot.critical_task_failure.is_none());
+        assert!(
+            snapshot
+                .recent_errors
+                .iter()
+                .any(|error| error.error_kind == "task_failure")
         );
     }
 
     #[tokio::test]
-    async fn accepting_inputs_toggles_with_start_and_shutdown() {
-        let supervisor = make_supervisor();
-        supervisor.accepting_inputs.store(false, Ordering::Release);
-        supervisor.runtime_status.set_accepting_inputs(false);
-        assert!(!supervisor.accepting_inputs());
-        supervisor.start_accepting();
-        assert!(supervisor.accepting_inputs());
+    async fn shutdown_drains_turns_before_stopping_tasks() {
+        // Arrange
+        let supervisor = supervisor();
+        let (turn_done, turn_finished) = flag();
+        let (task_saw_turn_done, observed) = flag();
+        let turn_result = Arc::clone(&turn_done);
+        let stop = supervisor.shutdown_token();
+        supervisor.spawn_turn(Box::pin(async move {
+            tokio::time::sleep(SETTLE).await;
+            turn_done.store(true, Ordering::SeqCst);
+        }));
+        supervisor.spawn_task(TaskKind::McpReconnect, "mcp-reconnect", async move {
+            stop.cancelled().await;
+            task_saw_turn_done.store(turn_result.load(Ordering::SeqCst), Ordering::SeqCst);
+            Ok(())
+        });
+
+        // Act
         supervisor.shutdown().await;
-        assert!(!supervisor.accepting_inputs());
+
+        // Assert
+        assert!(turn_finished.load(Ordering::SeqCst));
+        assert!(observed.load(Ordering::SeqCst));
         assert!(supervisor.is_shutting_down());
+        assert!(!supervisor.accepting_inputs());
+    }
+
+    #[tokio::test]
+    async fn shutdown_aborts_work_that_outlives_its_deadline() {
+        // Arrange
+        let mut supervisor = supervisor();
+        supervisor.deadlines = DrainDeadlines {
+            turns: SETTLE,
+            tasks: SETTLE,
+        };
+        supervisor.spawn_turn(Box::pin(std::future::pending()));
+        supervisor.spawn_task(TaskKind::Channel, "stuck", std::future::pending());
+
+        // Act
+        let shutdown = tokio::time::timeout(Duration::from_secs(2), supervisor.shutdown()).await;
+
+        // Assert
+        assert!(shutdown.is_ok(), "a stuck task must not block shutdown");
+    }
+
+    #[tokio::test]
+    async fn repeated_shutdown_returns_immediately() {
+        // Arrange
+        let supervisor = supervisor();
+        supervisor.shutdown().await;
+
+        // Act
+        let second = tokio::time::timeout(Duration::from_millis(100), supervisor.shutdown()).await;
+
+        // Assert
+        assert!(second.is_ok());
     }
 
     #[test]
-    fn supervisor_reports_held_instance_lock() {
+    fn instance_lock_is_exclusive_per_state_root_until_dropped() {
         // Arrange
-        let temp_dir = tempfile::TempDir::new().unwrap();
+        let root = tempfile::tempdir().expect("tempdir");
+        let other_root = tempfile::tempdir().expect("tempdir");
+        let guard = InstanceGuard::acquire(root.path()).expect("first lock");
 
         // Act
-        let guard = InstanceGuard::acquire(temp_dir.path()).unwrap();
-        let supervisor =
-            RuntimeSupervisor::with_instance_guard(Arc::new(RuntimeStatus::new()), guard);
+        let same_root = InstanceGuard::acquire(root.path());
+        let distinct_root = InstanceGuard::acquire(other_root.path());
+        drop(guard);
+        let after_release = InstanceGuard::acquire(root.path());
 
         // Assert
-        assert!(supervisor.instance_lock_held());
-
-        let empty = RuntimeSupervisor::with_drain(
-            Arc::new(RuntimeStatus::new()),
-            Duration::from_secs(DEFAULT_TURN_DRAIN_SECS),
-            Duration::from_secs(DEFAULT_TASK_DRAIN_SECS),
-        );
-        assert!(!empty.instance_lock_held());
+        assert!(matches!(
+            same_root,
+            Err(EgoPulseError::RuntimeAlreadyRunning(_))
+        ));
+        assert!(distinct_root.is_ok());
+        assert!(after_release.is_ok());
     }
 }
