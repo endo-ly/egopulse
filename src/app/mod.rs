@@ -27,10 +27,11 @@ use egopulse_core::turn_contract::{RejectReason, ScheduledTurn, SubmitOutcome, T
 use egopulse_runtime::agent_loop::prompt::SoulAgentsLoader;
 use egopulse_runtime::llm::calibration::{CalibrationKey, UsageCalibrator};
 use egopulse_runtime::llm::{PROVIDER_CACHE_CAP, ProviderCache};
+use egopulse_runtime::speech::SpeechService;
 use egopulse_runtime::tools::mcp::{self, McpManager};
 use egopulse_runtime::tools::{
     AgentSendTool, BashSandbox, MemoryRecallTool, ProtectedPaths, PulseTool, SendAttachmentTool,
-    ToolRegistry,
+    SpeakTool, ToolRegistry,
 };
 use egopulse_runtime::turn::{
     ActiveTurnTracker, TurnContext, TurnObserverRegistry, TurnScheduler, TurnTracker, dispatch,
@@ -134,6 +135,7 @@ struct Foundation {
     db: Arc<Database>,
     secret_db: Option<Arc<Database>>,
     assets: Arc<AssetStore>,
+    speech: Arc<SpeechService>,
     skills: Arc<SkillManager>,
     soul_agents: Arc<SoulAgentsLoader>,
     memory_loader: Arc<MemoryLoader>,
@@ -165,13 +167,20 @@ impl Foundation {
         }
         let skills = SkillManager::from_dirs(config.user_skills_dir()?, config.skills_dir()?);
 
+        let config_manager = Arc::new(ConfigManager::new(config.clone(), config_path.as_deref()));
+        let assets = Arc::new(AssetStore::new(&config.assets_dir())?);
+        let speech = Arc::new(SpeechService::new(
+            Arc::clone(&config_manager),
+            Arc::clone(&assets),
+        ));
         Ok(Self {
-            config_manager: Arc::new(ConfigManager::new(config.clone(), config_path.as_deref())),
+            config_manager,
             runtime_status,
             supervisor: Arc::new(supervisor),
             db: Arc::new(db),
             secret_db: secret_db.map(Arc::new),
-            assets: Arc::new(AssetStore::new(&config.assets_dir())?),
+            assets,
+            speech,
             skills: Arc::new(skills),
             soul_agents: Arc::new(SoulAgentsLoader::new(&config)),
             memory_loader: Arc::new(MemoryLoader::new(config.agents_dir())),
@@ -202,6 +211,7 @@ impl Foundation {
             soul_agents: self.soul_agents,
             memory_loader: self.memory_loader,
             assets: self.assets,
+            speech: self.speech,
             usage_calibrator: Arc::new(UsageCalibrator::new()),
             active_turns: Arc::new(ActiveTurnTracker::new()),
             conversation_events: Arc::new(ConversationEventBus::default()),
@@ -241,6 +251,13 @@ impl Foundation {
     ) {
         tools.register_tool(Box::new(SendAttachmentTool::new(
             workspace_dir.to_path_buf(),
+            Arc::clone(&channels),
+            Arc::clone(&self.db),
+            self.secret_db.clone(),
+        )));
+        tools.register_tool(Box::new(SpeakTool::new(
+            Arc::clone(&self.config_manager),
+            Arc::clone(&self.speech),
             Arc::clone(&channels),
             Arc::clone(&self.db),
             self.secret_db.clone(),
@@ -429,6 +446,7 @@ impl AppState {
     /// MCP servers close last because draining turns may still call their tools.
     async fn shutdown(&self) {
         self.supervisor.shutdown().await;
+        self.turn.speech.shutdown().await;
         if let Some(mcp_manager) = &self.mcp_manager {
             mcp_manager.write().await.shutdown().await;
         }
@@ -766,7 +784,13 @@ mod tests {
         let definitions = state.turn.tools.definitions_async(&McpScope::all()).await;
 
         // Assert
-        for name in ["send_attachment", "agent_send", "pulse", "memory_recall"] {
+        for name in [
+            "send_attachment",
+            "speak",
+            "agent_send",
+            "pulse",
+            "memory_recall",
+        ] {
             assert!(
                 definitions.iter().any(|definition| definition.name == name),
                 "{name} must be registered"

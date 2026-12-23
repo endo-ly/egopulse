@@ -7,6 +7,7 @@ use crate::agent_loop::TurnServices;
 use crate::agent_loop::prompt::SoulAgentsLoader;
 use crate::llm::LlmProvider;
 use crate::llm::calibration::UsageCalibrator;
+use crate::speech::SpeechService;
 use crate::tools::ToolRegistry;
 use egopulse_core::assets::AssetStore;
 use egopulse_core::config::{Config, ConfigManager};
@@ -37,6 +38,7 @@ pub struct TurnContext {
     pub soul_agents: Arc<SoulAgentsLoader>,
     pub memory_loader: Arc<MemoryLoader>,
     pub assets: Arc<AssetStore>,
+    pub speech: Arc<SpeechService>,
     pub usage_calibrator: Arc<UsageCalibrator>,
     pub active_turns: Arc<ActiveTurnTracker>,
     pub conversation_events: Arc<ConversationEventBus>,

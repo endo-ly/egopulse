@@ -47,7 +47,7 @@ pub enum EnvOrigin {
     Dotenv,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum ResolvedValue {
     Literal(String),
     EnvRef {

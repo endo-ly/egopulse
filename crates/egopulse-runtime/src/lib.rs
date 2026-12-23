@@ -9,6 +9,7 @@ pub mod local_api;
 pub mod pulse;
 pub mod slash_commands;
 pub mod sleep;
+pub mod speech;
 pub mod tools;
 pub mod turn;
 

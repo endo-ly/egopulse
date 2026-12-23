@@ -979,7 +979,10 @@ pub enum StorageError {
 }
 
 /// Speech synthesis configuration, planning, and provider errors.
-#[derive(Debug, Error)]
+///
+/// The `Storage` and `Io` payloads are `Arc`-wrapped so the error stays
+/// `Clone` and one synthesis failure can be shared by every waiter.
+#[derive(Debug, Clone, Error)]
 pub enum SpeechError {
     #[error("speech_not_configured")]
     NotConfigured,
@@ -1010,9 +1013,21 @@ pub enum SpeechError {
     #[error("speech_invalid_wav: {0}")]
     InvalidWav(String),
     #[error(transparent)]
-    Storage(#[from] StorageError),
+    Storage(std::sync::Arc<StorageError>),
     #[error("speech_io_failed: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[source] std::sync::Arc<std::io::Error>),
+}
+
+impl From<StorageError> for SpeechError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(std::sync::Arc::new(error))
+    }
+}
+
+impl From<std::io::Error> for SpeechError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(std::sync::Arc::new(error))
+    }
 }
 
 impl ClassifiedError for SpeechError {

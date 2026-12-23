@@ -611,7 +611,11 @@ impl TurnExecutor<'_> {
 
         let mcp_scope =
             crate::tools::mcp::McpScope::for_agent(&config_snapshot.config, &self.context.agent_id);
-        let tool_defs = self.state.tools.definitions_async(&mcp_scope).await;
+        let tool_defs = self
+            .state
+            .tools
+            .definitions_for_agent(Some(&self.context.agent_id), &mcp_scope)
+            .await;
 
         // The Turn's input message keeps the canonical request key as its
         // id, so the persisted row matches the client's optimistic entry by

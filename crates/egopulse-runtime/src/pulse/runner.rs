@@ -184,7 +184,10 @@ pub(crate) async fn run_activation_with_snapshot(
         &config_snapshot.config,
     );
     let mcp_scope = crate::tools::mcp::McpScope::for_agent(&config_snapshot.config, agent_id);
-    let tool_defs = state.tools.definitions_async(&mcp_scope).await;
+    let tool_defs = state
+        .tools
+        .definitions_for_agent(Some(agent_id), &mcp_scope)
+        .await;
     let mut messages = Arc::new(vec![Message::user(&capsule.prompt)]);
     let mut tool_phases = Vec::new();
     let guard_tracker = Arc::new(GuardDenialTracker::new());

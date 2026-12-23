@@ -254,7 +254,10 @@ async fn handle_compact(
     );
     let mcp_scope =
         crate::tools::mcp::McpScope::for_agent(&config_snapshot.config, &context.agent_id);
-    let tool_defs = runtime.tools.definitions_async(&mcp_scope).await;
+    let tool_defs = runtime
+        .tools
+        .definitions_for_agent(Some(&context.agent_id), &mcp_scope)
+        .await;
     let tools_json = serde_json::to_string(&tool_defs).ok();
     let instructions = instructions.trim();
     let instructions = (!instructions.is_empty()).then_some(instructions);

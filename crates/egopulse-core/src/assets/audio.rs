@@ -247,6 +247,22 @@ impl AssetStore {
         self.root.join("audio")
     }
 
+    fn audio_body_path(&self, asset_key: &str, extension: &str) -> PathBuf {
+        self.audio_dir().join(format!("{asset_key}.{extension}"))
+    }
+
+    /// Validates `asset_key` and loads its metadata, returning the metadata
+    /// and its file path. `None` means no complete entry exists.
+    fn load_audio_metadata(
+        &self,
+        asset_key: &str,
+    ) -> Result<Option<(AudioAssetMetadata, PathBuf)>, StorageError> {
+        validate_audio_key(asset_key)?;
+        let metadata_path = self.audio_dir().join(format!("{asset_key}.json"));
+        let metadata = read_metadata(&metadata_path, asset_key)?;
+        Ok(metadata.map(|metadata| (metadata, metadata_path)))
+    }
+
     /// Loads previously persisted audio for `asset_key`.
     ///
     /// Corrupt or incomplete cache entries (missing body, size mismatch,
@@ -258,13 +274,10 @@ impl AssetStore {
     /// 64-character lowercase hex string, and [`StorageError::Io`] for
     /// filesystem failures other than disappearance of the entry.
     pub fn load_audio(&self, asset_key: &str) -> Result<Option<SynthesizedAudio>, StorageError> {
-        validate_audio_key(asset_key)?;
-        let dir = self.audio_dir();
-        let metadata_path = dir.join(format!("{asset_key}.json"));
-        let Some(metadata) = read_metadata(&metadata_path, asset_key)? else {
+        let Some((metadata, metadata_path)) = self.load_audio_metadata(asset_key)? else {
             return Ok(None);
         };
-        let body_path = dir.join(format!("{asset_key}.{}", metadata.extension));
+        let body_path = self.audio_body_path(asset_key, &metadata.extension);
         let Some(bytes) = read_if_present(&body_path)? else {
             return Ok(None);
         };
@@ -277,6 +290,26 @@ impl AssetStore {
             mime_type: metadata.mime_type,
             extension: metadata.extension,
         }))
+    }
+
+    /// Checks whether a complete entry exists for `asset_key` without
+    /// reading its body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::InvalidAsset`] for an invalid key and
+    /// [`StorageError::Io`] for filesystem failures other than disappearance
+    /// of the entry.
+    pub fn audio_exists(&self, asset_key: &str) -> Result<bool, StorageError> {
+        let Some((metadata, _metadata_path)) = self.load_audio_metadata(asset_key)? else {
+            return Ok(false);
+        };
+        let body_path = self.audio_body_path(asset_key, &metadata.extension);
+        match std::fs::metadata(&body_path) {
+            Ok(stat) => Ok(stat.is_file() && stat.len() == metadata.byte_len),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Persists `audio` under `asset_key`, then evicts least recently used
@@ -417,6 +450,31 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "{name}");
         }
+    }
+
+    #[test]
+    fn audio_exists_reports_complete_entries_without_loading() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = AssetStore::new(dir.path()).expect("store");
+        let key = test_key(21);
+        assert!(!store.audio_exists(&key).expect("exists"));
+        store
+            .persist_audio(&key, &wav_audio(1, 32), u64::MAX)
+            .expect("persist");
+        assert!(store.audio_exists(&key).expect("exists"));
+
+        // Act: the body disappears.
+        std::fs::remove_file(dir.path().join("audio").join(format!("{key}.wav")))
+            .expect("remove body");
+        let exists = store.audio_exists(&key).expect("exists");
+
+        // Assert
+        assert!(!exists);
+        assert!(matches!(
+            store.audio_exists("bad"),
+            Err(StorageError::InvalidAsset(_))
+        ));
     }
 
     #[test]

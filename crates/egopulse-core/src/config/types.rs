@@ -313,7 +313,7 @@ pub struct SpeechConfig {
 }
 
 /// TTS runtime limits and provider definitions (`speech.tts:` in YAML).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TtsConfig {
     pub default_provider: Option<TtsProviderId>,
     pub max_concurrency: usize,
@@ -342,7 +342,7 @@ pub const DEFAULT_TTS_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_TTS_RESPONSE_FORMAT: &str = "wav";
 
 /// One TTS provider definition, selected by its `kind`.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub enum TtsProviderConfig {
     /// One-shot command provider.
     Command {

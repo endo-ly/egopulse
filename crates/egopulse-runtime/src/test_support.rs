@@ -224,6 +224,11 @@ pub fn build_state_with_config(
     };
     let channels: Arc<dyn ChannelDirectory> =
         channels.unwrap_or_else(|| Arc::new(TestChannelRegistry::new()));
+    let assets = Arc::new(AssetStore::new(&config.assets_dir()).expect("assets"));
+    let speech = Arc::new(crate::speech::SpeechService::new(
+        Arc::clone(&config_manager),
+        Arc::clone(&assets),
+    ));
     let runtime_status = Arc::new(RuntimeStatus::new());
     TurnContext {
         db,
@@ -244,7 +249,8 @@ pub fn build_state_with_config(
         memory_loader: Arc::new(MemoryLoader::new(
             std::path::PathBuf::from(&config.state_root).join("agents"),
         )),
-        assets: Arc::new(AssetStore::new(&config.assets_dir()).expect("assets")),
+        assets,
+        speech,
         usage_calibrator: Arc::new(UsageCalibrator::new()),
         active_turns: Arc::new(ActiveTurnTracker::new()),
         conversation_events: Arc::new(ConversationEventBus::default()),
