@@ -9,6 +9,7 @@ WebUI・外部 voice client・Webhook 送信元が利用する REST API およ�
    - [2.1 セッション](#21-セッション)
    - [2.2 メッセージ履歴](#22-メッセージ履歴)
    - [2.3 ストリーミングチャット](#23-ストリーミングチャット)
+   - [2.4 メッセージ読み上げ](#24-メッセージ読み上げ)
 3. [WebSocket](#3-websocket)
 4. [エージェント・スキル](#4-エージェントスキル)
    - [4.1 一覧・プロフィール](#41-一覧プロフィール)
@@ -132,7 +133,7 @@ GET /api/history?session_key=main&limit=300&before_seq=6524
 | `message_kind` | 永続行は `message` / `agent_send` / `system_event` / `turn_failure`、台帳から合成するツールカードは `tool_call` |
 | `finish_reason` | 出力上限停止時 `"max_output_tokens"`、それ以外 `null` |
 | `message_kind: "tool_call"` | `content` に `{tool, status, result, input, attachments}` の JSON |
-| `attachments` | `send_attachment` 配信物 `{id, filename, content_type, size_bytes}` |
+| `attachments` | `send_attachment` / `speak` の配信物 `{id, filename, content_type, size_bytes}` |
 | `pulse` | Pulse Activation の `{run_id, role, intention_id}`（`role`: `input` / `step` / `output`。Activation 外は `null`） |
 
 `tool_calls.state` からツールカードの `status` への対応は `succeeded` → `success`、`failed` → `error`（サニタイズ済みメッセージ）、`uncertain` → `error`（結果未記録）、`pending` / `running` → `pending`。
@@ -201,6 +202,55 @@ Authorization: Bearer <channels.web.auth_token>
 | その他 | `Content-Type: application/octet-stream`、`Content-Disposition: attachment` |
 | キャッシュ | `Cache-Control: private, no-store` |
 | 不正・不存在 | `404`（`attachment_not_found`）。`state_root/runtime/attachments/` 外は読み取り不可 |
+
+### 2.4 メッセージ読み上げ
+
+保存済みの assistant メッセージを、送信した Agent の声で合成する（通常スコープのみ）。クライアントは読み上げ計画を作り、チャンクを順に取得して再生する。整形・分割・キャッシュの仕様は [config.md §9](./config.md#9-音声合成の実行契約)。
+
+#### 計画の作成
+
+```text
+POST /api/sessions/{chat_id}/messages/{message_id}/speech
+```
+
+```json
+{
+  "ok": true,
+  "plan_id": "sp_550e8400-e29b-41d4-a716-446655440000",
+  "agent_id": "lyre",
+  "chunks": [
+    { "index": 0, "asset_key": "a3f1...", "ready": true, "url": "/api/speech/plans/sp_550e8400-.../chunks/0" },
+    { "index": 1, "asset_key": "9b2c...", "ready": false, "url": "/api/speech/plans/sp_550e8400-.../chunks/1" }
+  ]
+}
+```
+
+`ready` はキャッシュ済みかを示す。計画はメモリ上に 15 分保持し、件数（256）や保持テキスト量（4 MiB）の上限を超えると古いものから破棄する。
+
+#### チャンクの取得
+
+```text
+GET /api/speech/plans/{plan_id}/chunks/{index}
+```
+
+未合成のチャンクは取得時に合成し、音声全体を `Content-Type: audio/*`、`Content-Disposition: inline`、`Cache-Control: private, no-store` で返す。接続を切ると、他に待つ要求がなければ合成を中止する。
+
+| ステータス | コード | 条件 |
+|---|---|---|
+| `404` | `message_not_found` | 指定セッションにメッセージがない |
+| `400` | `message_not_speakable` | assistant の発言でない、または失敗記録 |
+| `404` | `voice_not_configured` | Agent に使える声がない |
+| `422` | `no_speakable_text` | 読み上げる本文がない |
+| `404` | `voice_file_not_found` | 声ファイルがない |
+| `404` | `speech_plan_not_found` | 計画がない・期限切れ、または声・プロバイダー定義が計画作成後に変わった |
+| `404` | `speech_chunk_out_of_range` | `index` が計画の範囲外 |
+| `413` | `speech_payload_too_large` | 計画のテキストまたは合成した音声が上限超過 |
+| `502` | `speech_provider_failed` / `speech_invalid_worker_response` | エンジンの失敗・不正な応答 |
+| `503` | `speech_cancelled` | Runtime の停止などで合成が中止された |
+| `504` | `speech_timeout` | `timeout_secs` 超過 |
+| `500` | `speech_storage_failed` / `speech_io_failed` | 内部 I/O の失敗 |
+
+エラー本文はコード（`{"ok": false, "error": "<code>"}`）だけを返し、詳細はログに記録する。
 
 ---
 
@@ -292,7 +342,7 @@ GET /api/agents
 GET /api/agents/{agent_id}/profile
 ```
 
-- **一覧**: `{ "ok": true, "agents": [{ "id", "label", "is_default", "avatar_url" }] }`。`avatar_url` は未設定時 `null`、設定済みは `?v=` 付き URL。
+- **一覧**: `{ "ok": true, "agents": [{ "id", "label", "is_default", "avatar_url", "voice_enabled" }] }`。`avatar_url` は未設定時 `null`、設定済みは `?v=` 付き URL。`voice_enabled` は声とプロバイダーが解決できるかを示す。
 - **プロフィール**: 実効 LLM 設定・bot 紐づけ・system prompt ソースを返す。
 
 | フィールド | 説明 |
@@ -455,13 +505,18 @@ GET /api/config
 | `config_path` | `string` | 設定ファイルパス |
 | `env_overrides` | `object` | 環境変数で上書き中のフィールドパス → 変数名 |
 | `general` | `object` | 既定 agent / provider / model、timezone、履歴・compaction、`log_level`、`state_root`、`defaults` |
-| `agents` | `array` | `id`, `label`, `is_default`, `provider`, `model`, `reasoning_effort`, `discord_bot`, `telegram_bot`, `effective`, `profiles` |
+| `agents` | `array` | `id`, `label`, `is_default`, `provider`, `model`, `reasoning_effort`, `discord_bot`, `telegram_bot`, `effective`, `profiles`, `voice`, `available_voice_files` |
 | `providers` | `array` | `id`, `label`, `base_url`, `default_model`, `models`, `api_key`（秘密の状態）, `api_key_optional`, `header_names`, `used_by` |
+| `speech` | `object` | `tts`: `enabled`, `default_provider`, `max_concurrency`, `max_chunk_chars`, `cache_max_bytes`, `providers`（ID 昇順） |
 | `channels` | `object` | `web` / `discord` / `telegram` / `voice`（Bot と許可チャネルの各設定。token は秘密の状態） |
 | `sleep` | `object` | `sleep_batch` の各値と `effective`（解決後の provider / model） |
 | `pulse` | `object` | `tick_interval`, `default_tick_interval`（Duration 文字列） |
 | `webhooks` | `array` | `id`, `token`（秘密の状態）, `channel`, `thread`, `agent` |
 | `backup` / `web_fetch` | `object` | 各設定値 |
+
+- `speech.tts.enabled` は `speech.tts` の有無。無効時は `default_provider: null`、数値は既定値、`providers: []` を返す。
+- `speech.tts.providers[]` は `id`, `kind`, `timeout_secs`, `options`, `used_by` に加え、`command`（`command` / `worker`）、`idle_timeout_secs`（`worker`）、`base_url`, `model`, `response_format`, `api_key`（秘密の状態。`openai_speech`）を持つ。`used_by` は `voice.provider` で明示参照している Agent。
+- `agents[].voice` は `null` または `{file, preset, provider, effective_provider, file_exists}`（`file_exists` は `file` 指定時のみ boolean）。`available_voice_files` は声ディレクトリのファイル名（隠しファイルを除き昇順）。
 
 秘密の状態は `{ "kind": "env" | "exec" | "literal" | null, "ref": string | null, "origin": "process" | "dotenv" | null, "configured": boolean }`。`ref` は `env` の変数名、`origin` は取得元（プロセス環境変数 / `.env`）を示す。秘密値・`exec` のコマンド・provider の追加ヘッダ値は返さない。
 
@@ -492,10 +547,11 @@ GET /api/config/yaml
 | API | 本文のフィールド |
 |---|---|
 | `PATCH /api/config/general` | `default_agent`, `default_provider`, `default_model`, `timezone`, `max_history_messages`, `compaction_enabled`, `compaction_reserve_tokens`, `compaction_keep_recent_tokens`, `compaction_model_overrides` |
-| `PATCH /api/config/agents/{agent_id}` | `label`, `provider`, `model`, `reasoning_effort`, `discord_bot`, `telegram_bot` |
+| `PATCH /api/config/agents/{agent_id}` | `label`, `provider`, `model`, `reasoning_effort`, `discord_bot`, `telegram_bot`, `voice`（`{file?, preset?, provider?}` で全体を置換、`null` で解除。空文字は未指定） |
 | `PATCH /api/config/providers/{provider_id}` | `label`, `base_url`, `default_model`, `models`（モデル ID 配列。既存メタデータ維持）, `api_key`（`{"action": "replace", "value": "..."}` または `{"action": "remove"}`） |
 | `PATCH /api/config/sleep` | `enabled`, `schedule`, `agents`（`null` は全 agent）, `provider`, `model`, `reasoning_effort`, `retry_max_attempts`（初回含む、1 以上）, `retry_interval_minutes` |
 | `PATCH /api/config/pulse` | `tick_interval`（Duration 文字列） |
+| `PATCH /api/config/speech/tts` | `enabled`, `default_provider`, `max_concurrency`, `max_chunk_chars`, `cache_max_bytes`, `providers` |
 
 - 本文には必須の `expected_fingerprint` と変更するフィールドだけを含める（省略フィールドは不変、`null` 許容フィールドは `null` で未設定に戻す）。
 - provider 更新では `default_model` をモデル一覧に必ず含める（なければ追加する）。
@@ -504,10 +560,18 @@ GET /api/config/yaml
 - Remove は `.env` の該当キーも削除する（同じ変数を参照する他 SecretRef が残る場合は保持）。必須 provider での Remove は `400 invalid_config`（`missing_provider_api_key`）。
 - 同一 env 変数に異なる値を持つ SecretRef が残る保存は `400 invalid_config`（`config_secret_conflict`）で拒否する（値はエラーメッセージに含めない）。
 
+`speech/tts` の固有の規則:
+
+- `enabled: true` は未設定の `speech.tts` を既定値で作成する。`enabled: false` はプロバイダー定義を含めて `speech.tts` を削除する。`speech.tts` がない状態で `enabled: true` なしに他の項目を送ると `400 speech_tts_disabled`。
+- `providers` は送った ID だけを変更する。`null` は削除、オブジェクトは定義全体の追加または置換（項目は [config.md §3.13](./config.md#313-音声合成speechtts)。省略した数値・`response_format`・`options` は既定値）。
+- `openai_speech` の `api_key` は provider 更新と同じ `{"action": "replace" | "remove"}` 形式で、省略すると現在のキーを維持する。新規参照名は `TTS_{PROVIDER_ID}_API_KEY`（名前の衝突時の扱いは provider の API key と同じ）。
+- 空または重複する ID は `400 invalid_provider_id`。
+- いずれかの Agent が `voice.provider` で参照しているプロバイダーの削除（`enabled: false` を含む）は `400 provider_in_use`。`default_provider` が指すプロバイダーを、`default_provider` を変えずに削除すると `400 invalid_config`。
+
 | ステータス | 内容 |
 |---|---|
 | `200` | `GET /api/config` と同一形式 |
-| `400` | `invalid_config` / `config_reload_forbidden` / `invalid_tick_interval` / `empty_api_key` / `api_key_managed_by_process_env` / `api_key_env_override_conflict` |
+| `400` | `invalid_config` / `config_reload_forbidden` / `invalid_tick_interval` / `empty_api_key` / `api_key_managed_by_process_env` / `api_key_env_override_conflict` / `speech_tts_disabled` / `provider_in_use` / `invalid_provider_id` |
 | `404` | `agent_not_found` / `provider_not_found` |
 | `409` | `config_conflict`（`expected_fingerprint` 不一致。最新を GET して再送する） |
 

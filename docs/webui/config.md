@@ -9,8 +9,9 @@ Header に設定ファイルパスと `revision` を表示し、上部 sticky �
 | セクション | 内容 | 編集 |
 |---|---|---|
 | General | 既定 agent / provider / model、timezone、履歴・compaction。Process（log level・state directory）は再起動必須 | Defaults カード |
-| Agents | agent ごとの実効モデル・解決元・reasoning effort・bot 紐づけ・channel profiles | agent ごと（名前・provider・model・reasoning effort・bots） |
+| Agents | agent ごとの実効モデル・解決元・reasoning effort・bot 紐づけ・channel profiles・声 | agent ごと（名前・provider・model・reasoning effort・bots・声） |
 | Providers | base URL・API key 状態・default model・models・追加ヘッダ名・利用 agent | provider ごと（名前・base URL・models・default model・API key Replace / Remove） |
+| Speech | 音声合成の全体設定と TTS provider（kind・接続先・利用 agent） | 全体設定カード（有効化・default provider・上限）、TTS provider の追加・編集・削除 |
 | Channels | Web / Discord / Telegram / Voice の状態と許可チャネル | — |
 | Sleep | 実行時刻・対象 agent・実効モデル・reasoning effort・retry | Sleep batch カード |
 | Pulse | `tick_interval`（agent 別定義は Agent の Pulse 側） | Scheduler カード |
@@ -51,6 +52,9 @@ Header に設定ファイルパスと `revision` を表示し、上部 sticky �
 
 - **API key 操作**: 新しい値は `.env` に保存され YAML には SecretRef が記録される。プロセス環境変数由来は変更不可、必須 provider では Remove 無効（Replace を使用）。複数 provider で共有された SecretRef を Replace するとその provider 専用の `.env` 参照へ分離され、Remove 時は他参照が残っていれば `.env` の変数を残す
 
+- **声**: `None` / `File` / `Preset` を選ぶ。`File` は声ディレクトリのファイルを候補に示し、ファイルがない場合は警告する
+- **音声合成**: 無効化は provider 定義ごと削除する。agent が参照している TTS provider は削除できず、参照がある間は無効化もできない
+
 ## 4. データソースと範囲外
 
 | 用途 | API | ポーリング |
@@ -58,8 +62,8 @@ Header に設定ファイルパスと `revision` を表示し、上部 sticky �
 | 構造化設定 | `GET /api/config` | 可視時 10 秒 |
 | YAML ビュー | `GET /api/config/yaml` | `Show file` 時・`revision` 変化時 |
 | MCP 定義 / 接続状態 | `GET /api/config/mcp` / `GET /api/status` | 表示時 / 10 秒 |
-| 更新 | `PATCH /api/config/{general,sleep,pulse}`、`PATCH /api/config/{agents,providers}/{id}` | — |
+| 更新 | `PATCH /api/config/{general,sleep,pulse}`、`PATCH /api/config/speech/tts`、`PATCH /api/config/{agents,providers}/{id}` | — |
 
 API 詳細は [api.md §6](../api.md#6-設定)。
 
-- 範囲外: agent / provider の追加削除、channel profiles・model メタデータ・Channels・Webhooks・MCP 定義の編集、`.env` 閲覧、設定バックアップ閲覧・復元、import / export
+- 範囲外: agent / LLM provider の追加削除、声ファイルのアップロード、channel profiles・model メタデータ・Channels・Webhooks・MCP 定義の編集、`.env` 閲覧、設定バックアップ閲覧・復元、import / export
