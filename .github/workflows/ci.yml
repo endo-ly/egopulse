@@ -104,6 +104,9 @@ jobs:
       - name: Install dependencies
         run: npm --prefix web ci
 
+      - name: Audit web dependencies for vulnerabilities
+        run: npm --prefix web audit --audit-level=moderate
+
       - name: Typecheck
         run: npm --prefix web run typecheck
 

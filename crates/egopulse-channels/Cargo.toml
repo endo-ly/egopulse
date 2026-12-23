@@ -29,7 +29,7 @@ ratatui = "0.30"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "multipart"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serenity = { version = "0.12", optional = true, default-features = false, features = ["client", "gateway", "model", "cache", "rustls_backend"] }
+serenity = { git = "https://github.com/serenity-rs/serenity.git", rev = "787d2d45942162c953ee8b95b8a14f54437d76d3", optional = true, default-features = false, features = ["gateway", "model", "cache", "rustls_backend"] }
 sha2 = "0.10"
 syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
 teloxide = { version = "0.17", optional = true, default-features = false, features = ["rustls", "macros", "ctrlc_handler"] }

@@ -18,7 +18,7 @@ use serenity::builder::{CreateAllowedMentions, CreateMessage};
 use serenity::model::application::Command;
 use serenity::model::channel::Message;
 use serenity::model::gateway::Ready;
-use serenity::model::id::{ChannelId, UserId};
+use serenity::model::id::{GenericChannelId, UserId};
 use serenity::prelude::*;
 use tracing::{error, info, warn};
 
@@ -807,7 +807,7 @@ impl Handler {
     async fn save_attachments(&self, workspace_dir: &Path, msg: &Message) -> Vec<PathBuf> {
         let mut saved_paths = Vec::new();
         for attachment in &msg.attachments {
-            match self.http_client.get(&attachment.url).send().await {
+            match self.http_client.get(attachment.url.as_str()).send().await {
                 Ok(resp) => match resp.error_for_status() {
                     Ok(resp) => match resp.bytes().await {
                         Ok(bytes) => match crate::media::save_inbound_file(
@@ -851,11 +851,8 @@ impl Handler {
         }
         saved_paths
     }
-}
 
-#[serenity::async_trait]
-impl EventHandler for Handler {
-    async fn message(&self, ctx: Context, msg: Message) {
+    async fn message(&self, ctx: &Context, msg: &Message) {
         let channel_id = msg.channel_id.get();
         let is_dm = msg.guild_id.is_none();
         let snapshot = self.turn.config_manager.current_blocking();
@@ -865,8 +862,8 @@ impl EventHandler for Handler {
             return;
         }
 
-        let text = msg.content.clone();
-        let mentions_bot = self.is_bot_mentioned(&msg);
+        let text: String = msg.content.to_string();
+        let mentions_bot = self.is_bot_mentioned(msg);
         let route = self.route_message(&snapshot, &channels, channel_id, is_dm, mentions_bot);
         if route.is_rejected() {
             return;
@@ -878,7 +875,7 @@ impl EventHandler for Handler {
         };
 
         if self
-            .process_text_slash_command(&ctx, &msg, &channels, &thread, &route_agent_id, &text)
+            .process_text_slash_command(ctx, msg, &channels, &thread, &route_agent_id, &text)
             .await
         {
             return;
@@ -887,7 +884,7 @@ impl EventHandler for Handler {
         let decision = self.should_process_message(
             &channels,
             msg.author.id.get(),
-            msg.author.bot,
+            msg.author.bot(),
             is_dm,
             channel_id,
             mentions_bot,
@@ -935,7 +932,7 @@ impl EventHandler for Handler {
             }
         };
 
-        let saved_paths = self.save_attachments(&workspace_dir, &msg).await;
+        let saved_paths = self.save_attachments(&workspace_dir, msg).await;
 
         let combined_text = crate::media::format_attachment_text(&saved_paths, &text);
 
@@ -957,7 +954,7 @@ impl EventHandler for Handler {
             "Discord message received"
         );
 
-        if !msg.author.bot {
+        if !msg.author.bot() {
             match egopulse_runtime::turn::try_stage_tool_followup(
                 &self.turn,
                 context.clone(),
@@ -971,7 +968,10 @@ impl EventHandler for Handler {
                     warn!(error = %error, "Discord follow-up rejected during Tool phase");
                     let _ = msg
                         .channel_id
-                        .say(&ctx, "The agent cannot accept that follow-up right now.")
+                        .say(
+                            &ctx.http,
+                            "The agent cannot accept that follow-up right now.",
+                        )
                         .await;
                     return;
                 }
@@ -985,14 +985,14 @@ impl EventHandler for Handler {
             let _ = msg
                 .channel_id
                 .say(
-                    &ctx,
+                    &ctx.http,
                     "The agent is currently busy and cannot accept new input right now. Please try again shortly.",
                 )
                 .await;
         }
     }
 
-    async fn ready(&self, ctx: Context, ready: Ready) {
+    async fn ready(&self, ctx: &Context, ready: &Ready) {
         let _ = self.bot_user_id.set(ready.user.id);
         let snapshot = self.turn.config_manager.current_blocking();
 
@@ -1026,15 +1026,15 @@ impl EventHandler for Handler {
                 })
                 .collect();
 
-        if let Err(e) = Command::set_global_commands(&ctx.http, commands).await {
+        if let Err(e) = Command::set_global_commands(&ctx.http, &commands).await {
             tracing::warn!("Discord: failed to register slash commands: {e}");
         }
     }
 
     async fn interaction_create(
         &self,
-        ctx: Context,
-        interaction: serenity::model::application::Interaction,
+        ctx: &Context,
+        interaction: &serenity::model::application::Interaction,
     ) {
         let Some(cmd) = interaction.clone().command() else {
             return;
@@ -1109,17 +1109,36 @@ impl EventHandler for Handler {
     }
 }
 
+#[serenity::async_trait]
+impl EventHandler for Handler {
+    async fn dispatch(&self, ctx: &Context, event: &serenity::model::event::FullEvent) {
+        match event {
+            serenity::model::event::FullEvent::Message { new_message, .. } => {
+                self.message(ctx, new_message).await;
+            }
+            serenity::model::event::FullEvent::Ready { data_about_bot, .. } => {
+                self.ready(ctx, data_about_bot).await;
+            }
+            serenity::model::event::FullEvent::InteractionCreate { interaction, .. } => {
+                self.interaction_create(ctx, interaction).await;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Discord にメッセージを送信する（2000文字制限で自動分割）。
-async fn send_discord_response(ctx: &Context, channel_id: ChannelId, text: &str) {
+async fn send_discord_response(ctx: &Context, channel_id: GenericChannelId, text: &str) {
     let http = &ctx.http;
     if let Err(error) =
         egopulse_core::util::text::send_chunked(text, DISCORD_MAX_MESSAGE_LEN, |chunk| {
             let mentioned_users = extract_user_mention_ids(chunk);
-            let msg = CreateMessage::new()
-                .content(chunk)
-                .allowed_mentions(CreateAllowedMentions::new().users(mentioned_users));
+            let chunk = chunk.to_string();
             let http = http.clone();
             Box::pin(async move {
+                let msg = CreateMessage::new()
+                    .content(chunk)
+                    .allowed_mentions(CreateAllowedMentions::new().users(mentioned_users));
                 channel_id
                     .send_message(&http, msg)
                     .await
@@ -1273,18 +1292,21 @@ pub async fn start_discord_bot_for_bot(
         http_client,
     };
 
+    let token: Token = token
+        .parse()
+        .map_err(|e| format!("invalid Discord bot token: {e}"))?;
     let mut client = Client::builder(token, intents)
-        .event_handler(handler)
+        .event_handler(Arc::new(handler))
         .await
         .map_err(|e| {
             error!("Discord bot failed to start: {e}");
             e
         })?;
 
-    let shard_manager = client.shard_manager.clone();
+    let shutdown_trigger = client.shard_manager.get_shutdown_trigger();
     let shutdown_task = tokio::spawn(async move {
         shutdown.cancelled().await;
-        shard_manager.shutdown_all().await;
+        let _ = shutdown_trigger();
     });
 
     client.start().await.map_err(|e| {
