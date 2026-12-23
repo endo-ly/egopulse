@@ -4485,6 +4485,30 @@ fn speech_config_rejects_invalid_sections() {
             "speech:\n  tts:\n    default_provider: compat\n    providers:\n      compat:\n        kind: openai_speech\n        base_url: \"ftp://127.0.0.1:8080/v1\"\n        model: tts-1".to_string(),
             "base_url",
         ),
+        (
+            format!("{command_provider}\nagents:\n  default:\n    label: Default\n    voice:\n      file: 'dir\\evil.gguf'"),
+            "plain file name",
+        ),
+        (
+            "speech:\n  tts:\n    max_chunk_chars: 2001\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string(),
+            "max_chunk_chars",
+        ),
+        (
+            provider("        kind: command\n        command: ['  ']"),
+            "command must not be empty",
+        ),
+        (
+            provider("        kind: command\n        command: [say]\n        timeout_secs: 0"),
+            "cli_tts.timeout_secs",
+        ),
+        (
+            provider("        kind: openai_speech\n        base_url: \"http://127.0.0.1:8080/v1\"\n        model: ' '"),
+            "model must not be empty",
+        ),
+        (
+            provider("        kind: command\n        command: [say]\n      CLI_TTS:\n        kind: command\n        command: [say]"),
+            "more than once",
+        ),
     ];
 
     for (body, expected) in cases {

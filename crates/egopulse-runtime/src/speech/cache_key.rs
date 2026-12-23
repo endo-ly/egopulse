@@ -99,4 +99,31 @@ mod tests {
             "credential rotation and timeout changes must keep the fingerprint"
         );
     }
+
+    #[test]
+    fn cache_key_changes_with_every_input() {
+        // Arrange
+        let no_options = serde_json::json!({});
+        let base = cache_key("p", "definition", "voice", "text", &no_options);
+
+        // Act
+        let variants = [
+            cache_key("other", "definition", "voice", "text", &no_options),
+            cache_key("p", "other", "voice", "text", &no_options),
+            cache_key("p", "definition", "other", "text", &no_options),
+            cache_key("p", "definition", "voice", "other", &no_options),
+            cache_key(
+                "p",
+                "definition",
+                "voice",
+                "text",
+                &serde_json::json!({"seed": 1}),
+            ),
+        ];
+
+        // Assert
+        for (index, variant) in variants.iter().enumerate() {
+            assert_ne!(variant, &base, "input {index} is not part of the key");
+        }
+    }
 }

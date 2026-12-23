@@ -85,6 +85,7 @@ pub(crate) fn wav_bytes() -> Vec<u8> {
 #[derive(Clone)]
 pub(crate) struct FakeControl {
     calls: Arc<AtomicUsize>,
+    last_request: Arc<Mutex<Option<SynthesisRequest>>>,
     started: Arc<watch::Sender<usize>>,
     shutdown_entered: Arc<watch::Sender<usize>>,
     shutdowns: Arc<watch::Sender<usize>>,
@@ -99,6 +100,7 @@ impl FakeControl {
     pub(crate) fn new(panics: bool, mp3: bool, gate_open: bool) -> Self {
         Self {
             calls: Arc::new(AtomicUsize::new(0)),
+            last_request: Arc::new(Mutex::new(None)),
             started: Arc::new(watch::channel(0).0),
             shutdown_entered: Arc::new(watch::channel(0).0),
             shutdowns: Arc::new(watch::channel(0).0),
@@ -127,6 +129,15 @@ impl FakeControl {
 
     pub(crate) fn call_count(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    /// The request the synthesizer received most recently.
+    pub(crate) fn last_request(&self) -> SynthesisRequest {
+        self.last_request
+            .lock()
+            .expect("last request lock")
+            .clone()
+            .expect("a request was received")
     }
 
     pub(crate) fn shutdown_count(&self) -> usize {
@@ -167,10 +178,11 @@ pub(crate) struct FakeSynth(FakeControl);
 impl SpeechSynthesizer for FakeSynth {
     async fn synthesize(
         &self,
-        _req: SynthesisRequest,
+        req: SynthesisRequest,
         cancel: CancellationToken,
     ) -> Result<SynthesizedAudio, SpeechError> {
         let control = &self.0;
+        *control.last_request.lock().expect("last request lock") = Some(req);
         control.calls.fetch_add(1, Ordering::SeqCst);
         control.started.send_modify(|count| *count += 1);
         if control.panics {

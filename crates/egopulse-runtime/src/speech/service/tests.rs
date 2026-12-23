@@ -349,6 +349,77 @@ async fn secret_scope_never_touches_disk_cache_and_normal_scope_persists() {
 }
 
 #[tokio::test]
+async fn synthesizer_receives_the_chunk_text_voice_and_provider_options() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut config = speech_config(dir.path(), true);
+    let options = BTreeMap::from([("seed".to_string(), Value::from(7))]);
+    let tts = config.speech.tts.as_mut().expect("tts");
+    tts.providers.insert(
+        TtsProviderId::new("fake"),
+        TtsProviderConfig::Worker {
+            command: vec!["fake-tts".to_string()],
+            idle_timeout_secs: 300,
+            timeout_secs: 60,
+            options: options.clone(),
+        },
+    );
+    let controls: Controls = Arc::new(Mutex::new(Vec::new()));
+    let (service, _assets, _manager) = service_for(&config, Arc::clone(&controls), false, false);
+    let control = only_control(&controls);
+    control.open_gate();
+
+    // Act
+    service
+        .synthesize_text_concatenated(
+            &default_agent(),
+            "**こんにちは。**",
+            ConversationScope::Normal,
+        )
+        .await
+        .expect("synthesis");
+
+    // Assert
+    let request = control.last_request();
+    assert_eq!(request.text, "こんにちは。");
+    assert_eq!(
+        request.voice,
+        ResolvedVoice::File(config.agent_voice_dir(&default_agent()).join("voice.gguf"))
+    );
+    assert_eq!(request.options, options);
+}
+
+#[tokio::test]
+async fn replacing_the_voice_file_stops_reusing_its_cached_audio() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = speech_config(dir.path(), true);
+    let controls: Controls = Arc::new(Mutex::new(Vec::new()));
+    let (service, _assets, _manager) = service_for(&config, Arc::clone(&controls), false, false);
+    only_control(&controls).open_gate();
+    let agent = default_agent();
+    let plan = || service.plan_message_speech(&agent, "こんにちは。", ConversationScope::Normal);
+    let first = plan().await.expect("first plan");
+    service
+        .synthesize_plan_chunk(&first.plan_id, 0)
+        .await
+        .expect("synthesis");
+    assert!(plan().await.expect("cached plan").chunks[0].ready);
+
+    // Act
+    std::fs::write(
+        config.agent_voice_dir(&default_agent()).join("voice.gguf"),
+        b"another voice",
+    )
+    .expect("replace voice file");
+    let replaced = plan().await.expect("plan after replacement");
+
+    // Assert
+    assert_ne!(replaced.chunks[0].asset_key, first.chunks[0].asset_key);
+    assert!(!replaced.chunks[0].ready);
+}
+
+#[tokio::test]
 async fn cache_failure_during_persist_does_not_fail_synthesis() {
     // Arrange: replace the audio directory with a regular file so every
     // store operation fails.
