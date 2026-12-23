@@ -297,10 +297,10 @@ impl FileOperations {
                 if result.role != MessageRole::Tool {
                     break;
                 }
-                if let Some(tool_call_id) = result.tool_call_id.as_deref() {
-                    if is_tool_result_success(result) {
-                        successful_results.insert(tool_call_id.to_string());
-                    }
+                if let Some(tool_call_id) = result.tool_call_id.as_deref()
+                    && is_tool_result_success(result)
+                {
+                    successful_results.insert(tool_call_id.to_string());
                 }
                 result_index += 1;
             }

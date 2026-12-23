@@ -229,7 +229,7 @@ function ConfigSectionFrame({
 
 /** Reports the section whose heading last crossed the sticky bar. */
 function useConfigScrollSpy(
-  bodyRef: RefObject<HTMLDivElement>,
+  bodyRef: RefObject<HTMLDivElement | null>,
   revision: number | undefined,
   onActiveChange: (section: ConfigSection | null) => void,
 ) {

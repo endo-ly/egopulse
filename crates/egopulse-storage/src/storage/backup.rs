@@ -232,10 +232,10 @@ pub fn prune_old_backups(
         if !entry.file_type()?.is_file() {
             continue;
         }
-        if let Some(name) = entry.file_name().to_str() {
-            if is_backup_filename(name, prefix) {
-                names.push(name.to_string());
-            }
+        if let Some(name) = entry.file_name().to_str()
+            && is_backup_filename(name, prefix)
+        {
+            names.push(name.to_string());
         }
     }
 

@@ -1251,13 +1251,13 @@ fn validate_discord_bot_references(config: &Config) -> Result<(), ConfigError> {
     }
 
     for (agent_id, agent_config) in &config.agents {
-        if let Some(ref bot_id) = agent_config.discord_bot {
-            if !bots.contains_key(bot_id) {
-                return Err(ConfigError::AgentDiscordBotNotFound {
-                    agent_id: agent_id.to_string(),
-                    bot_id: bot_id.to_string(),
-                });
-            }
+        if let Some(ref bot_id) = agent_config.discord_bot
+            && !bots.contains_key(bot_id)
+        {
+            return Err(ConfigError::AgentDiscordBotNotFound {
+                agent_id: agent_id.to_string(),
+                bot_id: bot_id.to_string(),
+            });
         }
     }
 
@@ -1305,13 +1305,13 @@ fn validate_telegram_bot_references(config: &Config) -> Result<(), ConfigError> 
     }
 
     for (agent_id, agent_config) in &config.agents {
-        if let Some(ref bot_id) = agent_config.telegram_bot {
-            if !bots.contains_key(bot_id) {
-                return Err(ConfigError::AgentTelegramBotNotFound {
-                    agent_id: agent_id.to_string(),
-                    bot_id: bot_id.to_string(),
-                });
-            }
+        if let Some(ref bot_id) = agent_config.telegram_bot
+            && !bots.contains_key(bot_id)
+        {
+            return Err(ConfigError::AgentTelegramBotNotFound {
+                agent_id: agent_id.to_string(),
+                bot_id: bot_id.to_string(),
+            });
         }
     }
 

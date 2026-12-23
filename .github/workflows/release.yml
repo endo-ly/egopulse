@@ -45,7 +45,7 @@ jobs:
         run: echo "head_sha=${{ github.event.workflow_run.head_sha }}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout CI SHA
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.sha.outputs.head_sha }}
           persist-credentials: false
@@ -92,13 +92,13 @@ jobs:
 
     steps:
       - name: Checkout CI SHA
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.compute-version.outputs.head_sha }}
           persist-credentials: false
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "24"
           cache: npm
@@ -112,7 +112,7 @@ jobs:
           npm --prefix web run build
 
       - name: Upload web assets
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: web-assets
           path: web/dist
@@ -148,13 +148,13 @@ jobs:
 
     steps:
       - name: Checkout CI SHA
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.compute-version.outputs.head_sha }}
           persist-credentials: false
 
       - name: Download web assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: web-assets
           path: web/dist
@@ -185,7 +185,7 @@ jobs:
           echo "ASSET_NAME=${ASSET_NAME}" >> "$GITHUB_ENV"
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target.label }}
           path: ${{ env.ASSET_NAME }}
@@ -206,7 +206,7 @@ jobs:
 
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true

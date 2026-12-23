@@ -36,12 +36,12 @@ pub(super) fn validate(
     limit: Option<usize>,
 ) -> Result<ValidatedSearch, RecallError> {
     let tokens = parse_tokens(query)?;
-    if let Some(min_ripple) = min_ripple {
-        if !(MIN_RIPPLE..=MAX_RIPPLE).contains(&min_ripple) {
-            return Err(RecallError::InvalidInput(format!(
-                "min_ripple must be between {MIN_RIPPLE} and {MAX_RIPPLE}"
-            )));
-        }
+    if let Some(min_ripple) = min_ripple
+        && !(MIN_RIPPLE..=MAX_RIPPLE).contains(&min_ripple)
+    {
+        return Err(RecallError::InvalidInput(format!(
+            "min_ripple must be between {MIN_RIPPLE} and {MAX_RIPPLE}"
+        )));
     }
     let limit = limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
@@ -96,10 +96,10 @@ enum Endpoint {
 }
 
 fn parse_endpoint(value: &str, field: &str) -> Result<Endpoint, RecallError> {
-    if value.len() == 10 {
-        if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-            return Ok(Endpoint::Date(date));
-        }
+    if value.len() == 10
+        && let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d")
+    {
+        return Ok(Endpoint::Date(date));
     }
     if let Ok(instant) = DateTime::parse_from_rfc3339(value) {
         return Ok(Endpoint::Instant(instant.with_timezone(&Utc)));
@@ -121,12 +121,12 @@ fn resolve_range(
     let to = to
         .map(|value| resolve_endpoint(value, "to", true, tz))
         .transpose()?;
-    if let (Some(from), Some(to)) = (from, to) {
-        if from >= to {
-            return Err(RecallError::InvalidInput(
-                "from must be earlier than to".to_string(),
-            ));
-        }
+    if let (Some(from), Some(to)) = (from, to)
+        && from >= to
+    {
+        return Err(RecallError::InvalidInput(
+            "from must be earlier than to".to_string(),
+        ));
     }
     Ok((from, to))
 }

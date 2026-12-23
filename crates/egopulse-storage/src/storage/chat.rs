@@ -1014,11 +1014,11 @@ impl Database {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
 
-        if let Some(expected) = expected_revision {
-            if expected != current_revision {
-                tx.rollback()?;
-                return Err(StorageError::SessionSnapshotConflict);
-            }
+        if let Some(expected) = expected_revision
+            && expected != current_revision
+        {
+            tx.rollback()?;
+            return Err(StorageError::SessionSnapshotConflict);
         }
 
         let now = chrono::Utc::now().to_rfc3339();

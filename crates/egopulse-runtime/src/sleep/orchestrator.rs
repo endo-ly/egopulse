@@ -1805,25 +1805,24 @@ fn finalize_published_run_blocking(
 
     let derived_status = db.finalize_sleep_run(&run.id)?;
 
-    if let Some(provider) = provider_name {
-        if let Ok(Some(token_run)) = db.get_sleep_run(&run.id) {
-            if token_run.input_tokens > 0 || token_run.output_tokens > 0 {
-                let provider_name = provider.to_string();
-                egopulse_core::observability::metrics::inc_llm_tokens_total(
-                    "input",
-                    &provider_name,
-                    token_run.input_tokens,
-                );
-                egopulse_core::observability::metrics::inc_llm_tokens_total(
-                    "output",
-                    &provider_name,
-                    token_run.output_tokens,
-                );
-                // Per-call usage is logged by each sleep step's LLM call. The
-                // batch-level aggregate has no single prompt estimate to pair
-                // with, so it is not written to llm_usage_logs.
-            }
-        }
+    if let Some(provider) = provider_name
+        && let Ok(Some(token_run)) = db.get_sleep_run(&run.id)
+        && (token_run.input_tokens > 0 || token_run.output_tokens > 0)
+    {
+        let provider_name = provider.to_string();
+        egopulse_core::observability::metrics::inc_llm_tokens_total(
+            "input",
+            &provider_name,
+            token_run.input_tokens,
+        );
+        egopulse_core::observability::metrics::inc_llm_tokens_total(
+            "output",
+            &provider_name,
+            token_run.output_tokens,
+        );
+        // Per-call usage is logged by each sleep step's LLM call. The
+        // batch-level aggregate has no single prompt estimate to pair
+        // with, so it is not written to llm_usage_logs.
     }
 
     info!(

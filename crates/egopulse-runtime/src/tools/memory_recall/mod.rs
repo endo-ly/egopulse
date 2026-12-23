@@ -427,12 +427,12 @@ fn parse_context_args(
 ) -> Result<(ContextTarget, usize, usize), RecallError> {
     let before = parse_context_bound("before", input.before.unwrap_or(DEFAULT_CONTEXT_WINDOW))?;
     let after = parse_context_bound("after", input.after.unwrap_or(DEFAULT_CONTEXT_WINDOW))?;
-    if let Some(seq) = input.seq {
-        if seq < 1 {
-            return Err(RecallError::InvalidInput(
-                "seq must be 1 or greater".to_string(),
-            ));
-        }
+    if let Some(seq) = input.seq
+        && seq < 1
+    {
+        return Err(RecallError::InvalidInput(
+            "seq must be 1 or greater".to_string(),
+        ));
     }
     let event_id = non_empty(input.event_id.as_deref());
     let target = match (event_id, input.chat_id, input.seq) {

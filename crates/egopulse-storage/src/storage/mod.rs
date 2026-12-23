@@ -977,15 +977,16 @@ impl Database {
         settings: &backup::BackupSettings,
     ) -> Result<Self, StorageError> {
         prepare_db_path(db_path)?;
-        if db_path.exists() && settings.enabled {
-            if let Err(error) = backup::run_startup_backup(db_path, settings, "secret") {
-                return Err(StorageError::MigrationBackupFailed {
-                    detail: format!(
-                        "pre-migration backup for secret db {} failed: {error}",
-                        db_path.display()
-                    ),
-                });
-            }
+        if db_path.exists()
+            && settings.enabled
+            && let Err(error) = backup::run_startup_backup(db_path, settings, "secret")
+        {
+            return Err(StorageError::MigrationBackupFailed {
+                detail: format!(
+                    "pre-migration backup for secret db {} failed: {error}",
+                    db_path.display()
+                ),
+            });
         }
         initialize_database_file(db_path)?;
         let pool = build_secret_pool_and_migrate(db_path)?;

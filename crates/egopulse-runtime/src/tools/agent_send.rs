@@ -291,15 +291,13 @@ impl Tool for AgentSendTool {
             db.get_chat_by_id(chat_id)
         })
         .await;
-        if let Ok(Some(info)) = chat_info {
-            if let Some(adapter) = self.channels.get(&info.channel) {
-                if let Err(error) = adapter
-                    .send_text(&info.external_chat_id, &display_text)
-                    .await
-                {
-                    tracing::warn!(error = %error, "agent_send: failed to display in channel");
-                }
-            }
+        if let Ok(Some(info)) = chat_info
+            && let Some(adapter) = self.channels.get(&info.channel)
+            && let Err(error) = adapter
+                .send_text(&info.external_chat_id, &display_text)
+                .await
+        {
+            tracing::warn!(error = %error, "agent_send: failed to display in channel");
         }
 
         sanitize_tool_result(

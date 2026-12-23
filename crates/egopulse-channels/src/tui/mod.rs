@@ -412,12 +412,12 @@ impl TuiApp {
                 self.transcript.apply_turn_event(event);
             }
             RuntimeEvent::TurnFinished(result) => {
-                if let Err(error) = result {
-                    if self.transcript.active().is_some() {
-                        self.transcript.apply_turn_event(TurnEvent::Error {
-                            message: error.user_message(),
-                        });
-                    }
+                if let Err(error) = result
+                    && self.transcript.active().is_some()
+                {
+                    self.transcript.apply_turn_event(TurnEvent::Error {
+                        message: error.user_message(),
+                    });
                 }
                 self.busy = false;
                 self.status = "Ready".to_string();

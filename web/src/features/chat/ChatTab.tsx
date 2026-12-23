@@ -9,6 +9,7 @@ import { ReadOnlyBanner } from "./ReadOnlyBanner";
 import { Spinner } from "../../shared/ui/Spinner";
 import { parseToolEvent, toolAttachments, toolCaption } from "./toolEvent";
 import { groupConsecutiveTools } from "./toolGroup";
+import type { JSX } from "react";
 import type { TimelineEntry } from "./timelineEntries";
 
 export interface ChatTabProps {

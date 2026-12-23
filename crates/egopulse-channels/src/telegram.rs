@@ -314,10 +314,12 @@ impl TelegramHandler {
         // 人間のメッセージ: require_mention 設定に従う
         if !is_dm {
             let channels = Self::channels(snapshot);
-            if let Some(config) = channels.get(&raw_chat_id) {
-                if config.require_mention && !config.multi_agent && !mentions_bot {
-                    return ReceiveDecision::Reject;
-                }
+            if let Some(config) = channels.get(&raw_chat_id)
+                && config.require_mention
+                && !config.multi_agent
+                && !mentions_bot
+            {
+                return ReceiveDecision::Reject;
             }
         }
 
@@ -991,14 +993,12 @@ async fn handle_message(
         }
     };
 
-    if let Some(photos) = msg.photo() {
-        if let Some(largest) = photos.last() {
-            match download_and_save(&bot, largest.file.id.clone(), "photo.jpg", &workspace_dir)
-                .await
-            {
-                Ok(path) => attachment_paths.push(path),
-                Err(e) => tracing::warn!(error = %e, "Telegram: failed to download photo"),
-            }
+    if let Some(photos) = msg.photo()
+        && let Some(largest) = photos.last()
+    {
+        match download_and_save(&bot, largest.file.id.clone(), "photo.jpg", &workspace_dir).await {
+            Ok(path) => attachment_paths.push(path),
+            Err(e) => tracing::warn!(error = %e, "Telegram: failed to download photo"),
         }
     }
 

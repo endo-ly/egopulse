@@ -511,25 +511,24 @@ impl ToolRegistry {
             };
             return sanitize_tool_result(result, &self.redaction_secrets(context));
         }
-        if let Some(mcp_manager) = &self.mcp_manager {
-            if name.starts_with("mcp_") {
-                let result = {
-                    let scope = self.mcp_scope(context);
-                    let guard = mcp_manager.read().await;
-                    guard.execute_tool_by_name(name, input, &scope).await
-                };
-                if let Some(result) = result {
-                    return sanitize_tool_result(
-                        match result {
-                            Ok(output) => ToolResult::success(output),
-                            Err(error) => ToolResult::error_with_kind(
-                                ToolErrorKind::Upstream,
-                                error.to_string(),
-                            ),
-                        },
-                        &self.redaction_secrets(context),
-                    );
-                }
+        if let Some(mcp_manager) = &self.mcp_manager
+            && name.starts_with("mcp_")
+        {
+            let result = {
+                let scope = self.mcp_scope(context);
+                let guard = mcp_manager.read().await;
+                guard.execute_tool_by_name(name, input, &scope).await
+            };
+            if let Some(result) = result {
+                return sanitize_tool_result(
+                    match result {
+                        Ok(output) => ToolResult::success(output),
+                        Err(error) => {
+                            ToolResult::error_with_kind(ToolErrorKind::Upstream, error.to_string())
+                        }
+                    },
+                    &self.redaction_secrets(context),
+                );
             }
         }
         sanitize_tool_result(
@@ -591,11 +590,11 @@ impl ToolRegistry {
         if let Some(&idx) = self.tool_index.get(name) {
             return self.tools[idx].is_read_only();
         }
-        if name.starts_with("mcp_") {
-            if let Some(mcp_manager) = &self.mcp_manager {
-                let guard = mcp_manager.read().await;
-                return guard.is_tool_read_only(name);
-            }
+        if name.starts_with("mcp_")
+            && let Some(mcp_manager) = &self.mcp_manager
+        {
+            let guard = mcp_manager.read().await;
+            return guard.is_tool_read_only(name);
         }
         false
     }
@@ -610,15 +609,15 @@ impl ToolRegistry {
         if let Some(&idx) = self.tool_index.get(name) {
             return self.tools[idx].idempotency_class();
         }
-        if name.starts_with("mcp_") {
-            if let Some(mcp_manager) = &self.mcp_manager {
-                let guard = mcp_manager.read().await;
-                return if guard.is_tool_read_only(name) {
-                    egopulse_storage::storage::IdempotencyClass::ReadOnly
-                } else {
-                    egopulse_storage::storage::IdempotencyClass::NonIdempotent
-                };
-            }
+        if name.starts_with("mcp_")
+            && let Some(mcp_manager) = &self.mcp_manager
+        {
+            let guard = mcp_manager.read().await;
+            return if guard.is_tool_read_only(name) {
+                egopulse_storage::storage::IdempotencyClass::ReadOnly
+            } else {
+                egopulse_storage::storage::IdempotencyClass::NonIdempotent
+            };
         }
         egopulse_storage::storage::IdempotencyClass::NonIdempotent
     }
