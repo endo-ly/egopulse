@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use chrono::Utc;
-use egopulse_core::speech::media::{AUDIO_MEDIA_TYPES, audio_mime_for_extension};
+use egopulse_core::speech::media::{audio_format_for_extension, audio_mime_for_extension};
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use thiserror::Error;
 
@@ -109,7 +109,7 @@ const FALLBACK_MEDIA_CONTENT_TYPE: &str = "application/octet-stream";
 /// 元ファイル名から、保存用拡張子と Content-Type を決める。
 ///
 /// 大文字小文字は正規化し、英数字以外を含む拡張子や長すぎる拡張子は
-/// `bin` として扱う。返す拡張子は必ず [`AUDIO_MEDIA_TYPES`] または
+/// `bin` として扱う。返す拡張子は必ず登録済みの音声形式または
 /// [`FALLBACK_MEDIA_EXTENSION`] のいずれかになる。
 pub(crate) fn outbound_media_kind(filename: &str) -> (&'static str, &'static str) {
     let Some(extension) = Path::new(filename)
@@ -122,17 +122,14 @@ pub(crate) fn outbound_media_kind(filename: &str) -> (&'static str, &'static str
     if normalized.len() > 8 || !normalized.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
         return (FALLBACK_MEDIA_EXTENSION, FALLBACK_MEDIA_CONTENT_TYPE);
     }
-    AUDIO_MEDIA_TYPES
-        .iter()
-        .copied()
-        .find(|(known, _)| known.eq_ignore_ascii_case(&normalized))
+    audio_format_for_extension(&normalized)
         .unwrap_or((FALLBACK_MEDIA_EXTENSION, FALLBACK_MEDIA_CONTENT_TYPE))
 }
 
 /// 保存済み添付の拡張子から Content-Type を返す。
 ///
 /// `bin` はダウンロード用の `application/octet-stream`、それ以外は
-/// [`AUDIO_MEDIA_TYPES`] に登録済みの形式だけを受け付ける。
+/// 登録済みの音声形式だけを受け付ける。
 pub(crate) fn attachment_content_type(extension: &str) -> Option<&'static str> {
     if extension.eq_ignore_ascii_case(FALLBACK_MEDIA_EXTENSION) {
         return Some(FALLBACK_MEDIA_CONTENT_TYPE);

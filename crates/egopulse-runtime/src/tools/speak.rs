@@ -346,11 +346,14 @@ mod tests {
 
     #[test]
     fn definition_requires_text_and_exposes_caption() {
+        // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let harness = harness(dir.path(), false, 220);
 
+        // Act
         let definition = harness.tool.definition();
 
+        // Assert
         assert_eq!(definition.name, "speak");
         assert_eq!(definition.parameters["required"], json!(["text"]));
         assert!(definition.parameters["properties"].get("text").is_some());
@@ -359,9 +362,11 @@ mod tests {
 
     #[test]
     fn availability_follows_each_agents_voice_configuration() {
+        // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let harness = harness(dir.path(), false, 220);
 
+        // Act / Assert
         assert!(harness.tool.is_available_for_agent("default"));
         assert!(!harness.tool.is_available_for_agent("mute"));
         assert!(!harness.tool.is_available_for_agent("ghost"));
@@ -444,15 +449,18 @@ mod tests {
 
     #[tokio::test]
     async fn execute_requires_text() {
+        // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let harness = harness(dir.path(), false, 220);
         let context = context(&harness);
 
+        // Act
         let missing = harness.tool.execute(json!({}), &context).await;
+        let blank = harness.tool.execute(json!({"text": "   "}), &context).await;
+
+        // Assert
         assert!(missing.is_error);
         assert_eq!(missing.content, "Missing required parameter: text");
-
-        let blank = harness.tool.execute(json!({"text": "   "}), &context).await;
         assert!(blank.is_error);
         assert_eq!(blank.error_kind, Some(ToolErrorKind::InvalidInput));
     }

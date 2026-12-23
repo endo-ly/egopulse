@@ -16,12 +16,18 @@ pub const AUDIO_MEDIA_TYPES: &[(&str, &str)] = &[
     ("webm", "audio/webm"),
 ];
 
-/// Returns the MIME type registered for `ext`, ignoring ASCII case.
-pub fn audio_mime_for_extension(ext: &str) -> Option<&'static str> {
+/// Returns the `(extension, mime_type)` pair registered for `ext`, ignoring
+/// ASCII case.
+pub fn audio_format_for_extension(ext: &str) -> Option<(&'static str, &'static str)> {
     AUDIO_MEDIA_TYPES
         .iter()
         .find(|(known, _)| known.eq_ignore_ascii_case(ext))
-        .map(|(_, mime_type)| *mime_type)
+        .copied()
+}
+
+/// Returns the MIME type registered for `ext`, ignoring ASCII case.
+pub fn audio_mime_for_extension(ext: &str) -> Option<&'static str> {
+    audio_format_for_extension(ext).map(|(_, mime_type)| mime_type)
 }
 
 /// Detects an audio format from its leading bytes.

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::AssetStore;
 use crate::error::StorageError;
 use crate::ports::speech::SynthesizedAudio;
-use crate::speech::media::AUDIO_MEDIA_TYPES;
+use crate::speech::media::{AUDIO_MEDIA_TYPES, audio_format_for_extension};
 
 /// Name prefix of files that are still being written.
 const TEMP_PREFIX: &str = ".tmp-";
@@ -53,14 +53,6 @@ fn validate_audio_key(key: &str) -> Result<(), StorageError> {
             "audio asset key must be 64 lowercase hex characters".to_string(),
         ))
     }
-}
-
-/// Returns the canonical (lowercase) extension and MIME type for `ext`.
-fn canonical_audio_extension(ext: &str) -> Option<(&'static str, &'static str)> {
-    AUDIO_MEDIA_TYPES
-        .iter()
-        .find(|(known, _)| known.eq_ignore_ascii_case(ext))
-        .copied()
 }
 
 fn write_atomic(dir: &Path, destination: &Path, bytes: &[u8]) -> Result<(), StorageError> {
@@ -329,7 +321,7 @@ impl AssetStore {
         max_bytes: u64,
     ) -> Result<(), StorageError> {
         validate_audio_key(asset_key)?;
-        let Some((extension, mime_type)) = canonical_audio_extension(&audio.extension) else {
+        let Some((extension, mime_type)) = audio_format_for_extension(&audio.extension) else {
             return Err(StorageError::InvalidAsset(
                 "unsupported audio extension".to_string(),
             ));

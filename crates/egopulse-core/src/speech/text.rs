@@ -584,8 +584,8 @@ fn inline_chars_to_speech(chars: &[char], depth: usize) -> String {
 }
 
 fn text_starts_with(chars: &[char], start: usize, prefix: &str) -> bool {
-    let prefix: Vec<char> = prefix.chars().collect();
-    chars.len() - start >= prefix.len() && chars[start..start + prefix.len()] == prefix[..]
+    let mut rest = chars[start..].iter();
+    prefix.chars().all(|c| rest.next() == Some(&c))
 }
 
 fn find_strikethrough_close(chars: &[char], inner_start: usize) -> Option<usize> {
