@@ -84,7 +84,10 @@ const ERROR_TEXT: Record<string, string> = {
   message_not_found: "This message is no longer available.",
   message_not_speakable: "This message can't be read aloud.",
   voice_not_configured: "No voice is configured for this agent.",
+  voice_file_not_found: "The voice file for this agent is missing.",
   no_speakable_text: "There is no text to read aloud.",
+  speech_timeout: "Speech synthesis took too long.",
+  speech_provider_failed: "The speech engine failed.",
   speech_plan_not_found: "Playback expired. Press Play to start again.",
 };
 

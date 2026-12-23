@@ -4,7 +4,7 @@ use std::path::Path;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::{HeaderValue, Response, StatusCode, header};
+use axum::http::{HeaderValue, Response, header};
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -14,10 +14,10 @@ use egopulse_core::ports::channel::PreparedAttachment;
 
 use super::{ApiError, WebState, internal_error, not_found};
 
-/// Attachments are private conversation content. Keep them out of persistent
-/// browser caches; the Web UI already holds the fetched Blob for the mounted
-/// card and fetches again when the file is needed later.
-const ATTACHMENT_CACHE_CONTROL: &str = "private, no-store";
+/// Attachments and spoken messages are private conversation content. Keep them
+/// out of persistent browser caches; the Web UI already holds the fetched Blob
+/// and fetches again when the file is needed later.
+const MEDIA_CACHE_CONTROL: &str = "private, no-store";
 
 /// Upper bound for one Web attachment snapshot.
 ///
@@ -149,35 +149,50 @@ pub(super) async fn get_attachment(
         return Err(not_found("attachment_not_found"));
     }
 
+    let mut response = build_media_response(
+        Body::from_stream(ReaderStream::new(file)),
+        content_type,
+        Some(&id),
+    )?;
+    response
+        .headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(metadata.len()));
+    Ok(response)
+}
+
+/// Builds the response for private media: never cached or sniffed, audio
+/// inline for playback and everything else a download.
+pub(super) fn build_media_response(
+    body: impl Into<Body>,
+    content_type: &str,
+    filename: Option<&str>,
+) -> Result<Response<Body>, ApiError> {
     let disposition = if content_type.starts_with("audio/") {
         "inline"
     } else {
         "attachment"
     };
-    let mut response = Response::new(Body::from_stream(ReaderStream::new(file)));
-    *response.status_mut() = StatusCode::OK;
+    let disposition = match filename {
+        Some(name) => format!("{disposition}; filename=\"{name}\""),
+        None => disposition.to_string(),
+    };
+    let header_value = |value: &str| {
+        HeaderValue::from_str(value).map_err(|error| {
+            tracing::warn!(%error, "invalid media header");
+            internal_error()
+        })
+    };
+
+    let mut response = Response::new(body.into());
     let headers = response.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    headers.insert(
-        header::CONTENT_LENGTH,
-        HeaderValue::from_str(&metadata.len().to_string()).map_err(|error| {
-            tracing::warn!(%error, attachment_id = %id, "invalid attachment length");
-            internal_error()
-        })?,
-    );
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("{disposition}; filename=\"{id}\"")).map_err(|error| {
-            tracing::warn!(%error, attachment_id = %id, "invalid attachment disposition");
-            internal_error()
-        })?,
-    );
+    headers.insert(header::CONTENT_TYPE, header_value(content_type)?);
+    headers.insert(header::CONTENT_DISPOSITION, header_value(&disposition)?);
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(ATTACHMENT_CACHE_CONTROL),
+        HeaderValue::from_static(MEDIA_CACHE_CONTROL),
     );
     headers.insert(
-        "x-content-type-options",
+        header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
     Ok(response)

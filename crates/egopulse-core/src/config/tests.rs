@@ -4458,6 +4458,10 @@ fn speech_config_rejects_invalid_sections() {
             "max_concurrency",
         ),
         (
+            "speech:\n  tts:\n    max_concurrency: 33\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string(),
+            "max_concurrency",
+        ),
+        (
             "speech:\n  tts:\n    max_chunk_chars: 19\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string(),
             "max_chunk_chars",
         ),

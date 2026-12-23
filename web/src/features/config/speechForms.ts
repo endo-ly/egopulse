@@ -67,7 +67,7 @@ export function speechTarget(config: RuntimeConfig): EditTarget {
         options: () => tts.providers.map((provider) => ({ value: provider.id, label: provider.id })),
         hint: "Used by voices that do not name a provider.",
       },
-      { key: "max_concurrency", label: "Parallel syntheses", kind: "number", min: 1, visible: enabled },
+      { key: "max_concurrency", label: "Parallel syntheses", kind: "number", min: 1, max: 32, visible: enabled },
       {
         key: "max_chunk_chars",
         label: "Chunk length",

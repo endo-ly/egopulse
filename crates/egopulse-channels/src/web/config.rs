@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -22,13 +23,17 @@ use egopulse_core::config::secret_ref::{
     EnvOrigin, ResolvedValue, env_resolved_value, provider_api_key_env_name,
 };
 use egopulse_core::config::{
-    AgentId, BotId, Config, LlmSettingSource, ModelConfig, ProviderId, default_config_path,
-    parse_duration,
+    AgentId, AgentVoiceConfig, BotId, Config, LlmSettingSource, ModelConfig, ProviderId,
+    default_config_path, parse_duration,
 };
 use egopulse_core::error::{ConfigError, EgoPulseError};
 use egopulse_runtime::tools::mcp::{McpServerConfig, configured_server_definitions};
 
 use super::{ApiError, ApiResult, WebState, api_error, bad_request, internal_error, not_found};
+
+mod speech;
+
+pub(super) use speech::api_patch_speech_tts;
 
 /// Replacement shown for every secret value in the masked YAML.
 const MASK: &str = "********";
@@ -48,7 +53,18 @@ const MASK: &str = "********";
 pub(super) async fn api_get_config(State(state): State<WebState>) -> ApiResult {
     let path = config_path(&state)?;
     let snapshot = state.turn.config_manager.current_blocking();
-    Ok(Json(config_payload(&snapshot, &path)))
+    config_response(snapshot, path).await
+}
+
+/// Builds the payload off the async runtime: agent voices read the filesystem.
+async fn config_response(snapshot: Arc<ConfigSnapshot>, path: PathBuf) -> ApiResult {
+    tokio::task::spawn_blocking(move || config_payload(&snapshot, &path))
+        .await
+        .map(Json)
+        .map_err(|error| {
+            tracing::warn!(%error, "config payload task failed");
+            internal_error()
+        })
 }
 
 fn config_payload(snapshot: &ConfigSnapshot, path: &std::path::Path) -> Value {
@@ -63,6 +79,7 @@ fn config_payload(snapshot: &ConfigSnapshot, path: &std::path::Path) -> Value {
         "general": general_payload(config),
         "agents": agents_payload(config),
         "providers": providers_payload(config),
+        "speech": { "tts": speech::tts_payload(config) },
         "channels": channels_payload(config),
         "sleep": sleep_payload(config),
         "pulse": {
@@ -199,6 +216,8 @@ fn agents_payload(config: &Config) -> Vec<Value> {
                 "telegram_bot": agent.telegram_bot.as_ref().map(BotId::as_str),
                 "effective": effective,
                 "profiles": profiles,
+                "voice": speech::voice_payload(config, id),
+                "available_voice_files": speech::available_voice_files(config, id),
             })
         })
         .collect()
@@ -689,6 +708,7 @@ pub(super) async fn api_patch_general(
         }
         Ok(Vec::new())
     })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -705,9 +725,11 @@ pub(super) struct AgentPatch {
     discord_bot: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     telegram_bot: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    voice: Option<Option<speech::AgentVoicePatch>>,
 }
 
-/// Updates one agent's model, behavior, and bot bindings.
+/// Updates one agent's model, behavior, voice, and bot bindings.
 ///
 /// # Errors
 ///
@@ -742,8 +764,12 @@ pub(super) async fn api_patch_agent(
         if let Some(bot) = patch.telegram_bot {
             agent.telegram_bot = clean(bot).map(|b| BotId::new(&b));
         }
+        if let Some(voice) = patch.voice {
+            agent.voice = voice.map(AgentVoiceConfig::from);
+        }
         Ok(Vec::new())
     })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -784,46 +810,13 @@ pub(super) async fn api_patch_provider(
             .get(&id)
             .map(|provider| provider.api_key.clone())
             .ok_or_else(|| not_found("provider_not_found"))?;
-        let process_managed = matches!(
-            &current_api_key,
-            Some(ResolvedValue::EnvRef {
-                origin: EnvOrigin::Process,
-                ..
-            })
-        );
-        let replacing = matches!(&patch.api_key, Some(ApiKeyChange::Replace { .. }));
-        let removing = matches!(&patch.api_key, Some(ApiKeyChange::Remove));
-        if (replacing || removing) && process_managed {
-            return Err(bad_request("api_key_managed_by_process_env"));
-        }
-
-        let replacement = match &patch.api_key {
-            Some(ApiKeyChange::Replace { value }) => {
-                let value = value.trim();
-                if value.is_empty() {
-                    return Err(bad_request("empty_api_key"));
-                }
-                let env_name = replacement_provider_api_key_env_name(
-                    config,
-                    id.as_str(),
-                    current_api_key.as_ref(),
-                )?;
-                Some((env_name, value.to_string()))
-            }
-            _ => None,
-        };
-        let removed_dotenv_keys = if removing {
-            match &current_api_key {
-                Some(ResolvedValue::EnvRef {
-                    id: env_id,
-                    origin: EnvOrigin::Dotenv,
-                    ..
-                }) => vec![env_id.clone()],
-                _ => Vec::new(),
-            }
-        } else {
-            Vec::new()
-        };
+        let api_key = changed_api_key(
+            config,
+            id.as_str(),
+            current_api_key.as_ref(),
+            patch.api_key.as_ref(),
+        )?;
+        let previous_dotenv_keys = dotenv_key(current_api_key.as_ref()).into_iter().collect();
 
         let provider = config
             .providers
@@ -855,13 +848,10 @@ pub(super) async fn api_patch_provider(
                 .entry(provider.default_model.clone())
                 .or_insert_with(ModelConfig::default);
         }
-        if let Some((env_name, value)) = replacement {
-            provider.api_key = Some(env_resolved_value(env_name, value));
-        } else if removing {
-            provider.api_key = None;
-        }
-        Ok(removed_dotenv_keys)
+        provider.api_key = api_key;
+        Ok(previous_dotenv_keys)
     })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -920,6 +910,7 @@ pub(super) async fn api_patch_sleep(
         }
         Ok(Vec::new())
     })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -944,11 +935,13 @@ pub(super) async fn api_patch_pulse(
         }
         Ok(Vec::new())
     })
+    .await
 }
 
 /// Copies the current config, lets `edit` change it, and applies the result
-/// through the single update boundary.
-fn apply(
+/// through the single update boundary. `edit` returns the `.env` keys it may
+/// have left unused; they are deleted unless the result still refers to them.
+async fn apply(
     state: &WebState,
     expected_fingerprint: &str,
     edit: impl FnOnce(&mut Config) -> Result<Vec<String>, ApiError>,
@@ -964,7 +957,52 @@ fn apply(
             &removed_dotenv_keys,
         )
         .map_err(map_update_error)?;
-    Ok(Json(config_payload(&updated, &path)))
+    config_response(updated, path).await
+}
+
+/// The key a secret slot holds after `change`. A replaced key is referenced
+/// from `.env` under a name derived from `key_owner`.
+fn changed_api_key(
+    config: &Config,
+    key_owner: &str,
+    current: Option<&ResolvedValue>,
+    change: Option<&ApiKeyChange>,
+) -> Result<Option<ResolvedValue>, ApiError> {
+    let Some(change) = change else {
+        return Ok(current.cloned());
+    };
+    if matches!(
+        current,
+        Some(ResolvedValue::EnvRef {
+            origin: EnvOrigin::Process,
+            ..
+        })
+    ) {
+        return Err(bad_request("api_key_managed_by_process_env"));
+    }
+    match change {
+        ApiKeyChange::Remove => Ok(None),
+        ApiKeyChange::Replace { value } => {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(bad_request("empty_api_key"));
+            }
+            let env_name = replacement_provider_api_key_env_name(config, key_owner, current)?;
+            Ok(Some(env_resolved_value(env_name, value)))
+        }
+    }
+}
+
+/// The `.env` entry backing `key`, if any.
+fn dotenv_key(key: Option<&ResolvedValue>) -> Option<String> {
+    match key {
+        Some(ResolvedValue::EnvRef {
+            id,
+            origin: EnvOrigin::Dotenv,
+            ..
+        }) => Some(id.clone()),
+        _ => None,
+    }
 }
 
 /// Whether the process environment currently supplies a non-empty value for

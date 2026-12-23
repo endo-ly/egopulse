@@ -35,6 +35,9 @@ mod metrics;
 mod pulse;
 mod sessions;
 mod sleep;
+mod speech;
+#[cfg(test)]
+mod speech_tests;
 mod stream;
 pub(crate) mod webhooks;
 mod ws;
@@ -556,11 +559,23 @@ fn build_router(web_state: WebState) -> Router {
             "/api/config/providers/{provider_id}",
             patch(config::api_patch_provider),
         )
+        .route(
+            "/api/config/speech/tts",
+            patch(config::api_patch_speech_tts),
+        )
         .route("/api/config/sleep", patch(config::api_patch_sleep))
         .route("/api/config/pulse", patch(config::api_patch_pulse))
         .route("/api/sessions", get(sessions::list_sessions))
         .route("/api/sessions/{chat_id}", patch(sessions::update_session))
         .route("/api/history", get(sessions::get_history))
+        .route(
+            "/api/sessions/{chat_id}/messages/{message_id}/speech",
+            post(speech::create_message_speech_plan),
+        )
+        .route(
+            "/api/speech/plans/{plan_id}/chunks/{index}",
+            get(speech::get_speech_chunk),
+        )
         .route("/api/attachments/{id}", get(attachments::get_attachment))
         .route("/api/send_stream", post(stream::api_send_stream))
         .route("/api/stream", get(stream::api_stream))

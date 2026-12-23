@@ -1727,9 +1727,9 @@ fn env_var_name(literal: &str) -> Option<&str> {
 
 fn validate_speech_config(config: &Config) -> Result<(), ConfigError> {
     if let Some(tts) = &config.speech.tts {
-        if tts.max_concurrency == 0 {
+        if !(1..=32).contains(&tts.max_concurrency) {
             return Err(invalid_speech(
-                "speech.tts.max_concurrency must be at least 1",
+                "speech.tts.max_concurrency must be between 1 and 32",
             ));
         }
         if !(20..=2000).contains(&tts.max_chunk_chars) {
