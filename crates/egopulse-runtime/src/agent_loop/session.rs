@@ -134,10 +134,10 @@ fn tool_result_message(call_id: &str, output: &str) -> Message {
 }
 
 fn persisted_tool_result_message(call: &StoredToolCall) -> Message {
-    if call.state == ToolState::Succeeded {
-        if let Some(output) = call.tool_output.as_deref() {
-            return tool_result_message(&call.id, output);
-        }
+    if call.state == ToolState::Succeeded
+        && let Some(output) = call.tool_output.as_deref()
+    {
+        return tool_result_message(&call.id, output);
     }
 
     let error = call.error_message.as_deref().unwrap_or_else(|| {

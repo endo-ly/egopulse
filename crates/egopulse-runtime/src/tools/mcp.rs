@@ -1285,12 +1285,11 @@ mod tests {
         let _cleanup = TestProcessGroup(parent);
         let child = timeout(Duration::from_secs(2), async {
             loop {
-                if let Ok(text) = std::fs::read_to_string(&pid_file) {
-                    if let Ok(pid) = text.trim().parse::<u32>() {
-                        if !process_running(parent) {
-                            break pid;
-                        }
-                    }
+                if let Ok(text) = std::fs::read_to_string(&pid_file)
+                    && let Ok(pid) = text.trim().parse::<u32>()
+                    && !process_running(parent)
+                {
+                    break pid;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

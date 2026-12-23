@@ -384,14 +384,14 @@ fn cleanup_stale_temp_files(memory_dir: &Path) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if name.to_string_lossy().ends_with(".tmp") {
-            if let Err(error) = std::fs::remove_file(entry.path()) {
-                warn!(
-                    error = %error,
-                    path = %entry.path().display(),
-                    "could not remove stale memory temp file"
-                );
-            }
+        if name.to_string_lossy().ends_with(".tmp")
+            && let Err(error) = std::fs::remove_file(entry.path())
+        {
+            warn!(
+                error = %error,
+                path = %entry.path().display(),
+                "could not remove stale memory temp file"
+            );
         }
     }
 }

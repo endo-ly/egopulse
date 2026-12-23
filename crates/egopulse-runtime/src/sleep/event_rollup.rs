@@ -341,14 +341,13 @@ pub(crate) fn plan_week_rollup_updates(
         .collect();
 
     // 1. New closed week (W-1)
-    if let Some(w1) = recent.first() {
-        if !existing_week_keys.contains(w1.week_key.as_str())
-            && count_events_in_period(&input.events, &w1.period_start, &w1.period_end_exclusive) > 0
-        {
-            let key = format!("week:{}", w1.week_key);
-            if seen_keys.insert(key) {
-                requests.push(make_week_request(w1, "closed_week", None));
-            }
+    if let Some(w1) = recent.first()
+        && !existing_week_keys.contains(w1.week_key.as_str())
+        && count_events_in_period(&input.events, &w1.period_start, &w1.period_end_exclusive) > 0
+    {
+        let key = format!("week:{}", w1.week_key);
+        if seen_keys.insert(key) {
+            requests.push(make_week_request(w1, "closed_week", None));
         }
     }
 

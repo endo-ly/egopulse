@@ -135,12 +135,11 @@ pub(crate) fn validate_url(url: &str, config: &WebFetchConfig) -> Result<Url, Ur
         return Err(UrlValidationError::HostNotInAllowlist(host.to_string()));
     }
 
-    if !config.allow_private_ips {
-        if let Ok(ip) = host.parse::<IpAddr>() {
-            if is_blocked_ip(ip) {
-                return Err(UrlValidationError::PrivateIpBlocked(ip.to_string()));
-            }
-        }
+    if !config.allow_private_ips
+        && let Ok(ip) = host.parse::<IpAddr>()
+        && is_blocked_ip(ip)
+    {
+        return Err(UrlValidationError::PrivateIpBlocked(ip.to_string()));
     }
 
     Ok(parsed)

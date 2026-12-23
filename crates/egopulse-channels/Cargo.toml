@@ -2,7 +2,7 @@
 name = "egopulse-channels"
 version = "2026.12.19"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/endo-ly/egopulse"
 build = "build.rs"
@@ -46,7 +46,7 @@ yaml_serde = "0.10"
 egopulse-core = { path = "../egopulse-core", features = ["test-support"] }
 egopulse-storage = { path = "../egopulse-storage", features = ["test-support"] }
 egopulse-runtime = { path = "../egopulse-runtime", features = ["test-support"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serial_test = "3.4"
 tempfile = "3.27"
 tokio = { version = "1.52", features = ["test-util"] }

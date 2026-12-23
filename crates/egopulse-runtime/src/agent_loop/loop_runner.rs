@@ -419,8 +419,8 @@ impl<'a> AgentLoop<'a> {
                         ModelStep::MalformedToolCalls(response) => {
                             // Retry on a fresh upstream assignment without
                             // changing the conversation identity.
-                            if strip_thinking(response.content.trim()).trim().is_empty() {
-                                if let Err(error) = self
+                            if strip_thinking(response.content.trim()).trim().is_empty()
+                                && let Err(error) = self
                                     .state
                                     .rotate_upstream_session(
                                         self.context,
@@ -428,13 +428,12 @@ impl<'a> AgentLoop<'a> {
                                         &self.prepared.config_snapshot,
                                     )
                                     .await
-                                {
-                                    warn!(
-                                        error = %error,
-                                        chat_id = self.prepared.chat_id,
-                                        "failed to rotate upstream session after malformed tool calls"
-                                    );
-                                }
+                            {
+                                warn!(
+                                    error = %error,
+                                    chat_id = self.prepared.chat_id,
+                                    "failed to rotate upstream session after malformed tool calls"
+                                );
                             }
                             evaluate_malformed_response(
                                 &response.content,

@@ -429,20 +429,21 @@ async fn validate_resume_target(
         }
     };
 
-    if let Some(fingerprint) = &run.config_fingerprint {
-        if !fingerprint.is_empty() && fingerprint != &snapshot.fingerprint {
-            fail_resume_permanently(
-                runtime,
-                scope,
-                turn_id,
-                expected_state,
-                "config fingerprint mismatch on resume",
-            )
-            .await;
-            return Err(EgoPulseError::Storage(StorageError::CorruptData(
-                "config fingerprint mismatch on resume".to_string(),
-            )));
-        }
+    if let Some(fingerprint) = &run.config_fingerprint
+        && !fingerprint.is_empty()
+        && fingerprint != &snapshot.fingerprint
+    {
+        fail_resume_permanently(
+            runtime,
+            scope,
+            turn_id,
+            expected_state,
+            "config fingerprint mismatch on resume",
+        )
+        .await;
+        return Err(EgoPulseError::Storage(StorageError::CorruptData(
+            "config fingerprint mismatch on resume".to_string(),
+        )));
     }
 
     let Some(input_message_id) = run.input_message_id.clone() else {

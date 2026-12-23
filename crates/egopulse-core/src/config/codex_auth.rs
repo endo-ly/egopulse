@@ -82,10 +82,10 @@ pub fn resolve_codex_auth() -> Result<CodexAuth, ConfigError> {
 
     {
         let guard = AUTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((instant, cached)) = guard.as_ref() {
-            if instant.elapsed() < CODEX_AUTH_TTL {
-                return Ok(cached.clone());
-            }
+        if let Some((instant, cached)) = guard.as_ref()
+            && instant.elapsed() < CODEX_AUTH_TTL
+        {
+            return Ok(cached.clone());
         }
     }
 
@@ -298,13 +298,13 @@ pub async fn force_refresh_codex_token(http: &reqwest::Client) {
             "access_token".to_string(),
             serde_json::Value::String(refresh_resp.access_token),
         );
-        if let Some(new_refresh) = refresh_resp.refresh_token {
-            if !new_refresh.trim().is_empty() {
-                tokens_obj.insert(
-                    "refresh_token".to_string(),
-                    serde_json::Value::String(new_refresh),
-                );
-            }
+        if let Some(new_refresh) = refresh_resp.refresh_token
+            && !new_refresh.trim().is_empty()
+        {
+            tokens_obj.insert(
+                "refresh_token".to_string(),
+                serde_json::Value::String(new_refresh),
+            );
         }
     }
 
@@ -359,15 +359,15 @@ fn now_timestamp() -> i64 {
 }
 
 fn expand_tilde(input: &str) -> String {
-    if let Some(rest) = input.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return format!("{home}/{rest}");
-        }
+    if let Some(rest) = input.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return format!("{home}/{rest}");
     }
-    if input == "~" {
-        if let Ok(home) = std::env::var("HOME") {
-            return home;
-        }
+    if input == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return home;
     }
     input.to_string()
 }

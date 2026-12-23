@@ -51,10 +51,8 @@ pub fn collect_config_secrets(config: &Config) -> Vec<(String, String)> {
         .providers
         .keys()
         .any(|name| is_codex_provider(name.as_str()));
-    if has_codex {
-        if let Ok(auth) = resolve_codex_auth() {
-            secrets.push(("codex.bearer_token".to_string(), auth.bearer_token));
-        }
+    if has_codex && let Ok(auth) = resolve_codex_auth() {
+        secrets.push(("codex.bearer_token".to_string(), auth.bearer_token));
     }
     secrets.retain(|(_, value)| !value.is_empty());
     secrets.sort_by(|left, right| left.0.cmp(&right.0));

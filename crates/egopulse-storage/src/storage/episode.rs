@@ -341,25 +341,25 @@ impl Database {
                     event.experienced_at,
                 ))
             })?;
-            if let Some(start) = from_ts.as_ref() {
-                if event_ts < *start {
-                    tx.rollback()?;
-                    return Err(StorageError::InvalidInput(format!(
-                        "event experienced_at '{}' is before range start '{}'",
-                        event.experienced_at,
-                        from.unwrap_or_default(),
-                    )));
-                }
+            if let Some(start) = from_ts.as_ref()
+                && event_ts < *start
+            {
+                tx.rollback()?;
+                return Err(StorageError::InvalidInput(format!(
+                    "event experienced_at '{}' is before range start '{}'",
+                    event.experienced_at,
+                    from.unwrap_or_default(),
+                )));
             }
-            if let Some(end) = to_ts.as_ref() {
-                if event_ts >= *end {
-                    tx.rollback()?;
-                    return Err(StorageError::InvalidInput(format!(
-                        "event experienced_at '{}' is at or beyond range end '{}'",
-                        event.experienced_at,
-                        to.unwrap_or_default(),
-                    )));
-                }
+            if let Some(end) = to_ts.as_ref()
+                && event_ts >= *end
+            {
+                tx.rollback()?;
+                return Err(StorageError::InvalidInput(format!(
+                    "event experienced_at '{}' is at or beyond range end '{}'",
+                    event.experienced_at,
+                    to.unwrap_or_default(),
+                )));
             }
             tx.execute(
                 "INSERT INTO episode_events

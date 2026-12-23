@@ -485,14 +485,12 @@ impl TurnScheduler {
         // dispatcher can re-scan the DB without a separate dedup set and
         // without enqueueing duplicates. Empty turn IDs (e.g. agent_send) are
         // never deduplicated — each is independent.
-        if !turn_id.is_empty() {
-            if let Some(slot) = inner.slots.get(&session_key) {
-                if slot.current_turn_id.as_deref() == Some(turn_id.as_str())
-                    || slot.queue.iter().any(|t| t.turn_id == turn_id)
-                {
-                    return ScheduleResult::AlreadyOwned;
-                }
-            }
+        if !turn_id.is_empty()
+            && let Some(slot) = inner.slots.get(&session_key)
+            && (slot.current_turn_id.as_deref() == Some(turn_id.as_str())
+                || slot.queue.iter().any(|t| t.turn_id == turn_id))
+        {
+            return ScheduleResult::AlreadyOwned;
         }
 
         // Idle (no slot or slot not busy): start immediately.

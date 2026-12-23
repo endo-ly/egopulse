@@ -2,7 +2,7 @@
 name = "egopulse-runtime"
 version = "2026.12.19"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/endo-ly/egopulse"
 
@@ -22,8 +22,8 @@ egopulse-storage = { path = "../egopulse-storage" }
 futures-util = "0.3"
 htmd = "0.5"
 libc = "0.2"
-metrics = "0.24"
-process-wrap = { version = "10", features = ["tokio1"] }
+metrics = "0.25"
+process-wrap = { version = "11", features = ["tokio1"] }
 rand = "0.10"
 dom_smoothie = "0.20"
 regex = "1"
@@ -49,7 +49,7 @@ url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 egopulse-core = { path = "../egopulse-core", features = ["test-support"] }
 egopulse-storage = { path = "../egopulse-storage", features = ["test-support"] }

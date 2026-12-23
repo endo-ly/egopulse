@@ -761,12 +761,13 @@ impl Handler {
             return ReceiveDecision::Accept { reset_chain: false };
         }
 
-        if !is_dm {
-            if let Some(config) = channels.get(&channel_id) {
-                if config.require_mention && !config.multi_agent && !mentions_bot {
-                    return ReceiveDecision::Reject;
-                }
-            }
+        if !is_dm
+            && let Some(config) = channels.get(&channel_id)
+            && config.require_mention
+            && !config.multi_agent
+            && !mentions_bot
+        {
+            return ReceiveDecision::Reject;
         }
 
         ReceiveDecision::Accept { reset_chain: true }
