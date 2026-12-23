@@ -71,14 +71,6 @@ feature-depth = 1
 # output a note when they are encountered.
 # The advisory policy lives only here: CI checks advisories with cargo deny.
 ignore = [
-    # serenity 0.12.x pins rustls 0.22 → rustls-webpki 0.102.8
-    "RUSTSEC-2026-0049",
-    "RUSTSEC-2026-0098",
-    "RUSTSEC-2026-0099",
-    "RUSTSEC-2026-0104",
-    "RUSTSEC-2026-0346",
-    "RUSTSEC-2026-0349",
-    "RUSTSEC-2026-0382",
     # teloxide 0.17 -> aquamarine 0.6 -> proc-macro-error2 2.0.1;
     # upstream currently has no maintained upgrade path
     "RUSTSEC-2026-0173",
@@ -253,7 +245,9 @@ unknown-git = "warn"
 # if not specified. If it is specified but empty, no registries are allowed.
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # List of URLs for allowed Git repositories
-allow-git = []
+allow-git = [
+    "https://github.com/serenity-rs/serenity.git",
+]
 
 [sources.allow-org]
 # github.com organizations to allow git sources for
