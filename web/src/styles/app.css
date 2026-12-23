@@ -1047,7 +1047,7 @@
     .code-block-action,
     .doc-card-action,
     .timeline-filter,
-    .message-copy-btn,
+    .message-action-btn,
     .timeline-day-entry.search-highlight > .message-row {
       transition-duration: 0.01ms;
     }
@@ -3706,12 +3706,13 @@
 
   .message-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: var(--space-xs);
     margin-top: 6px;
   }
 
-  .message-copy-btn {
+  .message-action-btn {
     display: inline-flex;
     align-items: center;
     gap: 5px;
@@ -3730,33 +3731,38 @@
   }
 
   @media (hover: hover) {
-    .message-copy-btn {
+    .message-action-btn {
       opacity: 0;
     }
 
-    .message-row:hover .message-copy-btn,
-    .message-row:focus-within .message-copy-btn,
-    .message-copy-btn[data-feedback="true"] {
+    .message-row:hover .message-action-btn,
+    .message-row:focus-within .message-action-btn,
+    .message-action-btn[data-feedback="true"] {
       opacity: 1;
     }
   }
 
   @media (hover: none) {
-    .message-copy-btn {
+    .message-action-btn {
       opacity: 0.75;
     }
   }
 
   @media (pointer: coarse) {
-    .message-copy-btn {
+    .message-action-btn {
       min-height: 36px;
       padding: 4px var(--space-md);
     }
   }
 
-  .message-copy-btn:hover {
+  .message-action-btn:hover {
     color: var(--color-text);
     background: var(--color-row-hover);
+  }
+
+  .message-speech-error {
+    color: var(--color-danger);
+    font-size: var(--text-xs);
   }
 
   .bubble-system .message-body {

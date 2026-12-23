@@ -48,7 +48,7 @@ export async function apiFetch<T>(
 }
 
 /** Fetches an authorized binary response (e.g. agent avatars for <img> tags). */
-export async function apiFetchBlob(path: string, authToken: string): Promise<Blob> {
-  const response = await request(path, authToken);
+export async function apiFetchBlob(path: string, authToken: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await request(path, authToken, { signal });
   return response.blob();
 }

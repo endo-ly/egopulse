@@ -54,6 +54,8 @@ export function runtimeConfig(): RuntimeConfig {
           model_source: "agent",
         },
         profiles: [],
+        voice: null,
+        available_voice_files: [],
       },
     ],
     providers: [
@@ -80,6 +82,16 @@ export function runtimeConfig(): RuntimeConfig {
         used_by: ["lyre"],
       },
     ],
+    speech: {
+      tts: {
+        enabled: false,
+        default_provider: null,
+        max_concurrency: 1,
+        max_chunk_chars: 220,
+        cache_max_bytes: 536_870_912,
+        providers: [],
+      },
+    },
     channels: {
       web: { enabled: true, host: "127.0.0.1", port: 10_961, auth_token: secret(true), allowed_origins: [] },
       discord: { enabled: false, bots: [], channels: [] },

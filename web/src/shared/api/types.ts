@@ -4,6 +4,8 @@ export interface AgentEntry {
   is_default: boolean;
   /** Cache-busted avatar URL; null when the agent has no uploaded image. */
   avatar_url?: string | null;
+  /** Whether this agent's messages can be read aloud. */
+  voice_enabled: boolean;
 }
 
 export interface SessionEntry {

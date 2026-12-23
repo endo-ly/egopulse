@@ -9,6 +9,7 @@ const SECTION_LABELS = [
   "General",
   "Agents",
   "Providers",
+  "Speech",
   "Channels",
   "Sleep",
   "Pulse",

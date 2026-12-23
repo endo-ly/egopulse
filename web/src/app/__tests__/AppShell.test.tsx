@@ -66,7 +66,7 @@ describe("App shell", () => {
     const onNewSession = vi.fn();
     const { container } = render(
       <App
-        agents={[{ id: "lyre", label: "Lyre", is_default: true }]}
+        agents={[{ id: "lyre", label: "Lyre", is_default: true, voice_enabled: false }]}
         sessions={[
           {
             session_key: "chat:1",
@@ -165,7 +165,7 @@ describe("App shell", () => {
     mockViewport(false);
     render(
       <App
-        agents={[{ id: "lyre", label: "Lyre", is_default: true }]}
+        agents={[{ id: "lyre", label: "Lyre", is_default: true, voice_enabled: false }]}
         sessions={[
           {
             session_key: "chat:1",
@@ -290,7 +290,7 @@ describe("App shell", () => {
     render(
       <App
         agents={[
-          { id: "lyre", label: "Lyre", is_default: true },
+          { id: "lyre", label: "Lyre", is_default: true, voice_enabled: false },
         ]}
         sessions={[
           {
@@ -351,7 +351,7 @@ describe("App shell", () => {
     mockViewport(false);
     const onChangeAgentView = vi.fn();
     const props = {
-      agents: [{ id: "lyre", label: "Lyre", is_default: true }],
+      agents: [{ id: "lyre", label: "Lyre", is_default: true, voice_enabled: false }],
       sessions: [],
       selectedAgent: "lyre",
       agentView: { section: "overview" as const },

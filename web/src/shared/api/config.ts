@@ -58,6 +58,46 @@ export interface AgentConfigEntry {
     model: string | null;
     effective: { provider: string; model: string } | null;
   }[];
+  voice: AgentVoice | null;
+  /** File names found in the agent's voice directory. */
+  available_voice_files: string[];
+}
+
+export interface AgentVoice {
+  file: string | null;
+  preset: string | null;
+  provider: string | null;
+  /** The explicit provider, else the default one; null when neither is set. */
+  effective_provider: string | null;
+  /** Null for preset voices. */
+  file_exists: boolean | null;
+}
+
+export type SpeechProviderKind = "command" | "worker" | "openai_speech";
+
+/** One speech provider; which optional fields are present depends on `kind`. */
+export interface SpeechProviderEntry {
+  id: string;
+  kind: SpeechProviderKind;
+  command?: string[];
+  timeout_secs: number;
+  idle_timeout_secs?: number;
+  base_url?: string;
+  model?: string;
+  response_format?: string;
+  options: Record<string, unknown>;
+  api_key?: SecretStatus;
+  /** Agents that name this provider in their voice. */
+  used_by: string[];
+}
+
+export interface SpeechTtsConfig {
+  enabled: boolean;
+  default_provider: string | null;
+  max_concurrency: number;
+  max_chunk_chars: number;
+  cache_max_bytes: number;
+  providers: SpeechProviderEntry[];
 }
 
 export interface ProviderConfigEntry {
@@ -152,6 +192,7 @@ export interface RuntimeConfig {
   general: GeneralConfig;
   agents: AgentConfigEntry[];
   providers: ProviderConfigEntry[];
+  speech: { tts: SpeechTtsConfig };
   channels: ChannelsConfig;
   sleep: SleepConfig;
   pulse: { tick_interval: string; default_tick_interval: string };
@@ -195,6 +236,7 @@ export type ConfigTarget =
   | { kind: "general" }
   | { kind: "agent"; id: string }
   | { kind: "provider"; id: string }
+  | { kind: "speech" }
   | { kind: "sleep" }
   | { kind: "pulse" };
 
@@ -204,6 +246,8 @@ function targetPath(target: ConfigTarget): string {
     case "sleep":
     case "pulse":
       return `/api/config/${target.kind}`;
+    case "speech":
+      return "/api/config/speech/tts";
     case "agent":
       return `/api/config/agents/${encodeURIComponent(target.id)}`;
     case "provider":

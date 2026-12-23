@@ -9,7 +9,8 @@ import { ReadOnlyBanner } from "./ReadOnlyBanner";
 import { Spinner } from "../../shared/ui/Spinner";
 import { parseToolEvent, toolAttachments, toolCaption } from "./toolEvent";
 import { groupConsecutiveTools } from "./toolGroup";
-import type { JSX } from "react";
+import { stopSpeech } from "./useMessageSpeech";
+import { useEffect, type JSX } from "react";
 import type { TimelineEntry } from "./timelineEntries";
 
 export interface ChatTabProps {
@@ -41,6 +42,10 @@ export interface ChatTabProps {
   olderLoadSeq?: number;
   /** Bearer token used to fetch attachment blobs. */
   authToken?: string;
+  /** Numeric chat id of the session; unknown until the session is saved. */
+  chatId?: number;
+  /** agent id → whether its messages can be read aloud. */
+  agentVoiceEnabled?: Record<string, boolean>;
 }
 
 /**
@@ -91,7 +96,11 @@ export function ChatTab({
   atHistoryStart = false,
   olderLoadSeq = 0,
   authToken = "",
+  chatId,
+  agentVoiceEnabled,
 }: ChatTabProps) {
+  // Playback belongs to the transcript on screen.
+  useEffect(() => stopSpeech, [sessionKey]);
   const waitingStartsTurn = startsAssistantTurn(entries, entries.length);
   const displayRows = groupConsecutiveTools(
     entries,
@@ -212,6 +221,8 @@ export function ChatTab({
                 agentAvatars={agentAvatars}
                 pulseTrace={pulseTrace}
                 authToken={authToken}
+                chatId={chatId}
+                voiceEnabled={agentVoiceEnabled?.[m.sender_id] === true}
               />,
             );
           })}

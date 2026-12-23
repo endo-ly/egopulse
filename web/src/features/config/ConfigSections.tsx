@@ -28,6 +28,7 @@ import {
 } from "./ConfigCard";
 import { agentTarget, generalTarget, providerTarget, pulseTarget, sleepTarget } from "./configForms";
 import { useConfigMcp, useConfigYaml } from "./configQuery";
+import { SpeechSection, VoiceRow } from "./SpeechSection";
 import type { ConfigSection } from "./configSections";
 import type { McpStatusSummary } from "./mcpStatus";
 
@@ -186,6 +187,7 @@ function AgentView({ agent, config }: { agent: AgentConfigEntry; config: Runtime
       <Row label="Reasoning effort" value={agent.reasoning_effort ?? <None>Provider default</None>} />
       <Row label="Discord bot" value={agent.discord_bot ? <code>{agent.discord_bot}</code> : <None />} />
       <Row label="Telegram bot" value={agent.telegram_bot ? <code>{agent.telegram_bot}</code> : <None />} />
+      <VoiceRow voice={agent.voice} />
       {agent.profiles.length > 0 && (
         <Row
           label="Channel profiles"
@@ -714,6 +716,7 @@ const SECTION_VIEWS: Record<ConfigSection, ComponentType<SectionProps>> = {
   general: GeneralSection,
   agents: AgentsSection,
   providers: ProvidersSection,
+  speech: SpeechSection,
   channels: ChannelsSection,
   sleep: SleepSection,
   pulse: PulseSection,

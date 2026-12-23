@@ -72,7 +72,7 @@ vi.mock("../../shared/api/auth", () => ({
   persistAuthToken: vi.fn(),
 }));
 vi.mock("../../shared/api/agents", () => ({
-  fetchAgents: async () => [{ id: "lyre", label: "Lyre", is_default: true }],
+  fetchAgents: async () => [{ id: "lyre", label: "Lyre", is_default: true, voice_enabled: false }],
 }));
 vi.mock("../../shared/api/sessions", () => ({
   createSessionKey: () => "draft:1",

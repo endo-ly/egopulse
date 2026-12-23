@@ -6,8 +6,8 @@ import type { AgentEntry, SessionEntry } from "../../../shared/api/types";
 const noop = () => {};
 
 const agents: AgentEntry[] = [
-  { id: "lyre", label: "Lyre", is_default: true },
-  { id: "ace", label: "Ace", is_default: false },
+  { id: "lyre", label: "Lyre", is_default: true, voice_enabled: false },
+  { id: "ace", label: "Ace", is_default: false, voice_enabled: false },
 ];
 
 const sessions: SessionEntry[] = [

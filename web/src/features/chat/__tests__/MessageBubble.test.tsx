@@ -205,4 +205,25 @@ describe("MessageBubble", () => {
       }
     }
   });
+
+  it.each([
+    ["a_saved_answer_with_a_voice", {}, { chatId: 7, voiceEnabled: true }, true],
+    ["an_agent_without_a_voice", {}, { chatId: 7, voiceEnabled: false }, false],
+    ["an_unsaved_session", {}, { voiceEnabled: true }, false],
+    ["a_streaming_or_unconfirmed_answer", { runId: "r1" }, { chatId: 7, voiceEnabled: true }, false],
+    ["a_user_message", { sender_kind: "user" as const }, { chatId: 7, voiceEnabled: true }, false],
+    [
+      "a_turn_failure",
+      { sender_kind: "system" as const, message_kind: "turn_failure" },
+      { chatId: 7, voiceEnabled: true },
+      false,
+    ],
+  ])("offers_playback_only_where_it_can_work: %s", (_name, message, props, offered) => {
+    // Act
+    const view = render(<MessageBubble message={msg(message)} {...props} />);
+
+    // Assert
+    expect(view.queryByRole("button", { name: "Play response aloud" }) !== null).toBe(offered);
+    view.unmount();
+  });
 });
