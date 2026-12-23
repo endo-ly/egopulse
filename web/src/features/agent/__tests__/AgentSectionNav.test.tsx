@@ -1,7 +1,8 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, type Mock } from "vitest";
 import { render, screen, fireEvent, waitFor, cleanup } from "@testing-library/react";
 import { AgentSectionNav } from "../AgentSectionNav";
 import type { AgentProfile, AgentPulse, SleepOutlook } from "../../../shared/api/types";
+import type { AgentView } from "../../../app/router";
 
 const PROFILE: AgentProfile = {
   id: "lyre",
@@ -71,11 +72,11 @@ function renderNav(
   {
     pulse = PULSE,
     outlook = OUTLOOK,
-    onChangeView = vi.fn(),
+    onChangeView = vi.fn<(view: AgentView) => void>(),
   }: {
     pulse?: AgentPulse;
     outlook?: SleepOutlook;
-    onChangeView?: ReturnType<typeof vi.fn>;
+    onChangeView?: Mock<(view: AgentView) => void>;
   } = {},
 ) {
   vi.stubGlobal(
