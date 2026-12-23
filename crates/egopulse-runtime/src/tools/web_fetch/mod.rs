@@ -28,7 +28,7 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("failed to build reqwest client")
 });
 
-/// Maximum time allowed for HTML processing (readability-js extraction +
+/// Maximum time allowed for HTML processing (readability extraction +
 /// htmd Markdown conversion).  Covers parsing, extraction, and conversion
 /// of the fetched body.  When exceeded the tool returns a timeout error
 /// instead of hanging the agent loop.

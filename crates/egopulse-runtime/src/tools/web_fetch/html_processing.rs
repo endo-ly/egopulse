@@ -1,7 +1,7 @@
 //! HTML processing utilities for the web-fetch tool.
 //!
-//! Provides content extraction via [`readability_js`] (Mozilla's Readability.js)
-//! with fallback to basic HTML-to-Markdown conversion using [`htmd`].
+//! Provides content extraction via [`dom_smoothie`] (a Rust port of Mozilla's
+//! Readability.js) with fallback to basic HTML-to-Markdown conversion using [`htmd`].
 
 use std::fmt;
 
@@ -17,8 +17,8 @@ pub(crate) struct ProcessedBody {
 
 /// Method used to extract content from an HTTP response.
 pub(crate) enum ExtractionMethod {
-    /// Mozilla Readability.js extracted the main article content.
-    ReadabilityJs,
+    /// Mozilla Readability algorithm extracted the main article content.
+    Readability,
     /// Readability failed or returned empty; fell back to basic HTML→Markdown.
     FallbackHtmlToMarkdown,
     /// Non-HTML content returned verbatim (text/plain, JSON, etc.).
@@ -28,7 +28,7 @@ pub(crate) enum ExtractionMethod {
 impl fmt::Display for ExtractionMethod {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ReadabilityJs => write!(f, "readability-js"),
+            Self::Readability => write!(f, "readability"),
             Self::FallbackHtmlToMarkdown => write!(f, "fallback-html-to-markdown"),
             Self::Verbatim => write!(f, "verbatim"),
         }
@@ -77,12 +77,9 @@ fn extract_article(html: &str, url: &str) -> (String, ExtractionMethod) {
 
 fn try_readability(html: &str, url: &str) -> Option<(String, ExtractionMethod)> {
     let result = std::panic::catch_unwind(|| {
-        let reader = readability_js::Readability::new().ok()?;
-        let article = if url.is_empty() {
-            reader.parse(html).ok()?
-        } else {
-            reader.parse_with_url(html, url).ok()?
-        };
+        let document_url = if url.is_empty() { None } else { Some(url) };
+        let mut reader = dom_smoothie::Readability::new(html, document_url, None).ok()?;
+        let article = reader.parse().ok()?;
 
         if article.content.is_empty() {
             return None;
@@ -100,7 +97,7 @@ fn try_readability(html: &str, url: &str) -> Option<(String, ExtractionMethod)> 
     });
 
     match result {
-        Ok(Some(text)) => Some((text, ExtractionMethod::ReadabilityJs)),
+        Ok(Some(text)) => Some((text, ExtractionMethod::Readability)),
         Ok(None) => None,
         Err(_) => None,
     }
@@ -329,8 +326,8 @@ mod tests {
             process_response_body_with_metadata(&html, Some("text/html"), "https://example.com");
 
         assert!(
-            matches!(result.extraction, ExtractionMethod::ReadabilityJs),
-            "expected ReadabilityJs, got: {}",
+            matches!(result.extraction, ExtractionMethod::Readability),
+            "expected Readability, got: {}",
             result.extraction
         );
         assert!(
@@ -358,8 +355,8 @@ mod tests {
             process_response_body_with_metadata(html, Some("text/html"), "https://example.com");
 
         assert!(
-            matches!(result.extraction, ExtractionMethod::ReadabilityJs),
-            "expected ReadabilityJs, got: {}",
+            matches!(result.extraction, ExtractionMethod::Readability),
+            "expected Readability, got: {}",
             result.extraction
         );
         assert!(
@@ -442,10 +439,7 @@ mod tests {
 
     #[test]
     fn extraction_method_display() {
-        assert_eq!(
-            ExtractionMethod::ReadabilityJs.to_string(),
-            "readability-js"
-        );
+        assert_eq!(ExtractionMethod::Readability.to_string(), "readability");
         assert_eq!(
             ExtractionMethod::FallbackHtmlToMarkdown.to_string(),
             "fallback-html-to-markdown"
