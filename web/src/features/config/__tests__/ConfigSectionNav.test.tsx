@@ -1,14 +1,14 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 import { ConfigSectionNav } from "../ConfigSectionNav";
 import { configSectionElementId } from "../configSections";
 import { stubConfigApi } from "./configTestUtils";
 
-let scrollIntoView: ReturnType<typeof vi.fn>;
+let scrollIntoView: Mock<(options?: boolean | ScrollIntoViewOptions) => void>;
 
 beforeEach(() => {
-  scrollIntoView = vi.fn();
+  scrollIntoView = vi.fn<(options?: boolean | ScrollIntoViewOptions) => void>();
   Element.prototype.scrollIntoView = scrollIntoView;
 });
 

@@ -14,7 +14,7 @@ use tracing_subscriber::EnvFilter;
 use crate::error::LoggingError;
 
 /// Targets that emit excessive debug output and are clamped to `warn`.
-/// Pulled in by readability-js via html5ever — thousands of log lines per
+/// Pulled in by the HTML extraction stack via html5ever — thousands of log lines per
 /// large HTML document can fill the stderr pipe buffer.
 const NOISY_CRATE_OVERRIDES: &[&str] = &["html5ever=warn", "markup5ever=warn", "selectors=warn"];
 

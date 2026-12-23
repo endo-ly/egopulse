@@ -25,7 +25,7 @@ libc = "0.2"
 metrics = "0.24"
 process-wrap = { version = "10", features = ["tokio1"] }
 rand = "0.10"
-readability-js = "0.1.5"
+dom_smoothie = "0.20"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "multipart"] }
 rmcp = { version = "3.9", features = [

@@ -97,7 +97,7 @@ describe("ChatTab", () => {
     );
 
     // Assert
-    const row = container.querySelector(".timeline-messages > *") as HTMLElement;
+    const row = container.querySelector(".timeline-messages")?.firstElementChild as HTMLElement;
     expect(row.querySelector(".thinking-dots")).toBeTruthy();
     expect(row.querySelector(".message-avatar img")?.getAttribute("src")).toBe(
       "blob:lyre-avatar",

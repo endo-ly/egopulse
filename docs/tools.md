@@ -304,7 +304,7 @@ URL のコンテンツを取得し、HTML を Markdown へ変換して返す読�
 - scheme 検証（既定 HTTPS のみ）・host denylist/allowlist・DNS 解決後の SSRF 検証（プライベート/ループバック拒否）・リダイレクト毎ホップでの SSRF 再検証（上限あり）。
 - HTML は Readability.js ベースで本文抽出し Markdown 化（失敗時は `htmd` へフォールバック）。`text/plain` はそのまま返す。プロンプトインジェクション検証を実施。
 - `max_fetch_bytes` 超過時はエラーにせず取得済み部分（partial content）を返す。
-- `details`: `final_url`, `content_type`, `content_length`（未指定は `null`）, `fetched_bytes`, `response_truncated`（fetch 上限）, `output_truncated`（出力上限）, `max_fetch_bytes`, `max_output_bytes`, `extraction`（`readability-js` / `fallback-html-to-markdown` / `verbatim`）。
+- `details`: `final_url`, `content_type`, `content_length`（未指定は `null`）, `fetched_bytes`, `response_truncated`（fetch 上限）, `output_truncated`（出力上限）, `max_fetch_bytes`, `max_output_bytes`, `extraction`（`readability` / `fallback-html-to-markdown` / `verbatim`）。
 - 主な失敗: `url must not be empty` / `scheme '...' is not allowed` / `host '...' is blocked` / `private/loopback IP address not allowed` / `request timed out after Ns` / `HTTP 404` 等 / `too many redirects` / `redirect without Location header` / `content blocked: ...` / `response body is not valid UTF-8`
 
 ---
