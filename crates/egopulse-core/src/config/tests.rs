@@ -637,6 +637,7 @@ fn save_load_round_trip_preserves_agent_profiles() {
         db: super::DatabaseConfig::default(),
         web_fetch: super::web_fetch::WebFetchConfig::default(),
         webhooks: super::WebhooksConfig::default(),
+        speech: super::SpeechConfig::default(),
     };
 
     save_config_with_secrets(&config, &path).expect("save config");
@@ -1000,6 +1001,7 @@ fn persists_agents_without_discord_config_surface() {
         db: super::DatabaseConfig::default(),
         web_fetch: super::web_fetch::WebFetchConfig::default(),
         webhooks: super::WebhooksConfig::default(),
+        speech: super::SpeechConfig::default(),
     };
 
     save_config_with_secrets(&config, &path).expect("save config");
@@ -1816,6 +1818,7 @@ fn discord_bots_preserve_secret_refs_on_save() {
         db: super::DatabaseConfig::default(),
         web_fetch: super::web_fetch::WebFetchConfig::default(),
         webhooks: super::WebhooksConfig::default(),
+        speech: super::SpeechConfig::default(),
     };
 
     // Act
@@ -2487,6 +2490,7 @@ fn persists_provider_model_contexts_without_secret_leak() {
         db: super::DatabaseConfig::default(),
         web_fetch: super::web_fetch::WebFetchConfig::default(),
         webhooks: super::WebhooksConfig::default(),
+        speech: super::SpeechConfig::default(),
     };
 
     save_config_with_secrets(&config, &path).expect("save config");
@@ -2768,6 +2772,7 @@ fn persist_preserves_sleep_batch_config() {
         db: super::DatabaseConfig::default(),
         web_fetch: super::web_fetch::WebFetchConfig::default(),
         webhooks: super::WebhooksConfig::default(),
+        speech: super::SpeechConfig::default(),
     };
 
     save_config_with_secrets(&config, &path).expect("save config");
@@ -2830,6 +2835,7 @@ fn persist_round_trips_a_disabled_compaction() {
         db: super::DatabaseConfig::default(),
         web_fetch: super::web_fetch::WebFetchConfig::default(),
         webhooks: super::WebhooksConfig::default(),
+        speech: super::SpeechConfig::default(),
     };
     config.compaction.model_overrides.insert(
         "openai/gpt-4o-mini".to_string(),
@@ -3126,6 +3132,7 @@ fn persist_preserves_sleep_batch_scheduler_config() {
         db: super::DatabaseConfig::default(),
         web_fetch: super::web_fetch::WebFetchConfig::default(),
         webhooks: super::WebhooksConfig::default(),
+        speech: super::SpeechConfig::default(),
     };
 
     save_config_with_secrets(&config, &path).expect("save config");
@@ -3464,6 +3471,7 @@ fn minimal_config_with_channels(
         db: super::DatabaseConfig::default(),
         web_fetch: super::web_fetch::WebFetchConfig::default(),
         webhooks: super::WebhooksConfig::default(),
+        speech: super::SpeechConfig::default(),
     }
 }
 
@@ -3539,6 +3547,7 @@ fn profile_config(
         db: super::DatabaseConfig::default(),
         web_fetch: super::web_fetch::WebFetchConfig::default(),
         webhooks: super::WebhooksConfig::default(),
+        speech: super::SpeechConfig::default(),
     }
 }
 
@@ -4276,4 +4285,336 @@ fn resolve_llm_origin_matches_resolve_llm_for_agent_channel() {
     assert_eq!(resolved, with_origin);
     assert_eq!(origin.provider, super::LlmSettingSource::GlobalDefault);
     assert_eq!(origin.model, super::LlmSettingSource::Agent);
+}
+
+fn speech_sample(extra: &str) -> String {
+    format!("{}\n{extra}", sample_config())
+}
+
+fn valid_speech_section() -> &'static str {
+    r#"speech:
+  tts:
+    default_provider: cli_tts
+    providers:
+      cli_tts:
+        kind: command
+        command: [say, "{text}"]
+        timeout_secs: 30
+      worker_tts:
+        kind: worker
+        command: [worker-bin]
+      openai_compat:
+        kind: openai_speech
+        base_url: "http://127.0.0.1:8080/v1"
+        model: "tts-1"
+        api_key: "${TTS_API_KEY}"
+        response_format: "mp3"
+      local_compat:
+        kind: openai_speech
+        base_url: "http://127.0.0.1:9999/v1"
+        model: "tts-1"
+agents:
+  default:
+    label: Default
+  lyre:
+    label: Lyre
+    voice:
+      file: lyre.voice.gguf
+  vega:
+    label: Vega
+    voice:
+      preset: alloy
+      provider: openai_compat"#
+}
+
+#[test]
+#[serial]
+fn speech_config_roundtrips_without_leaking_the_api_key() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("tempdir");
+    let _tts_key = EnvVarGuard::set("TTS_API_KEY", "");
+    std::fs::write(dir.path().join(".env"), "TTS_API_KEY=tts-secret-value\n")
+        .expect("write dotenv");
+    let path = write_config(&dir, &speech_sample(valid_speech_section()));
+
+    // Act
+    let loaded = Config::load(Some(&path)).expect("load speech config");
+    let tts = loaded.speech.tts.as_ref().expect("tts section");
+    let out_path = dir.path().join("saved.yaml");
+    loaded
+        .save_config_with_secrets(&out_path)
+        .expect("save speech config");
+    let yaml = std::fs::read_to_string(&out_path).expect("saved yaml");
+    let dotenv = std::fs::read_to_string(dir.path().join(".env")).expect("saved dotenv");
+    let reloaded = Config::load(Some(&out_path)).expect("reload speech config");
+
+    // Assert: every provider kind and both voice shapes survive the round trip.
+    assert_eq!(tts.max_concurrency, 1);
+    assert_eq!(tts.max_chunk_chars, 220);
+    assert_eq!(tts.cache_max_bytes, 536_870_912);
+    assert!(matches!(
+        tts.providers.get(&super::TtsProviderId::new("cli_tts")),
+        Some(super::TtsProviderConfig::Command {
+            timeout_secs: 30,
+            ..
+        })
+    ));
+    assert!(matches!(
+        tts.providers.get(&super::TtsProviderId::new("worker_tts")),
+        Some(super::TtsProviderConfig::Worker {
+            idle_timeout_secs: 300,
+            timeout_secs: 60,
+            ..
+        })
+    ));
+    assert!(matches!(
+        tts.providers.get(&super::TtsProviderId::new("openai_compat")),
+        Some(super::TtsProviderConfig::OpenaiSpeech {
+            response_format,
+            api_key: Some(key),
+            ..
+        }) if response_format == "mp3" && key.value() == "tts-secret-value"
+    ));
+    assert!(matches!(
+        tts.providers.get(&super::TtsProviderId::new("local_compat")),
+        Some(super::TtsProviderConfig::OpenaiSpeech {
+            response_format,
+            api_key: None,
+            timeout_secs: 60,
+            ..
+        }) if response_format == "wav"
+    ));
+    assert_eq!(
+        loaded
+            .agents
+            .get(&super::AgentId::new("lyre"))
+            .and_then(|agent| agent.voice.as_ref())
+            .and_then(|voice| voice.file.as_deref()),
+        Some("lyre.voice.gguf")
+    );
+    assert_eq!(
+        reloaded
+            .agents
+            .get(&super::AgentId::new("vega"))
+            .and_then(|agent| agent.voice.as_ref())
+            .and_then(|voice| voice.preset.as_deref()),
+        Some("alloy")
+    );
+    // Assert: the secret lives only in .env, never in YAML or Debug output.
+    assert!(!yaml.contains("tts-secret-value"), "saved yaml:\n{yaml}");
+    assert!(yaml.contains("id: TTS_API_KEY"), "saved yaml:\n{yaml}");
+    assert!(dotenv.contains("TTS_API_KEY=tts-secret-value"));
+    let debug = format!(
+        "{:?}",
+        tts.providers
+            .get(&super::TtsProviderId::new("openai_compat"))
+            .expect("openai_compat")
+    );
+    assert!(!debug.contains("tts-secret-value"), "debug output: {debug}");
+}
+
+#[test]
+#[serial]
+fn speech_config_rejects_invalid_sections() {
+    // Arrange: each case breaks exactly one speech validation rule.
+    let _tts_key = EnvVarGuard::set("TTS_API_KEY", "tts-secret-value");
+    let provider = |body: &str| {
+        format!(
+            "speech:\n  tts:\n    default_provider: cli_tts\n    providers:\n      cli_tts:\n{body}"
+        )
+    };
+    let command_provider = provider("        kind: command\n        command: [say]");
+    let cases: Vec<(String, &str)> = vec![
+        (
+            format!("{command_provider}\nagents:\n  default:\n    label: Default\n    voice:\n      file: a.gguf\n      preset: alloy"),
+            "exactly one of file and preset",
+        ),
+        (
+            format!("{command_provider}\nagents:\n  default:\n    label: Default\n    voice:\n      provider: cli_tts"),
+            "exactly one of file and preset",
+        ),
+        (
+            format!("{command_provider}\nagents:\n  default:\n    label: Default\n    voice:\n      file: ../evil.gguf"),
+            "plain file name",
+        ),
+        (
+            format!("{command_provider}\nagents:\n  default:\n    label: Default\n    voice:\n      file: .hidden.gguf"),
+            "plain file name",
+        ),
+        (
+            "speech:\n  tts:\n    default_provider: missing\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string(),
+            "unknown provider 'missing'",
+        ),
+        (
+            format!("{command_provider}\nagents:\n  default:\n    label: Default\n    voice:\n      preset: alloy\n      provider: missing"),
+            "unknown provider 'missing'",
+        ),
+        (
+            "agents:\n  default:\n    label: Default\n    voice:\n      preset: alloy\n      provider: cli_tts".to_string(),
+            "unknown provider 'cli_tts'",
+        ),
+        (
+            "speech:\n  tts:\n    max_concurrency: 0\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string(),
+            "max_concurrency",
+        ),
+        (
+            "speech:\n  tts:\n    max_chunk_chars: 19\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string(),
+            "max_chunk_chars",
+        ),
+        (
+            "speech:\n  tts:\n    cache_max_bytes: 1024\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string(),
+            "cache_max_bytes",
+        ),
+        (
+            provider("        kind: command\n        command: []"),
+            "command must not be empty",
+        ),
+        (
+            provider("        kind: worker\n        command: [worker-bin]\n        idle_timeout_secs: 0"),
+            "idle_timeout_secs",
+        ),
+        (
+            "speech:\n  tts:\n    default_provider: compat\n    providers:\n      compat:\n        kind: openai_speech\n        base_url: \"http://127.0.0.1:8080/v1\"\n        model: tts-1\n        response_format: exe".to_string(),
+            "response_format",
+        ),
+        (
+            "speech:\n  tts:\n    default_provider: compat\n    providers:\n      compat:\n        kind: openai_speech\n        base_url: \"ftp://127.0.0.1:8080/v1\"\n        model: tts-1".to_string(),
+            "base_url",
+        ),
+    ];
+
+    for (body, expected) in cases {
+        // Act
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = write_config(&dir, &speech_sample(&body));
+        let error = Config::load(Some(&path)).expect_err("invalid speech config must fail");
+
+        // Assert
+        assert!(
+            matches!(&error, ConfigError::InvalidSpeechConfig(detail) if detail.contains(expected)),
+            "expected {expected:?} in error, got {error}"
+        );
+    }
+}
+
+#[test]
+fn resolve_speech_tts_for_agent_prefers_the_agent_provider() {
+    use crate::ports::speech::ResolvedVoice;
+    use std::collections::HashMap;
+
+    // Arrange
+    let mut config = crate::test_support::test_config("/tmp/speech-resolve");
+    config.speech.tts = Some(super::TtsConfig {
+        default_provider: Some(super::TtsProviderId::new("cli_tts")),
+        providers: HashMap::from([
+            (
+                super::TtsProviderId::new("cli_tts"),
+                super::TtsProviderConfig::Command {
+                    command: vec!["say".to_string()],
+                    timeout_secs: 60,
+                    options: Default::default(),
+                },
+            ),
+            (
+                super::TtsProviderId::new("openai_compat"),
+                super::TtsProviderConfig::OpenaiSpeech {
+                    base_url: "http://127.0.0.1:8080/v1".to_string(),
+                    model: "tts-1".to_string(),
+                    api_key: None,
+                    response_format: "wav".to_string(),
+                    timeout_secs: 60,
+                    options: Default::default(),
+                },
+            ),
+        ]),
+        ..Default::default()
+    });
+    config.agents.insert(
+        super::AgentId::new("lyre"),
+        super::AgentConfig {
+            label: "Lyre".to_string(),
+            voice: Some(super::AgentVoiceConfig {
+                file: Some("lyre.voice.gguf".to_string()),
+                preset: None,
+                provider: Some(super::TtsProviderId::new("openai_compat")),
+            }),
+            ..Default::default()
+        },
+    );
+    config.agents.insert(
+        super::AgentId::new("vega"),
+        super::AgentConfig {
+            label: "Vega".to_string(),
+            voice: Some(super::AgentVoiceConfig {
+                file: None,
+                preset: Some("alloy".to_string()),
+                provider: None,
+            }),
+            ..Default::default()
+        },
+    );
+
+    // Act
+    let lyre = super::AgentId::new("lyre");
+    let resolved = config
+        .resolve_speech_tts_for_agent(&lyre)
+        .expect("resolve lyre");
+    let vega = config
+        .resolve_speech_tts_for_agent(&super::AgentId::new("vega"))
+        .expect("resolve vega");
+
+    // Assert
+    assert_eq!(
+        config.agent_voice_dir(&lyre),
+        std::path::PathBuf::from("/tmp/speech-resolve/agents/lyre/voice")
+    );
+    assert_eq!(resolved.provider_id.as_str(), "openai_compat");
+    assert_eq!(
+        resolved.voice,
+        ResolvedVoice::File(std::path::PathBuf::from(
+            "/tmp/speech-resolve/agents/lyre/voice/lyre.voice.gguf"
+        ))
+    );
+    assert_eq!(vega.provider_id.as_str(), "cli_tts");
+    assert_eq!(vega.voice, ResolvedVoice::Preset("alloy".to_string()));
+    assert!(matches!(
+        config.resolve_speech_tts_for_agent(&super::AgentId::new("default")),
+        Err(crate::error::SpeechError::VoiceNotConfigured { .. })
+    ));
+    assert!(matches!(
+        config.resolve_speech_tts_for_agent(&super::AgentId::new("missing")),
+        Err(crate::error::SpeechError::VoiceNotConfigured { .. })
+    ));
+}
+
+#[test]
+fn saved_speech_providers_are_written_in_sorted_order() {
+    use std::collections::HashMap;
+
+    // Arrange
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("egopulse.config.yaml");
+    let mut config = crate::test_support::test_config(dir.path().to_str().expect("path"));
+    let command = |program: &str| super::TtsProviderConfig::Command {
+        command: vec![program.to_string()],
+        timeout_secs: 60,
+        options: Default::default(),
+    };
+    config.speech.tts = Some(super::TtsConfig {
+        default_provider: Some(super::TtsProviderId::new("zeta")),
+        providers: HashMap::from([
+            (super::TtsProviderId::new("zeta"), command("zeta-bin")),
+            (super::TtsProviderId::new("alpha"), command("alpha-bin")),
+        ]),
+        ..Default::default()
+    });
+
+    // Act
+    config.save_config_with_secrets(&path).expect("save config");
+    let yaml = std::fs::read_to_string(&path).expect("saved yaml");
+
+    // Assert: provider output order follows the sorted ids, not map iteration.
+    let alpha = yaml.find("alpha:").expect("alpha provider");
+    let zeta = yaml.find("zeta:").expect("zeta provider");
+    assert!(alpha < zeta, "providers not sorted:\n{yaml}");
 }

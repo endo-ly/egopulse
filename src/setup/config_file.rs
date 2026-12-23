@@ -189,6 +189,7 @@ fn blank_config() -> Config {
         db: Default::default(),
         web_fetch: Default::default(),
         webhooks: Default::default(),
+        speech: Default::default(),
     }
 }
 

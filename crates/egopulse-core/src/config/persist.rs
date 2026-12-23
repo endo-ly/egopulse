@@ -7,12 +7,12 @@ use std::sync::{LazyLock, Mutex};
 use fs2::FileExt;
 use serde::Serialize;
 
-use super::Config;
 use super::ModelConfig;
 use super::ProviderHeaderValue;
 use super::secret_ref::{
     CONFIG_SOURCE_GENERATION_PREFIX, DotenvFile, EnvOrigin, ResolvedValue, save_dotenv,
 };
+use super::{Config, TtsProviderConfig};
 use crate::error::{ConfigError, EgoPulseError};
 
 static CONFIG_WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -87,6 +87,59 @@ struct SerializableAgentProfile {
 }
 
 #[derive(Serialize)]
+struct SerializableAgentVoice {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preset: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SerializableSpeechConfig {
+    tts: SerializableTtsConfig,
+}
+
+#[derive(Serialize)]
+struct SerializableTtsConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_provider: Option<String>,
+    max_concurrency: usize,
+    max_chunk_chars: usize,
+    cache_max_bytes: u64,
+    providers: BTreeMap<String, SerializableTtsProvider>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SerializableTtsProvider {
+    Command {
+        command: Vec<String>,
+        timeout_secs: u64,
+        options: BTreeMap<String, serde_json::Value>,
+    },
+    Worker {
+        command: Vec<String>,
+        idle_timeout_secs: u64,
+        timeout_secs: u64,
+        options: BTreeMap<String, serde_json::Value>,
+    },
+    OpenaiSpeech {
+        base_url: String,
+        model: String,
+        #[serde(
+            skip_serializing_if = "Option::is_none",
+            serialize_with = "serialize_optional_yaml_value"
+        )]
+        api_key: Option<yaml_serde::Value>,
+        response_format: String,
+        timeout_secs: u64,
+        options: BTreeMap<String, serde_json::Value>,
+    },
+}
+
+#[derive(Serialize)]
 struct SerializableAgent {
     label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -103,6 +156,8 @@ struct SerializableAgent {
     mcp_servers: Option<Vec<String>>,
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     profiles: HashMap<String, SerializableAgentProfile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    voice: Option<SerializableAgentVoice>,
 }
 
 #[derive(Serialize)]
@@ -229,6 +284,8 @@ struct SerializableConfig {
     web_fetch: Option<SerializableWebFetchConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     webhooks: Option<SerializableWebhooksConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speech: Option<SerializableSpeechConfig>,
 }
 
 #[derive(Serialize)]
@@ -485,6 +542,11 @@ impl From<&Config> for SerializableConfig {
                                 )
                             })
                             .collect(),
+                        voice: a.voice.as_ref().map(|voice| SerializableAgentVoice {
+                            file: voice.file.clone(),
+                            preset: voice.preset.clone(),
+                            provider: voice.provider.as_ref().map(|p| p.to_string()),
+                        }),
                     },
                 )
             })
@@ -654,6 +716,62 @@ impl From<&Config> for SerializableConfig {
                     })
                 }
             },
+            speech: config
+                .speech
+                .tts
+                .as_ref()
+                .map(|tts| SerializableSpeechConfig {
+                    tts: SerializableTtsConfig {
+                        default_provider: tts.default_provider.as_ref().map(|p| p.to_string()),
+                        max_concurrency: tts.max_concurrency,
+                        max_chunk_chars: tts.max_chunk_chars,
+                        cache_max_bytes: tts.cache_max_bytes,
+                        providers: tts
+                            .providers
+                            .iter()
+                            .map(|(id, provider)| {
+                                let serializable = match provider {
+                                    TtsProviderConfig::Command {
+                                        command,
+                                        timeout_secs,
+                                        options,
+                                    } => SerializableTtsProvider::Command {
+                                        command: command.clone(),
+                                        timeout_secs: *timeout_secs,
+                                        options: options.clone(),
+                                    },
+                                    TtsProviderConfig::Worker {
+                                        command,
+                                        idle_timeout_secs,
+                                        timeout_secs,
+                                        options,
+                                    } => SerializableTtsProvider::Worker {
+                                        command: command.clone(),
+                                        idle_timeout_secs: *idle_timeout_secs,
+                                        timeout_secs: *timeout_secs,
+                                        options: options.clone(),
+                                    },
+                                    TtsProviderConfig::OpenaiSpeech {
+                                        base_url,
+                                        model,
+                                        api_key,
+                                        response_format,
+                                        timeout_secs,
+                                        options,
+                                    } => SerializableTtsProvider::OpenaiSpeech {
+                                        base_url: base_url.clone(),
+                                        model: model.clone(),
+                                        api_key: api_key.as_ref().map(|rv| rv.to_yaml_value()),
+                                        response_format: response_format.clone(),
+                                        timeout_secs: *timeout_secs,
+                                        options: options.clone(),
+                                    },
+                                };
+                                (id.to_string(), serializable)
+                            })
+                            .collect(),
+                    },
+                }),
         }
     }
 }
@@ -887,6 +1005,14 @@ fn collect_dotenv_entries(config: &Config) -> Result<DotenvEntries, ConfigError>
         collect_env_ref(&mut values, &mut referenced, receiver.token.as_ref())?;
     }
 
+    if let Some(tts) = &config.speech.tts {
+        for provider in tts.providers.values() {
+            if let TtsProviderConfig::OpenaiSpeech { api_key, .. } = provider {
+                collect_env_ref(&mut values, &mut referenced, api_key.as_ref())?;
+            }
+        }
+    }
+
     Ok(DotenvEntries {
         entries: values.into_iter().collect(),
         referenced,
@@ -1108,6 +1234,7 @@ mod tests {
             db: crate::config::DatabaseConfig::default(),
             web_fetch: crate::config::web_fetch::WebFetchConfig::default(),
             webhooks: crate::config::WebhooksConfig::default(),
+            speech: crate::config::SpeechConfig::default(),
         }
     }
 
