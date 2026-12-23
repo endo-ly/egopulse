@@ -60,7 +60,7 @@ describe("ToolCard", () => {
     expect(duration?.textContent).toBe("1.5s");
   });
 
-  it("tool_card_summarizes_grep_edit_pulse_and_read_offset", () => {
+  it("tool_card_summarizes_grep_edit_pulse_speak_and_read_offset", () => {
     // Arrange & Act
     const grepCard = render(
       <ToolCard
@@ -100,6 +100,14 @@ describe("ToolCard", () => {
         })}
       />,
     );
+    const speakCard = render(
+      <ToolCard
+        event={evt({
+          name: "speak",
+          input: { caption: "greeting", text: "good morning" },
+        })}
+      />,
+    );
 
     // Assert
     expect(grepCard.container.querySelector(".tool-card-summary")?.textContent).toBe(
@@ -113,6 +121,9 @@ describe("ToolCard", () => {
     );
     expect(readCard.container.querySelector(".tool-card-summary")?.textContent).toBe(
       "read notes.md:42",
+    );
+    expect(speakCard.container.querySelector(".tool-card-summary")?.textContent).toBe(
+      'speak "good morning"',
     );
   });
 

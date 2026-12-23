@@ -66,15 +66,17 @@ function parseAttachments(value: unknown): AttachmentInfo[] | undefined {
   return attachments.length > 0 ? attachments : undefined;
 }
 
-/** Returns the files a successful `send_attachment` delivered, if any. */
+/** Returns the files a successful tool call delivered into the conversation, if any. */
 export function toolAttachments(event: ToolEventData): AttachmentInfo[] {
-  if (event.name !== "send_attachment" || event.state !== "success") return [];
+  if (event.state !== "success") return [];
   return event.attachments ?? [];
 }
 
-/** Returns the optional caption the agent passed to `send_attachment`. */
+/** Returns the optional text the agent sent along with the delivered files. */
 export function toolCaption(event: ToolEventData): string | undefined {
   if (!event.input || typeof event.input !== "object") return undefined;
-  const text = (event.input as Record<string, unknown>).text;
-  return typeof text === "string" && text.trim() ? text.trim() : undefined;
+  const input = event.input as Record<string, unknown>;
+  // The `text` of `speak` is what the audio says, not what accompanies it.
+  const caption = event.name === "speak" ? input.caption : input.text;
+  return typeof caption === "string" && caption.trim() ? caption.trim() : undefined;
 }

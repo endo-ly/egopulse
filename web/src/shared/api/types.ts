@@ -73,7 +73,7 @@ export interface ToolEventData {
   is_error?: boolean;
   error_kind?: string;
   duration_ms?: number;
-  /** Files delivered by this tool call (currently only `send_attachment`). */
+  /** Files delivered by this tool call (`send_attachment`, `speak`). */
   attachments?: AttachmentInfo[];
 }
 

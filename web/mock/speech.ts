@@ -144,7 +144,7 @@ export function patchSpeech(changes: Record<string, unknown>): string | null {
     let secret = next.providers[id]?.api_key ?? NO_SECRET;
     if (api_key?.action === "remove") secret = NO_SECRET;
     if (api_key?.action === "replace") {
-      secret = { kind: "env", ref: `${id.toUpperCase()}_TTS_API_KEY`, origin: "dotenv", configured: true };
+      secret = { kind: "env", ref: `TTS_${id.toUpperCase()}_API_KEY`, origin: "dotenv", configured: true };
     }
     next.providers[id] = {
       options: {},
