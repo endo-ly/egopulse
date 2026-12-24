@@ -56,7 +56,6 @@ export default defineConfig({
             { label: "Directory Layout", link: "directory" },
             { label: "Channels", link: "channels" },
             { label: "Tools & MCP", link: "tools" },
-            { label: "Speech", link: "speech" },
             { label: "Security", link: "security" },
             { label: "Pulse", link: "pulse" },
             { label: "Sleep Batch", link: "sleep" },

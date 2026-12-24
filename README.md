@@ -72,7 +72,6 @@ See [config.md](./docs/config.md) for details.
 | Channels (Web/Discord/Telegram/TUI/CLI) | [channels.md](./docs/channels.md) |
 | Session lifecycle | [session-lifecycle.md](./docs/session-lifecycle.md) |
 | Tools (Built-in / MCP) | [tools.md](./docs/tools.md) |
-| Speech synthesis | [speech.md](./docs/speech.md) |
 | System Prompt construction | [system-prompt.md](./docs/system-prompt.md) |
 | Security | [security.md](./docs/security.md) |
 | DB schema | [db.md](./docs/db.md) |

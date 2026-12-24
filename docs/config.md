@@ -477,6 +477,55 @@ agents:
 
 `command` と `options` は Web UI にそのまま表示されるため、秘密値を書かない。
 
+##### `command` の入出力
+
+引数内の次の文字列を置き換えて、チャンクごとにコマンドを起動する。シェルは介さない。
+
+| プレースホルダー | 置換後 |
+|---|---|
+| `{voice_file}` | 声ファイルの絶対パス。`preset` の声では使えない |
+| `{voice}` | 声ファイルの絶対パス、または `preset` 名 |
+| `{output_file}` | 音声の出力先パス。引数になければ標準出力から音声を受け取る |
+| `{text}` | 読み上げるテキスト。引数になければ標準入力へ UTF-8 で渡す |
+
+- 出力形式は WAV / MP3 / Ogg / FLAC / AAC。終了コード 0 以外は失敗とする。
+- `{text}` は `--` の後ろに置く。`-` で始まる本文がオプションと解釈されるのを防ぐため。
+
+##### `worker` の入出力
+
+常駐プロセスと、1 行 1 件の JSON を標準入出力でやり取りする。1 件ごとに応答を待つ。
+
+```json
+{"text":"こんにちは。","voice":"/path/to/lyre.voice.gguf","output":"/tmp/egopulse-tts-AbC123.wav","options":{}}
+```
+
+```json
+{"ok":true,"mime_type":"audio/wav"}
+{"ok":false,"error":"voice model could not be loaded"}
+```
+
+| リクエスト | 内容 |
+|---|---|
+| `text` | 読み上げるテキスト |
+| `voice` | 声ファイルの絶対パス、または `preset` 名 |
+| `output` | 音声の出力先パス |
+| `options` | プロバイダー定義の `options` |
+
+| 応答 | 必須 | 内容 |
+|---|:---:|---|
+| `ok` | ○ | 合成の成否 |
+| `path` | — | 出力先。指定する場合は `output` と同じパスに限る |
+| `mime_type` | — | 音声の形式。`audio/mp4` と `audio/webm` では必須 |
+| `error` | — | 失敗の理由 |
+
+- 標準出力には応答だけを書き、ログは標準エラー出力へ書く。
+- リクエストと応答は、それぞれ 1 行 64 KiB まで。
+- タイムアウト・中止・応答の形式違反・設定変更・Runtime の停止では、予告なく強制終了する。
+
+##### `openai_speech` の入出力
+
+`POST {base_url}/audio/speech` を呼び出す。`voice` には `preset` 名、声が `file` の場合は拡張子を除いたファイル名を送る。`options` の各キーは JSON 本文に加える。
+
 #### エージェントの声（`agents.<id>.voice`）
 
 | フィールド | 型 | 説明 |

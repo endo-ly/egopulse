@@ -105,7 +105,6 @@ coderabbit --prompt-only -t committed --base main
 | チャネル仕様 (Web/Discord/Telegram/TUI/CLI) | [channels.md](./docs/channels.md) |
 | セッションライフサイクル | [session-lifecycle.md](./docs/session-lifecycle.md) |
 | ツール (Built-in / MCP) | [tools.md](./docs/tools.md) |
-| 音声合成 | [speech.md](./docs/speech.md) |
 | OpenAI Codex Provider | [openai-codex.md](./docs/openai-codex.md) |
 | System Prompt 構築 | [system-prompt.md](./docs/system-prompt.md) |
 | セキュリティ | [security.md](./docs/security.md) |

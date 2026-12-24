@@ -321,6 +321,7 @@ URL のコンテンツを取得し、HTML を Markdown へ変換して返す読�
 | `caption` | `string` | — | 音声に添えるテキスト |
 
 - 声を持つ Agent にだけ提示する。
+- コードブロック・表・画像・URL は読み上げない。
 - 長いテキストは分割して合成し、1 つの音声ファイルにまとめる（上限 50 MiB）。WAV 以外を返すプロバイダーでは、分割が必要な長さのテキストを送れない。
 - `caption` の上限と配信方法は `send_attachment` の `text` と同じ。添付に対応しないチャネル（TUI / CLI / Voice）では失敗する。
 - 成功時: `"Voice message sent."`（Web は `attachments` メタデータ付き）
