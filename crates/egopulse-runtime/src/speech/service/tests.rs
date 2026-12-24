@@ -786,6 +786,42 @@ async fn outcome_published_before_a_waiter_subscribes_is_not_lost() {
 }
 
 #[tokio::test]
+async fn concatenated_synthesis_starts_chunks_in_parallel_without_continuation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = speech_config(dir.path(), true);
+    let controls: Controls = Arc::new(Mutex::new(Vec::new()));
+    let (service, _assets, _manager) = service_for(&config, Arc::clone(&controls), false, false);
+    let control = only_control(&controls);
+
+    let first = format!("{}.\u{3002}", "あ".repeat(129));
+    let second = format!("{}.\u{3002}", "い".repeat(129));
+    let third = format!("{}.\u{3002}", "う".repeat(129));
+    let text = format!("{first}{second}{third}");
+    let synthesis = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move {
+            service
+                .synthesize_text_concatenated(&default_agent(), &text, ConversationScope::Normal)
+                .await
+        }
+    });
+    // The gate stays closed, so all three chunk flights must be registered
+    // before any of them can finish; sequential synthesis would stall at one.
+    let call = service.resolve_call(&default_agent()).await.expect("call");
+    let chunks = call.plan_chunks(vec![first, second, third]);
+    for chunk in &chunks {
+        let key = FlightKey {
+            generation: call.generation_id,
+            secret: false,
+            asset_key: chunk.asset_key.clone(),
+        };
+        wait_for_waiters(&service, &key, 1).await;
+    }
+    control.open_gate();
+    synthesis.await.expect("join").expect("synthesis");
+}
+
+#[tokio::test]
 async fn concatenated_synthesis_continues_the_previous_chunk() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config = speech_config(dir.path(), true);

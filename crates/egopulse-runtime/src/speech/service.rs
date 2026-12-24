@@ -486,21 +486,30 @@ impl SpeechService {
         concat_wav_chunks(&audios)
     }
 
-    /// Synthesizes `chunks` in order, offering each chunk the previously
-    /// synthesized one as continuation context when the provider can use
-    /// it. Earlier chunks are normally served from the shared cache, so a
-    /// plan lookup for a late chunk does not resynthesize its prefix.
+    /// Synthesizes `chunks`, offering each chunk the previously synthesized
+    /// one as continuation context when the provider can use it. Chaining
+    /// forces sequential synthesis; providers without continuation keep
+    /// synthesizing chunks in parallel. Earlier chunks are normally served
+    /// from the shared cache, so a plan lookup for a late chunk does not
+    /// resynthesize its prefix.
     async fn synthesize_chain(
         &self,
         call: &ResolvedCall,
         chunks: &[PlanChunk],
         scope: ConversationScope,
     ) -> Result<Vec<SynthesizedAudio>, SpeechError> {
-        let supports = call.synthesizer.supports_continuation();
+        if !call.synthesizer.supports_continuation() {
+            return futures_util::future::try_join_all(
+                chunks
+                    .iter()
+                    .map(|chunk| self.synthesize_keyed(call, chunk, None, scope)),
+            )
+            .await;
+        }
         let mut previous: Option<ContinuationContext> = None;
         let mut audios = Vec::with_capacity(chunks.len());
         for chunk in chunks {
-            let continuation = if supports { previous.clone() } else { None };
+            let continuation = previous.clone();
             let audio = self
                 .synthesize_keyed(call, chunk, continuation, scope)
                 .await?;

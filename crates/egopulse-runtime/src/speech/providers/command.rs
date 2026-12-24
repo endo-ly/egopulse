@@ -130,8 +130,10 @@ impl SpeechSynthesizer for CommandSynthesizer {
         // The previous chunk's audio is materialized as a file for tools
         // that take a continuation recording path; the handle stays alive
         // until the command has finished reading its output.
+        let wants_prev = contains_placeholder(&self.command, PREV_AUDIO_FILE_PLACEHOLDER)
+            || contains_placeholder(&self.command, PREV_TEXT_PLACEHOLDER);
         let prev_temp = match &req.continuation {
-            Some(continuation) => {
+            Some(continuation) if wants_prev => {
                 let suffix = format!(".{}", continuation.audio.extension);
                 let temp = tempfile::Builder::new()
                     .prefix("egopulse-tts-prev-")
@@ -140,7 +142,7 @@ impl SpeechSynthesizer for CommandSynthesizer {
                 tokio::fs::write(temp.path(), &continuation.audio.bytes).await?;
                 Some(temp)
             }
-            None => None,
+            _ => None,
         };
         let replacements: Vec<(&str, String)> = vec![
             (VOICE_FILE_PLACEHOLDER, voice_arg.clone()),
