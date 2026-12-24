@@ -47,6 +47,10 @@
     "title": "Sleep Batch",
     "description": "会話履歴を episode_events へ符号化し、長期記憶ファイルへ昇格させるバッチ処理の仕様。"
   },
+  "speech.md": {
+    "title": "Speech",
+    "description": "エージェントの発言を音声にする機能と、合成エンジンとの入出力の仕様。"
+  },
   "system-prompt.md": {
     "title": "System Prompt",
     "description": "LLM に送信される system prompt、周辺注入物、および別文脈プロンプトの構築仕様。"

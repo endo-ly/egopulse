@@ -313,18 +313,18 @@ URL のコンテンツを取得し、HTML を Markdown へ変換して返す読�
 
 ## 16. `speak`
 
-テキストを Agent の声で合成し、現在の会話チャネルへ音声ファイルとして送る。声の設定は [config.md §3.13](./config.md#313-音声合成speechtts)。
+テキストを Agent の声で合成し、現在の会話チャネルへ音声ファイルとして送る。
 
 | 引数 | 型 | 必須 | 説明 |
 |---|---|:---:|---|
 | `text` | `string` | ○ | 読み上げるテキスト |
 | `caption` | `string` | — | 音声に添えるテキスト |
 
-- **公開範囲**: 声とプロバイダーが解決できる Agent にだけ定義を提示する。それ以外の Agent が呼び出した場合は `invalid_input`。
-- **合成**: テキストは整形・分割して合成し（[config.md §9](./config.md#9-音声合成の実行契約)）、1 本の音声ファイル `{agent_id}-speech.{ext}` にまとめる。複数チャンクを結合できるのは WAV（PCM / IEEE float、全チャンクで同じ形式）だけで、チャンク間に 150ms の無音を挟む。結合後の上限は 50 MiB。WAV 以外を返すプロバイダーでは 1 チャンクに収まるテキストだけ送れる。
-- **配信**: 添付として送るため、チャネルごとの扱いと `caption` の上限は [`send_attachment`](#11-send_attachment) の `text` と同じ。添付に対応しないチャネル（TUI / CLI / Voice）では失敗する。
+- 声を持つ Agent にだけ提示する。
+- 長いテキストは分割して合成し、1 つの音声ファイルにまとめる（上限 50 MiB）。WAV 以外を返すプロバイダーでは、分割が必要な長さのテキストを送れない。
+- `caption` の上限と配信方法は `send_attachment` の `text` と同じ。添付に対応しないチャネル（TUI / CLI / Voice）では失敗する。
 - 成功時: `"Voice message sent."`（Web は `attachments` メタデータ付き）
-- 主な失敗: `"Missing required parameter: text"` / `"voice is not configured for this agent"` / `"no speakable text remains after removing markup; provide prose text to speak"` / `"voice file not found: <path>; ..."` / `"speech synthesis timed out after Ns; ..."` / `"speech text is too large; ..."` / `"speech provider returned <ext> audio that cannot be joined across chunks; ..."` / `"speech synthesis failed: <reason>"` / `"Failed to send speech attachment: <reason>"`
+- 主な失敗: `"Missing required parameter: text"` / `"voice is not configured for this agent"` / `"voice file not found: <path>; ..."` / `"speech synthesis failed: <reason>"` / `"Failed to send speech attachment: <reason>"`
 
 ---
 

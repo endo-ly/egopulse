@@ -100,7 +100,7 @@ EgoPulse に同梱されるスキル。バイナリの更新・起動時に上�
 | `backups/` | DB の自動バックアップ保存先 |
 | `egopulse.sock` | 稼働中 Runtime の Local API 用 Unix ドメインソケット |
 | `bash-sandbox-hidden.txt` | bash 隔離時に非公開パスへ見せる方針メッセージ |
-| `assets/` | 会話中に生成・参照されるバイナリアセット。`audio/` は上限付きの音声合成キャッシュ（[config.md §9.5](./config.md#95-音声キャッシュ)） |
+| `assets/` | 会話中に生成・参照されるバイナリアセット。`audio/` は音声合成のキャッシュで、削除しても再生成される |
 | `attachments/` | `send_attachment` が Web へ配信したファイルのスナップショット（`{uuid}.{ext}`、元ファイルと独立、無期限保持）。DB バックアップ対象外のため必要に応じて別途バックアップする |
 | `groups/{channel}/{chat_id}/conversations/` | compaction で出力された会話アーカイブ（Markdown） |
 

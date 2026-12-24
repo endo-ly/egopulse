@@ -25,7 +25,6 @@
 6. [プロバイダープリセット](#6-プロバイダープリセット)
 7. [セットアップウィザード（`egopulse setup`）](#7-セットアップウィザードegopulse-setup)
 8. [設定の反映・再起動要否・秘匿フィールド](#8-設定の反映再起動要否秘匿フィールド)
-9. [音声合成の実行契約](#9-音声合成の実行契約)
 
 ---
 
@@ -386,7 +385,7 @@ Pulse の有効・無効はエージェントごとの `agents/{agent_id}/PULSE.
 | `telegram_bot` | `string \| null` | `null` | 紐づく Telegram Bot ID |
 | `mcp_servers` | `[string] \| null` | `null` | 公開する MCP server 名（`null` は全許可、`[]` は MCP tool なし。Turn 開始時のスナップショットで判定） |
 | `profiles` | `map<channel, {provider, model}>` | `{}` | チャネル別オーバーライド |
-| `voice` | `{file \| preset, provider} \| null` | `null` | エージェントの声（[§3.13](#313-音声合成speechtts)） |
+| `voice` | `{file \| preset, provider} \| null` | `null` | エージェントの声 |
 
 ### 3.12 Webhook 設定
 
@@ -414,7 +413,7 @@ Discord / Telegram target の `target.thread` は、対応する `channels.disco
 
 ### 3.13 音声合成（`speech.tts`）
 
-エージェントのテキスト読み上げ（Web UI のメッセージ再生と [`speak` ツール](./tools.md#16-speak)）の設定。`speech.tts` がなければ読み上げは無効。`channels.voice`（[§3.6](#36-voice-チャネルchannelsvoice)）とは独立している。
+Web UI のメッセージ再生と `speak` ツールが使う設定。`speech.tts` がなければどちらも使えない。`channels.voice` とは独立している。
 
 ```yaml
 speech:
@@ -459,7 +458,7 @@ agents:
 | `default_provider` | `string \| null` | `null` | `providers` に存在する ID | `voice.provider` を持たない声が使うプロバイダー |
 | `max_concurrency` | `usize` | `1` | 1〜32 | 全プロバイダー合計の同時合成数 |
 | `max_chunk_chars` | `usize` | `220` | 20〜2000 | 1 回に合成する最大文字数 |
-| `cache_max_bytes` | `u64` | `536870912`（512 MiB） | 1048576（1 MiB）以上 | 音声キャッシュの上限（[§9.5](#95-音声キャッシュ)） |
+| `cache_max_bytes` | `u64` | `536870912`（512 MiB） | 1048576（1 MiB）以上 | 音声キャッシュの上限 |
 | `providers` | `map<id, Provider>` | `{}` | — | プロバイダー定義。ID は小文字へ正規化 |
 
 #### プロバイダー定義（`providers.<id>`）
@@ -471,12 +470,12 @@ agents:
 | `idle_timeout_secs` | `worker` | `300` | 1 以上。無通信のワーカーを停止するまでの秒数 |
 | `base_url` | `openai_speech` | なし | `http` / `https` の URL（`/v1` まで含める） |
 | `model` | `openai_speech` | なし | 空でない文字列 |
-| `api_key` | `openai_speech` | なし | SecretRef・平文・`${VAR_NAME}` 形式（[§5](#5-secretref-と環境変数オーバーライド)） |
+| `api_key` | `openai_speech` | なし | SecretRef・平文・`${VAR_NAME}` 形式 |
 | `response_format` | `openai_speech` | `wav` | `mp3` / `wav` / `ogg` / `oga` / `opus` / `m4a` / `aac` / `flac` / `webm` |
 | `timeout_secs` | 全種 | `60` | 1 以上。1 チャンクの合成の上限秒数 |
-| `options` | 全種 | `{}` | エンジン固有パラメータ。`worker` と `openai_speech` に渡し、`command` には渡さない |
+| `options` | 全種 | `{}` | エンジン固有のパラメータ。`command` では使わない |
 
-`command` と `options` は設定 API・YAML 表示でそのまま返るため、秘密値を書かない（`openai_speech` の認証は `api_key` を使う）。
+`command` と `options` は Web UI にそのまま表示されるため、秘密値を書かない。
 
 #### エージェントの声（`agents.<id>.voice`）
 
@@ -487,9 +486,9 @@ agents:
 | `provider` | `string \| null` | 使用するプロバイダー。省略時は `default_provider` |
 
 - `file` と `preset` はちょうど一方を指定する。
-- `file` はファイル名だけを指定する（`/`・`\`・`..`・先頭の `.` は不可）。ファイルの有無は設定読み込みでは検査せず、合成時にエラーになる（`openai_speech` は名前だけを使うためファイル不要）。
-- `voice.provider` も `default_provider` もないエージェントは声を持たない扱いになり、再生ボタンと `speak` ツールが提示されない。
-- 声ファイルはファイル操作ツールから書き込めない（[security.md §2](./security.md#2-事前検査)）。利用者が直接配置する。
+- `file` にはパスを含まないファイル名を指定する。先頭の `.` は使えない。
+- 声ファイルは利用者が配置する。なければ合成時にエラーになる。`openai_speech` は名前だけを使うため不要。
+- `voice.provider` も `default_provider` もないエージェントは、声を持たないものとして扱う。
 
 ---
 
@@ -647,94 +646,3 @@ Discord / Telegram Bot トークンは SecretRef（`source: env`）経由で解�
 | DB schema version | `db_meta.schema_version` | SQLite スキーマ版数（未対応版は起動拒否） |
 | Config revision | 設定スナップショットの `revision` | 成功した設定交換ごとに進む世代番号 |
 | Local API protocol version | WS handshake の `protocol` | TUI ↔ Runtime 接続版数（不一致時は拒否） |
-
----
-
-## 9. 音声合成の実行契約
-
-合成エンジンと EgoPulse の間の入出力仕様。設定項目は [§3.13](#313-音声合成speechtts)。
-
-### 9.1 共通の処理
-
-読み上げ対象のテキストから、コードブロック・表・画像・URL を除き、リンクは表示文字列だけを残し、見出し・引用・箇条書き・強調などの記号を外す。空行で区切られた段落ごとに文単位で `max_chunk_chars` 以下のチャンクへまとめ（長すぎる文は読点などで、それでも超える場合は文字数で分割）、チャンクごとに合成する。何も残らないテキストは読み上げできない。
-
-- 合成結果は 1 チャンク 50 MiB が上限で、空の出力はエラー。
-- `command` / `worker` のプロセスは隔離されず、Runtime の環境変数を引き継ぐ。タイムアウトやキャンセル時はプロセスグループごと強制終了する。
-- `speech.tts` の変更は再起動なしで次の読み上げ要求から反映する。このときプロバイダーを作り直し、旧ワーカーを強制終了する（旧ワーカーで実行中の合成は失敗する）。
-
-### 9.2 `command` プロバイダー
-
-チャンクごとに `command` をシェルを介さず起動する。引数内の次のプレースホルダーを置換する（`--output={output_file}` のような引数の一部でもよい）。
-
-| プレースホルダー | 置換後 |
-|---|---|
-| `{voice_file}` | 声ファイルの絶対パス。`preset` の声ではエラー |
-| `{voice}` | 声ファイルの絶対パス、または `preset` 名 |
-| `{output_file}` | 出力先の一時ファイルパス（拡張子 `.wav`） |
-| `{text}` | チャンクのテキスト |
-
-- **テキスト入力**: `{text}` を含まない場合、テキストは UTF-8 で標準入力へ書き込んで閉じる。通常はこちらを使う。
-- **`{text}` を引数にする場合**: `-` で始まる本文がオプションと解釈されないよう、`--` の後ろに置く。引数の本文はプロセス一覧に表示される。
-- **音声出力**: `{output_file}` を含む場合はそのファイルを読み、含まない場合は標準出力を読む。
-- **形式**: 出力の先頭バイトで WAV / MP3 / Ogg / FLAC / AAC を判定し、判定できなければエラー。
-- **失敗**: 非 0 終了はエラーとし、標準エラー出力の末尾 4 KiB を理由に含める。
-
-### 9.3 `worker` プロバイダー
-
-`command` を最初の合成時に起動して常駐させ、標準入出力の JSON Lines（1 行 1 メッセージ）で通信する。リクエストは 1 件ずつ送り、応答を受け取るまで次を送らない。
-
-リクエスト（標準入力）:
-
-```json
-{"text":"こんにちは。","voice":"/home/user/.egopulse/agents/lyre/voice/lyre.voice.gguf","output":"/tmp/egopulse-tts-AbC123.wav","options":{}}
-```
-
-| フィールド | 内容 |
-|---|---|
-| `text` | チャンクのテキスト |
-| `voice` | 声ファイルの絶対パス、または `preset` 名 |
-| `output` | 音声を書き出す先。空の一時ファイル（拡張子 `.wav`）が作成済み |
-| `options` | プロバイダー定義の `options` |
-
-応答（標準出力）:
-
-```json
-{"ok":true,"path":"/tmp/egopulse-tts-AbC123.wav","mime_type":"audio/wav"}
-{"ok":false,"error":"voice model could not be loaded"}
-```
-
-| フィールド | 必須 | 内容 |
-|---|:---:|---|
-| `ok` | ○ | 合成の成否 |
-| `path` | — | 書き出し先。指定する場合はリクエストの `output` と同じファイルに限る（他のパスは拒否） |
-| `mime_type` | — | `audio/mpeg` / `audio/wav` / `audio/ogg` / `audio/mp4` / `audio/aac` / `audio/flac` / `audio/webm`。内容から判定した形式と矛盾するとエラー。`audio/mp4` と `audio/webm` は内容から判定できないため指定が必要 |
-| `error` | — | 失敗理由（先頭 256 文字を使用） |
-
-- 音声は必ず `output` のファイルへ書く。シンボリックリンクに置き換えた場合は読み取らない。
-- 応答は改行で終わる UTF-8 の 1 行とする。リクエストと応答はそれぞれ 1 行 64 KiB まで。
-- 標準出力には応答以外を書かない。ログは標準エラー出力へ書く（`debug` ログに記録される）。
-- `ok: false` はワーカーを維持する。不正な応答（JSON でない・2 行以上・上限超過・`path` の不一致など）、EOF、タイムアウト、キャンセルではワーカーを強制終了し、次の合成で起動し直す。
-- `timeout_secs` はリクエスト送信から応答までに適用し、順番待ちは含まない。
-- `idle_timeout_secs` の間リクエストがないワーカーと、Runtime 停止時のワーカーは強制終了する（終了通知は送らない）。
-
-### 9.4 `openai_speech` プロバイダー
-
-`POST {base_url}/audio/speech` へ JSON を送り、応答本文を音声として受け取る。`api_key` があれば `Authorization: Bearer` で送る。
-
-| 本文のキー | 値 |
-|---|---|
-| `model` | 設定の `model` |
-| `input` | チャンクのテキスト |
-| `voice` | `preset` 名。`file` 指定時はファイル名から最後の拡張子を除いた名前（`lyre.voice.gguf` → `lyre.voice`） |
-| `response_format` | 設定の `response_format` |
-| その他 | `options` の各キー（上記 4 キーは上書きできない） |
-
-2xx 以外の応答と、`Content-Type` が JSON または `text/*` の応答はエラー。形式は本文の先頭バイトで判定し、判定できなければ `response_format` とみなす。
-
-### 9.5 音声キャッシュ
-
-- 合成したチャンクは `<state_root>/runtime/assets/audio/` に保存し（ディレクトリ `0700`、ファイル `0600`）、同じ内容の合成には再利用する。
-- キーはプロバイダー ID と定義（`kind`・`command`、または `base_url`・`model`・`response_format`）、声（ファイルの内容、`preset` 名。`openai_speech` の `file` は名前）、テキスト、`options` で決まる。`api_key` とタイムアウトの変更ではキャッシュを保つ。
-- 合計が `cache_max_bytes` を超えると、最後に使ったのが古いものから削除する（書き込んだ直後の 1 件は残す）。
-- Secret スコープの会話の合成はキャッシュを読み書きせず、ディスクに残さない。
-- 同じチャンクへの同時要求は 1 回の合成を共有し、待つ側がいなくなった合成は中止する。

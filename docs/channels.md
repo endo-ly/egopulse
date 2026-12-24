@@ -52,7 +52,7 @@ Axum HTTP サーバーが `channels.web.host:port` で待ち受け、WebSocket�
 | Pulse 表示 | 履歴には最終応答に加えて Activation の経過（合成入力・途中発話・ツールカード）も保存され、UI は `pulse` メタデータで折りたたむ |
 | コマンドパレット検索 | 読み込み済みの履歴だけが対象で、折りたたまれた Pulse の経過は含まない |
 | 再接続リプレイ | SSE（`last_event_id`）と WS（`run.subscribe`）は最大 512 イベント・完了後 5 分 TTL で保持する。期限切れ時は `run_not_found` を返すため履歴から再構築する |
-| メッセージ読み上げ | 声を持つ Agent の保存済み応答を、要求に応じて合成して再生する（[api.md §2.4](./api.md#24-メッセージ読み上げ)） |
+| メッセージ読み上げ | 声を持つ Agent の保存済み応答を、利用者の操作で合成して再生する |
 | 添付ファイル | `send_attachment` と `speak` が `runtime/attachments/`（workspace 外）に保存し、`GET /api/attachments/{id}` を Bearer 認証で配信する。1 ファイル 50 MiB 上限・無期限保持・DB バックアップ対象外 |
 | 対象 agent | 既存の `chat:{id}` 再開時は保存済み `chats.agent_id` を使い、新規 Web セッションだけ `default_agent` を使う |
 

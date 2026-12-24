@@ -205,7 +205,7 @@ Authorization: Bearer <channels.web.auth_token>
 
 ### 2.4 メッセージ読み上げ
 
-保存済みの assistant メッセージを、送信した Agent の声で合成する（通常スコープのみ）。クライアントは読み上げ計画を作り、チャンクを順に取得して再生する。整形・分割・キャッシュの仕様は [config.md §9](./config.md#9-音声合成の実行契約)。
+保存済みの assistant メッセージを、発言した Agent の声で読み上げる。クライアントは計画を作成し、チャンクを順に取得して再生する。
 
 #### 計画の作成
 
@@ -225,7 +225,7 @@ POST /api/sessions/{chat_id}/messages/{message_id}/speech
 }
 ```
 
-`ready` はキャッシュ済みかを示す。計画はメモリ上に 15 分保持し、件数（256）や保持テキスト量（4 MiB）の上限を超えると古いものから破棄する。
+`ready` は合成済みかを示す。計画の有効期間は 15 分で、多数の計画を作ると古いものから早く失効する。
 
 #### チャンクの取得
 
@@ -233,7 +233,7 @@ POST /api/sessions/{chat_id}/messages/{message_id}/speech
 GET /api/speech/plans/{plan_id}/chunks/{index}
 ```
 
-未合成のチャンクは取得時に合成し、音声全体を `Content-Type: audio/*`、`Content-Disposition: inline`、`Cache-Control: private, no-store` で返す。接続を切ると、他に待つ要求がなければ合成を中止する。
+音声全体を `Content-Type: audio/*` で返す。未合成のチャンクは取得時に合成する。接続を切ると合成を中止する。
 
 | ステータス | コード | 条件 |
 |---|---|---|
@@ -242,10 +242,10 @@ GET /api/speech/plans/{plan_id}/chunks/{index}
 | `404` | `voice_not_configured` | Agent に使える声がない |
 | `422` | `no_speakable_text` | 読み上げる本文がない |
 | `404` | `voice_file_not_found` | 声ファイルがない |
-| `404` | `speech_plan_not_found` | 計画がない・期限切れ、または声・プロバイダー定義が計画作成後に変わった |
+| `404` | `speech_plan_not_found` | 計画がない・失効した、または計画作成後に声やプロバイダー定義が変わった |
 | `404` | `speech_chunk_out_of_range` | `index` が計画の範囲外 |
 | `413` | `speech_payload_too_large` | 計画のテキストまたは合成した音声が上限超過 |
-| `502` | `speech_provider_failed` / `speech_invalid_worker_response` | エンジンの失敗・不正な応答 |
+| `502` | `speech_provider_failed` / `speech_invalid_worker_response` | エンジンの失敗、または不正な応答 |
 | `503` | `speech_cancelled` | Runtime の停止などで合成が中止された |
 | `504` | `speech_timeout` | `timeout_secs` 超過 |
 | `500` | `speech_storage_failed` / `speech_io_failed` | 内部 I/O の失敗 |
@@ -563,7 +563,7 @@ GET /api/config/yaml
 `speech/tts` の固有の規則:
 
 - `enabled: true` は未設定の `speech.tts` を既定値で作成する。`enabled: false` はプロバイダー定義を含めて `speech.tts` を削除する。`speech.tts` がない状態で `enabled: true` なしに他の項目を送ると `400 speech_tts_disabled`。
-- `providers` は送った ID だけを変更する。`null` は削除、オブジェクトは定義全体の追加または置換（項目は [config.md §3.13](./config.md#313-音声合成speechtts)。省略した数値・`response_format`・`options` は既定値）。
+- `providers` は送った ID だけを変更する。`null` は削除、オブジェクトは定義全体の追加または置換。省略した項目は既定値になる。
 - `openai_speech` の `api_key` は provider 更新と同じ `{"action": "replace" | "remove"}` 形式で、省略すると現在のキーを維持する。新規参照名は `TTS_{PROVIDER_ID}_API_KEY`（名前の衝突時の扱いは provider の API key と同じ）。
 - 空または重複する ID は `400 invalid_provider_id`。
 - いずれかの Agent が `voice.provider` で参照しているプロバイダーの削除（`enabled: false` を含む）は `400 provider_in_use`。`default_provider` が指すプロバイダーを、`default_provider` を変えずに削除すると `400 invalid_config`。

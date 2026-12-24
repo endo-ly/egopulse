@@ -51,9 +51,8 @@ Header に設定ファイルパスと `revision` を表示し、上部 sticky �
 | 未保存変更あり | 画面/agent 切替・履歴移動・ページ離脱時に確認ダイアログ |
 
 - **API key 操作**: 新しい値は `.env` に保存され YAML には SecretRef が記録される。プロセス環境変数由来は変更不可、必須 provider では Remove 無効（Replace を使用）。複数 provider で共有された SecretRef を Replace するとその provider 専用の `.env` 参照へ分離され、Remove 時は他参照が残っていれば `.env` の変数を残す
-
 - **声**: `None` / `File` / `Preset` を選ぶ。`File` は声ディレクトリのファイルを候補に示し、ファイルがない場合は警告する
-- **音声合成**: 無効化は provider 定義ごと削除する。agent が参照している TTS provider は削除できず、参照がある間は無効化もできない
+- **音声合成**: 無効化は provider 定義ごと削除する。agent が使用中の TTS provider がある間は、その削除も無効化もできない
 
 ## 4. データソースと範囲外
 
