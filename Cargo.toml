@@ -3,7 +3,7 @@ members = [".", "crates/egopulse-core", "crates/egopulse-storage", "crates/egopu
 resolver = "3"
 
 [workspace.package]
-version = "2026.12.19"
+version = "2026.12.24"
 
 [workspace.lints.rust]
 unreachable_pub = "deny"

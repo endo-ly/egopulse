@@ -1077,7 +1077,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "egopulse"
-version = "2026.12.19"
+version = "2026.12.24"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1111,7 +1111,7 @@ dependencies = [
 
 [[package]]
 name = "egopulse-channels"
-version = "2026.12.19"
+version = "2026.12.24"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1150,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "egopulse-core"
-version = "2026.12.19"
+version = "2026.12.24"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "egopulse-runtime"
-version = "2026.12.19"
+version = "2026.12.24"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1222,7 +1222,7 @@ dependencies = [
 
 [[package]]
 name = "egopulse-storage"
-version = "2026.12.19"
+version = "2026.12.24"
 dependencies = [
  "chrono",
  "chrono-tz",
