@@ -12,7 +12,9 @@ use std::collections::HashMap;
 
 use egopulse_core::conversation::{ConversationChanged, ConversationScope};
 use egopulse_storage::pulse_core;
-use egopulse_storage::storage::{MessageKind, StoredMessage, ToolCall, ToolState, call_blocking};
+use egopulse_storage::storage::{
+    MessageKind, SenderKind, StoredMessage, ToolCall, ToolState, call_blocking,
+};
 
 use super::{WebState, web_external_chat_id, web_session_key};
 
@@ -331,7 +333,12 @@ pub(super) async fn get_history(
 
     let mut entries: Vec<serde_json::Value> = Vec::new();
     for message in &sorted_messages {
-        if message.message_kind != MessageKind::ToolResultPreview {
+        // Empty tool anchors have no narration; emitting them splits tool groups per step.
+        let anchors_tools = tools_by_message.contains_key(message.id.as_str());
+        let empty_anchor = anchors_tools
+            && message.sender_kind == SenderKind::Assistant
+            && message.content.trim().is_empty();
+        if message.message_kind != MessageKind::ToolResultPreview && !empty_anchor {
             entries.push(serde_json::json!({
                 "id": message.id,
                 "sender_id": message.sender_id,
@@ -1537,6 +1544,78 @@ mod tests {
         assert_eq!(messages[1]["content"], "やります");
         assert_eq!(messages[2]["message_kind"], "tool_call");
         assert_eq!(messages[2]["id"], "tool:call-1");
+    }
+
+    #[tokio::test]
+    async fn api_history_omits_empty_tool_anchor_parents() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let web_state = test_web_state(&dir);
+        let db = Arc::clone(&web_state.turn.db);
+        let chat_id = insert_web_chat(&db, "web:session-empty-anchor:agent:lyre", "lyre");
+
+        let user_msg = StoredMessage::user(chat_id, "user:web".to_string(), "やって".to_string());
+        db.store_message_only(&user_msg).expect("store user");
+
+        let first_parent = StoredMessage::assistant(chat_id, "lyre".to_string(), String::new());
+        db.store_message_only(&first_parent)
+            .expect("store first parent");
+        for call_id in ["call-1", "call-2"] {
+            insert_tool_call_for_test(
+                &db,
+                call_id,
+                chat_id,
+                &first_parent.id,
+                "bash",
+                r#"{"command":"true"}"#,
+                Some(r#"{"result":"ok","status":"success"}"#),
+                "2024-01-01T00:00:01Z",
+            )
+            .expect("store first-step tool call");
+        }
+
+        let second_parent = StoredMessage::assistant(chat_id, "lyre".to_string(), String::new());
+        db.store_message_only(&second_parent)
+            .expect("store second parent");
+        insert_tool_call_for_test(
+            &db,
+            "call-3",
+            chat_id,
+            &second_parent.id,
+            "bash",
+            r#"{"command":"true"}"#,
+            Some(r#"{"result":"ok","status":"success"}"#),
+            "2024-01-01T00:00:02Z",
+        )
+        .expect("store second-step tool call");
+
+        let final_msg = StoredMessage::assistant(chat_id, "lyre".to_string(), "終わり".to_string());
+        db.store_message_only(&final_msg)
+            .expect("store final answer");
+
+        let query = Query(super::HistoryQuery {
+            session_key: Some(format!("chat:{chat_id}")),
+            limit: None,
+            before_seq: None,
+        });
+        let result = get_history(State(web_state), query).await.expect("ok");
+        let messages = result.0["messages"]
+            .as_array()
+            .expect("messages array")
+            .clone();
+
+        let kinds: Vec<&str> = messages
+            .iter()
+            .map(|m| m["message_kind"].as_str().expect("kind"))
+            .collect();
+        assert_eq!(
+            kinds,
+            ["message", "tool_call", "tool_call", "tool_call", "message"]
+        );
+        assert!(
+            messages
+                .iter()
+                .all(|m| !m["content"].as_str().is_some_and(|c| c.trim().is_empty()))
+        );
     }
 
     #[tokio::test]
