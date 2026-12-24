@@ -2,6 +2,8 @@
 // GET /api/metrics, GET /api/config, GET /api/config/yaml, and the
 // PATCH /api/config/* updates (src/channels/web/{health,metrics,config}.rs).
 
+import { agentVoicePayload, patchAgentVoice, patchSpeech, speechConfigPayload } from "./speech";
+
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 
@@ -448,6 +450,7 @@ export function configPayload() {
     general: { ...config.general, defaults: GENERAL_DEFAULTS },
     agents: config.agents.map((agent) => ({
       ...agent,
+      ...agentVoicePayload(agent.id),
       is_default: agent.id === config.general.default_agent,
       effective: effectiveFor(agent),
       profiles: agent.profiles.map((profile) => {
@@ -462,6 +465,7 @@ export function configPayload() {
       ...provider,
       used_by: config.agents.filter((agent) => effectiveFor(agent)?.provider === provider.id).map((agent) => agent.id),
     })),
+    speech: speechConfigPayload(),
     channels: {
       web: { enabled: true, host: "0.0.0.0", port: 10961, auth_token: secretEnv("WEB_AUTH_TOKEN"), allowed_origins: [] },
       discord: {
@@ -599,7 +603,15 @@ export function patchConfig(target: string, body: Record<string, unknown>): { st
   } else if (agentMatch) {
     const agent = config.agents.find((a) => a.id === agentMatch[1]);
     if (!agent) return { status: 404, body: { ok: false, error: "agent_not_found" } };
-    Object.assign(agent, changes);
+    const { voice, ...rest } = changes as { voice?: Parameters<typeof patchAgentVoice>[1] };
+    if (voice !== undefined) {
+      const error = patchAgentVoice(agent.id, voice);
+      if (error) return { status: 400, body: { ok: false, error } };
+    }
+    Object.assign(agent, rest);
+  } else if (target === "speech/tts") {
+    const error = patchSpeech(changes);
+    if (error) return { status: 400, body: { ok: false, error } };
   } else if (providerMatch) {
     const provider = config.providers.find((p) => p.id === providerMatch[1]);
     if (!provider) return { status: 404, body: { ok: false, error: "provider_not_found" } };

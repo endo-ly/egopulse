@@ -13,11 +13,14 @@ use tokio::io::AsyncReadExt;
 use egopulse_core::conversation::ConversationScope;
 use egopulse_core::messages::ToolDefinition;
 use egopulse_core::ports::channel::{ChannelDirectory, PreparedAttachment};
-use egopulse_storage::storage::{Database, call_blocking};
+use egopulse_storage::storage::Database;
 
 use super::path_guard;
 use super::search::resolve_workspace_path;
-use super::{Tool, ToolErrorKind, ToolExecutionContext, ToolResult, schema_object};
+use super::{
+    Tool, ToolErrorKind, ToolExecutionContext, ToolResult, db_for_scope, resolve_channel_adapter,
+    schema_object,
+};
 
 /// Upper bound for reading one attachment into memory.
 ///
@@ -115,14 +118,7 @@ impl SendAttachmentTool {
     }
 
     fn db_for(&self, scope: ConversationScope) -> Arc<Database> {
-        match scope {
-            ConversationScope::Normal => Arc::clone(&self.db),
-            ConversationScope::Secret => Arc::clone(
-                self.secret_db
-                    .as_ref()
-                    .expect("secret db required for secret mode send_attachment"),
-            ),
-        }
+        db_for_scope(&self.db, self.secret_db.as_ref(), scope)
     }
 }
 
@@ -181,35 +177,15 @@ impl Tool for SendAttachmentTool {
         };
         let text = params.text.filter(|s| !s.trim().is_empty());
 
-        let chat_id = context.chat_id;
-        let chat_info = match call_blocking(self.db_for(context.scope), move |db| {
-            db.get_chat_by_id(chat_id)
-        })
+        let (chat_info, adapter) = match resolve_channel_adapter(
+            &self.channels,
+            self.db_for(context.scope),
+            context.chat_id,
+        )
         .await
         {
-            Ok(Some(info)) => info,
-            Ok(None) => {
-                return ToolResult::error_with_kind(
-                    ToolErrorKind::NotFound,
-                    format!("no chat found for chat_id {chat_id}"),
-                );
-            }
-            Err(e) => {
-                return ToolResult::error_with_kind(
-                    ToolErrorKind::Upstream,
-                    format!("failed to resolve chat info: {e}"),
-                );
-            }
-        };
-
-        let adapter = match self.channels.get(&chat_info.channel) {
-            Some(a) => a,
-            None => {
-                return ToolResult::error_with_kind(
-                    ToolErrorKind::Upstream,
-                    format!("no adapter for channel '{}'", chat_info.channel),
-                );
-            }
+            Ok(resolved) => resolved,
+            Err(error) => return error,
         };
 
         let attachment = match prepare_attachment(&self.workspace_dir, &path_str).await {

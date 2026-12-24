@@ -109,6 +109,7 @@ pub fn test_config(state_root: &str) -> Config {
         db: crate::config::DatabaseConfig::default(),
         web_fetch: crate::config::web_fetch::WebFetchConfig::default(),
         webhooks: crate::config::WebhooksConfig::default(),
+        speech: crate::config::SpeechConfig::default(),
     }
 }
 

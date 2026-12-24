@@ -22,6 +22,7 @@ mod sanitizer;
 mod search;
 mod send_attachment;
 mod shell;
+mod speak;
 mod text;
 pub mod web_fetch;
 
@@ -30,8 +31,9 @@ pub use memory_recall::MemoryRecallTool;
 pub use pulse::PulseTool;
 pub(crate) use sanitizer::*;
 pub(crate) use search::*;
-pub use send_attachment::*;
+pub use send_attachment::SendAttachmentTool;
 pub(crate) use shell::*;
+pub use speak::SpeakTool;
 pub(crate) use text::*;
 
 use std::collections::HashMap;
@@ -46,7 +48,9 @@ use egopulse_core::config::secret_ref::DotenvFile;
 use egopulse_core::config::secrets::collect_config_secrets;
 use egopulse_core::conversation::ConversationScope;
 use egopulse_core::messages::ToolDefinition;
+use egopulse_core::ports::channel::{ChannelAdapter, ChannelDirectory};
 use egopulse_core::skills::SkillManager;
+use egopulse_storage::storage::{ChatInfo, Database, call_blocking};
 use mcp::McpScope;
 
 const DEFAULT_MAX_LINES: usize = 2000;
@@ -276,6 +280,16 @@ pub trait Tool: Send + Sync {
     /// Prepares per-call context needed before durable Tool input is sanitized.
     fn prepare_execution_context(&self, _context: &ToolExecutionContext) {}
 
+    /// Whether this tool may be offered to `agent_id`.
+    ///
+    /// Tools gated on per-agent configuration override this so their
+    /// definitions are hidden from agents that cannot use them. Hidden
+    /// tools must still validate themselves in `execute`, since a model
+    /// can invoke a tool name directly.
+    fn is_available_for_agent(&self, _agent_id: &str) -> bool {
+        true
+    }
+
     /// Whether this tool only reads data without side effects.
     ///
     /// Read-only tools can be executed in parallel when multiple tool calls
@@ -439,13 +453,29 @@ impl ToolRegistry {
         self.mcp_secrets = Some(mcp_secrets);
     }
 
-    /// Collect tool definitions asynchronously, wrapped in `Arc` for cheap sharing.
-    ///
-    /// Built-in tools are always published; MCP tools follow `scope` so an
-    /// agent sees only the servers it may use.
+    /// Collects every tool definition, wrapped in `Arc` for cheap sharing.
     pub async fn definitions_async(&self, scope: &McpScope) -> Arc<Vec<ToolDefinition>> {
-        let mut definitions: Vec<ToolDefinition> =
-            self.tools.iter().map(|tool| tool.definition()).collect();
+        self.definitions_for_agent(None, scope).await
+    }
+
+    /// Collects tool definitions for one agent, wrapped in `Arc`.
+    ///
+    /// Built-in tools are filtered through
+    /// [`Tool::is_available_for_agent`] when `agent_id` is given and all
+    /// published when it is `None`; MCP tools follow `scope` so an agent
+    /// sees only the servers it may use. Definitions are rebuilt per call,
+    /// so per-agent filtering never leaks between agents.
+    pub async fn definitions_for_agent(
+        &self,
+        agent_id: Option<&str>,
+        scope: &McpScope,
+    ) -> Arc<Vec<ToolDefinition>> {
+        let mut definitions: Vec<ToolDefinition> = self
+            .tools
+            .iter()
+            .filter(|tool| agent_id.is_none_or(|id| tool.is_available_for_agent(id)))
+            .map(|tool| tool.definition())
+            .collect();
 
         if let Some(mcp_manager) = &self.mcp_manager {
             let guard = mcp_manager.read().await;
@@ -672,6 +702,63 @@ pub(crate) fn parse_params<T: serde::de::DeserializeOwned>(
 ) -> Result<T, ToolResult> {
     serde_json::from_value(input)
         .map_err(|e| ToolResult::error_with_kind(ToolErrorKind::InvalidInput, e.to_string()))
+}
+
+/// Resolves the database handle for `scope` on behalf of the
+/// conversation-delivering tools (`send_attachment`, `agent_send`,
+/// `speak`).
+///
+/// # Panics
+///
+/// Panics when `scope` is `Secret` but no secret database was provided,
+/// matching the tool constructors' contract.
+pub(crate) fn db_for_scope(
+    db: &Arc<Database>,
+    secret_db: Option<&Arc<Database>>,
+    scope: ConversationScope,
+) -> Arc<Database> {
+    match scope {
+        ConversationScope::Normal => Arc::clone(db),
+        ConversationScope::Secret => {
+            Arc::clone(secret_db.expect("secret db required for secret mode tools"))
+        }
+    }
+}
+
+/// Resolves the chat row for `chat_id` and the channel adapter serving it.
+///
+/// Shared by the tools that deliver attachments into the current
+/// conversation so resolution failures surface identically.
+pub(crate) async fn resolve_channel_adapter(
+    channels: &Arc<dyn ChannelDirectory>,
+    db: Arc<Database>,
+    chat_id: i64,
+) -> Result<(ChatInfo, Arc<dyn ChannelAdapter>), ToolResult> {
+    let chat_info = match call_blocking(db, move |db| db.get_chat_by_id(chat_id)).await {
+        Ok(Some(info)) => info,
+        Ok(None) => {
+            return Err(ToolResult::error_with_kind(
+                ToolErrorKind::NotFound,
+                format!("no chat found for chat_id {chat_id}"),
+            ));
+        }
+        Err(e) => {
+            return Err(ToolResult::error_with_kind(
+                ToolErrorKind::Upstream,
+                format!("failed to resolve chat info: {e}"),
+            ));
+        }
+    };
+    let adapter = match channels.get(&chat_info.channel) {
+        Some(a) => a,
+        None => {
+            return Err(ToolResult::error_with_kind(
+                ToolErrorKind::Upstream,
+                format!("no adapter for channel '{}'", chat_info.channel),
+            ));
+        }
+    };
+    Ok((chat_info, adapter))
 }
 
 pub(crate) fn schema_object(properties: serde_json::Value, required: &[&str]) -> serde_json::Value {

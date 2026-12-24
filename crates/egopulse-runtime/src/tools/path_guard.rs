@@ -163,6 +163,12 @@ impl RuntimePathPolicy {
                 "is protected agent memory and cannot be modified",
             ));
         }
+        if mode == PathAccessMode::Write && inside_agent.starts_with("voice") {
+            return Err(access_denied(
+                resolved_path,
+                "is a protected voice file and cannot be modified",
+            ));
+        }
         if mode == PathAccessMode::Write && inside_agent == Path::new("PULSE.yaml") {
             return Err(access_denied(
                 resolved_path,
@@ -812,6 +818,34 @@ mod tests {
                 "secret file secret write",
                 root.join("agents/default/SECRET.md"),
                 ConversationScope::Secret,
+                PathAccessMode::Write,
+                true,
+            ),
+            (
+                "own voice read",
+                root.join("agents/default/voice/lyre.gguf"),
+                ConversationScope::Normal,
+                PathAccessMode::Read,
+                true,
+            ),
+            (
+                "own voice write",
+                root.join("agents/default/voice"),
+                ConversationScope::Normal,
+                PathAccessMode::Write,
+                false,
+            ),
+            (
+                "own voice nested write",
+                root.join("agents/default/voice/sub/lyre.gguf"),
+                ConversationScope::Normal,
+                PathAccessMode::Write,
+                false,
+            ),
+            (
+                "own voice-like prefix write",
+                root.join("agents/default/voice-notes.txt"),
+                ConversationScope::Normal,
                 PathAccessMode::Write,
                 true,
             ),

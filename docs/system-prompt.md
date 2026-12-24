@@ -155,7 +155,8 @@ The following skills are available. When a task matches a skill, use the `activa
 
 Tool 定義（`name` / `description` / `parameters` JSON Schema）は system prompt ではなく、LLM API リクエスト JSON body の `tools` フィールドへ渡される（Compaction 時は `tools = None`）。
 
-- built-in tool は常に 13 個すべて公開する: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `activate_skill`, `web_fetch`, `send_attachment`, `agent_send`, `pulse`, `memory_recall`。
+- built-in tool は次の 13 個を常に公開する: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `activate_skill`, `web_fetch`, `send_attachment`, `agent_send`, `pulse`, `memory_recall`。
+- `speak` は声を持つ Agent にだけ公開する。
 - MCP tool（`mcp_{server}_{tool}`）は Agent の `mcp_servers` 設定で公開範囲が絞られる。
 - 通常 Turn と Pulse Activation は tool loop の 48 回目に終了警告を、49〜50 回目は最終回答を優先する指示を追加する。
 

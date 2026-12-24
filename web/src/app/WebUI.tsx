@@ -16,6 +16,7 @@ import { confirmDiscardUnsaved } from "../shared/lib/unsaved";
 import { Toast } from "../shared/ui/Toast";
 import { useChatTransport } from "../features/chat/useChatTransport";
 import { useChatHistory } from "../features/chat/useChatHistory";
+import { releaseSpeechAudio } from "../features/chat/useMessageSpeech";
 import { isWaitingForAssistant, mergeChatMessages } from "../features/chat/chatReducer";
 import { buildTimelineEntries } from "../features/chat/timelineEntries";
 import { AuthRequiredError, loadAuthToken, persistAuthToken } from "../shared/api/auth";
@@ -480,6 +481,13 @@ export function WebUI() {
   const channel = selectedSessionData?.channel ?? "web";
   const sessionAgentId = selectedSessionData?.agent_id ?? selectedAgent;
   const isReadOnly = channel !== "web";
+  const chatId = selectedSessionData?.chat_id ?? parseChatId(selectedSession) ?? undefined;
+  const agentVoiceEnabled = useMemo(
+    () => Object.fromEntries((agentsState.data ?? []).map((agent) => [agent.id, agent.voice_enabled])),
+    [agentsState.data],
+  );
+
+  useEffect(() => releaseSpeechAudio, []);
 
   const timelineEntries = useMemo(
     () =>
@@ -571,6 +579,8 @@ export function WebUI() {
       atHistoryStart={history.atHistoryStart}
       olderLoadSeq={history.loadSeq}
       authToken={authToken}
+      chatId={chatId}
+      agentVoiceEnabled={agentVoiceEnabled}
     />
   );
 

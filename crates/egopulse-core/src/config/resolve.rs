@@ -3,10 +3,11 @@ use std::path::{Path, PathBuf};
 
 use super::{
     AgentId, BotId, ChannelName, Config, DiscordChannelConfig, LlmOrigin, LlmSettingSource,
-    ProviderConfig, ProviderId, PulseConfig, ResolvedLlmConfig, WebhookReceiverConfig,
-    WebhookReceiverId,
+    ProviderConfig, ProviderId, PulseConfig, ResolvedAgentSpeech, ResolvedLlmConfig,
+    WebhookReceiverConfig, WebhookReceiverId,
 };
-use crate::error::ConfigError;
+use crate::error::{ConfigError, SpeechError};
+use crate::ports::speech::ResolvedVoice;
 
 impl Config {
     /// Invariant: `build_config` validates that `default_provider` exists in `providers`.
@@ -495,6 +496,58 @@ impl Config {
     pub fn needs_secret_db(&self) -> bool {
         self.discord_channels().values().any(|c| c.secret)
             || self.telegram_channels().values().any(|c| c.secret)
+    }
+
+    /// Directory holding one agent's voice model files:
+    /// `state_root/agents/<agent_id>/voice`.
+    pub fn agent_voice_dir(&self, agent_id: &AgentId) -> PathBuf {
+        self.agents_dir().join(agent_id.as_str()).join("voice")
+    }
+
+    /// Resolves the TTS provider and voice configured for one agent.
+    ///
+    /// The agent's `voice.provider` wins over `speech.tts.default_provider`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SpeechError::VoiceNotConfigured`] when the agent has no voice
+    /// or no file/preset, and [`SpeechError::NotConfigured`] when no usable
+    /// TTS provider can be resolved.
+    pub fn resolve_speech_tts_for_agent(
+        &self,
+        agent_id: &AgentId,
+    ) -> Result<ResolvedAgentSpeech, SpeechError> {
+        let voice_not_configured = || SpeechError::VoiceNotConfigured {
+            agent_id: agent_id.to_string(),
+        };
+        let voice = self
+            .agents
+            .get(agent_id)
+            .and_then(|agent| agent.voice.as_ref())
+            .ok_or_else(voice_not_configured)?;
+        let tts = self.speech.tts.as_ref().ok_or(SpeechError::NotConfigured)?;
+        let provider_id = voice
+            .provider
+            .clone()
+            .or_else(|| tts.default_provider.clone())
+            .ok_or(SpeechError::NotConfigured)?;
+        let provider = tts
+            .providers
+            .get(&provider_id)
+            .cloned()
+            .ok_or(SpeechError::NotConfigured)?;
+        let resolved_voice = if let Some(file) = &voice.file {
+            ResolvedVoice::File(self.agent_voice_dir(agent_id).join(file))
+        } else if let Some(preset) = &voice.preset {
+            ResolvedVoice::Preset(preset.clone())
+        } else {
+            return Err(voice_not_configured());
+        };
+        Ok(ResolvedAgentSpeech {
+            provider_id,
+            provider,
+            voice: resolved_voice,
+        })
     }
 
     pub fn webhook_receivers(&self) -> &HashMap<WebhookReceiverId, WebhookReceiverConfig> {

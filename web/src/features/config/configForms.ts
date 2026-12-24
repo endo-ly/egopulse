@@ -1,5 +1,6 @@
 import type { ConfigTarget, RuntimeConfig } from "../../shared/api/config";
 import type { FieldOption, FieldSpec, FormValues } from "./EditForm";
+import { agentPatch, voiceFields } from "./speechForms";
 
 /** Common reasoning effort values; any other value can still be typed. */
 const EFFORT_SUGGESTIONS = ["minimal", "low", "medium", "high", "xhigh"];
@@ -21,6 +22,10 @@ export interface EditTarget {
   target: ConfigTarget;
   specs: FieldSpec[];
   values: FormValues;
+  /** Builds the request body from the changed fields; without it they are sent as is. */
+  toPatch?: (changes: FormValues) => Record<string, unknown>;
+  /** The request replaces a whole object, so untouched fields are checked too. */
+  validateAll?: boolean;
 }
 
 export function generalTarget(config: RuntimeConfig): EditTarget {
@@ -84,16 +89,21 @@ export function agentTarget(config: RuntimeConfig, agentId: string): EditTarget 
   const discordBots = config.channels.discord.bots.map((b) => ({ value: b.id, label: b.id }));
   const telegramBots = config.channels.telegram.bots.map((b) => ({ value: b.id, label: b.id }));
   const resolvedProvider = (draft: FormValues) => (draft.provider as string | null) ?? config.general.default_provider;
+  const voice = voiceFields(config, agent);
+  const values: FormValues = {
+    label: agent.label,
+    provider: agent.provider,
+    model: agent.model,
+    reasoning_effort: agent.reasoning_effort,
+    discord_bot: agent.discord_bot,
+    telegram_bot: agent.telegram_bot,
+    ...voice.values,
+  };
   return {
     target: { kind: "agent", id: agent.id },
-    values: {
-      label: agent.label,
-      provider: agent.provider,
-      model: agent.model,
-      reasoning_effort: agent.reasoning_effort,
-      discord_bot: agent.discord_bot,
-      telegram_bot: agent.telegram_bot,
-    },
+    values,
+    toPatch: (changes) => agentPatch(values, changes),
+    validateAll: true,
     specs: [
       { key: "label", label: "Name", kind: "text" },
       {
@@ -128,6 +138,7 @@ export function agentTarget(config: RuntimeConfig, agentId: string): EditTarget 
       telegramBots.length > 0
         ? { key: "telegram_bot", label: "Telegram bot", kind: "select", nullable: true, options: () => telegramBots, placeholder: () => "none" }
         : { key: "telegram_bot", label: "Telegram bot", kind: "text", nullable: true, readOnlyReason: "No Telegram bots are configured" },
+      ...voice.specs,
     ],
   };
 }

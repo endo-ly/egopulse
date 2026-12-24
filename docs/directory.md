@@ -35,6 +35,7 @@
 │       ├── SOUL.md
 │       ├── AGENTS.md
 │       ├── PULSE.yaml
+│       ├── voice/               # 声ファイル（voice.file 指定時）
 │       └── memory/
 │           ├── episodic.md
 │           └── semantic.md
@@ -52,6 +53,8 @@
 │   ├── egopulse.sock            # 稼働中 Runtime の Local API Unix socket
 │   ├── bash-sandbox-hidden.txt  # bash 隔離で隠した場所に見せる方針メッセージ
 │   ├── assets/
+│   │   ├── images/
+│   │   └── audio/               # 音声合成キャッシュ
 │   ├── attachments/             # Web へ配信した添付ファイルのスナップショット
 │   └── groups/
 │       └── {channel}/{chat_id}/conversations/
@@ -76,7 +79,7 @@
 | `SOUL.md` | グローバル人格定義 |
 | `souls/` | 複数人格定義 |
 | `AGENTS.md` | グローバルルール（全チャットで共有） |
-| `agents/{agent_id}/` | エージェント別設定（`SOUL.md` / `AGENTS.md` / `SECRET.md` / `PULSE.yaml` / `memory/`） |
+| `agents/{agent_id}/` | エージェント別設定（`SOUL.md` / `AGENTS.md` / `SECRET.md` / `PULSE.yaml` / `memory/` / `voice/`） |
 | `mcp.json` / `mcp.d/` | MCP サーバー定義（後のファイルが同名サーバーを上書き） |
 
 `agents/{agent_id}/memory/` には読み込み専用の長期記憶 `episodic.md`（出来事・履歴）と `semantic.md`（知識・定義）を置く。存在しないファイルは system prompt から省略される。
@@ -97,7 +100,7 @@ EgoPulse に同梱されるスキル。バイナリの更新・起動時に上�
 | `backups/` | DB の自動バックアップ保存先 |
 | `egopulse.sock` | 稼働中 Runtime の Local API 用 Unix ドメインソケット |
 | `bash-sandbox-hidden.txt` | bash 隔離時に非公開パスへ見せる方針メッセージ |
-| `assets/` | 会話中に生成・参照されるバイナリアセット |
+| `assets/` | 会話中に生成・参照されるバイナリアセット。`audio/` は音声合成のキャッシュで、削除しても再生成される |
 | `attachments/` | `send_attachment` が Web へ配信したファイルのスナップショット（`{uuid}.{ext}`、元ファイルと独立、無期限保持）。DB バックアップ対象外のため必要に応じて別途バックアップする |
 | `groups/{channel}/{chat_id}/conversations/` | compaction で出力された会話アーカイブ（Markdown） |
 
@@ -131,6 +134,6 @@ EgoPulse に同梱されるスキル。バイナリの更新・起動時に上�
 
 - `<state_root>/runtime/` 配下
 - 他エージェントの `agents/{other_id}/` 配下
-- 自エージェントの保護ファイル（`memory/` と `PULSE.yaml` への書き込み、Normal スコープでの `SECRET.md`）
+- 自エージェントの保護ファイル（`memory/`・`voice/`・`PULSE.yaml` への書き込み、Normal スコープでの `SECRET.md`）
 
 検索ルートが保護ディレクトリの祖先にある場合も、`grep` / `find` の結果から保護ディレクトリは除外される。

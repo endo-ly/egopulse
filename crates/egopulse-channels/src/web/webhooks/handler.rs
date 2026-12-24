@@ -296,6 +296,7 @@ mod tests {
             db: egopulse_core::config::DatabaseConfig::default(),
             web_fetch: egopulse_core::config::web_fetch::WebFetchConfig::default(),
             webhooks: egopulse_core::config::WebhooksConfig::default(),
+            speech: egopulse_core::config::SpeechConfig::default(),
         }
     }
 
@@ -345,6 +346,7 @@ mod tests {
             db: egopulse_core::config::DatabaseConfig::default(),
             web_fetch: egopulse_core::config::web_fetch::WebFetchConfig::default(),
             webhooks: egopulse_core::config::WebhooksConfig::default(),
+            speech: egopulse_core::config::SpeechConfig::default(),
         }
     }
 

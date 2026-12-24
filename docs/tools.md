@@ -1,6 +1,6 @@
 # EgoPulse Tools（Built-in / MCP）
 
-全 built-in tools（13 種）の入力・挙動・`details`・エラーと、外部 MCP ツール接続のリファレンス。
+全 built-in tools（14 種）の入力・挙動・`details`・エラーと、外部 MCP ツール接続のリファレンス。
 
 ## 目次
 
@@ -19,7 +19,8 @@
 13. [`pulse`](#13-pulse)
 14. [`memory_recall`](#14-memory_recall)
 15. [`web_fetch`](#15-web_fetch)
-16. [MCP（外部ツール）](#16-mcp外部ツール)
+16. [`speak`](#16-speak)
+17. [MCP（外部ツール）](#17-mcp外部ツール)
     - [設定（Config）](#設定config)
     - [Transport](#transport)
     - [Tool の公開と実行](#tool-の公開と実行)
@@ -39,7 +40,7 @@
 
 ## 2. Tool Registry（一覧）
 
-常に登録される built-in tool は 13 個。MCP tool（`mcp_{server}_{tool}`）も同じ registry に登録され、Agent の `mcp_servers` 設定で公開範囲が絞られる（built-in は制限対象外。詳細は [§16](#16-mcp外部ツール)）。
+常に登録される built-in tool は 14 個で、`speak` の定義は声を持つ Agent にだけ提示する。MCP tool（`mcp_{server}_{tool}`）も同じ registry に登録され、Agent の `mcp_servers` 設定で公開範囲が絞られる（built-in は制限対象外。詳細は [§17](#17-mcp外部ツール)）。
 
 | ツール | 用途 | 節 |
 |---|---|---|
@@ -52,6 +53,7 @@
 | `pulse` | 自エージェントの `PULSE.yaml` 読み書き | §13 |
 | `memory_recall` | 長期記憶・過去会話のオンデマンド検索/展開 | §14 |
 | `web_fetch` | URL 取得・Markdown 変換 | §15 |
+| `speak` | テキストを音声合成して現在の会話へ送信（声を持つ Agent のみ） | §16 |
 
 Tool 実行台帳（`tool_calls` の claim・`read-only` 記録・`error_kind`・`idempotency`・クラッシュリカバリ）の契約は [session-lifecycle.md §5.3](./session-lifecycle.md#53-tool-実行台帳) を参照。
 
@@ -309,7 +311,25 @@ URL のコンテンツを取得し、HTML を Markdown へ変換して返す読�
 
 ---
 
-## 16. MCP（外部ツール）
+## 16. `speak`
+
+テキストを Agent の声で合成し、現在の会話チャネルへ音声ファイルとして送る。
+
+| 引数 | 型 | 必須 | 説明 |
+|---|---|:---:|---|
+| `text` | `string` | ○ | 読み上げるテキスト |
+| `caption` | `string` | — | 音声に添えるテキスト |
+
+- 声を持つ Agent にだけ提示する。
+- コードブロック・表・画像・URL は読み上げない。
+- 長いテキストは分割して合成し、1 つの音声ファイルにまとめる（上限 50 MiB）。WAV 以外を返すプロバイダーでは、分割が必要な長さのテキストを送れない。
+- `caption` の上限と配信方法は `send_attachment` の `text` と同じ。添付に対応しないチャネル（TUI / CLI / Voice）では失敗する。
+- 成功時: `"Voice message sent."`（Web は `attachments` メタデータ付き）
+- 主な失敗: `"Missing required parameter: text"` / `"voice is not configured for this agent"` / `"voice file not found: <path>; ..."` / `"speech synthesis failed: <reason>"` / `"Failed to send speech attachment: <reason>"`
+
+---
+
+## 17. MCP（外部ツール）
 
 MCP（Model Context Protocol）サーバーを接続し、動的に取得したツールを built-in tool と同じターンループで利用する。
 

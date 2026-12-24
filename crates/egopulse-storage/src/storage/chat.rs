@@ -379,6 +379,30 @@ impl Database {
         Ok(reason.flatten())
     }
 
+    /// Loads one message by its id within a chat.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] when the database cannot be read.
+    pub fn get_message_by_id(
+        &self,
+        chat_id: i64,
+        message_id: &str,
+    ) -> Result<Option<StoredMessage>, StorageError> {
+        let conn = self.get_conn()?;
+        let message = conn
+            .query_row(
+                "SELECT id, chat_id, sender_id, content, sender_kind, timestamp,
+                        message_kind, recipient_agent_id, seq, turn_id, parent_message_id,
+                        finish_reason
+                 FROM messages WHERE id = ?1 AND chat_id = ?2",
+                params![message_id, chat_id],
+                row_to_stored_message,
+            )
+            .optional()?;
+        Ok(message)
+    }
+
     /// Loads the `content` column of a single message by its id.
     ///
     /// Used by the durable Turn path to return the saved final response of a
@@ -1444,6 +1468,37 @@ mod tests {
             db.get_turn_final_finish_reason("missing").expect("missing"),
             None
         );
+    }
+
+    #[test]
+    fn get_message_by_id_scopes_the_lookup_to_the_chat() {
+        // Arrange
+        let (db, _dir) = test_db();
+        let mut message =
+            StoredMessage::assistant(100, "lyre".to_string(), "spoken answer".to_string());
+        message.id = "speech-target-1".to_string();
+        db.store_message_only(&message).expect("store message");
+
+        // Act
+        let found = db
+            .get_message_by_id(100, "speech-target-1")
+            .expect("query own chat");
+        let other_chat = db
+            .get_message_by_id(200, "speech-target-1")
+            .expect("query other chat");
+        let missing = db
+            .get_message_by_id(100, "no-such-message")
+            .expect("query missing");
+
+        // Assert
+        let found = found.expect("message in its own chat");
+        assert_eq!(found.id, "speech-target-1");
+        assert_eq!(found.chat_id, 100);
+        assert_eq!(found.sender_id, "lyre");
+        assert_eq!(found.content, "spoken answer");
+        assert_eq!(found.sender_kind, SenderKind::Assistant);
+        assert_eq!(other_chat, None);
+        assert_eq!(missing, None);
     }
 
     #[test]

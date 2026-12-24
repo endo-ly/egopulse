@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use chrono::Utc;
@@ -7,10 +8,13 @@ use sha2::{Digest, Sha256};
 
 use crate::error::StorageError;
 
-/// Content-addressable file store for image assets under `{state_root}/runtime/assets/images/`.
+mod audio;
+
+/// File store for image and synthesized audio assets under `{state_root}/runtime/assets/`.
 #[derive(Debug, Clone)]
 pub struct AssetStore {
     root: PathBuf,
+    audio_lock: Arc<Mutex<()>>,
 }
 
 /// Reference to a stored image, keyed by SHA-256 hash of the original bytes.
@@ -30,11 +34,13 @@ struct ImageAssetMetadata {
 }
 
 impl AssetStore {
-    /// Create the asset store, ensuring the `images/` directory tree exists.
+    /// Create the asset store, ensuring the `images/` and `audio/` directories exist.
     pub fn new(assets_dir: &Path) -> Result<Self, StorageError> {
         std::fs::create_dir_all(assets_dir.join("images"))?;
+        audio::ensure_audio_dir(assets_dir)?;
         Ok(Self {
             root: assets_dir.to_path_buf(),
+            audio_lock: Arc::new(Mutex::new(())),
         })
     }
 

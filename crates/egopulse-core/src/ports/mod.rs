@@ -1,6 +1,7 @@
 //! 層間境界の port 定義と共有 DTO。
 
 pub mod channel;
+pub mod speech;
 
 use std::future::Future;
 use std::pin::Pin;

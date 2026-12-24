@@ -5,6 +5,7 @@ export const CONFIG_SECTIONS = [
   "general",
   "agents",
   "providers",
+  "speech",
   "channels",
   "sleep",
   "pulse",
@@ -60,6 +61,7 @@ export const SECTION_INFO: Record<ConfigSection, { label: string; description: s
   general: { label: "General", description: "Defaults every agent falls back to, and how conversation history is kept." },
   agents: { label: "Agents", description: "The model each agent runs on and the bots it answers through." },
   providers: { label: "Providers", description: "OpenAI-compatible endpoints, their models, and API keys." },
+  speech: { label: "Speech", description: "Text-to-speech providers that give agents a voice." },
   channels: { label: "Channels", description: "Where conversations come in. Change these in the YAML file and restart." },
   sleep: { label: "Sleep", description: "When conversations are distilled into long-term memory, and with which model." },
   pulse: { label: "Pulse", description: "How often agents check whether an intention is due." },
@@ -97,6 +99,13 @@ export function sectionSummary(
       return missing > 0
         ? { text: `${plural(missing, "missing API key", "missing API keys")}`, tone: "warning" }
         : { text: plural(config.providers.length, "provider") };
+    }
+    case "speech": {
+      const { enabled, providers, default_provider } = config.speech.tts;
+      if (!enabled) return { text: "Off" };
+      if (providers.length === 0) return { text: "No providers", tone: "warning" };
+      const count = plural(providers.length, "provider");
+      return { text: default_provider ? `${count}, default ${default_provider}` : count };
     }
     case "channels": {
       const on = (["web", "discord", "telegram", "voice"] as const)

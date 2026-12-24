@@ -5,7 +5,7 @@ import { Spinner } from "../../shared/ui/Spinner";
 
 export interface AttachmentCardProps {
   attachment: AttachmentInfo;
-  /** Optional text the agent passed to `send_attachment`. */
+  /** Optional text the agent sent along with the file. */
   caption?: string;
   authToken: string;
 }

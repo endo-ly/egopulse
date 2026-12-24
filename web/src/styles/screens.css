@@ -1149,9 +1149,13 @@
     line-height: 18px;
   }
 
+  .value-tag.warning,
   .value-tag.env {
     background: var(--color-warning-soft);
     color: var(--color-warning);
+  }
+
+  .value-tag.env {
     cursor: help;
   }
 
@@ -1298,6 +1302,7 @@
 
   .config-field-control > input,
   .config-field-control > select,
+  .config-field-control > textarea,
   .list-input-add input,
   .secret-input input {
     width: 100%;
@@ -1311,8 +1316,16 @@
     font: inherit;
   }
 
+  .config-field-control > textarea {
+    height: auto;
+    padding: 8px 10px;
+    resize: vertical;
+    font-family: var(--font-mono);
+  }
+
   .config-field-control > input:focus-visible,
   .config-field-control > select:focus-visible,
+  .config-field-control > textarea:focus-visible,
   .list-input-add input:focus-visible,
   .secret-input input:focus-visible {
     outline: 2px solid var(--color-accent);
@@ -1320,7 +1333,8 @@
     border-color: transparent;
   }
 
-  .config-field.has-error .config-field-control > input {
+  .config-field.has-error .config-field-control > input,
+  .config-field.has-error .config-field-control > textarea {
     border-color: var(--color-danger);
   }
 
@@ -1332,6 +1346,24 @@
   .config-field-error {
     color: var(--color-danger);
     font-size: var(--text-xs);
+  }
+
+  .config-field-warning {
+    color: var(--color-warning);
+    font-size: var(--text-xs);
+  }
+
+  .config-remove {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-sm);
+    color: var(--color-muted);
+    font-size: var(--text-sm);
+  }
+
+  .config-remove .run-error {
+    flex-basis: 100%;
   }
 
   .config-readonly {

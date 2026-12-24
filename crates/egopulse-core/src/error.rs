@@ -54,6 +54,8 @@ pub enum EgoPulseError {
     TurnContract(#[from] TurnContractError),
     #[error(transparent)]
     StartupRecovery(#[from] StartupRecoveryError),
+    #[error(transparent)]
+    Speech(#[from] SpeechError),
     #[error("shutdown_requested")]
     ShutdownRequested,
     /// Another EgoPulse process already holds the exclusive runtime instance
@@ -106,6 +108,7 @@ impl EgoPulseError {
             Self::SetupWizard(_) => "setup",
             Self::TurnContract(_) => "turn_contract",
             Self::StartupRecovery(_) => "startup_recovery",
+            Self::Speech(_) => "speech",
             Self::ShutdownRequested => "shutdown",
             Self::RuntimeAlreadyRunning(_) => "instance_lock",
             Self::RuntimeUnavailable => "runtime_unavailable",
@@ -650,6 +653,8 @@ pub enum ConfigError {
         receiver_id: String,
         channel: String,
     },
+    #[error("invalid_speech_config: {0}")]
+    InvalidSpeechConfig(String),
 }
 
 /// TUI (Terminal User Interface) rendering and event errors.
@@ -973,6 +978,83 @@ pub enum StorageError {
     MigrationBackupFailed { detail: String },
 }
 
+/// Speech synthesis configuration, planning, and provider errors.
+///
+/// The `Storage` and `Io` payloads are `Arc`-wrapped so the error stays
+/// `Clone` and one synthesis failure can be shared by every waiter.
+#[derive(Debug, Clone, Error)]
+pub enum SpeechError {
+    #[error("speech_not_configured")]
+    NotConfigured,
+    #[error("speech_voice_not_configured: agent={agent_id}")]
+    VoiceNotConfigured { agent_id: String },
+    #[error("speech_voice_file_not_found: path={path}")]
+    VoiceFileNotFound { path: PathBuf },
+    #[error("speech_no_speakable_text")]
+    NoSpeakableText,
+    #[error("speech_plan_not_found: plan={plan_id}")]
+    PlanNotFound { plan_id: String },
+    #[error("speech_chunk_out_of_range: index={index}")]
+    ChunkOutOfRange { index: usize },
+    #[error("speech_cancelled")]
+    Cancelled,
+    #[error("speech_timeout: timeout_secs={timeout_secs}")]
+    Timeout { timeout_secs: u64 },
+    #[error("speech_payload_too_large: max_bytes={max_bytes}")]
+    PayloadTooLarge { max_bytes: usize },
+    #[error("speech_invalid_worker_response: {0}")]
+    InvalidWorkerResponse(String),
+    #[error("speech_provider_failed: {0}")]
+    ProviderFailed(String),
+    #[error("speech_concatenation_unsupported_format: extension={extension}")]
+    ConcatenationUnsupportedFormat { extension: String },
+    #[error("speech_incompatible_audio_format: {0}")]
+    IncompatibleAudioFormat(String),
+    #[error("speech_invalid_wav: {0}")]
+    InvalidWav(String),
+    #[error(transparent)]
+    Storage(std::sync::Arc<StorageError>),
+    #[error("speech_io_failed: {0}")]
+    Io(#[source] std::sync::Arc<std::io::Error>),
+}
+
+impl From<StorageError> for SpeechError {
+    fn from(error: StorageError) -> Self {
+        Self::Storage(std::sync::Arc::new(error))
+    }
+}
+
+impl From<std::io::Error> for SpeechError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(std::sync::Arc::new(error))
+    }
+}
+
+impl ClassifiedError for SpeechError {
+    fn error_code(&self) -> &'static str {
+        match self {
+            Self::NotConfigured => "speech_not_configured",
+            Self::VoiceNotConfigured { .. } => "speech_voice_not_configured",
+            Self::VoiceFileNotFound { .. } => "speech_voice_file_not_found",
+            Self::NoSpeakableText => "speech_no_speakable_text",
+            Self::PlanNotFound { .. } => "speech_plan_not_found",
+            Self::ChunkOutOfRange { .. } => "speech_chunk_out_of_range",
+            Self::Cancelled => "speech_cancelled",
+            Self::Timeout { .. } => "speech_timeout",
+            Self::PayloadTooLarge { .. } => "speech_payload_too_large",
+            Self::InvalidWorkerResponse(_) => "speech_invalid_worker_response",
+            Self::ProviderFailed(_) => "speech_provider_failed",
+            Self::ConcatenationUnsupportedFormat { .. } => {
+                "speech_concatenation_unsupported_format"
+            }
+            Self::IncompatibleAudioFormat(_) => "speech_incompatible_audio_format",
+            Self::InvalidWav(_) => "speech_invalid_wav",
+            Self::Storage(_) => "speech_storage_failed",
+            Self::Io(_) => "speech_io_failed",
+        }
+    }
+}
+
 /// Channel (Web / Discord / Telegram) operational errors.
 #[derive(Debug, Error)]
 pub enum ChannelError {
@@ -1021,6 +1103,7 @@ impl ClassifiedError for EgoPulseError {
             Self::SetupWizard(error) => error.error_code(),
             Self::TurnContract(error) => error.error_code(),
             Self::StartupRecovery(error) => error.error_code(),
+            Self::Speech(error) => error.error_code(),
             Self::ShutdownRequested => "shutdown_requested",
             Self::RuntimeAlreadyRunning(_) => "runtime_already_running",
             Self::RuntimeUnavailable => "runtime_unavailable",
@@ -1107,6 +1190,7 @@ impl ClassifiedError for ConfigError {
             Self::WebhookReceiverTokenMissing { .. } => "webhook_receiver_token_missing",
             Self::WebhookTargetChannelMissing { .. } => "webhook_target_channel_missing",
             Self::WebhookTargetThreadRequired { .. } => "webhook_target_thread_required",
+            Self::InvalidSpeechConfig(_) => "invalid_speech_config",
         }
     }
 }

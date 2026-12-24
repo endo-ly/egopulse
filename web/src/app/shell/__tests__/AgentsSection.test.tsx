@@ -29,9 +29,10 @@ const AGENTS: AgentEntry[] = [
     id: "lyre",
     label: "Lyre",
     is_default: true,
+    voice_enabled: false,
     avatar_url: "/api/agents/lyre/avatar?v=1",
   },
-  { id: "ace", label: "Ace", is_default: false },
+  { id: "ace", label: "Ace", is_default: false, voice_enabled: false },
 ];
 
 describe("AgentsSection", () => {

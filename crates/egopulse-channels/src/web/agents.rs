@@ -18,6 +18,7 @@ pub(super) struct AgentInfo {
     label: String,
     is_default: bool,
     avatar_url: Option<String>,
+    voice_enabled: bool,
 }
 
 /// Hard upload cap. The client resizes to a 256x256 WebP before upload, so
@@ -52,6 +53,7 @@ pub(super) async fn list_agents(State(state): State<WebState>) -> ApiResult {
             avatar_url: avatar_versions
                 .get(id.as_str())
                 .map(|version| avatar_url(id.as_str(), version)),
+            voice_enabled: config.resolve_speech_tts_for_agent(id).is_ok(),
         })
         .collect();
     agents.sort_by(|a, b| a.id.cmp(&b.id));

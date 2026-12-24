@@ -1,6 +1,8 @@
-import { describe, it, expect, vi } from "vitest";
-import { fireEvent, render } from "@testing-library/react";
+import { afterEach, describe, it, expect, vi } from "vitest";
+import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { ChatTab } from "../ChatTab";
+import { releaseSpeechAudio } from "../useMessageSpeech";
+import { stubSpeechApi } from "./speechTestUtils";
 import type { ChatMessage } from "../../../shared/api/types";
 
 const messages: ChatMessage[] = [
@@ -272,6 +274,41 @@ describe("ChatTab", () => {
     );
   });
 
+  it("speak_success_renders_an_attachment_card_with_its_caption", () => {
+    // Arrange
+    const tool: ChatMessage = {
+      id: "tool:call-speak",
+      sender_id: "assistant",
+      sender_kind: "assistant",
+      content: JSON.stringify({
+        tool: "speak",
+        status: "success",
+        result: "Voice message sent.",
+        input: { text: "spoken words", caption: "good morning" },
+        attachments: [
+          {
+            id: "00000000-0000-4000-8000-000000000000.wav",
+            filename: "lyre-speech.wav",
+            content_type: "audio/wav",
+            size_bytes: 1234,
+          },
+        ],
+      }),
+      timestamp: "2026-07-04T00:00:02.000Z",
+      message_kind: "tool_call",
+    };
+
+    // Act
+    const { container } = render(
+      <ChatTab channel="web" readOnly={false} entries={[{ message: tool }]} authToken="token" />,
+    );
+
+    // Assert
+    expect(container.querySelector(".tool-card")).toBeNull();
+    expect(container.querySelector(".attachment-card-title")?.textContent).toBe("lyre-speech.wav");
+    expect(container.querySelector(".attachment-card-caption")?.textContent).toBe("good morning");
+  });
+
   it("send_attachment_without_metadata_stays_a_tool_card", () => {
     // Arrange
     const tool: ChatMessage = {
@@ -472,5 +509,51 @@ describe("ChatTab", () => {
     expect(rows[1].querySelector(".tool-card")).toBeTruthy();
     expect(rows[1].querySelector(".timeline-date-separator")?.textContent).toBe("2026/07/04");
     expect(rows[2].classList.contains("search-highlight")).toBe(true);
+  });
+});
+
+describe("ChatTab speech", () => {
+  const spoken = (id: string, sender: string) => ({
+    message: {
+      id,
+      sender_id: sender,
+      sender_kind: "assistant" as const,
+      content: `from ${sender}`,
+      timestamp: "2026-01-01T12:00:00Z",
+      message_kind: "message",
+    },
+  });
+
+  afterEach(() => {
+    cleanup();
+    releaseSpeechAudio();
+    vi.unstubAllGlobals();
+  });
+
+  it("offers_playback_by_the_voice_of_each_speaker_and_stops_on_session_change", async () => {
+    // Arrange: two agents speak, only one has a voice.
+    const requests = stubSpeechApi();
+    const tab = (sessionKey: string) => (
+      <ChatTab
+        sessionKey={sessionKey}
+        channel="web"
+        readOnly={false}
+        chatId={7}
+        agentVoiceEnabled={{ lyre: true, ace: false }}
+        entries={[spoken("m1", "lyre"), spoken("m2", "ace")]}
+      />
+    );
+    const view = render(tab("chat:7"));
+    const buttons = view.getAllByRole("button", { name: "Play response aloud" });
+    expect(buttons).toHaveLength(1);
+    fireEvent.click(buttons[0]);
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0].url).toBe("/api/sessions/7/messages/m1/speech");
+
+    // Act
+    view.rerender(tab("chat:8"));
+
+    // Assert
+    expect(requests[0].signal.aborted).toBe(true);
   });
 });

@@ -53,6 +53,6 @@
   },
   "tools.md": {
     "title": "Tools & MCP",
-    "description": "全 built-in tools（13 種）の入力・挙動・エラーと、外部 MCP ツール接続のリファレンス。"
+    "description": "全 built-in tools（14 種）の入力・挙動・エラーと、外部 MCP ツール接続のリファレンス。"
   }
 }

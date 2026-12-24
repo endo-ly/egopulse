@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 
-import { patchConfig, type RuntimeConfig } from "../../shared/api/config";
-import { setQueryData } from "../../shared/hooks/useServerState";
+import { patchConfig, type ConfigTarget, type RuntimeConfig } from "../../shared/api/config";
+import { invalidateQueries, setQueryData } from "../../shared/hooks/useServerState";
 import { QueryState } from "../../shared/ui/QueryState";
 import { StatusDot } from "../../shared/ui/StatusDot";
 import { Toast } from "../../shared/ui/Toast";
@@ -19,6 +19,7 @@ import {
 } from "./configSections";
 import { ConfigSectionBody } from "./ConfigSections";
 import type { EditTarget } from "./configForms";
+import { NEW_SPEECH_PROVIDER_CARD, speechProviderCard } from "./speechForms";
 import type { FormValues } from "./EditForm";
 import { summarizeMcp, type McpStatusSummary } from "./mcpStatus";
 
@@ -52,14 +53,19 @@ export function ConfigPanel(props: ConfigPanelProps) {
 
   const reload = () => config.refresh();
 
-  const save = async (edit: EditTarget, changes: FormValues) => {
+  const patch = async (target: ConfigTarget, changes: Record<string, unknown>) => {
     const current = config.data;
     if (!current) return;
-    const updated = await patchConfig(props.authToken, edit.target, current.fingerprint, changes);
+    const updated = await patchConfig(props.authToken, target, current.fingerprint, changes);
     setQueryData(configQueryKey(props.authToken), updated);
+    // Which agents have a voice depends on the config.
+    invalidateQueries("agents");
     setEditing(null);
     setToast("Saved. New turns use the updated config.");
   };
+
+  const save = (edit: EditTarget, changes: FormValues) =>
+    patch(edit.target, edit.toPatch ? edit.toPatch(changes) : changes);
 
   // Scroll to the route's section once the content exists. Polls after that
   // keep the reader where they are.
@@ -84,6 +90,9 @@ export function ConfigPanel(props: ConfigPanelProps) {
       editing === "general" ||
       editing === "sleep" ||
       editing === "pulse" ||
+      editing === "speech" ||
+      (editing === NEW_SPEECH_PROVIDER_CARD && config.data.speech.tts.enabled) ||
+      config.data.speech.tts.providers.some((provider) => speechProviderCard(provider.id) === editing) ||
       config.data.agents.some((agent) => `agent:${agent.id}` === editing) ||
       config.data.providers.some((provider) => `provider:${provider.id}` === editing);
     if (!exists) setEditing(null);
@@ -117,6 +126,7 @@ export function ConfigPanel(props: ConfigPanelProps) {
               editing,
               onEdit: setEditing,
               onSave: save,
+              onPatch: patch,
               onReload: reload,
               onOpenPulse: props.onOpenPulse,
             };

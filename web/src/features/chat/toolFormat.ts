@@ -36,6 +36,7 @@ export function toolCategory(name: string): ToolCategory {
       return "search";
     case "agent_send":
     case "send_attachment":
+    case "speak":
       return "send";
     case "pulse":
       return "pulse";
@@ -120,6 +121,10 @@ export function summarizeToolInput(name: string, input: unknown): string {
   if (name === "send_attachment") {
     if (typeof obj.attachment_path === "string") return `${name} ${obj.attachment_path}`;
     if (typeof obj.path === "string") return `${name} ${obj.path}`;
+  }
+
+  if (name === "speak") {
+    if (typeof obj.text === "string") return `${name} "${singleLine(obj.text)}"`;
   }
 
   for (const field of ["query", "q", "search", "pattern"]) {

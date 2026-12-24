@@ -8,12 +8,17 @@ use url::Url;
 
 use super::ModelConfig;
 use super::secret_ref::{
-    DotenvFile, ResolvedValue, StringOrRef, WEB_AUTH_TOKEN_ENV_NAME, resolve_string_or_ref,
+    DotenvFile, ResolvedValue, SecretSource, StringOrRef, WEB_AUTH_TOKEN_ENV_NAME,
+    resolve_string_or_ref,
+};
+use super::types::{
+    DEFAULT_TTS_IDLE_TIMEOUT_SECS, DEFAULT_TTS_RESPONSE_FORMAT, DEFAULT_TTS_TIMEOUT_SECS,
 };
 use super::{
-    AgentConfig, AgentId, BotId, ChannelConfig, ChannelName, CompactionConfig, Config,
-    DatabaseConfig, DiscordBotConfig, DiscordChannelConfig, ProviderConfig, ProviderHeaderValue,
-    ProviderId, PulseConfig, SleepBatchConfig, TelegramBotConfig, TelegramChatConfig,
+    AgentConfig, AgentId, AgentVoiceConfig, BotId, ChannelConfig, ChannelName, CompactionConfig,
+    Config, DatabaseConfig, DiscordBotConfig, DiscordChannelConfig, ProviderConfig,
+    ProviderHeaderValue, ProviderId, PulseConfig, SleepBatchConfig, SpeechConfig,
+    TelegramBotConfig, TelegramChatConfig, TtsConfig, TtsProviderConfig, TtsProviderId,
     WebhookReceiverConfig, WebhookReceiverId, WebhookTargetConfig, WebhooksConfig,
     web_fetch::WebFetchConfig,
 };
@@ -119,6 +124,15 @@ struct FileAgentConfig {
     telegram_bot: Option<String>,
     mcp_servers: Option<Vec<String>>,
     profiles: Option<HashMap<String, FileAgentProfileConfig>>,
+    voice: Option<FileAgentVoiceConfig>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FileAgentVoiceConfig {
+    file: Option<String>,
+    preset: Option<String>,
+    provider: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -223,6 +237,54 @@ struct FileCompactionModelOverride {
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+struct FileSpeechConfig {
+    tts: Option<FileTtsConfig>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FileTtsConfig {
+    default_provider: Option<String>,
+    max_concurrency: Option<usize>,
+    max_chunk_chars: Option<usize>,
+    cache_max_bytes: Option<u64>,
+    providers: Option<HashMap<String, FileTtsProviderConfig>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum FileTtsProviderConfig {
+    Command {
+        #[serde(default)]
+        command: Vec<String>,
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        options: BTreeMap<String, serde_json::Value>,
+    },
+    Worker {
+        #[serde(default)]
+        command: Vec<String>,
+        idle_timeout_secs: Option<u64>,
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        options: BTreeMap<String, serde_json::Value>,
+    },
+    OpenaiSpeech {
+        #[serde(default)]
+        base_url: String,
+        #[serde(default)]
+        model: String,
+        api_key: Option<StringOrRef>,
+        #[serde(default)]
+        response_format: String,
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        options: BTreeMap<String, serde_json::Value>,
+    },
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct FileConfig {
     state_root: Option<String>,
     default_provider: Option<String>,
@@ -240,6 +302,7 @@ struct FileConfig {
     db: Option<FileDatabaseConfig>,
     web_fetch: Option<FileWebFetchConfig>,
     webhooks: Option<FileWebhooksConfig>,
+    speech: Option<FileSpeechConfig>,
 }
 
 pub(super) fn build_config(
@@ -275,6 +338,7 @@ pub(super) fn build_config(
         db: file_db,
         web_fetch: file_web_fetch,
         webhooks: file_webhooks,
+        speech: file_speech,
     } = file_config;
 
     let default_provider =
@@ -334,6 +398,8 @@ pub(super) fn build_config(
 
     let webhooks = normalize_webhooks(file_webhooks, &dotenv)?;
 
+    let speech = normalize_speech(file_speech, &dotenv)?;
+
     let config = Config {
         default_provider,
         default_model,
@@ -351,6 +417,7 @@ pub(super) fn build_config(
         db,
         web_fetch,
         webhooks,
+        speech,
     };
 
     validate_compaction_config(&config)?;
@@ -358,6 +425,7 @@ pub(super) fn build_config(
     validate_discord_bot_references(&config)?;
     validate_telegram_bot_references(&config)?;
     validate_webhook_receivers(&config)?;
+    validate_speech_config(&config)?;
 
     if config.web_enabled() && config.web_auth_token().is_none() {
         return Err(ConfigError::MissingWebAuthToken);
@@ -499,6 +567,7 @@ pub(super) fn validate_runtime_candidate(config: &Config) -> Result<(), ConfigEr
     validate_discord_bot_references(config)?;
     validate_telegram_bot_references(config)?;
     validate_webhook_receivers(config)?;
+    validate_speech_config(config)?;
 
     Ok(())
 }
@@ -813,6 +882,11 @@ fn normalize_agents(
                     ))
                 })
                 .collect(),
+            voice: fa.voice.map(|voice| AgentVoiceConfig {
+                file: normalize_string(voice.file),
+                preset: normalize_string(voice.preset),
+                provider: normalize_string(voice.provider).map(|p| TtsProviderId::new(&p)),
+            }),
         };
         normalized.insert(key, config);
     }
@@ -1546,4 +1620,258 @@ fn normalize_webhooks(
     }
 
     Ok(WebhooksConfig { receivers })
+}
+
+fn normalize_speech(
+    file: Option<FileSpeechConfig>,
+    dotenv: &HashMap<String, String>,
+) -> Result<SpeechConfig, ConfigError> {
+    let Some(file) = file else {
+        return Ok(SpeechConfig::default());
+    };
+    let Some(file_tts) = file.tts else {
+        return Ok(SpeechConfig::default());
+    };
+
+    let defaults = TtsConfig::default();
+    let mut providers = HashMap::new();
+    for (name, file_provider) in file_tts.providers.unwrap_or_default() {
+        let id = TtsProviderId::new(&name);
+        if id.as_str().is_empty() {
+            return Err(invalid_speech("speech.tts.providers has an empty id"));
+        }
+        if providers.contains_key(&id) {
+            return Err(invalid_speech(&format!(
+                "speech.tts.providers defines '{id}' more than once"
+            )));
+        }
+        let provider = match file_provider {
+            FileTtsProviderConfig::Command {
+                command,
+                timeout_secs,
+                options,
+            } => TtsProviderConfig::Command {
+                command,
+                timeout_secs: timeout_secs.unwrap_or(DEFAULT_TTS_TIMEOUT_SECS),
+                options,
+            },
+            FileTtsProviderConfig::Worker {
+                command,
+                idle_timeout_secs,
+                timeout_secs,
+                options,
+            } => TtsProviderConfig::Worker {
+                command,
+                idle_timeout_secs: idle_timeout_secs.unwrap_or(DEFAULT_TTS_IDLE_TIMEOUT_SECS),
+                timeout_secs: timeout_secs.unwrap_or(DEFAULT_TTS_TIMEOUT_SECS),
+                options,
+            },
+            FileTtsProviderConfig::OpenaiSpeech {
+                base_url,
+                model,
+                api_key,
+                response_format,
+                timeout_secs,
+                options,
+            } => TtsProviderConfig::OpenaiSpeech {
+                base_url: normalize_string(Some(base_url)).unwrap_or_default(),
+                model: normalize_string(Some(model)).unwrap_or_default(),
+                api_key: resolve_speech_api_key(api_key, dotenv)?,
+                response_format: normalize_string(Some(response_format))
+                    .unwrap_or_else(|| DEFAULT_TTS_RESPONSE_FORMAT.to_string()),
+                timeout_secs: timeout_secs.unwrap_or(DEFAULT_TTS_TIMEOUT_SECS),
+                options,
+            },
+        };
+        providers.insert(id, provider);
+    }
+
+    Ok(SpeechConfig {
+        tts: Some(TtsConfig {
+            default_provider: normalize_string(file_tts.default_provider)
+                .map(|p| TtsProviderId::new(&p)),
+            max_concurrency: file_tts.max_concurrency.unwrap_or(defaults.max_concurrency),
+            max_chunk_chars: file_tts.max_chunk_chars.unwrap_or(defaults.max_chunk_chars),
+            cache_max_bytes: file_tts.cache_max_bytes.unwrap_or(defaults.cache_max_bytes),
+            providers,
+        }),
+    })
+}
+
+/// Resolves a speech provider key through the same pipeline as LLM provider
+/// keys, additionally accepting the `${VAR}` spelling used in examples.
+fn resolve_speech_api_key(
+    value: Option<StringOrRef>,
+    dotenv: &HashMap<String, String>,
+) -> Result<Option<ResolvedValue>, ConfigError> {
+    let value = match value {
+        Some(StringOrRef::Literal(literal)) => match env_var_name(&literal) {
+            Some(name) => Some(StringOrRef::Ref(SecretSource::Env {
+                id: Some(name.to_string()),
+            })),
+            None => Some(StringOrRef::Literal(literal)),
+        },
+        other => other,
+    };
+    resolve_string_or_ref(value, dotenv)
+}
+
+fn env_var_name(literal: &str) -> Option<&str> {
+    let name = literal.trim().strip_prefix("${")?.strip_suffix('}')?;
+    (!name.is_empty()
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+    .then_some(name)
+}
+
+fn validate_speech_config(config: &Config) -> Result<(), ConfigError> {
+    if let Some(tts) = &config.speech.tts {
+        if !(1..=32).contains(&tts.max_concurrency) {
+            return Err(invalid_speech(
+                "speech.tts.max_concurrency must be between 1 and 32",
+            ));
+        }
+        if !(20..=2000).contains(&tts.max_chunk_chars) {
+            return Err(invalid_speech(
+                "speech.tts.max_chunk_chars must be between 20 and 2000",
+            ));
+        }
+        if tts.cache_max_bytes < 1_048_576 {
+            return Err(invalid_speech(
+                "speech.tts.cache_max_bytes must be at least 1048576",
+            ));
+        }
+        if let Some(default_provider) = &tts.default_provider
+            && !tts.providers.contains_key(default_provider)
+        {
+            return Err(invalid_speech(&format!(
+                "speech.tts.default_provider references unknown provider '{default_provider}'"
+            )));
+        }
+        for (provider_id, provider) in &tts.providers {
+            validate_tts_provider(provider_id, provider)?;
+        }
+    }
+
+    for (agent_id, agent) in &config.agents {
+        let Some(voice) = &agent.voice else {
+            continue;
+        };
+        match (&voice.file, &voice.preset) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(invalid_speech(&format!(
+                    "agents.{agent_id}.voice must set exactly one of file and preset"
+                )));
+            }
+            (Some(file), None) => validate_voice_file(agent_id, file)?,
+            (None, Some(preset)) if preset.trim().is_empty() => {
+                return Err(invalid_speech(&format!(
+                    "agents.{agent_id}.voice.preset must not be empty"
+                )));
+            }
+            (None, Some(_)) => {}
+        }
+        if let Some(provider) = &voice.provider {
+            let known = config
+                .speech
+                .tts
+                .as_ref()
+                .is_some_and(|tts| tts.providers.contains_key(provider));
+            if !known {
+                return Err(invalid_speech(&format!(
+                    "agents.{agent_id}.voice.provider references unknown provider '{provider}'"
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_tts_provider(
+    provider_id: &TtsProviderId,
+    provider: &TtsProviderConfig,
+) -> Result<(), ConfigError> {
+    if provider.timeout_secs() == 0 {
+        return Err(invalid_speech(&format!(
+            "speech.tts.providers.{provider_id}.timeout_secs must be at least 1"
+        )));
+    }
+    match provider {
+        TtsProviderConfig::Command { command, .. } => {
+            validate_tts_command(provider_id, command)?;
+        }
+        TtsProviderConfig::Worker {
+            command,
+            idle_timeout_secs,
+            ..
+        } => {
+            validate_tts_command(provider_id, command)?;
+            if *idle_timeout_secs == 0 {
+                return Err(invalid_speech(&format!(
+                    "speech.tts.providers.{provider_id}.idle_timeout_secs must be at least 1"
+                )));
+            }
+        }
+        TtsProviderConfig::OpenaiSpeech {
+            base_url,
+            model,
+            response_format,
+            ..
+        } => {
+            let valid_url = Url::parse(base_url).is_ok_and(|url| {
+                matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+            });
+            if !valid_url {
+                return Err(invalid_speech(&format!(
+                    "speech.tts.providers.{provider_id}.base_url must be a valid http(s) URL"
+                )));
+            }
+            if model.trim().is_empty() {
+                return Err(invalid_speech(&format!(
+                    "speech.tts.providers.{provider_id}.model must not be empty"
+                )));
+            }
+            if crate::speech::media::audio_mime_for_extension(response_format).is_none() {
+                return Err(invalid_speech(&format!(
+                    "speech.tts.providers.{provider_id}.response_format is not a supported audio format"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_tts_command(
+    provider_id: &TtsProviderId,
+    command: &[String],
+) -> Result<(), ConfigError> {
+    if command
+        .first()
+        .is_none_or(|program| program.trim().is_empty())
+    {
+        return Err(invalid_speech(&format!(
+            "speech.tts.providers.{provider_id}.command must not be empty"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_voice_file(agent_id: &AgentId, file: &str) -> Result<(), ConfigError> {
+    if file.is_empty()
+        || file.starts_with('.')
+        || file.contains('/')
+        || file.contains('\\')
+        || file.contains("..")
+    {
+        return Err(invalid_speech(&format!(
+            "agents.{agent_id}.voice.file must be a plain file name"
+        )));
+    }
+    Ok(())
+}
+
+fn invalid_speech(detail: &str) -> ConfigError {
+    ConfigError::InvalidSpeechConfig(detail.to_string())
 }

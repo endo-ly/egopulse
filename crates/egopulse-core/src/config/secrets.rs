@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::Config;
 use super::codex_auth::resolve_codex_auth;
-use super::types::is_codex_provider;
+use super::types::{TtsProviderConfig, is_codex_provider};
 
 /// Config から抽出したシークレット値のリストを構築する。
 pub fn collect_config_secrets(config: &Config) -> Vec<(String, String)> {
@@ -36,6 +36,18 @@ pub fn collect_config_secrets(config: &Config) -> Vec<(String, String)> {
                         rv.value().to_string(),
                     ));
                 }
+            }
+        }
+    }
+    if let Some(tts) = &config.speech.tts {
+        for (name, provider) in &tts.providers {
+            if let TtsProviderConfig::OpenaiSpeech { api_key, .. } = provider
+                && let Some(rv) = api_key
+            {
+                secrets.push((
+                    format!("speech.tts.providers.{name}.api_key"),
+                    rv.value().to_string(),
+                ));
             }
         }
     }
@@ -86,6 +98,7 @@ mod tests {
             db: crate::config::DatabaseConfig::default(),
             web_fetch: crate::config::web_fetch::WebFetchConfig::default(),
             webhooks: crate::config::WebhooksConfig::default(),
+            speech: crate::config::SpeechConfig::default(),
         }
     }
 
@@ -219,6 +232,25 @@ mod tests {
                 ),
             ]
         );
+
+        config.speech.tts = Some(crate::config::TtsConfig {
+            providers: std::collections::HashMap::from([(
+                crate::config::TtsProviderId::new("compat"),
+                crate::config::TtsProviderConfig::OpenaiSpeech {
+                    base_url: "http://127.0.0.1:8080/v1".to_string(),
+                    model: "tts-1".to_string(),
+                    api_key: Some(ResolvedValue::Literal("tts-api-key".to_string())),
+                    response_format: "wav".to_string(),
+                    timeout_secs: 60,
+                    options: std::collections::BTreeMap::new(),
+                },
+            )]),
+            ..Default::default()
+        });
+        assert!(collect_config_secrets(&config).contains(&(
+            "speech.tts.providers.compat.api_key".to_string(),
+            "tts-api-key".to_string()
+        )));
 
         let mut without_codex = config.clone();
         without_codex

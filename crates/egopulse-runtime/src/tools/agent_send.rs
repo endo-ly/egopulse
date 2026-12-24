@@ -66,14 +66,7 @@ impl AgentSendTool {
     }
 
     fn db_for(&self, scope: ConversationScope) -> Arc<egopulse_storage::storage::Database> {
-        match scope {
-            ConversationScope::Normal => Arc::clone(&self.db),
-            ConversationScope::Secret => Arc::clone(
-                self.secret_db
-                    .as_ref()
-                    .expect("secret db required for secret mode agent_send"),
-            ),
-        }
+        super::db_for_scope(&self.db, self.secret_db.as_ref(), scope)
     }
 }
 

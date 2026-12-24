@@ -2,6 +2,7 @@ import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Plugin } from "vite";
 import { configMcp, configPayload, configYaml, editExternally, metricsReport, patchConfig, runtimeStatus } from "./metricsConfig";
+import { speechChunkWav, speechPlan, voiceEnabled } from "./speech";
 
 const AGENTS = [
   { id: "lyre", label: "Lyre", is_default: true },
@@ -42,7 +43,7 @@ function agentsPayload() {
         uploaded || (agent.id === "lyre" && lyreDefaultAvatarActive)
           ? `/api/agents/${agent.id}/avatar?v=${uploaded ? version : "default"}`
           : null;
-      return { ...agent, avatar_url };
+      return { ...agent, avatar_url, voice_enabled: voiceEnabled(agent.id) };
     }),
   };
 }
@@ -1952,6 +1953,32 @@ export function mockApiPlugin(): Plugin | null {
             return sendJson(res, { ok: false, error: "no fields to update" });
           }
           return sendJson(res, { ok: true });
+        }
+        const speechMatch = pathname.match(/^\/api\/sessions\/(\d+)\/messages\/([^/]+)\/speech$/);
+        if (speechMatch && req.method === "POST") {
+          const chatId = Number(speechMatch[1]);
+          const messageId = decodeURIComponent(speechMatch[2]);
+          const session = SESSIONS.find((candidate) => candidate.chat_id === chatId);
+          const message = session
+            ? historyMessagesFor(session.session_key).find((candidate) => candidate.id === messageId)
+            : undefined;
+          if (!message) {
+            res.statusCode = 404;
+            return sendJson(res, { ok: false, error: "message_not_found" });
+          }
+          if (!voiceEnabled(message.sender_id)) {
+            res.statusCode = 404;
+            return sendJson(res, { ok: false, error: "voice_not_configured" });
+          }
+          return sendJson(res, speechPlan(chatId, messageId, message.sender_id, message.content));
+        }
+        const chunkMatch = pathname.match(/^\/api\/speech\/plans\/[^/]+\/chunks\/(\d+)$/);
+        if (chunkMatch) {
+          // Stands in for synthesis time, so loading and prefetching are visible.
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          res.setHeader("Content-Type", "audio/wav");
+          res.end(speechChunkWav(Number(chunkMatch[1])));
+          return;
         }
         if (pathname === "/api/history") {
           const sessionKey = parsed.searchParams.get("session_key") ?? "";

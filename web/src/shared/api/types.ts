@@ -4,6 +4,8 @@ export interface AgentEntry {
   is_default: boolean;
   /** Cache-busted avatar URL; null when the agent has no uploaded image. */
   avatar_url?: string | null;
+  /** Whether this agent's messages can be read aloud. */
+  voice_enabled: boolean;
 }
 
 export interface SessionEntry {
@@ -71,7 +73,7 @@ export interface ToolEventData {
   is_error?: boolean;
   error_kind?: string;
   duration_ms?: number;
-  /** Files delivered by this tool call (currently only `send_attachment`). */
+  /** Files delivered by this tool call (`send_attachment`, `speak`). */
   attachments?: AttachmentInfo[];
 }
 

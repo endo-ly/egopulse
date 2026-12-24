@@ -1,6 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
 
-import type { RuntimeConfig, SecretStatus } from "../../shared/api/config";
+import type { ConfigTarget, RuntimeConfig, SecretStatus } from "../../shared/api/config";
 import { Button } from "../../shared/ui/Button";
 import { StatusDot } from "../../shared/ui/StatusDot";
 import type { EditTarget } from "./configForms";
@@ -15,6 +15,8 @@ export interface ConfigSectionContext {
   editing: string | null;
   onEdit: (key: string | null) => void;
   onSave: (edit: EditTarget, changes: FormValues) => Promise<void>;
+  /** Writes a change made outside an edit form, such as a removal. */
+  onPatch: (target: ConfigTarget, changes: Record<string, unknown>) => Promise<void>;
   onReload: () => void;
   onOpenPulse: (agentId: string) => void;
 }
@@ -60,7 +62,7 @@ export function EditableCard({
   const isEditing = ctx.editing === cardKey;
   const ref = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (isEditing) ref.current?.querySelector<HTMLElement>("input, select, button")?.focus();
+    if (isEditing) ref.current?.querySelector<HTMLElement>("input, select, textarea, button")?.focus();
   }, [isEditing]);
 
   return (
@@ -84,6 +86,7 @@ export function EditableCard({
           formId={cardKey}
           specs={edit.specs}
           values={edit.values}
+          validateAll={edit.validateAll}
           onSave={(changes) => ctx.onSave(edit, changes)}
           onCancel={() => ctx.onEdit(null)}
           onReload={ctx.onReload}

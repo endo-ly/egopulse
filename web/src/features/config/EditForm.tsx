@@ -4,7 +4,7 @@ import { ConfigConflictError } from "../../shared/api/config";
 import { setUnsavedChanges } from "../../shared/lib/unsaved";
 import { Button } from "../../shared/ui/Button";
 
-type SecretChange = { action: "keep" } | { action: "replace"; value: string } | { action: "remove" };
+export type SecretChange = { action: "keep" } | { action: "replace"; value: string } | { action: "remove" };
 type FieldValue = string | number | boolean | string[] | null | SecretChange;
 export type FormValues = Record<string, FieldValue>;
 
@@ -16,7 +16,7 @@ export interface FieldOption {
 export interface FieldSpec {
   key: string;
   label: string;
-  kind: "text" | "number" | "select" | "toggle" | "list" | "secret" | "choices";
+  kind: "text" | "textarea" | "number" | "select" | "toggle" | "list" | "secret" | "choices";
   /** Choices for `select` / `choices`, or suggestions for `text`. */
   options?: (draft: FormValues) => FieldOption[];
   /** Empty input means "not set" (null) and the value is inherited. */
@@ -31,6 +31,14 @@ export interface FieldSpec {
   readOnlyReason?: string;
   /** Shown when a secret can be replaced but not removed. */
   removeDisabledReason?: string;
+  /** No secret is stored yet, so there is nothing to keep or remove. */
+  secretUnset?: boolean;
+  /** Hides the field, and leaves it out of the save, while it does not apply. */
+  visible?: (draft: FormValues) => boolean;
+  /** Extra check for a value the field kind cannot express. */
+  validate?: (value: FieldValue) => string | null;
+  /** A caution about what saving the drafted value does. */
+  warning?: (draft: FormValues) => string | null;
 }
 
 export interface EditFormProps {
@@ -39,6 +47,8 @@ export interface EditFormProps {
   specs: FieldSpec[];
   /** The latest values from the server; they move while the form is open. */
   values: FormValues;
+  /** Check untouched fields too, when the save sends the whole object. */
+  validateAll?: boolean;
   onSave: (changes: FormValues) => Promise<void>;
   onCancel: () => void;
   /** Reloads the config after a conflict. */
@@ -70,15 +80,17 @@ function displayValue(spec: FieldSpec, value: FieldValue, draft: FormValues): st
 function validate(spec: FieldSpec, value: FieldValue): string | null {
   if (spec.kind === "number") {
     if (typeof value !== "number" || Number.isNaN(value)) return "Enter a number";
+    if (!Number.isInteger(value)) return "Enter a whole number";
     if (spec.min !== undefined && value < spec.min) return `At least ${spec.min}`;
     if (spec.max !== undefined && value > spec.max) return `At most ${spec.max}`;
   }
-  if (spec.kind === "text" && !spec.nullable && (value === null || String(value).trim() === "")) return "Required";
+  const isText = spec.kind === "text" || spec.kind === "textarea";
+  if (isText && !spec.nullable && (value === null || String(value).trim() === "")) return "Required";
   if (spec.kind === "secret") {
     const change = value as SecretChange;
     if (change.action === "replace" && change.value.trim() === "") return "Enter the new key";
   }
-  return null;
+  return spec.validate?.(value) ?? null;
 }
 
 /**
@@ -89,7 +101,7 @@ function validate(spec: FieldSpec, value: FieldValue): string | null {
  * untouched fields follow it; a field the user also changed is flagged so the
  * save knowingly overwrites the newer value.
  */
-export function EditForm({ formId, specs, values, onSave, onCancel, onReload }: EditFormProps) {
+export function EditForm({ formId, specs, values, validateAll, onSave, onCancel, onReload }: EditFormProps) {
   const [base, setBase] = useState<FormValues>(values);
   const [draft, setDraft] = useState<FormValues>(values);
   const [conflicts, setConflicts] = useState<Record<string, FieldValue>>({});
@@ -117,18 +129,19 @@ export function EditForm({ formId, specs, values, onSave, onCancel, onReload }: 
     // Only a server update rebases the form; draft edits must not.
   }, [values]);
 
+  const shown = useMemo(() => specs.filter((spec) => spec.visible?.(draft) ?? true), [specs, draft]);
   const changed = useMemo(
-    () => specs.filter((spec) => !spec.readOnlyReason && isChanged(spec, draft[spec.key], base[spec.key])),
-    [specs, draft, base],
+    () => shown.filter((spec) => !spec.readOnlyReason && isChanged(spec, draft[spec.key], base[spec.key])),
+    [shown, draft, base],
   );
   const errors = useMemo(() => {
     const result: Record<string, string> = {};
-    for (const spec of changed) {
+    for (const spec of validateAll ? shown.filter((spec) => !spec.readOnlyReason) : changed) {
       const message = validate(spec, draft[spec.key]);
       if (message) result[spec.key] = message;
     }
     return result;
-  }, [changed, draft]);
+  }, [validateAll, shown, changed, draft]);
 
   useEffect(() => {
     setUnsavedChanges(formId, changed.length > 0);
@@ -170,7 +183,7 @@ export function EditForm({ formId, specs, values, onSave, onCancel, onReload }: 
         </div>
       )}
       <div className="config-form-fields">
-        {specs.map((spec) => (
+        {shown.map((spec) => (
           <Field
             key={spec.key}
             id={`${idPrefix}-${spec.key}`}
@@ -238,6 +251,7 @@ function Field({
 }) {
   const hintId = `${id}-hint`;
   const describedBy = spec.hint || error ? hintId : undefined;
+  const warning = spec.warning?.(draft);
   const options = spec.options?.(draft) ?? [];
 
   let control;
@@ -286,6 +300,19 @@ function Field({
         onChange={(e) => onChange(e.target.value === "" ? Number.NaN : Number(e.target.value))}
       />
     );
+  } else if (spec.kind === "textarea") {
+    control = (
+      <textarea
+        id={id}
+        rows={4}
+        spellCheck={false}
+        value={String(value ?? "")}
+        placeholder={spec.placeholder?.(draft)}
+        aria-describedby={describedBy}
+        aria-invalid={error ? true : undefined}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    );
   } else if (spec.kind === "list") {
     control = <ListInput id={id} values={(value as string[]) ?? []} onChange={onChange} />;
   } else if (spec.kind === "choices") {
@@ -329,6 +356,7 @@ function Field({
         value={value as SecretChange}
         onChange={onChange}
         removeDisabledReason={spec.removeDisabledReason}
+        unset={spec.secretUnset}
       />
     );
   } else {
@@ -366,6 +394,11 @@ function Field({
         {(error || spec.hint) && (
           <span id={hintId} className={error ? "config-field-error" : "config-field-hint"}>
             {error ?? spec.hint}
+          </span>
+        )}
+        {warning && (
+          <span className="config-field-warning" role="status">
+            {warning}
           </span>
         )}
       </div>
@@ -419,11 +452,13 @@ function SecretInput({
   value,
   onChange,
   removeDisabledReason,
+  unset,
 }: {
   id: string;
   value: SecretChange;
   onChange: (value: SecretChange) => void;
   removeDisabledReason?: string;
+  unset?: boolean;
 }) {
   if (value.action === "replace") {
     return (
@@ -437,18 +472,20 @@ function SecretInput({
           onChange={(e) => onChange({ action: "replace", value: e.target.value })}
         />
         <Button variant="secondary" type="button" onClick={() => onChange({ action: "keep" })}>
-          Keep current
+          {unset ? "Cancel key" : "Keep current"}
         </Button>
       </div>
     );
   }
   return (
     <div className="secret-input">
-      <span className="secret-state">{value.action === "remove" ? "Will be removed" : "Unchanged"}</span>
+      <span className="secret-state">
+        {value.action === "remove" ? "Will be removed" : unset ? "Not set" : "Unchanged"}
+      </span>
       <Button variant="secondary" type="button" onClick={() => onChange({ action: "replace", value: "" })}>
-        Replace
+        {unset ? "Set key" : "Replace"}
       </Button>
-      {value.action === "remove" ? (
+      {unset ? null : value.action === "remove" ? (
         <Button variant="secondary" type="button" onClick={() => onChange({ action: "keep" })}>
           Undo
         </Button>

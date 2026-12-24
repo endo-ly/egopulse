@@ -61,3 +61,54 @@ channels:
     default_session: main
     allowed_surfaces:
       - stackchan
+
+speech:
+  tts:
+    default_provider: irodori_local
+    max_concurrency: 1
+    max_chunk_chars: 220
+    cache_max_bytes: 536870912
+    providers:
+      irodori_local:
+        kind: worker
+        command:
+          - irodori-cpu
+          - worker
+          - --model
+          - /path/to/Irodori-TTS-v5-Small-MF.gguf
+          - --decoder
+          - /path/to/fast-24k.gguf
+        idle_timeout_secs: 300
+        timeout_secs: 60
+        options: {}
+      cli_tts:
+        kind: command
+        command:
+          - irodori-cpu
+          - say
+          - --model
+          - /path/to/Irodori-TTS-v5-Small-MF.gguf
+          - --voice
+          - "{voice_file}"
+          - --output
+          - "{output_file}"
+        timeout_secs: 60
+        options: {}
+      openai_compat:
+        kind: openai_speech
+        base_url: "http://127.0.0.1:8080/v1"
+        model: "tts-1"
+        # api_key: "${TTS_API_KEY}"  # omit for local servers that need no key
+        response_format: "wav"
+        timeout_secs: 60
+        options: {}
+
+agents:
+  default:
+    label: Default Agent
+  lyre:
+    label: Lyre
+    voice:
+      file: lyre.voice.gguf
+      # preset: "alloy"
+      # provider: openai_compat

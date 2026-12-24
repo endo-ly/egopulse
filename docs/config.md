@@ -19,6 +19,7 @@
    - [3.10 Web Fetch 設定（`web_fetch`）](#310-web-fetch-設定web_fetch)
    - [3.11 エージェント定義（`agents.<id>`）](#311-エージェント定義agentsid)
    - [3.12 Webhook 設定](#312-webhook-設定)
+   - [3.13 音声合成（`speech.tts`）](#313-音声合成speechtts)
 4. [モデル解決チェーン](#4-モデル解決チェーン)
 5. [SecretRef と環境変数オーバーライド](#5-secretref-と環境変数オーバーライド)
 6. [プロバイダープリセット](#6-プロバイダープリセット)
@@ -83,6 +84,8 @@ agents:
       voice:
         provider: openrouter
         model: gpt-4.1-mini
+    voice:
+      file: lyre.voice.gguf
 
 providers:
   openrouter:
@@ -205,6 +208,14 @@ web_fetch:
     enabled: true
     strict_mode: false
     max_scan_bytes: 65536
+
+speech:
+  tts:
+    default_provider: irodori_local
+    providers:
+      irodori_local:
+        kind: worker
+        command: [irodori-cpu, worker, --model, /path/to/model.gguf]
 ```
 
 ---
@@ -374,6 +385,7 @@ Pulse の有効・無効はエージェントごとの `agents/{agent_id}/PULSE.
 | `telegram_bot` | `string \| null` | `null` | 紐づく Telegram Bot ID |
 | `mcp_servers` | `[string] \| null` | `null` | 公開する MCP server 名（`null` は全許可、`[]` は MCP tool なし。Turn 開始時のスナップショットで判定） |
 | `profiles` | `map<channel, {provider, model}>` | `{}` | チャネル別オーバーライド |
+| `voice` | `{file \| preset, provider} \| null` | `null` | エージェントの声 |
 
 ### 3.12 Webhook 設定
 
@@ -399,6 +411,134 @@ webhooks:
 
 Discord / Telegram target の `target.thread` は、対応する `channels.discord.channels` / `channels.telegram.telegram_channels` の登録エントリへ解決できる必要がある（未登録・不正値は `400 invalid_target_scope` で拒否し、`Normal` へ降格しない）。解決できたチャネルの `secret` 値でスコープを決める（Web は常に `Normal`）。
 
+### 3.13 音声合成（`speech.tts`）
+
+Web UI のメッセージ再生と `speak` ツールが使う設定。`speech.tts` がなければどちらも使えない。`channels.voice` とは独立している。
+
+```yaml
+speech:
+  tts:
+    default_provider: irodori_local
+    max_concurrency: 1
+    max_chunk_chars: 220
+    cache_max_bytes: 536870912
+    providers:
+      irodori_local:            # 常駐プロセス
+        kind: worker
+        command: [irodori-cpu, worker, --model, /path/to/model.gguf, --decoder, /path/to/decoder.gguf]
+        idle_timeout_secs: 300
+        timeout_secs: 60
+        options: {}
+      cli_tts:                  # チャンクごとに起動するコマンド
+        kind: command
+        command: [irodori-cpu, say, --model, /path/to/model.gguf, --voice, "{voice_file}", --output, "{output_file}"]
+      openai_compat:            # OpenAI 互換 HTTP API
+        kind: openai_speech
+        base_url: http://127.0.0.1:8080/v1
+        model: tts-1
+        api_key: { source: env, id: TTS_API_KEY }   # 認証不要なサーバーでは省略
+        response_format: wav
+
+agents:
+  lyre:
+    label: Lyre
+    voice:
+      file: lyre.voice.gguf     # agents/lyre/voice/lyre.voice.gguf
+  alice:
+    label: Alice
+    voice:
+      preset: alloy             # プロバイダーの声の名前
+      provider: openai_compat   # 省略時は default_provider
+```
+
+#### 全体設定
+
+| フィールド | 型 | デフォルト | 検証 | 説明 |
+|---|---|---|---|---|
+| `default_provider` | `string \| null` | `null` | `providers` に存在する ID | `voice.provider` を持たない声が使うプロバイダー |
+| `max_concurrency` | `usize` | `1` | 1〜32 | 全プロバイダー合計の同時合成数 |
+| `max_chunk_chars` | `usize` | `220` | 20〜2000 | 1 回に合成する最大文字数 |
+| `cache_max_bytes` | `u64` | `536870912`（512 MiB） | 1048576（1 MiB）以上 | 音声キャッシュの上限 |
+| `providers` | `map<id, Provider>` | `{}` | — | プロバイダー定義。ID は小文字へ正規化 |
+
+#### プロバイダー定義（`providers.<id>`）
+
+| フィールド | 対象 `kind` | デフォルト | 検証・説明 |
+|---|---|---|---|
+| `kind` | 全種（必須） | なし | `command` / `worker` / `openai_speech` |
+| `command` | `command` / `worker` | なし | 実行ファイルと引数の配列。先頭要素は必須 |
+| `idle_timeout_secs` | `worker` | `300` | 1 以上。無通信のワーカーを停止するまでの秒数 |
+| `base_url` | `openai_speech` | なし | `http` / `https` の URL（`/v1` まで含める） |
+| `model` | `openai_speech` | なし | 空でない文字列 |
+| `api_key` | `openai_speech` | なし | SecretRef・平文・`${VAR_NAME}` 形式 |
+| `response_format` | `openai_speech` | `wav` | `mp3` / `wav` / `ogg` / `oga` / `opus` / `m4a` / `aac` / `flac` / `webm` |
+| `timeout_secs` | 全種 | `60` | 1 以上。1 チャンクの合成の上限秒数 |
+| `options` | 全種 | `{}` | エンジン固有のパラメータ。`command` では使わない |
+
+`command` と `options` は Web UI にそのまま表示されるため、秘密値を書かない。
+
+##### `command` の入出力
+
+引数内の次の文字列を置き換えて、チャンクごとにコマンドを起動する。シェルは介さない。
+
+| プレースホルダー | 置換後 |
+|---|---|
+| `{voice_file}` | 声ファイルの絶対パス。`preset` の声では使えない |
+| `{voice}` | 声ファイルの絶対パス、または `preset` 名 |
+| `{output_file}` | 音声の出力先パス。引数になければ標準出力から音声を受け取る |
+| `{text}` | 読み上げるテキスト。引数になければ標準入力へ UTF-8 で渡す |
+
+- 出力形式は WAV / MP3 / Ogg / FLAC / AAC。終了コード 0 以外は失敗とする。
+- `{text}` は `--` の後ろに置く。`-` で始まる本文がオプションと解釈されるのを防ぐため。
+
+##### `worker` の入出力
+
+常駐プロセスと、1 行 1 件の JSON を標準入出力でやり取りする。1 件ごとに応答を待つ。
+
+```json
+{"text":"こんにちは。","voice":"/path/to/lyre.voice.gguf","output":"/tmp/egopulse-tts-AbC123.wav","options":{}}
+```
+
+```json
+{"ok":true,"mime_type":"audio/wav"}
+{"ok":false,"error":"voice model could not be loaded"}
+```
+
+| リクエスト | 内容 |
+|---|---|
+| `text` | 読み上げるテキスト |
+| `voice` | 声ファイルの絶対パス、または `preset` 名 |
+| `output` | 音声の出力先パス |
+| `options` | プロバイダー定義の `options` |
+
+| 応答 | 必須 | 内容 |
+|---|:---:|---|
+| `ok` | ○ | 合成の成否 |
+| `path` | — | 出力先。指定する場合は `output` と同じパスに限る |
+| `mime_type` | — | 音声の形式。`audio/mp4` と `audio/webm` では必須 |
+| `error` | — | 失敗の理由 |
+
+- 標準出力には応答だけを書き、ログは標準エラー出力へ書く。
+- リクエストと応答は、それぞれ 1 行 64 KiB まで。
+- タイムアウト・中止・応答の形式違反・設定変更・Runtime の停止では、予告なく強制終了する。
+
+##### `openai_speech` の入出力
+
+`POST {base_url}/audio/speech` を呼び出す。`voice` には `preset` 名、声が `file` の場合は拡張子を除いたファイル名を送る。`options` の各キーは JSON 本文に加える。
+
+#### エージェントの声（`agents.<id>.voice`）
+
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `file` | `string` | `<state_root>/agents/<agent_id>/voice/` に置く声ファイルの名前 |
+| `preset` | `string` | プロバイダーが持つ声の名前 |
+| `provider` | `string \| null` | 使用するプロバイダー。省略時は `default_provider` |
+
+- `file` と `preset` はちょうど一方を指定する。
+- `file` にはパスを含まないファイル名を指定する。先頭の `.` は使えない。
+- 声ファイルは利用者が配置する。なければ合成時にエラーになる。`openai_speech` は名前だけを使うため不要。
+- `voice.provider` も `default_provider` もないエージェントは、声を持たないものとして扱う。
+
 ---
 
 ## 4. モデル解決チェーン
@@ -418,7 +558,7 @@ Discord / Telegram target の `target.thread` は、対応する `channels.disco
 
 ## 5. SecretRef と環境変数オーバーライド
 
-秘匿フィールド（`api_key`, `auth_token`, `bot_token`, webhook `token`）は平文の代わりに SecretRef オブジェクトで参照できる。
+秘匿フィールド（`api_key`, `auth_token`, `bot_token`, webhook `token`）は平文の代わりに SecretRef オブジェクトで参照できる。`speech.tts.providers.<id>.api_key` は文字列 `"${VAR_NAME}"` も `source: env` の参照として扱う。
 
 | `source` | フィールド | 解決順序 / 挙動 |
 |---|---|---|
@@ -439,7 +579,7 @@ channels:
 - 解決元は保持される。`.env` に書き込むのは `.env` 由来または新規保存の値だけで、プロセス環境変数由来の値は EgoPulse の管理外として扱う。
 - 同じ `env` の `id` を複数 SecretRef が参照する場合、解決値は一致していなければならない（不一致での保存は `config_secret_conflict` で拒否）。WebUI で共有参照の API key を置換すると、その provider 専用の参照名へ切り替わる。
 
-**環境変数名の規約**: プロバイダーは `{PROVIDER_ID}_API_KEY`（プロセス環境変数で上書き済みの場合、WebUI 新規保存は `EGOPULSE_{PROVIDER_ID}_API_KEY`）、Web は `WEB_AUTH_TOKEN`、Voice は任意の SecretRef ID（推奨 `EGOPULSE_VOICE_AUTH_TOKEN`）、Discord は `DISCORD_BOT_TOKEN`、Telegram は `TELEGRAM_BOT_TOKEN`。
+**環境変数名の規約**: プロバイダーは `{PROVIDER_ID}_API_KEY`（プロセス環境変数で上書き済みの場合、WebUI 新規保存は `EGOPULSE_{PROVIDER_ID}_API_KEY`）、TTS プロバイダーは `TTS_{PROVIDER_ID}_API_KEY`、Web は `WEB_AUTH_TOKEN`、Voice は任意の SecretRef ID（推奨 `EGOPULSE_VOICE_AUTH_TOKEN`）、Discord は `DISCORD_BOT_TOKEN`、Telegram は `TELEGRAM_BOT_TOKEN`。
 
 ### 環境変数オーバーライド
 
@@ -521,7 +661,7 @@ Discord / Telegram Bot トークンは SecretRef（`source: env`）経由で解�
 |---|---|
 | YAML 手動編集 | 全フィールド（再起動必須変更を伴うファイル監視リロードは拒否） |
 | `egopulse setup` | Agent / Provider / Model / Web / Discord / Telegram 初期設定 |
-| WebUI（`/api/config`） | General / Agent / Provider / Sleep / Pulse の再起動不要フィールド（`expected_fingerprint` 不一致は `409 Conflict`） |
+| WebUI（`/api/config`） | General / Agent / Provider / Speech / Sleep / Pulse の再起動不要フィールド（`expected_fingerprint` 不一致は `409 Conflict`） |
 | スラッシュコマンド（`/provider`, `/model`） | プロバイダー・モデル |
 
 - YAML と `.env` の保存世代が一致しない場合は、混在防止のため読み込みを拒否する。
@@ -532,7 +672,7 @@ Discord / Telegram Bot トークンは SecretRef（`source: env`）経由で解�
 
 | 区分 | フィールド | 反映範囲 / 理由 |
 |---|---|---|
-| 再起動不要 | `default_provider` / `default_model` / `default_agent`、`agents.<id>.*`、`providers.<id>.*`、`timezone`、`compaction.*`、`max_history_messages`、`models.<model>.*`、`sleep_batch.*`、`pulse.*`、`channels.web.auth_token` / `allowed_origins`、`channels.voice.auth_token` / `default_surface` / `default_session` / `allowed_surfaces`、`channels.discord.channels`、`channels.telegram.telegram_channels`、`webhooks.receivers.*` | 新しい Turn または次回のスケジューラ周期から反映 |
+| 再起動不要 | `default_provider` / `default_model` / `default_agent`、`agents.<id>.*`、`providers.<id>.*`、`timezone`、`compaction.*`、`max_history_messages`、`models.<model>.*`、`sleep_batch.*`、`pulse.*`、`speech.*`、`channels.web.auth_token` / `allowed_origins`、`channels.voice.auth_token` / `default_surface` / `default_session` / `allowed_surfaces`、`channels.discord.channels`、`channels.telegram.telegram_channels`、`webhooks.receivers.*` | 新しい Turn または次回のスケジューラ周期から反映 |
 | 再起動必要 | `log_level`、`web_fetch.*`、`db.backup.*`、`state_root` / secret DB 要否、`channels.web.enabled` / `host` / `port`、`channels.discord.enabled` / `bots`、`channels.telegram.enabled` / `telegram_bots`、`channels.voice.enabled` | リスナー・Bot 接続・ロガー・永続化境界の構築を伴うため実行中変更を拒否 |
 
 ### 秘匿フィールド
@@ -541,6 +681,7 @@ Discord / Telegram Bot トークンは SecretRef（`source: env`）経由で解�
 
 - `providers.<id>.api_key`
 - `providers.<id>.headers.*`
+- `speech.tts.providers.<id>.api_key`
 - `channels.web.auth_token`
 - `channels.voice.auth_token`
 - `channels.discord.bots.<bot_id>.token`

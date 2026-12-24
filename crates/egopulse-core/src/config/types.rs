@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use url::Url;
 
 use crate::error::ConfigError;
+use crate::ports::speech::ResolvedVoice;
 
 use super::model_metadata::ModelMetadata;
 use super::secret_ref::ResolvedValue;
@@ -64,6 +65,11 @@ define_lowercase_id! {
 define_lowercase_id! {
     /// トリム + 小文字正規化済みのチャネル名。
     pub struct ChannelName
+}
+
+define_lowercase_id! {
+    /// Trimmed + lowercased TTS provider identifier.
+    pub struct TtsProviderId
 }
 
 define_lowercase_id! {
@@ -298,6 +304,148 @@ impl std::fmt::Debug for ProviderConfig {
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .finish()
     }
+}
+
+/// Text-to-speech section of the configuration (`speech:` in YAML).
+#[derive(Clone, Debug, Default)]
+pub struct SpeechConfig {
+    pub tts: Option<TtsConfig>,
+}
+
+/// TTS runtime limits and provider definitions (`speech.tts:` in YAML).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TtsConfig {
+    pub default_provider: Option<TtsProviderId>,
+    pub max_concurrency: usize,
+    pub max_chunk_chars: usize,
+    pub cache_max_bytes: u64,
+    pub providers: HashMap<TtsProviderId, TtsProviderConfig>,
+}
+
+impl Default for TtsConfig {
+    fn default() -> Self {
+        Self {
+            default_provider: None,
+            max_concurrency: 1,
+            max_chunk_chars: 220,
+            cache_max_bytes: 536_870_912,
+            providers: HashMap::new(),
+        }
+    }
+}
+
+/// Synthesis timeout applied when a provider does not set one.
+pub const DEFAULT_TTS_TIMEOUT_SECS: u64 = 60;
+/// Idle time after which a worker process is stopped by default.
+pub const DEFAULT_TTS_IDLE_TIMEOUT_SECS: u64 = 300;
+/// Audio format requested from OpenAI-compatible providers by default.
+pub const DEFAULT_TTS_RESPONSE_FORMAT: &str = "wav";
+
+/// One TTS provider definition, selected by its `kind`.
+#[derive(Clone, PartialEq)]
+pub enum TtsProviderConfig {
+    /// One-shot command provider.
+    Command {
+        command: Vec<String>,
+        timeout_secs: u64,
+        options: BTreeMap<String, serde_json::Value>,
+    },
+    /// Resident worker process provider.
+    Worker {
+        command: Vec<String>,
+        idle_timeout_secs: u64,
+        timeout_secs: u64,
+        options: BTreeMap<String, serde_json::Value>,
+    },
+    /// OpenAI-compatible speech HTTP provider.
+    OpenaiSpeech {
+        base_url: String,
+        model: String,
+        api_key: Option<ResolvedValue>,
+        response_format: String,
+        timeout_secs: u64,
+        options: BTreeMap<String, serde_json::Value>,
+    },
+}
+
+impl TtsProviderConfig {
+    /// Returns the synthesis timeout shared by every provider kind.
+    pub fn timeout_secs(&self) -> u64 {
+        match self {
+            Self::Command { timeout_secs, .. }
+            | Self::Worker { timeout_secs, .. }
+            | Self::OpenaiSpeech { timeout_secs, .. } => *timeout_secs,
+        }
+    }
+}
+
+impl std::fmt::Debug for TtsProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Command {
+                command,
+                timeout_secs,
+                options,
+            } => f
+                .debug_struct("Command")
+                .field("command", command)
+                .field("timeout_secs", timeout_secs)
+                .field("options", options)
+                .finish(),
+            Self::Worker {
+                command,
+                idle_timeout_secs,
+                timeout_secs,
+                options,
+            } => f
+                .debug_struct("Worker")
+                .field("command", command)
+                .field("idle_timeout_secs", idle_timeout_secs)
+                .field("timeout_secs", timeout_secs)
+                .field("options", options)
+                .finish(),
+            Self::OpenaiSpeech {
+                base_url,
+                model,
+                api_key,
+                response_format,
+                timeout_secs,
+                options,
+            } => f
+                .debug_struct("OpenaiSpeech")
+                .field("base_url", base_url)
+                .field("model", model)
+                .field("api_key", &debug_secret(api_key.as_ref()))
+                .field("response_format", response_format)
+                .field("timeout_secs", timeout_secs)
+                .field("options", options)
+                .finish(),
+        }
+    }
+}
+
+/// Voice assigned to one agent (`agents.<id>.voice:` in YAML).
+///
+/// Exactly one of `file` and `preset` must be set.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentVoiceConfig {
+    /// Voice model file name placed under the agent voice directory.
+    pub file: Option<String>,
+    /// Provider preset name.
+    pub preset: Option<String>,
+    /// TTS provider override; falls back to `speech.tts.default_provider`.
+    pub provider: Option<TtsProviderId>,
+}
+
+/// The speech provider and voice resolved for one agent.
+#[derive(Clone, Debug)]
+pub struct ResolvedAgentSpeech {
+    /// Selected TTS provider.
+    pub provider_id: TtsProviderId,
+    /// Selected TTS provider definition.
+    pub provider: TtsProviderConfig,
+    /// Selected voice.
+    pub voice: ResolvedVoice,
 }
 
 #[derive(Clone)]
@@ -573,6 +721,7 @@ pub struct AgentConfig {
     /// server; `Some([])` hides all MCP tools from the agent.
     pub mcp_servers: Option<Vec<String>>,
     pub profiles: HashMap<String, AgentProfileConfig>,
+    pub voice: Option<AgentVoiceConfig>,
 }
 
 impl std::fmt::Debug for AgentConfig {
@@ -586,6 +735,7 @@ impl std::fmt::Debug for AgentConfig {
             .field("telegram_bot", &self.telegram_bot)
             .field("mcp_servers", &self.mcp_servers)
             .field("profiles", &self.profiles)
+            .field("voice", &self.voice)
             .finish()
     }
 }
@@ -703,6 +853,7 @@ pub struct Config {
     pub db: DatabaseConfig,
     pub web_fetch: super::web_fetch::WebFetchConfig,
     pub webhooks: WebhooksConfig,
+    pub speech: SpeechConfig,
 }
 
 impl std::fmt::Debug for Config {
@@ -724,6 +875,7 @@ impl std::fmt::Debug for Config {
             .field("db", &self.db)
             .field("web_fetch", &self.web_fetch)
             .field("webhooks", &self.webhooks)
+            .field("speech", &self.speech)
             .finish()
     }
 }
@@ -784,7 +936,18 @@ impl Config {
             .values()
             .map(|receiver| count(receiver.token.as_ref(), env_id))
             .sum::<usize>();
-        providers + channels + webhooks
+        let speech = self.speech.tts.as_ref().map_or(0, |tts| {
+            tts.providers
+                .values()
+                .map(|provider| match provider {
+                    TtsProviderConfig::OpenaiSpeech { api_key, .. } => {
+                        count(api_key.as_ref(), env_id)
+                    }
+                    TtsProviderConfig::Command { .. } | TtsProviderConfig::Worker { .. } => 0,
+                })
+                .sum::<usize>()
+        });
+        providers + channels + webhooks + speech
     }
 }
 
@@ -926,6 +1089,36 @@ mod tests {
             ),
         );
 
+        assert_eq!(config.env_secret_reference_count("SHARED_KEY"), 2);
+        assert_eq!(config.env_secret_reference_count("OTHER_KEY"), 0);
+    }
+
+    #[test]
+    fn env_secret_reference_count_counts_speech_providers() {
+        // Arrange
+        let mut config = crate::test_support::test_config("/tmp/env-ref-count-speech");
+        let shared = crate::config::secret_ref::env_resolved_value("SHARED_KEY", "shared-secret");
+        config
+            .providers
+            .get_mut(&ProviderId::new("openai"))
+            .expect("provider")
+            .api_key = Some(shared.clone());
+        config.speech.tts = Some(TtsConfig {
+            providers: HashMap::from([(
+                TtsProviderId::new("compat"),
+                TtsProviderConfig::OpenaiSpeech {
+                    base_url: "http://127.0.0.1:8080/v1".to_string(),
+                    model: "tts-1".to_string(),
+                    api_key: Some(shared),
+                    response_format: "wav".to_string(),
+                    timeout_secs: 60,
+                    options: BTreeMap::new(),
+                },
+            )]),
+            ..Default::default()
+        });
+
+        // Act / Assert
         assert_eq!(config.env_secret_reference_count("SHARED_KEY"), 2);
         assert_eq!(config.env_secret_reference_count("OTHER_KEY"), 0);
     }

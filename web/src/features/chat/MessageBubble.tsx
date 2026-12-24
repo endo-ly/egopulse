@@ -4,6 +4,7 @@ import { useCopyButton } from "../../shared/hooks/useCopyButton";
 import { MarkdownRenderer } from "../../shared/ui/MarkdownRenderer";
 import { MessageHeader } from "./MessageHeader";
 import { PulseTrace } from "./PulseTrace";
+import { SpeechButton } from "./SpeechButton";
 import type { PulseTraceData } from "./timelineEntries";
 
 export interface MessageBubbleProps {
@@ -12,8 +13,12 @@ export interface MessageBubbleProps {
   agentAvatars?: Record<string, string>;
   /** Folded activation trace when this message is a delivered Pulse output. */
   pulseTrace?: PulseTraceData;
-  /** Bearer token used to fetch attachment blobs in a folded trace. */
+  /** Bearer token used for attachment blobs and speech requests. */
   authToken?: string;
+  /** Numeric chat id of the session; unknown until the session is saved. */
+  chatId?: number;
+  /** Whether the agent that wrote this message has a voice. */
+  voiceEnabled?: boolean;
 }
 
 export const MessageBubble = memo(function MessageBubble({
@@ -21,6 +26,8 @@ export const MessageBubble = memo(function MessageBubble({
   agentAvatars,
   pulseTrace,
   authToken,
+  chatId,
+  voiceEnabled = false,
 }: MessageBubbleProps) {
   const { copy, label: copyLabel } = useCopyButton();
   // A failed Turn is persisted as a transcript entry so it survives a reload;
@@ -31,6 +38,9 @@ export const MessageBubble = memo(function MessageBubble({
     message.sender_kind === "assistant" &&
     !isFailure &&
     message.content.trim().length > 0;
+  // A live entry (it still has its run) may not be saved yet, and the server
+  // can only read saved messages.
+  const speechChatId = showCopy && voiceEnabled && message.runId === undefined ? chatId : undefined;
 
   return (
     <div className={cls}>
@@ -57,7 +67,7 @@ export const MessageBubble = memo(function MessageBubble({
         <div className="message-actions">
           <button
             type="button"
-            className="message-copy-btn"
+            className="message-action-btn message-copy-btn"
             data-feedback={copyLabel !== "Copy" ? "true" : undefined}
             aria-label={copyLabel === "Copy" ? "Copy response" : copyLabel}
             onClick={() => copy(message.content)}
@@ -65,6 +75,9 @@ export const MessageBubble = memo(function MessageBubble({
             <CopyIcon />
             <span>{copyLabel}</span>
           </button>
+          {speechChatId !== undefined && (
+            <SpeechButton chatId={speechChatId} messageId={message.id} authToken={authToken ?? ""} />
+          )}
         </div>
       )}
     </div>

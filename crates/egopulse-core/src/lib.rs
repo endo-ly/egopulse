@@ -10,6 +10,7 @@ pub mod messages;
 pub mod observability;
 pub mod ports;
 pub mod skills;
+pub mod speech;
 pub mod turn_contract;
 pub mod util;
 

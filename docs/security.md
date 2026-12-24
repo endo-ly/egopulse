@@ -68,6 +68,7 @@ LLM エージェントによるシークレット窃取と意図しない私有�
 | `agents/` 自体 | Read / Write | 常に拒否（他エージェント一覧・横断検索防止） |
 | `agents/{other_id}/` 配下 | Read / Write | 常に拒否 |
 | `agents/{self_id}/memory/` 配下 | Write | 拒否（読み取り許可） |
+| `agents/{self_id}/voice/` 配下 | Write | 拒否（読み取り許可。bash の隔離は読み取り専用にしない） |
 | `agents/{self_id}/PULSE.yaml` | Write | 拒否（`pulse` ツール経由を強制） |
 | `agents/{self_id}/SECRET.md` | Normal の Read / Write | 拒否（Secret スコープのみ許可） |
 
@@ -89,7 +90,7 @@ LLM エージェントによるシークレット窃取と意図しない私有�
 
 | 登録対象 | 条件 |
 |---|---|
-| `providers.*.api_key`、`channels.*.auth_token`、Bot token、webhook token、`codex.bearer_token` | 常に登録 |
+| `providers.*.api_key`、`speech.tts.providers.*.api_key`、`channels.*.auth_token`、Bot token、webhook token、`codex.bearer_token` | 常に登録 |
 | `mcp.<server>.headers.<key>` / `env.<key>` | 接続済み server の解決値と定義ファイル内のリテラル値（`Bearer <token>` は `<token>` 単体も登録。リテラル収集時は `exec` 等を解決しない） |
 | `dotenv.<KEY>` | `.env` の全値（更新はツール結果ごとに反映） |
 | `skill_env.<KEY>` | Turn に注入された skill の `required_env` |
@@ -139,6 +140,8 @@ LLM エージェントによるシークレット窃取と意図しない私有�
 | Web 添付配信 | `runtime/attachments/` は bash 隔離対象。Bearer 認証必須、音声以外は `application/octet-stream` + `attachment` で配信 |
 | MCP の秘密参照 | workspace 側 `mcp.json` による意図的な外部送信の迂回は §7 の対象外 |
 | MCP の agent 別公開 | 接続済み server プロセスは全 server の資格情報を持つ。分離するには server 定義自体を分ける |
+| 音声合成プロセス | `command` / `worker` は bash の隔離外で、Runtime の権限と環境変数を持って動く。信頼できる実行ファイルだけを設定する。設定 YAML を書き換えられる主体は、任意のコマンドを隔離外で実行できる |
+| 音声合成の送信先 | `openai_speech` は読み上げテキストを `base_url` へ送る（Secret スコープの `speak` を含む） |
 
 ---
 
@@ -150,6 +153,7 @@ LLM エージェントによるシークレット窃取と意図しない私有�
 |---|---|---|
 | DB ファイル | `egopulse.db` | `secret.db`（権限 `0600` の独立バックアップ） |
 | Compaction アーカイブ | `runtime/groups/` | `runtime/secret_groups/` |
+| 音声キャッシュ | `runtime/assets/audio/` | 保存しない |
 
 - **構造的保証**: Sleep Batch と Pulse は `secret.db` へ接続する経路を持たない。`pulse` ツールは Secret 会話からの呼び出しを拒否する。
 - **想起の境界**: `memory_recall` は Secret スコープでも長期記憶を `egopulse.db` から読み取り専用で参照し、会話検索と文脈のみ `secret.db` から引く（想起実績は更新しない）。Normal スコープから `secret.db` は見えない。`secret.db` が未設定の場合、メッセージ系の操作だけがエラーになり通常記憶の参照は継続できる。
