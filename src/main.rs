@@ -26,11 +26,27 @@ use crate::gateway::{GatewayAction, GatewayError};
 
 #[tokio::main]
 async fn main() {
+    install_crypto_provider();
     if let Err(error) = run(Cli::parse_or_exit()).await {
         eprintln!("{}", error.report());
         // Returning instead would make the Tokio runtime wait for blocking tasks.
         std::process::exit(error.exit_code());
     }
+}
+
+/// Selects aws-lc-rs as the process-level rustls crypto provider.
+///
+/// The dependency graph enables more than one rustls provider (aws-lc-rs
+/// and ring), so rustls cannot determine a process default on its own and
+/// client configuration built without an explicit provider panics.
+/// Installing a default here, before any TLS client is constructed, keeps
+/// that selection explicit. A provider installed earlier (for example by a
+/// test harness) takes precedence, so an already-set default is left in
+/// place.
+fn install_crypto_provider() {
+    let _ = rustls::crypto::CryptoProvider::install_default(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    );
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
@@ -362,6 +378,27 @@ mod tests {
         let cli = Cli::try_parse_from(args.split_whitespace())?;
         cli.reject_options_with_subcommand()?;
         Ok(cli)
+    }
+
+    #[test]
+    fn crypto_provider_installation_enables_a_client_config() {
+        // Arrange: the process-level default is what a client config built
+        // without an explicit provider resolves, exactly as TLS backends in
+        // the dependency graph do.
+
+        // Act.
+        install_crypto_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("process-level crypto provider installed");
+        let _config = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("supported protocol versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+
+        // Assert: the installed provider offers cipher suites and the config
+        // built from it is usable.
+        assert!(!provider.cipher_suites.is_empty());
     }
 
     #[test]
