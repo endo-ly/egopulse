@@ -1,10 +1,12 @@
 name: Release
 
-# Releases are driven by the version in Cargo.toml. After a CI run on `main`
-# succeeds, the workflow compares Cargo.toml's version against the latest
-# release tag. If the version changed, it builds and publishes a new release
-# (tag v<version>); otherwise nothing happens. Merging a version bump is the
-# release action, so merges without a bump never release.
+# Releases are driven by the workspace version in Cargo.toml
+# ([workspace.package] version, inherited by every workspace package).
+# After a CI run on `main` succeeds, the workflow compares that version
+# against the latest release tag. If the version changed, it builds and
+# publishes a new release (tag v<version>); otherwise nothing happens.
+# Merging a version bump is the release action, so merges without a bump
+# never release.
 on:
   workflow_run:
     workflows: [CI]
@@ -60,11 +62,16 @@ jobs:
 
           HEAD_SHA="${{ steps.sha.outputs.head_sha }}"
           VERSION=$(
-            grep -m1 '^version' Cargo.toml |
-              sed 's/version = "//;s/"//'
+            awk '
+              /^\[workspace\.package\]$/ { in_workspace = 1; next }
+              /^\[/ { in_workspace = 0 }
+              in_workspace && /^version = "/ {
+                sub(/^version = "/, ""); sub(/"$/, ""); print; exit
+              }
+            ' Cargo.toml
           )
           if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Cargo.toml version '${VERSION}' must be MAJOR.MINOR.PATCH (CalVer), e.g. 2026.8.1"
+            echo "::error::Cargo.toml [workspace.package] version '${VERSION}' must be MAJOR.MINOR.PATCH (CalVer), e.g. 2026.8.1"
             exit 1
           fi
 
