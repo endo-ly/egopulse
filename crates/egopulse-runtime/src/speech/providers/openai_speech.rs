@@ -202,6 +202,7 @@ mod tests {
             text: text.to_string(),
             voice: ResolvedVoice::Preset("alloy".to_string()),
             options: BTreeMap::new(),
+            continuation: None,
         }
     }
 

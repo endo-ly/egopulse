@@ -19,6 +19,8 @@ const MAX_PLAN_TEXT_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) struct PlanChunk {
     pub text: String,
     pub asset_key: String,
+    /// Previous chunk's asset key when this chunk continues it.
+    pub continuation_key: Option<String>,
 }
 
 /// The single chunk a client asked for, with the plan context needed to
@@ -28,6 +30,8 @@ pub(crate) struct PlanChunkRequest {
     pub agent_id: String,
     pub scope: ConversationScope,
     pub chunk: PlanChunk,
+    /// Chunks before `chunk`, in plan order, for continuation chaining.
+    pub prefix: Vec<PlanChunk>,
 }
 
 /// A stored speech plan together with the context needed to synthesize it.
@@ -128,6 +132,7 @@ impl PlanTable {
         Ok(PlanChunkRequest {
             agent_id: record.agent_id.clone(),
             scope: record.scope,
+            prefix: record.chunks[..index].to_vec(),
             chunk,
         })
     }
@@ -167,6 +172,7 @@ mod tests {
             vec![PlanChunk {
                 text: text.to_string(),
                 asset_key: "a".repeat(64),
+                continuation_key: None,
             }],
         )
     }

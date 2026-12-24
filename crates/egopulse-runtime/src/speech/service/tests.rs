@@ -766,7 +766,8 @@ async fn outcome_published_before_a_waiter_subscribes_is_not_lost() {
     let call = service.resolve_call(&default_agent()).await.expect("call");
     let chunk = PlanChunk {
         text: "こんにちは。".to_string(),
-        asset_key: call.chunk_key("こんにちは。"),
+        asset_key: call.chunk_key("こんにちは。", None),
+        continuation_key: None,
     };
     let key = FlightKey {
         generation: call.generation_id,
@@ -776,10 +777,36 @@ async fn outcome_published_before_a_waiter_subscribes_is_not_lost() {
 
     // Act
     let waiter = service
-        .join_flight(&call, &key, &chunk, ConversationScope::Secret)
+        .join_flight(&call, &key, &chunk, None, ConversationScope::Secret)
         .expect("join");
     wait_for_flights(&service, 0).await;
 
     // Assert
     assert!(matches!(*waiter.flight.result.borrow(), Some(Ok(_))));
+}
+
+#[tokio::test]
+async fn concatenated_synthesis_continues_the_previous_chunk() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config = speech_config(dir.path(), true);
+    let controls: Controls = Arc::new(Mutex::new(Vec::new()));
+    let (service, _assets, _manager) = service_for(&config, Arc::clone(&controls), false, false);
+    let control = only_control(&controls);
+    control.set_continuation_support(true);
+    control.open_gate();
+
+    let first = format!("{}.\u{3002}", "あ".repeat(129));
+    let second = format!("{}.\u{3002}", "い".repeat(129));
+    let text = format!("{first}{second}");
+    let audio = service
+        .synthesize_text_concatenated(&default_agent(), &text, ConversationScope::Normal)
+        .await
+        .expect("synthesis");
+
+    assert_eq!(audio.extension, "wav");
+    assert_eq!(control.call_count(), 2);
+    let last = control.last_request();
+    let continuation = last.continuation.expect("second chunk continues first");
+    assert_eq!(continuation.text, first);
+    assert_eq!(continuation.audio.bytes, test_support::wav_bytes());
 }

@@ -246,6 +246,10 @@ fn resolve_audio_format(
 
 #[async_trait]
 impl SpeechSynthesizer for WorkerSynthesizer {
+    fn supports_continuation(&self) -> bool {
+        true
+    }
+
     async fn synthesize(
         &self,
         req: SynthesisRequest,
@@ -262,15 +266,34 @@ impl SpeechSynthesizer for WorkerSynthesizer {
             .prefix("egopulse-tts-")
             .suffix(".wav")
             .tempfile()?;
-        let request_line = format!(
-            "{}\n",
-            serde_json::json!({
-                "text": req.text,
-                "voice": voice_arg,
-                "output": output_temp.path().display().to_string(),
-                "options": req.options,
-            })
-        );
+        // The previous chunk's audio is materialized as a file the worker
+        // can read as continuation context; the handle stays alive until
+        // the response has been consumed.
+        let prev_temp = match &req.continuation {
+            Some(continuation) => {
+                let suffix = format!(".{}", continuation.audio.extension);
+                let temp = tempfile::Builder::new()
+                    .prefix("egopulse-tts-prev-")
+                    .suffix(&suffix)
+                    .tempfile()?;
+                tokio::fs::write(temp.path(), &continuation.audio.bytes).await?;
+                Some(temp)
+            }
+            None => None,
+        };
+        let mut request_value = serde_json::json!({
+            "text": req.text,
+            "voice": voice_arg,
+            "output": output_temp.path().display().to_string(),
+            "options": req.options,
+        });
+        if let (Some(continuation), Some(prev_temp)) = (&req.continuation, &prev_temp) {
+            request_value["continuation"] = serde_json::json!({
+                "text": continuation.text,
+                "audio_path": prev_temp.path().display().to_string(),
+            });
+        }
+        let request_line = format!("{}\n", request_value);
         if request_line.len() > MAX_LINE_BYTES {
             return Err(SpeechError::ProviderFailed(
                 "speech worker request exceeds the 64 KiB line limit".to_string(),
@@ -421,6 +444,10 @@ for line in sys.stdin:
     if mode == "fail":
         print(json.dumps({"ok": False, "error": "synthesis exploded"}), flush=True)
         continue
+    if mode == "continuation":
+        cont = req.get("continuation") or {}
+        data = open(cont.get("audio_path", ""), "rb").read() if cont else b""
+        open(extra, "w").write(json.dumps({"text": cont.get("text"), "audio": list(data)}))
     if mode == "bigline":
         sys.stdout.write("x" * 70000 + "\n")
         sys.stdout.flush()
@@ -532,7 +559,37 @@ for line in sys.stdin:
             text: text.to_string(),
             voice: ResolvedVoice::Preset("alloy".to_string()),
             options: BTreeMap::new(),
+            continuation: None,
         }
+    }
+
+    #[tokio::test]
+    async fn worker_request_includes_continuation_context() {
+        use egopulse_core::ports::speech::{ContinuationContext, SynthesizedAudio};
+
+        let fixture = Fixture::new();
+        let synthesizer = fixture.synthesizer("continuation", 300, 10);
+        let mut req = request("again");
+        req.continuation = Some(ContinuationContext {
+            text: "previous".to_string(),
+            audio: SynthesizedAudio {
+                bytes: vec![1, 2, 3],
+                mime_type: "audio/wav".to_string(),
+                extension: "wav".to_string(),
+            },
+        });
+
+        let audio = synthesizer
+            .synthesize(req, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(audio.extension, "wav");
+        let seen: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fixture.extra).unwrap()).unwrap();
+        assert_eq!(seen["text"], "previous");
+        assert_eq!(seen["audio"], serde_json::json!([1, 2, 3]));
+        synthesizer.shutdown().await;
     }
 
     #[tokio::test]

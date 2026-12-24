@@ -23,12 +23,20 @@ const VOICE_PLACEHOLDER: &str = "{voice}";
 const OUTPUT_FILE_PLACEHOLDER: &str = "{output_file}";
 /// Placeholder naming the synthesized text argument.
 const TEXT_PLACEHOLDER: &str = "{text}";
+/// Placeholder naming the previous chunk's audio file argument.
+const PREV_AUDIO_FILE_PLACEHOLDER: &str = "{prev_audio_file}";
+/// Placeholder naming the previous chunk's text argument.
+const PREV_TEXT_PLACEHOLDER: &str = "{prev_text}";
 
 /// Synthesizes speech by running a one-shot command per chunk.
 ///
-/// Arguments may contain `{voice_file}`, `{voice}`, `{output_file}`, and
-/// `{text}` placeholders (expanded in a single pass). Without a `{text}`
-/// placeholder the text is written to the command's stdin instead.
+/// Arguments may contain `{voice_file}`, `{voice}`, `{output_file}`,
+/// `{text}`, `{prev_audio_file}`, and `{prev_text}` placeholders (expanded
+/// in a single pass). Arguments containing a previous-chunk placeholder
+/// are dropped entirely when no continuation is available, so a flag/value
+/// pair such as `--original-audio={prev_audio_file}` applies only from the
+/// second chunk on. Without a `{text}` placeholder the text is written to
+/// the command's stdin instead.
 pub(crate) struct CommandSynthesizer {
     command: Vec<String>,
     timeout_secs: u64,
@@ -83,6 +91,11 @@ fn contains_placeholder(args: &[String], placeholder: &str) -> bool {
 
 #[async_trait]
 impl SpeechSynthesizer for CommandSynthesizer {
+    fn supports_continuation(&self) -> bool {
+        contains_placeholder(&self.command, PREV_AUDIO_FILE_PLACEHOLDER)
+            || contains_placeholder(&self.command, PREV_TEXT_PLACEHOLDER)
+    }
+
     async fn synthesize(
         &self,
         req: SynthesisRequest,
@@ -114,6 +127,21 @@ impl SpeechSynthesizer for CommandSynthesizer {
         } else {
             None
         };
+        // The previous chunk's audio is materialized as a file for tools
+        // that take a continuation recording path; the handle stays alive
+        // until the command has finished reading its output.
+        let prev_temp = match &req.continuation {
+            Some(continuation) => {
+                let suffix = format!(".{}", continuation.audio.extension);
+                let temp = tempfile::Builder::new()
+                    .prefix("egopulse-tts-prev-")
+                    .suffix(&suffix)
+                    .tempfile()?;
+                tokio::fs::write(temp.path(), &continuation.audio.bytes).await?;
+                Some(temp)
+            }
+            None => None,
+        };
         let replacements: Vec<(&str, String)> = vec![
             (VOICE_FILE_PLACEHOLDER, voice_arg.clone()),
             (VOICE_PLACEHOLDER, voice_arg),
@@ -125,8 +153,34 @@ impl SpeechSynthesizer for CommandSynthesizer {
                     .unwrap_or_default(),
             ),
             (TEXT_PLACEHOLDER, req.text.clone()),
+            (
+                PREV_AUDIO_FILE_PLACEHOLDER,
+                prev_temp
+                    .as_ref()
+                    .map(|temp| temp.path().display().to_string())
+                    .unwrap_or_default(),
+            ),
+            (
+                PREV_TEXT_PLACEHOLDER,
+                req.continuation
+                    .as_ref()
+                    .map(|continuation| continuation.text.clone())
+                    .unwrap_or_default(),
+            ),
         ];
-        let argv = expand_args(&self.command, &replacements);
+        let effective_command: Vec<String> = if req.continuation.is_none() {
+            self.command
+                .iter()
+                .filter(|arg| {
+                    !arg.contains(PREV_AUDIO_FILE_PLACEHOLDER)
+                        && !arg.contains(PREV_TEXT_PLACEHOLDER)
+                })
+                .cloned()
+                .collect()
+        } else {
+            self.command.clone()
+        };
+        let argv = expand_args(&effective_command, &replacements);
 
         let mut child = spawn_group(&argv, !uses_text)?;
         let mut stdin_pipe = child.take_stdin();
@@ -258,6 +312,7 @@ mod tests {
             text: text.to_string(),
             voice: ResolvedVoice::Preset("alloy".to_string()),
             options: BTreeMap::new(),
+            continuation: None,
         }
     }
 
@@ -324,6 +379,86 @@ mod tests {
         // Assert
         assert_eq!(audio.extension, "wav");
         assert_eq!(&audio.bytes, &wav_header());
+    }
+
+    #[tokio::test]
+    async fn command_synthesizer_omits_previous_chunk_args_without_continuation() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("argv.txt");
+        let script = fake_tts_script(
+            dir.path(),
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\nprintf 'RIFF\\044\\000\\000\\000WAVEfmt '",
+                record.display()
+            ),
+        );
+        let synthesizer = CommandSynthesizer::new(
+            sh_command(
+                &script,
+                &[
+                    "--prev-audio={prev_audio_file}",
+                    "--prev-text={prev_text}",
+                    "--text={text}",
+                ],
+            ),
+            10,
+        );
+
+        let audio = synthesizer
+            .synthesize(request("hello"), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(audio.extension, "wav");
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), "--text=hello\n");
+    }
+
+    #[tokio::test]
+    async fn command_synthesizer_expands_previous_chunk_args_with_continuation() {
+        use egopulse_core::ports::speech::{ContinuationContext, SynthesizedAudio};
+
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("argv.txt");
+        let script = fake_tts_script(
+            dir.path(),
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\ncat \"$1\" > /dev/null\nprintf 'RIFF\\044\\000\\000\\000WAVEfmt '",
+                record.display()
+            ),
+        );
+        let synthesizer = CommandSynthesizer::new(
+            sh_command(
+                &script,
+                &[
+                    "{prev_audio_file}",
+                    "--prev-text={prev_text}",
+                    "--text={text}",
+                ],
+            ),
+            10,
+        );
+        let mut req = request("again");
+        req.continuation = Some(ContinuationContext {
+            text: "previous".to_string(),
+            audio: SynthesizedAudio {
+                bytes: wav_header(),
+                mime_type: "audio/wav".to_string(),
+                extension: "wav".to_string(),
+            },
+        });
+
+        let audio = synthesizer
+            .synthesize(req, CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(audio.extension, "wav");
+        let recorded = std::fs::read_to_string(&record).unwrap();
+        let lines: Vec<&str> = recorded.lines().collect();
+        assert_eq!(lines.len(), 3, "recorded argv: {recorded}");
+        assert!(lines[0].ends_with(".wav"), "prev audio arg: {}", lines[0]);
+        assert_eq!(lines[1], "--prev-text=previous");
+        assert_eq!(lines[2], "--text=again");
     }
 
     #[tokio::test]

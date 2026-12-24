@@ -20,6 +20,16 @@ pub enum ResolvedVoice {
     Preset(String),
 }
 
+/// The chunk synthesized immediately before this one, offered to providers
+/// that can continue it instead of starting fresh.
+#[derive(Debug, Clone)]
+pub struct ContinuationContext {
+    /// Normalized text of the previous chunk.
+    pub text: String,
+    /// Audio synthesized for the previous chunk.
+    pub audio: SynthesizedAudio,
+}
+
 /// One chunk of text to synthesize with a resolved voice.
 #[derive(Debug, Clone)]
 pub struct SynthesisRequest {
@@ -29,6 +39,8 @@ pub struct SynthesisRequest {
     pub voice: ResolvedVoice,
     /// Provider-specific opaque options.
     pub options: BTreeMap<String, serde_json::Value>,
+    /// Previous chunk to continue from, when the caller chained one.
+    pub continuation: Option<ContinuationContext>,
 }
 
 /// Audio produced by a speech provider.
@@ -56,6 +68,12 @@ pub trait SpeechSynthesizer: Send + Sync {
         req: SynthesisRequest,
         cancel: CancellationToken,
     ) -> Result<SynthesizedAudio, SpeechError>;
+
+    /// Whether this provider can use [`SynthesisRequest::continuation`]
+    /// to continue the previous chunk instead of starting fresh.
+    fn supports_continuation(&self) -> bool {
+        false
+    }
 
     /// Releases provider resources such as worker processes.
     async fn shutdown(&self) {}

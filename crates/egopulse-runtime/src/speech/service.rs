@@ -32,7 +32,7 @@ use egopulse_core::config::{
 use egopulse_core::conversation::ConversationScope;
 use egopulse_core::error::SpeechError;
 use egopulse_core::ports::speech::{
-    ResolvedVoice, SpeechSynthesizer, SynthesisRequest, SynthesizedAudio,
+    ContinuationContext, ResolvedVoice, SpeechSynthesizer, SynthesisRequest, SynthesizedAudio,
 };
 use egopulse_core::speech::text::{speakable_text, split_for_tts};
 use egopulse_core::speech::wav::concat_wav_chunks;
@@ -286,7 +286,7 @@ struct ResolvedCall {
 }
 
 impl ResolvedCall {
-    fn chunk_key(&self, chunk_text: &str) -> String {
+    fn chunk_key(&self, chunk_text: &str, continuation_key: Option<&str>) -> String {
         let options = Value::Object(self.options.clone().into_iter().collect());
         cache_key(
             self.resolved.provider_id.as_str(),
@@ -294,7 +294,28 @@ impl ResolvedCall {
             &self.voice_fingerprint,
             chunk_text,
             &options,
+            continuation_key,
         )
+    }
+
+    /// Builds plan chunks for `texts`, chaining each chunk's cache key to
+    /// its predecessor's when the provider can continue a previous chunk.
+    fn plan_chunks(&self, texts: Vec<String>) -> Vec<PlanChunk> {
+        let supports = self.synthesizer.supports_continuation();
+        let mut previous_key: Option<String> = None;
+        texts
+            .into_iter()
+            .map(|text| {
+                let continuation_key = if supports { previous_key.clone() } else { None };
+                let asset_key = self.chunk_key(&text, continuation_key.as_deref());
+                previous_key = Some(asset_key.clone());
+                PlanChunk {
+                    text,
+                    asset_key,
+                    continuation_key,
+                }
+            })
+            .collect()
     }
 }
 
@@ -370,20 +391,13 @@ impl SpeechService {
     ) -> Result<SpeechPlan, SpeechError> {
         let call = self.resolve_call(agent_id).await?;
         let texts = chunk_texts(content, call.max_chunk_chars)?;
-        let keys: Vec<String> = texts.iter().map(|text| call.chunk_key(text)).collect();
+        let chunks = call.plan_chunks(texts);
+        let keys: Vec<String> = chunks.iter().map(|chunk| chunk.asset_key.clone()).collect();
         let ready = match scope {
             ConversationScope::Secret => vec![false; keys.len()],
             ConversationScope::Normal => self.cache_hits(&keys).await,
         };
-        let record = SpeechPlanRecord::new(
-            agent_id.to_string(),
-            scope,
-            texts
-                .into_iter()
-                .zip(keys.iter().cloned())
-                .map(|(text, asset_key)| PlanChunk { text, asset_key })
-                .collect(),
-        );
+        let record = SpeechPlanRecord::new(agent_id.to_string(), scope, chunks);
         let plan_id = format!("sp_{}", uuid::Uuid::new_v4());
         self.state
             .lock()
@@ -429,13 +443,23 @@ impl SpeechService {
         };
         let agent_id = AgentId::new(&request.agent_id);
         let call = self.resolve_call(&agent_id).await?;
-        if call.chunk_key(&request.chunk.text) != request.chunk.asset_key {
+        if call.chunk_key(
+            &request.chunk.text,
+            request.chunk.continuation_key.as_deref(),
+        ) != request.chunk.asset_key
+        {
             return Err(SpeechError::PlanNotFound {
                 plan_id: plan_id.to_string(),
             });
         }
-        self.synthesize_keyed(&call, &request.chunk, request.scope)
-            .await
+        let scope = request.scope;
+        let mut chain = request.prefix;
+        chain.push(request.chunk);
+        let audios = self.synthesize_chain(&call, &chain, scope).await?;
+        Ok(audios
+            .into_iter()
+            .last()
+            .expect("chain contains the requested chunk"))
     }
 
     /// Synthesizes `text` into a single audio payload, joining WAV chunks
@@ -456,21 +480,37 @@ impl SpeechService {
         scope: ConversationScope,
     ) -> Result<SynthesizedAudio, SpeechError> {
         let call = self.resolve_call(agent_id).await?;
-        let chunks = chunk_texts(text, call.max_chunk_chars)?;
-        let chunks: Vec<PlanChunk> = chunks
-            .into_iter()
-            .map(|text| PlanChunk {
-                asset_key: call.chunk_key(&text),
-                text,
-            })
-            .collect();
-        let audios = futures_util::future::try_join_all(
-            chunks
-                .iter()
-                .map(|chunk| self.synthesize_keyed(&call, chunk, scope)),
-        )
-        .await?;
+        let texts = chunk_texts(text, call.max_chunk_chars)?;
+        let chunks = call.plan_chunks(texts);
+        let audios = self.synthesize_chain(&call, &chunks, scope).await?;
         concat_wav_chunks(&audios)
+    }
+
+    /// Synthesizes `chunks` in order, offering each chunk the previously
+    /// synthesized one as continuation context when the provider can use
+    /// it. Earlier chunks are normally served from the shared cache, so a
+    /// plan lookup for a late chunk does not resynthesize its prefix.
+    async fn synthesize_chain(
+        &self,
+        call: &ResolvedCall,
+        chunks: &[PlanChunk],
+        scope: ConversationScope,
+    ) -> Result<Vec<SynthesizedAudio>, SpeechError> {
+        let supports = call.synthesizer.supports_continuation();
+        let mut previous: Option<ContinuationContext> = None;
+        let mut audios = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            let continuation = if supports { previous.clone() } else { None };
+            let audio = self
+                .synthesize_keyed(call, chunk, continuation, scope)
+                .await?;
+            previous = Some(ContinuationContext {
+                text: chunk.text.clone(),
+                audio: audio.clone(),
+            });
+            audios.push(audio);
+        }
+        Ok(audios)
     }
 
     /// Stops the service: cancels in-flight synthesis, shuts down the
@@ -610,6 +650,7 @@ impl SpeechService {
         &self,
         call: &ResolvedCall,
         chunk: &PlanChunk,
+        continuation: Option<ContinuationContext>,
         scope: ConversationScope,
     ) -> Result<SynthesizedAudio, SpeechError> {
         let key = FlightKey {
@@ -617,7 +658,7 @@ impl SpeechService {
             secret: scope == ConversationScope::Secret,
             asset_key: chunk.asset_key.clone(),
         };
-        let waiter = self.join_flight(call, &key, chunk, scope)?;
+        let waiter = self.join_flight(call, &key, chunk, continuation, scope)?;
         let mut receiver = waiter.flight.result.subscribe();
         let result = receiver
             .wait_for(|value| value.is_some())
@@ -637,6 +678,7 @@ impl SpeechService {
         call: &ResolvedCall,
         key: &FlightKey,
         chunk: &PlanChunk,
+        continuation: Option<ContinuationContext>,
         scope: ConversationScope,
     ) -> Result<WaiterGuard, SpeechError> {
         let guard = |flight: &Arc<Flight>| WaiterGuard {
@@ -668,6 +710,7 @@ impl SpeechService {
                 text: chunk.text.clone(),
                 voice: call.resolved.voice.clone(),
                 options: call.options.clone(),
+                continuation,
             },
             asset_key: key.asset_key.clone(),
             cache_max_bytes: call.cache_max_bytes,

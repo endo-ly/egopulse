@@ -41,13 +41,16 @@ pub(crate) fn provider_fingerprint(config: &TtsProviderConfig) -> String {
 }
 
 /// Computes the cache key for one chunk from the provider, the voice, the
-/// chunk text, and the provider options that reach the synthesizer.
+/// chunk text, the provider options that reach the synthesizer, and the
+/// previous chunk's key when the chunk continues it. Chaining the previous
+/// key keeps a continued chunk's identity tied to the chunk it continues.
 pub(crate) fn cache_key(
     provider_id: &str,
     provider_fingerprint: &str,
     voice_fingerprint: &str,
     chunk_text: &str,
     options: &Value,
+    continuation_key: Option<&str>,
 ) -> String {
     let mut material = Vec::new();
     material.extend_from_slice(b"speech-tts-v1\0");
@@ -60,6 +63,8 @@ pub(crate) fn cache_key(
     material.extend_from_slice(chunk_text.as_bytes());
     material.push(0);
     material.extend_from_slice(options.to_string().as_bytes());
+    material.push(0);
+    material.extend_from_slice(continuation_key.unwrap_or_default().as_bytes());
     sha256_hex(&material)
 }
 
@@ -104,20 +109,29 @@ mod tests {
     fn cache_key_changes_with_every_input() {
         // Arrange
         let no_options = serde_json::json!({});
-        let base = cache_key("p", "definition", "voice", "text", &no_options);
+        let base = cache_key("p", "definition", "voice", "text", &no_options, None);
 
         // Act
         let variants = [
-            cache_key("other", "definition", "voice", "text", &no_options),
-            cache_key("p", "other", "voice", "text", &no_options),
-            cache_key("p", "definition", "other", "text", &no_options),
-            cache_key("p", "definition", "voice", "other", &no_options),
+            cache_key("other", "definition", "voice", "text", &no_options, None),
+            cache_key("p", "other", "voice", "text", &no_options, None),
+            cache_key("p", "definition", "other", "text", &no_options, None),
+            cache_key("p", "definition", "voice", "other", &no_options, None),
             cache_key(
                 "p",
                 "definition",
                 "voice",
                 "text",
                 &serde_json::json!({"seed": 1}),
+                None,
+            ),
+            cache_key(
+                "p",
+                "definition",
+                "voice",
+                "text",
+                &no_options,
+                Some("previous-chunk-key"),
             ),
         ];
 

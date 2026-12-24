@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use tokio::sync::watch;
@@ -92,6 +92,7 @@ pub(crate) struct FakeControl {
     cancelled: Arc<watch::Sender<usize>>,
     gate: Arc<watch::Sender<bool>>,
     shutdown_gate: Arc<watch::Sender<bool>>,
+    supports_continuation: Arc<AtomicBool>,
     panics: bool,
     mp3: bool,
 }
@@ -107,9 +108,16 @@ impl FakeControl {
             cancelled: Arc::new(watch::channel(0).0),
             gate: Arc::new(watch::channel(gate_open).0),
             shutdown_gate: Arc::new(watch::channel(true).0),
+            supports_continuation: Arc::new(AtomicBool::new(false)),
             panics,
             mp3,
         }
+    }
+
+    /// Declares whether fake synthesizers built from this control claim
+    /// continuation support.
+    pub(crate) fn set_continuation_support(&self, supports: bool) {
+        self.supports_continuation.store(supports, Ordering::SeqCst);
     }
 
     pub(crate) fn open_gate(&self) {
@@ -176,6 +184,10 @@ pub(crate) struct FakeSynth(FakeControl);
 
 #[async_trait]
 impl SpeechSynthesizer for FakeSynth {
+    fn supports_continuation(&self) -> bool {
+        self.0.supports_continuation.load(Ordering::SeqCst)
+    }
+
     async fn synthesize(
         &self,
         req: SynthesisRequest,
