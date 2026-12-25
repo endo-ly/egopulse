@@ -19,7 +19,6 @@ use super::payload::PushPayload;
 const VAPID_SUBJECT: &str = "https://github.com/endo-ly/egopulse";
 const TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const VAPID_JWT_VALIDITY: Duration = Duration::from_secs(12 * 60 * 60);
-pub(super) const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Structured reason why a push delivery attempt failed.
 #[derive(Debug, Error)]
@@ -62,7 +61,7 @@ fn error_chain(error: &dyn std::error::Error) -> String {
 }
 
 /// Successful delivery classification for one subscription.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(super) enum PushDelivery {
     Sent,
     Gone,

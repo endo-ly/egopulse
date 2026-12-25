@@ -46,6 +46,12 @@ pub fn split_text(text: &str, max_len: usize) -> Vec<String> {
     chunks
 }
 
+/// Collapses every run of whitespace, including line breaks, into one space and
+/// trims both ends.
+pub fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Truncate a string to `max_chars` characters, appending `"..."` if truncated.
 pub fn truncate_by_chars(value: &str, max_chars: usize) -> String {
     let char_count = value.chars().count();

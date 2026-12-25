@@ -14,9 +14,8 @@ use egopulse_storage::storage::{
     ChatInfo, Database, PushSubscription, StoredMessage, VapidKeys, call_blocking,
 };
 
-use super::PushTransport;
+use super::delivery::PushTransport;
 use super::payload::PushPayload;
-use super::sender::{PushDelivery, PushSendError, SEND_TIMEOUT};
 
 /// Receives notification events until cancellation and delivers them without
 /// waiting for each delivery to finish.
@@ -150,72 +149,9 @@ async fn process_event(
         } else {
             &plain_payload
         };
-        deliver_to_subscription(db, transport, &plan.keys, subscription, payload)
+        transport.deliver(db, &plan.keys, subscription, payload)
     });
     join_all(deliveries).await;
-}
-
-/// Sends one payload to one subscription under the global concurrency limit
-/// and applies the subscription retention policy for the delivery result.
-pub(super) async fn deliver_to_subscription(
-    db: &Arc<Database>,
-    transport: &PushTransport,
-    keys: &VapidKeys,
-    subscription: PushSubscription,
-    payload: &PushPayload,
-) -> Result<PushDelivery, PushSendError> {
-    let subscription_id = subscription.settings.id.clone();
-    let permit = transport
-        .semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .expect("push semaphore is never closed");
-    let result = match tokio::time::timeout(
-        SEND_TIMEOUT,
-        transport.sender.send(keys, &subscription, payload),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(PushSendError::Timeout),
-    };
-    drop(permit);
-
-    match &result {
-        Ok(PushDelivery::Sent) => {}
-        Ok(PushDelivery::Gone) => {
-            let endpoint = subscription.endpoint.clone();
-            match call_blocking(Arc::clone(db), {
-                let id = subscription_id.clone();
-                move |db| db.delete_push_subscription_for_endpoint(&id, &endpoint)
-            })
-            .await
-            {
-                Ok(true) => tracing::info!(
-                    subscription_id = %subscription_id,
-                    "removed push subscription after gone response"
-                ),
-                Ok(false) => tracing::debug!(
-                    subscription_id = %subscription_id,
-                    "kept push subscription changed while delivery was in flight"
-                ),
-                Err(error) => tracing::warn!(
-                    subscription_id = %subscription_id,
-                    %error,
-                    "failed to delete gone push subscription"
-                ),
-            }
-        }
-        Err(reason) => {
-            tracing::warn!(
-                subscription_id = %subscription_id,
-                %reason,
-                "push notification delivery failed"
-            );
-        }
-    }
-    result
 }
 
 #[cfg(test)]
@@ -239,8 +175,7 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::*;
-    use crate::web::push::PushTransport;
-    use crate::web::push::sender::{PushSender, generate_vapid_keys};
+    use crate::web::push::sender::{PushDelivery, PushSendError, PushSender, generate_vapid_keys};
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -301,15 +236,10 @@ mod tests {
         }
     }
 
-    fn event(
-        kind: NotificationKind,
-        scope: ConversationScope,
-        chat_id: i64,
-        message_id: &str,
-    ) -> NotificationEvent {
+    fn event(kind: NotificationKind, chat_id: i64, message_id: &str) -> NotificationEvent {
         NotificationEvent {
             kind,
-            scope,
+            scope: ConversationScope::Normal,
             chat_id,
             message_id: message_id.to_string(),
         }
@@ -395,12 +325,10 @@ mod tests {
 
         // Act
         fx.process(
-            event(
-                NotificationKind::TurnCompleted,
-                ConversationScope::Secret,
-                chat_id,
-                &message_id,
-            ),
+            NotificationEvent {
+                scope: ConversationScope::Secret,
+                ..event(NotificationKind::TurnCompleted, chat_id, &message_id)
+            },
             &transport,
         )
         .await;
@@ -421,12 +349,7 @@ mod tests {
 
         // Act
         fx.process(
-            event(
-                NotificationKind::TurnCompleted,
-                ConversationScope::Normal,
-                chat_id,
-                &message_id,
-            ),
+            event(NotificationKind::TurnCompleted, chat_id, &message_id),
             &transport,
         )
         .await;
@@ -456,23 +379,13 @@ mod tests {
 
         // Act
         fx.process(
-            event(
-                NotificationKind::TurnFailed,
-                ConversationScope::Normal,
-                chat_id,
-                &message_id,
-            ),
+            event(NotificationKind::TurnFailed, chat_id, &message_id),
             &transport,
         )
         .await;
         let after_failed = sender.attempts().len();
         fx.process(
-            event(
-                NotificationKind::TurnCompleted,
-                ConversationScope::Normal,
-                chat_id,
-                &message_id,
-            ),
+            event(NotificationKind::TurnCompleted, chat_id, &message_id),
             &transport,
         )
         .await;
@@ -504,12 +417,7 @@ mod tests {
 
         // Act
         fx.process(
-            event(
-                NotificationKind::TurnCompleted,
-                ConversationScope::Normal,
-                chat_id,
-                &message_id,
-            ),
+            event(NotificationKind::TurnCompleted, chat_id, &message_id),
             &transport,
         )
         .await;
@@ -573,7 +481,6 @@ mod tests {
         fx.process(
             event(
                 NotificationKind::TurnFailed,
-                ConversationScope::Normal,
                 failure_chat,
                 &failure_message_id,
             ),
@@ -622,12 +529,7 @@ mod tests {
 
         // Act
         fx.process(
-            event(
-                NotificationKind::TurnCompleted,
-                ConversationScope::Normal,
-                chat_id,
-                &message_id,
-            ),
+            event(NotificationKind::TurnCompleted, chat_id, &message_id),
             &transport,
         )
         .await;
@@ -660,12 +562,7 @@ mod tests {
 
         // Act
         fx.process(
-            event(
-                NotificationKind::TurnCompleted,
-                ConversationScope::Normal,
-                chat_id,
-                &message_id,
-            ),
+            event(NotificationKind::TurnCompleted, chat_id, &message_id),
             &transport,
         )
         .await;
@@ -700,12 +597,7 @@ mod tests {
 
         // Act
         fx.process(
-            event(
-                NotificationKind::TurnCompleted,
-                ConversationScope::Normal,
-                chat_id,
-                &message_id,
-            ),
+            event(NotificationKind::TurnCompleted, chat_id, &message_id),
             &transport,
         )
         .await;
@@ -758,12 +650,7 @@ mod tests {
         let transport = PushTransport::new(gated.clone());
         let task = tokio::spawn(async move {
             fx.process(
-                event(
-                    NotificationKind::TurnCompleted,
-                    ConversationScope::Normal,
-                    chat_id,
-                    &message_id,
-                ),
+                event(NotificationKind::TurnCompleted, chat_id, &message_id),
                 &transport,
             )
             .await;
@@ -788,52 +675,6 @@ mod tests {
         assert!(started_rx.try_recv().is_err());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn send_timeout_is_classified_as_failure_after_ten_seconds() {
-        // Arrange
-        let fx = Fixture::new();
-        struct PendingSender;
-        #[async_trait]
-        impl PushSender for PendingSender {
-            async fn send(
-                &self,
-                _keys: &VapidKeys,
-                _subscription: &PushSubscription,
-                _payload: &PushPayload,
-            ) -> Result<PushDelivery, PushSendError> {
-                std::future::pending::<()>().await;
-                unreachable!()
-            }
-        }
-        let transport = PushTransport::new(Arc::new(PendingSender));
-        let subscription = PushSubscription {
-            endpoint: "https://push.example/timeout".to_string(),
-            p256dh: "key".to_string(),
-            auth: "auth".to_string(),
-            settings: egopulse_storage::storage::PushSubscriptionSettings {
-                id: "timeout".to_string(),
-                notify_turn_completed: true,
-                notify_turn_failed: true,
-                notify_pulse: true,
-                show_preview: false,
-            },
-        };
-        let keys = VapidKeys {
-            public_key: "public".to_string(),
-            private_key: "private".to_string(),
-        };
-        let payload = PushPayload::test_notification();
-        let start = tokio::time::Instant::now();
-
-        // Act
-        let result =
-            deliver_to_subscription(&fx.db, &transport, &keys, subscription, &payload).await;
-
-        // Assert
-        assert!(matches!(result, Err(PushSendError::Timeout)));
-        assert_eq!(start.elapsed(), SEND_TIMEOUT);
-    }
-
     #[tokio::test]
     async fn lagged_bus_events_are_skipped_and_later_events_continue() {
         // Arrange
@@ -844,12 +685,10 @@ mod tests {
         let bus: NotificationEventBus = BroadcastEventBus::new(2);
         let receiver = bus.subscribe();
         for _ in 0..3 {
-            bus.publish(event(
-                NotificationKind::TurnCompleted,
-                ConversationScope::Secret,
-                999,
-                "ignored",
-            ));
+            bus.publish(NotificationEvent {
+                scope: ConversationScope::Secret,
+                ..event(NotificationKind::TurnCompleted, 999, "ignored")
+            });
         }
         let (sender, mut started) = RecordingSender::with_started(vec![]);
         let token = CancellationToken::new();
@@ -862,12 +701,7 @@ mod tests {
         );
 
         // Act
-        bus.publish(event(
-            NotificationKind::TurnCompleted,
-            ConversationScope::Normal,
-            chat_id,
-            &message_id,
-        ));
+        bus.publish(event(NotificationKind::TurnCompleted, chat_id, &message_id));
         let started_id = recv_with_timeout(&mut started).await;
         token.cancel();
         tokio::time::timeout(Duration::from_secs(5), dispatcher)
@@ -929,12 +763,7 @@ mod tests {
         );
 
         // Act
-        bus.publish(event(
-            NotificationKind::TurnCompleted,
-            ConversationScope::Normal,
-            chat_id,
-            &message_id,
-        ));
+        bus.publish(event(NotificationKind::TurnCompleted, chat_id, &message_id));
         recv_with_timeout(&mut started_rx).await;
         token.cancel();
 

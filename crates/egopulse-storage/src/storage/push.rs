@@ -14,7 +14,7 @@ const SETTINGS_COLUMNS: &str =
 const SUBSCRIPTION_COLUMNS: &str = "id, endpoint, p256dh, auth, notify_turn_completed, notify_turn_failed, notify_pulse, show_preview";
 
 /// Settings of one push subscription, safe to expose outside storage.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
 pub struct PushSubscriptionSettings {
     pub id: String,
     pub notify_turn_completed: bool,
@@ -25,7 +25,7 @@ pub struct PushSubscriptionSettings {
 
 /// Partial update of [`PushSubscriptionSettings`]. Omitted fields keep their
 /// stored value.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PushSubscriptionSettingsPatch {
     pub notify_turn_completed: Option<bool>,
@@ -54,7 +54,7 @@ impl fmt::Debug for PushSubscription {
 }
 
 /// VAPID signing key pair material in its serialized text form.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct VapidKeys {
     pub public_key: String,
     pub private_key: String,

@@ -16,7 +16,6 @@ use egopulse_storage::storage::{
     PushSubscriptionSettings, PushSubscriptionSettingsPatch, call_blocking,
 };
 
-use super::dispatcher::deliver_to_subscription;
 use super::payload::PushPayload;
 use super::sender::{PushDelivery, generate_vapid_keys};
 use crate::web::{
@@ -194,14 +193,15 @@ async fn send_test_notification(
         })?;
 
     let payload = PushPayload::test_notification();
-    let status =
-        match deliver_to_subscription(&state.turn.db, &state.push, &keys, subscription, &payload)
-            .await
-        {
-            Ok(PushDelivery::Sent) => "sent",
-            Ok(PushDelivery::Gone) => "gone",
-            Err(_) => return Err(api_error(StatusCode::BAD_GATEWAY, "push_delivery_failed")),
-        };
+    let status = match state
+        .push
+        .deliver(&state.turn.db, &keys, subscription, &payload)
+        .await
+    {
+        Ok(PushDelivery::Sent) => "sent",
+        Ok(PushDelivery::Gone) => "gone",
+        Err(_) => return Err(api_error(StatusCode::BAD_GATEWAY, "push_delivery_failed")),
+    };
     Ok(Json(json!({"status": status})))
 }
 
@@ -225,7 +225,7 @@ mod tests {
     use egopulse_runtime::turn::TurnContext;
     use egopulse_storage::storage::{PushSubscription, VapidKeys};
 
-    use super::super::PushTransport;
+    use super::super::delivery::PushTransport;
     use super::super::payload::PushPayload;
     use super::super::sender::{PushDelivery, PushSendError, PushSender};
     use crate::web::{RunHub, WebState, build_router};

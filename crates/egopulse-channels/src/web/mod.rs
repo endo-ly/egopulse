@@ -517,17 +517,18 @@ pub async fn run_server(
         )))
     })?;
 
+    let push = push::PushTransport::http().map_err(|error| {
+        EgoPulseError::Channel(egopulse_core::error::ChannelError::SendFailed(format!(
+            "failed to initialize push client: {error}"
+        )))
+    })?;
+
     tracing::info!("EgoPulse server listening on http://{}", addr);
     turn.runtime_status.update_channel(
         "web",
         egopulse_core::observability::status::ChannelState::Running,
     );
 
-    let push = push::PushTransport::http().map_err(|error| {
-        EgoPulseError::Channel(egopulse_core::error::ChannelError::SendFailed(format!(
-            "failed to initialize push client: {error}"
-        )))
-    })?;
     let notification_rx = turn.notification_events.subscribe();
     let dispatcher_shutdown = shutdown.child_token();
     let dispatcher_task = push::spawn_dispatcher(

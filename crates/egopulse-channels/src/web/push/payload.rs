@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use egopulse_core::conversation::NotificationKind;
-use egopulse_core::util::text::truncate_by_chars;
+use egopulse_core::util::text::{collapse_whitespace, truncate_by_chars};
 
 const EXCERPT_MAX_CHARS: usize = 200;
 const TEST_TAG: &str = "push-test";
@@ -65,8 +65,7 @@ impl PushPayload {
 }
 
 fn excerpt(content: &str) -> String {
-    let normalized = content.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_by_chars(&normalized, EXCERPT_MAX_CHARS)
+    truncate_by_chars(&collapse_whitespace(content), EXCERPT_MAX_CHARS)
 }
 
 #[cfg(test)]
