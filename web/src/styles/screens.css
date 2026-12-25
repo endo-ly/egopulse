@@ -1029,6 +1029,33 @@
     font-size: var(--text-sm);
   }
 
+  .notification-status {
+    display: flex;
+    align-items: center;
+    gap: var(--space-sm);
+    color: var(--color-muted);
+    font-size: var(--text-sm);
+  }
+
+  .notification-message {
+    display: grid;
+    gap: var(--space-sm);
+    min-width: 0;
+    color: var(--color-muted);
+    font-size: var(--text-sm);
+  }
+
+  .notification-message p {
+    margin: 0;
+  }
+
+  .notification-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-sm);
+    min-width: 0;
+  }
+
   .config-card {
     display: grid;
     gap: var(--space-md);

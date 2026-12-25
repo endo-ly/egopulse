@@ -11,6 +11,7 @@ const SECTION_LABELS = [
   "Providers",
   "Speech",
   "Channels",
+  "Notifications",
   "Sleep",
   "Pulse",
   "Webhooks",

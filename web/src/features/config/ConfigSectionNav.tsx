@@ -1,3 +1,4 @@
+import { usePushState } from "../../shared/push/usePushState";
 import { useRuntimeStatus } from "../metrics/metricsQuery";
 import { CONFIG_SECTIONS, SECTION_INFO, scrollToConfigSection, sectionSummary, type ConfigSection } from "./configSections";
 import { useRuntimeConfig } from "./configQuery";
@@ -14,6 +15,7 @@ export interface ConfigSectionNavProps {
 export function ConfigSectionNav({ authToken, activeSection, onSelectSection }: ConfigSectionNavProps) {
   const config = useRuntimeConfig(authToken);
   const status = useRuntimeStatus(authToken);
+  const pushState = usePushState();
   const mcp = summarizeMcp(status.data);
 
   return (
@@ -22,7 +24,7 @@ export function ConfigSectionNav({ authToken, activeSection, onSelectSection }: 
       <ul className="context-list">
         {CONFIG_SECTIONS.map((id) => {
           const current = id === activeSection;
-          const summary = config.data ? sectionSummary(id, config.data, mcp) : null;
+          const summary = config.data ? sectionSummary(id, config.data, mcp, pushState) : null;
           return (
             <li key={id} className={id === "yaml" ? "context-divider-before" : undefined}>
               <button

@@ -1,4 +1,5 @@
 import type { RuntimeConfig } from "../../shared/api/config";
+import type { PushState } from "../../shared/push/controller";
 import type { McpStatusSummary } from "./mcpStatus";
 
 export const CONFIG_SECTIONS = [
@@ -7,6 +8,7 @@ export const CONFIG_SECTIONS = [
   "providers",
   "speech",
   "channels",
+  "notifications",
   "sleep",
   "pulse",
   "webhooks",
@@ -63,6 +65,10 @@ export const SECTION_INFO: Record<ConfigSection, { label: string; description: s
   providers: { label: "Providers", description: "OpenAI-compatible endpoints, their models, and API keys." },
   speech: { label: "Speech", description: "Text-to-speech providers that give agents a voice." },
   channels: { label: "Channels", description: "Where conversations come in. Change these in the YAML file and restart." },
+  notifications: {
+    label: "Notifications",
+    description: "Push notifications to this device for completed turns, failures, and Pulse.",
+  },
   sleep: { label: "Sleep", description: "When conversations are distilled into long-term memory, and with which model." },
   pulse: { label: "Pulse", description: "How often agents check whether an intention is due." },
   webhooks: { label: "Webhooks", description: "External events that make an agent act in a channel." },
@@ -86,6 +92,7 @@ export function sectionSummary(
   section: ConfigSection,
   config: RuntimeConfig,
   mcp: McpStatusSummary | null,
+  pushState: PushState,
 ): SectionSummary | null {
   switch (section) {
     case "general": {
@@ -113,6 +120,21 @@ export function sectionSummary(
         .map((name) => name.charAt(0).toUpperCase() + name.slice(1));
       return { text: on.length > 0 ? on.join(", ") : "None enabled" };
     }
+    case "notifications":
+      if (pushState.kind === "checking") return { text: "Checking…" };
+      if (pushState.busy !== null) return { text: "Working…" };
+      switch (pushState.kind) {
+        case "unsupported":
+          return { text: "Unavailable", tone: "warning" };
+        case "not-subscribed":
+          return { text: "Off" };
+        case "denied":
+          return { text: "Blocked", tone: "warning" };
+        case "enabled":
+          return { text: "On" };
+        case "sync-failed":
+          return { text: "Sync failed", tone: "danger" };
+      }
     case "sleep":
       return { text: config.sleep.enabled && config.sleep.schedule ? `Daily at ${config.sleep.schedule}` : "Manual only" };
     case "pulse":

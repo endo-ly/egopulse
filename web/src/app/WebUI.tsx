@@ -26,6 +26,8 @@ import type { SessionPatch } from "../shared/api/sessions";
 import { invalidateQueries, useServerState } from "../shared/hooks/useServerState";
 import { useAgentAvatars } from "../shared/hooks/useAgentAvatars";
 import { useUnreadSessions } from "../shared/hooks/useUnreadSessions";
+import { pushController } from "../shared/push/instance";
+import { installPushMessageHandlers } from "../shared/push/messages";
 import {
   AGENT_OVERVIEW,
   buildRoutePath,
@@ -269,6 +271,10 @@ export function WebUI() {
   }, [activeTab, metricsFilters]);
 
   useEffect(() => {
+    void pushController.setAuthToken(authToken);
+  }, [authToken]);
+
+  useEffect(() => {
     if (activeTab !== "config") setActiveConfigSection(null);
   }, [activeTab]);
 
@@ -283,6 +289,24 @@ export function WebUI() {
     }
   });
 
+  const applyRoute = useCallback((route: AppRoute) => {
+    setActiveTab(route.tab);
+    if ("agentId" in route && route.agentId) setSelectedAgent(route.agentId);
+    if (route.tab === "agent") setAgentView(route.view);
+    if (route.tab === "config") {
+      setConfigSection(route.section);
+      setActiveConfigSection(route.section);
+    }
+    if (route.tab === "metrics") setMetricsFilters(readMetricsFilters());
+    if (route.tab === "chat" && route.sessionKey) {
+      setSelectedSession(route.sessionKey);
+      setSessionExplicit(true);
+    } else {
+      setSessionExplicit(false);
+    }
+    setDraftSessionKey(createSessionKey());
+  }, []);
+
   useEffect(() => {
     const onPopState = () => {
       const pathname = currentPathname();
@@ -295,22 +319,22 @@ export function WebUI() {
         if (lastHrefRef.current) globalThis.history.pushState(null, "", lastHrefRef.current);
         return;
       }
-      setActiveTab(route.tab);
-      if ("agentId" in route && route.agentId) setSelectedAgent(route.agentId);
-      if (route.tab === "agent") setAgentView(route.view);
-      if (route.tab === "config") setConfigSection(route.section);
-      if (route.tab === "metrics") setMetricsFilters(readMetricsFilters());
-      if (route.tab === "chat" && route.sessionKey) {
-        setSelectedSession(route.sessionKey);
-        setSessionExplicit(true);
-      } else {
-        setSessionExplicit(false);
-      }
-      setDraftSessionKey(createSessionKey());
+      applyRoute(route);
     };
     globalThis.addEventListener("popstate", onPopState);
     return () => globalThis.removeEventListener("popstate", onPopState);
-  }, [activeTab]);
+  }, [activeTab, applyRoute]);
+
+  const handleNavigatePath = useCallback(
+    (path: string) => {
+      const route = parseRoute(path);
+      if (!route) return;
+      if (!confirmDiscardUnsaved()) return;
+      applyRoute(route);
+      navigateTo(route);
+    },
+    [applyRoute],
+  );
 
   // Selecting a session always shows it in Chat, from whichever screen asked.
   const handleSelectSession = useCallback(
@@ -482,6 +506,21 @@ export function WebUI() {
   const sessionAgentId = selectedSessionData?.agent_id ?? selectedAgent;
   const isReadOnly = channel !== "web";
   const chatId = selectedSessionData?.chat_id ?? parseChatId(selectedSession) ?? undefined;
+  const displayedChatId = activeTab === "chat" ? (chatId ?? null) : null;
+  const displayedChatIdRef = useRef<number | null>(null);
+  displayedChatIdRef.current = displayedChatId;
+  const navigatePathRef = useRef(handleNavigatePath);
+  navigatePathRef.current = handleNavigatePath;
+
+  useEffect(() => {
+    const container =
+      typeof navigator === "undefined" ? null : (navigator.serviceWorker ?? null);
+    return installPushMessageHandlers(container, {
+      getActiveChatId: () => displayedChatIdRef.current,
+      onNavigate: (path) => navigatePathRef.current(path),
+    });
+  }, []);
+
   const agentVoiceEnabled = useMemo(
     () => Object.fromEntries((agentsState.data ?? []).map((agent) => [agent.id, agent.voice_enabled])),
     [agentsState.data],
