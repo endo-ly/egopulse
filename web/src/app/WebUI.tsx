@@ -513,9 +513,7 @@ export function WebUI() {
   navigatePathRef.current = handleNavigatePath;
 
   useEffect(() => {
-    const container =
-      typeof navigator === "undefined" ? null : (navigator.serviceWorker ?? null);
-    return installPushMessageHandlers(container, {
+    return installPushMessageHandlers(navigator.serviceWorker, {
       getActiveChatId: () => displayedChatIdRef.current,
       onNavigate: (path) => navigatePathRef.current(path),
     });

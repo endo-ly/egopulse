@@ -9,6 +9,12 @@ function serviceWorkerContainer(): ServiceWorkerContainer | null {
   return navigator?.serviceWorker ?? null;
 }
 
+function requireServiceWorkerContainer(): ServiceWorkerContainer {
+  const container = serviceWorkerContainer();
+  if (!container) throw new Error("Service Worker is unavailable");
+  return container;
+}
+
 function notificationApi(): typeof Notification | null {
   const value = (globalThis as { Notification?: typeof Notification }).Notification;
   return value ?? null;
@@ -48,21 +54,17 @@ export function createBrowserPlatform(): PushPlatform {
       return notification.requestPermission();
     },
     registerServiceWorker: async () => {
-      const container = serviceWorkerContainer();
-      if (!container) throw new Error("Service Worker is unavailable");
-      await container.register("/sw.js");
+      await requireServiceWorkerContainer().register("/sw.js");
     },
     getSubscription: async () => {
-      const container = serviceWorkerContainer();
-      if (!container) throw new Error("Service Worker is unavailable");
+      const container = requireServiceWorkerContainer();
       const registration = await container.getRegistration();
       if (!registration) return null;
       const subscription = await registration.pushManager.getSubscription();
       return subscription ? toHandle(subscription) : null;
     },
     subscribe: async (applicationServerKey: Uint8Array) => {
-      const container = serviceWorkerContainer();
-      if (!container) throw new Error("Service Worker is unavailable");
+      const container = requireServiceWorkerContainer();
       const existing = await container.getRegistration();
       if (!existing) await container.register("/sw.js");
       const registration = await container.ready;

@@ -48,13 +48,7 @@ function isDisplayedInVisibleClient(clients, targetChatId) {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      for (const port of ports) {
-        try {
-          port.close();
-        } catch {
-          // Closing an already closed port is harmless.
-        }
-      }
+      for (const port of ports) port.close();
       resolve(matched);
     };
     const timer = setTimeout(() => finish(false), QUERY_TIMEOUT_MS);

@@ -35,22 +35,6 @@ function setState(state: PushState) {
   pushMock.state = state;
 }
 
-function stubMobile(mobile: boolean) {
-  vi.spyOn(window, "matchMedia").mockImplementation(
-    (query: string) =>
-      ({
-        matches: mobile && query === "(max-width: 639px)",
-        media: query,
-        onchange: null,
-        addListener: vi.fn(),
-        removeListener: vi.fn(),
-        addEventListener: vi.fn(),
-        removeEventListener: vi.fn(),
-        dispatchEvent: vi.fn(),
-      }) as unknown as MediaQueryList,
-  );
-}
-
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
@@ -60,7 +44,6 @@ afterEach(() => {
 describe("NotificationsSection", () => {
   it("shows_progress_and_keeps_all_devices_disabled_while_checking", () => {
     // Arrange
-    stubMobile(false);
     setState({ kind: "checking" });
 
     // Act
@@ -77,9 +60,8 @@ describe("NotificationsSection", () => {
     expect(screen.getByText(/change the auth token/)).toBeTruthy();
   });
 
-  it("explains_an_unavailable_browser_with_mobile_install_guidance", () => {
+  it("explains_service_worker_unavailability_without_install_guidance", () => {
     // Arrange
-    stubMobile(true);
     setState({ kind: "unsupported", reason: "service-worker-unavailable", busy: null });
 
     // Act
@@ -87,7 +69,7 @@ describe("NotificationsSection", () => {
 
     // Assert
     expect(screen.getByText("This browser does not support service workers.")).toBeTruthy();
-    expect(screen.getByText(/Home Screen/)).toBeTruthy();
+    expect(screen.queryByText(/Home Screen/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Enable notifications" })).toBeNull();
     expect(
       (screen.getByRole("button", { name: "Turn off all devices" }) as HTMLButtonElement)
@@ -95,9 +77,37 @@ describe("NotificationsSection", () => {
     ).toBe(false);
   });
 
+  it.each([
+    ["push-manager-unavailable", "This browser does not support Web Push."],
+    ["notifications-unavailable", "This browser does not support system notifications."],
+  ] as const)("shows_install_guidance_for_%s", (reason, message) => {
+    // Arrange
+    setState({ kind: "unsupported", reason, busy: null });
+
+    // Act
+    render(<NotificationsSection />);
+
+    // Assert
+    expect(screen.getByText(message)).toBeTruthy();
+    expect(screen.getByText(/Home Screen/)).toBeTruthy();
+  });
+
+  it("does_not_show_install_guidance_for_an_insecure_context", () => {
+    // Arrange
+    setState({ kind: "unsupported", reason: "insecure-context", busy: null });
+
+    // Act
+    render(<NotificationsSection />);
+
+    // Assert
+    expect(
+      screen.getByText("Notifications need a secure connection (HTTPS or localhost)."),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Home Screen/)).toBeNull();
+  });
+
   it("offers_enable_when_not_subscribed_and_disables_it_while_enabling", () => {
     // Arrange
-    stubMobile(false);
     setState({ kind: "not-subscribed", busy: null });
     const { rerender } = render(<NotificationsSection />);
 
@@ -121,7 +131,6 @@ describe("NotificationsSection", () => {
 
   it("explains_denied_permission_without_an_enable_button", () => {
     // Arrange
-    stubMobile(false);
     setState({ kind: "denied", busy: null });
 
     // Act
@@ -136,7 +145,6 @@ describe("NotificationsSection", () => {
 
   it("edits_settings_and_runs_device_actions_when_enabled", () => {
     // Arrange
-    stubMobile(false);
     setState({ kind: "enabled", settings: SETTINGS, busy: null });
     render(<NotificationsSection />);
 
@@ -164,7 +172,6 @@ describe("NotificationsSection", () => {
 
   it("keeps_settings_rows_visible_and_disabled_while_saving_or_testing", () => {
     // Arrange
-    stubMobile(false);
     setState({ kind: "enabled", settings: SETTINGS, busy: "updating-settings" });
     const { rerender } = render(<NotificationsSection />);
 
@@ -201,7 +208,6 @@ describe("NotificationsSection", () => {
 
   it("shows_settings_and_retry_actions_when_a_setting_update_fails", () => {
     // Arrange
-    stubMobile(false);
     setState({
       kind: "sync-failed",
       operation: {
@@ -233,7 +239,6 @@ describe("NotificationsSection", () => {
 
   it("shows_settings_when_a_test_notification_fails", () => {
     // Arrange
-    stubMobile(false);
     setState({
       kind: "sync-failed",
       operation: { kind: "test", settings: SETTINGS },
@@ -254,7 +259,6 @@ describe("NotificationsSection", () => {
 
   it("says_notifications_are_off_when_local_disable_succeeded_before_the_server_failed", () => {
     // Arrange
-    stubMobile(false);
     setState({
       kind: "sync-failed",
       operation: { kind: "clear-all" },

@@ -1882,11 +1882,7 @@ export function mockApiPlugin(): Plugin | null {
         if (pathname === "/api/config/yaml") {
           return sendJson(res, configYaml());
         }
-        if (
-          pathname === "/api/push/vapid-public-key" ||
-          pathname === "/api/push/subscriptions" ||
-          pathname.startsWith("/api/push/subscriptions/")
-        ) {
+        if (pathname.startsWith("/api/push/")) {
           let body: unknown = {};
           if (req.method !== "GET" && req.method !== "DELETE") {
             try {

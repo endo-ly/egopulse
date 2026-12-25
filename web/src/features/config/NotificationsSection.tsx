@@ -1,5 +1,4 @@
 import type { PushSettingsPatch, PushSubscriptionSettings } from "../../shared/api/push";
-import { useMediaQuery } from "../../shared/hooks/useMediaQuery";
 import type {
   PushBusyOperation,
   PushOperation,
@@ -27,6 +26,11 @@ const BUSY_LABELS: Record<PushBusyOperation, string> = {
   "sending-test": "Sending a test notification…",
   retrying: "Retrying…",
 };
+
+const INSTALL_GUIDANCE_REASONS: ReadonlySet<PushUnsupportedReason> = new Set([
+  "push-manager-unavailable",
+  "notifications-unavailable",
+]);
 
 const FAILED_PREFIXES: Record<PushOperation["kind"], string> = {
   sync: "Could not sync notifications with the server.",
@@ -96,7 +100,7 @@ function BusyStatus({ operation }: { operation: PushBusyOperation }) {
   );
 }
 
-function StateBody({ state, isMobile }: { state: PushState; isMobile: boolean }) {
+function StateBody({ state }: { state: PushState }) {
   if (state.kind === "checking") {
     return (
       <div className="notification-status" aria-live="polite">
@@ -117,7 +121,7 @@ function StateBody({ state, isMobile }: { state: PushState; isMobile: boolean })
           {status}
           <div className="notification-message">
             <p>{UNSUPPORTED_REASONS[state.reason]}</p>
-            {isMobile && (
+            {INSTALL_GUIDANCE_REASONS.has(state.reason) && (
               <p className="config-card-foot">
                 On iPhone and iPad, add this app to the Home Screen and open it from there to
                 enable notifications.
@@ -231,7 +235,6 @@ function StateBody({ state, isMobile }: { state: PushState; isMobile: boolean })
 
 export function NotificationsSection() {
   const state = usePushState();
-  const isMobile = useMediaQuery("(max-width: 639px)");
   const busy = state.kind === "checking" ? null : state.busy;
 
   return (
@@ -240,7 +243,7 @@ export function NotificationsSection() {
         title="This device"
         note="Whether notifications appear on the lock screen follows this device's settings. Previews are off by default. If you lose a device, turn off notifications on all devices and change the auth token."
       >
-        <StateBody state={state} isMobile={isMobile} />
+        <StateBody state={state} />
       </Card>
       <Card
         title="All devices"

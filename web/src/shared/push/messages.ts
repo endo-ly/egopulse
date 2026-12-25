@@ -4,10 +4,10 @@ export interface PushMessageHandlers {
 }
 
 export function installPushMessageHandlers(
-  container: ServiceWorkerContainer | null | undefined,
+  container: ServiceWorkerContainer | undefined,
   handlers: PushMessageHandlers,
 ): () => void {
-  if (!container || typeof container.addEventListener !== "function") {
+  if (!container) {
     return () => {};
   }
 

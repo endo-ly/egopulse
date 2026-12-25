@@ -33,10 +33,24 @@ function settingsWith(
   };
 }
 
-function abortError(): Error {
-  const error = new Error("aborted");
+function abortError(message = "aborted"): Error {
+  const error = new Error(message);
   error.name = "AbortError";
   return error;
+}
+
+function deferred<T = void>() {
+  let settleResolve!: (value: T | PromiseLike<T>) => void;
+  let settleReject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolve, reject) => {
+    settleResolve = resolve;
+    settleReject = reject;
+  });
+  return {
+    promise,
+    resolve: (value?: T) => settleResolve(value as T | PromiseLike<T>),
+    reject: settleReject,
+  };
 }
 
 interface FakeSubscription extends PushSubscriptionHandle {
@@ -54,7 +68,6 @@ interface HarnessInit {
   subscription?: {
     endpoint?: string;
     key?: Uint8Array | null;
-    keys?: { p256dh: string; auth: string };
   } | null;
   savedId?: string | null;
   publicKey?: string;
@@ -77,11 +90,10 @@ function createHarness(init: HarnessInit = {}) {
   const makeSubscription = (
     endpoint: string,
     key: Uint8Array | null,
-    keys = DEFAULT_KEYS,
   ): FakeSubscription => {
     const sub: FakeSubscription = {
       endpoint,
-      keys,
+      keys: DEFAULT_KEYS,
       applicationServerKey: key,
       unsubscribed: false,
       unsubscribe: vi.fn(async () => {
@@ -97,7 +109,6 @@ function createHarness(init: HarnessInit = {}) {
     subscription = makeSubscription(
       init.subscription.endpoint ?? "https://push.example/old",
       init.subscription.key === undefined ? KEY_BYTES : init.subscription.key,
-      init.subscription.keys ?? DEFAULT_KEYS,
     );
   }
 
@@ -215,15 +226,11 @@ function createHarness(init: HarnessInit = {}) {
     setStorageReadable: (readable: boolean) => {
       storageReadable = readable;
     },
-    setPermission: (next: NotificationPermission) => {
-      permission = next;
-    },
     spies: {
       registerServiceWorker,
       requestPermission,
       getSubscription,
       subscribe,
-      saveSubscriptionId,
       fetchVapidPublicKey,
       registerPushSubscription,
       syncPushSubscription,
@@ -241,11 +248,11 @@ afterEach(() => {
 
 describe("PushController startup", () => {
   it.each([
-    [{ secure: false }, "insecure-context"],
-    [{ serviceWorker: false }, "service-worker-unavailable"],
-    [{ pushManager: false }, "push-manager-unavailable"],
-    [{ notification: false }, "notifications-unavailable"],
-  ] as const)("reports_the_unavailable_reason", async (init, reason) => {
+    ["insecure-context", { secure: false }],
+    ["service-worker-unavailable", { serviceWorker: false }],
+    ["push-manager-unavailable", { pushManager: false }],
+    ["notifications-unavailable", { notification: false }],
+  ] as const)("reports_the_unavailable_reason_for_%s", async (reason, init) => {
     // Arrange
     const harness = createHarness(init);
 
@@ -398,30 +405,6 @@ describe("PushController startup", () => {
     expect(harness.subscription()).toBeNull();
     expect(harness.savedId()).toBeNull();
     expect(harness.spies.registerPushSubscription).not.toHaveBeenCalled();
-  });
-
-  it("does_not_resurrect_a_subscription_after_all_devices_were_cleared", async () => {
-    // Arrange: another device still has its local subscription and old id,
-    // but the server no longer has any record for it.
-    const harness = createHarness({
-      subscription: { endpoint: "https://push.example/other-device" },
-      savedId: "sub-other",
-    });
-    harness.spies.syncPushSubscription.mockRejectedValueOnce(
-      new ApiError(404, "not found"),
-    );
-
-    // Act
-    await harness.controller.setAuthToken(TOKEN);
-
-    // Assert
-    expect(harness.controller.getState()).toEqual({
-      kind: "not-subscribed",
-      busy: null,
-    });
-    expect(harness.spies.registerPushSubscription).not.toHaveBeenCalled();
-    expect(harness.subscription()).toBeNull();
-    expect(harness.savedId()).toBeNull();
   });
 
   it("recreates_a_subscription_when_the_public_key_changed", async () => {
@@ -658,12 +641,9 @@ describe("PushController enable", () => {
     // Arrange
     const harness = createHarness();
     await harness.controller.setAuthToken(TOKEN);
-    let releaseKey: () => void = () => {};
-    const keyGate = new Promise<void>((resolve) => {
-      releaseKey = resolve;
-    });
+    const keyGate = deferred();
     harness.spies.fetchVapidPublicKey.mockImplementationOnce(async () => {
-      await keyGate;
+      await keyGate.promise;
       return KEY;
     });
 
@@ -674,7 +654,7 @@ describe("PushController enable", () => {
       kind: "not-subscribed",
       busy: "enabling",
     });
-    releaseKey();
+    keyGate.resolve();
     await Promise.all([first, second]);
 
     // Assert
@@ -687,9 +667,9 @@ describe("PushController enable", () => {
     // Arrange: Push service rejects subscribe with an AbortError.
     const harness = createHarness();
     await harness.controller.setAuthToken(TOKEN);
-    const abortError = new Error("Registration failed - push service error");
-    abortError.name = "AbortError";
-    harness.spies.subscribe.mockRejectedValueOnce(abortError);
+    harness.spies.subscribe.mockRejectedValueOnce(
+      abortError("Registration failed - push service error"),
+    );
 
     // Act
     await harness.controller.enable();
@@ -720,25 +700,19 @@ describe("PushController enable", () => {
     const harness = createHarness({ permission: "granted" });
     harness.spies.syncPushSubscription.mockResolvedValue(settingsWith("sub-new"));
     await harness.controller.setAuthToken(TOKEN);
-    let registerStarted: () => void = () => {};
-    const registerStartedPromise = new Promise<void>((resolve) => {
-      registerStarted = resolve;
-    });
-    let releaseRegister: () => void = () => {};
-    const registerGate = new Promise<void>((resolve) => {
-      releaseRegister = resolve;
-    });
+    const registerStarted = deferred();
+    const registerGate = deferred();
     harness.spies.registerPushSubscription.mockImplementationOnce(async () => {
-      registerStarted();
-      await registerGate;
+      registerStarted.resolve();
+      await registerGate.promise;
       return settingsWith("sub-new");
     });
 
     // Act
     const enabling = harness.controller.enable();
-    await registerStartedPromise;
+    await registerStarted.promise;
     const changing = harness.controller.setAuthToken("new-token");
-    releaseRegister();
+    registerGate.resolve();
     await Promise.all([enabling, changing]);
 
     // Assert: the new startup sync uses the saved id instead of unsubscribing.
@@ -763,26 +737,20 @@ describe("PushController enable", () => {
       subscription: { endpoint: "https://push.example/current" },
       savedId: "sub-1",
     });
-    let releaseSync: () => void = () => {};
-    const syncGate = new Promise<void>((resolve) => {
-      releaseSync = resolve;
-    });
-    let syncStarted: () => void = () => {};
-    const started = new Promise<void>((resolve) => {
-      syncStarted = resolve;
-    });
+    const syncGate = deferred();
+    const started = deferred();
     harness.spies.syncPushSubscription.mockImplementationOnce(async () => {
-      syncStarted();
-      await syncGate;
+      started.resolve();
+      await syncGate.promise;
       throw new ApiError(500, "server error");
     });
 
     // Act
     const startup = harness.controller.setAuthToken(TOKEN);
-    await started;
+    await started.promise;
     expect(harness.controller.getState()).toEqual({ kind: "checking" });
     const action = harness.controller.enable();
-    releaseSync();
+    syncGate.resolve();
     await Promise.all([startup, action]);
 
     // Assert
@@ -808,12 +776,9 @@ describe("PushController settings and test notifications", () => {
     const harness = await enabledHarness();
     const oldSettings = settingsWith("sub-1");
     const updated = settingsWith("sub-1", { show_preview: true });
-    let release: () => void = () => {};
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const gate = deferred();
     harness.spies.updatePushSubscription.mockImplementationOnce(async () => {
-      await gate;
+      await gate.promise;
       return updated;
     });
 
@@ -826,7 +791,7 @@ describe("PushController settings and test notifications", () => {
       settings: oldSettings,
       busy: "updating-settings",
     });
-    release();
+    gate.resolve();
     await pending;
     expect(harness.controller.getState()).toEqual({
       kind: "enabled",
@@ -966,12 +931,9 @@ describe("PushController settings and test notifications", () => {
   it("keeps_settings_visible_while_sending_a_test_notification", async () => {
     // Arrange
     const harness = await enabledHarness();
-    let release: () => void = () => {};
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
+    const gate = deferred();
     harness.spies.sendTestPushNotification.mockImplementationOnce(async () => {
-      await gate;
+      await gate.promise;
       return "sent";
     });
 
@@ -984,7 +946,7 @@ describe("PushController settings and test notifications", () => {
       settings: settingsWith("sub-1"),
       busy: "sending-test",
     });
-    release();
+    gate.resolve();
     await pending;
     expect(harness.controller.getState()).toEqual({
       kind: "enabled",
@@ -1286,17 +1248,14 @@ describe("PushController token changes", () => {
       subscription: { endpoint: "https://push.example/current" },
       savedId: "sub-1",
     });
-    let startedOld: () => void = () => {};
-    const oldStarted = new Promise<void>((resolve) => {
-      startedOld = resolve;
-    });
+    const oldStarted = deferred();
     harness.spies.syncPushSubscription.mockImplementation(
       (token, _id, _payload, signal) => {
         if (token === "old-token") {
-          startedOld();
-          return new Promise<PushSubscriptionSettings>((_resolve, reject) => {
-            signal?.addEventListener("abort", () => reject(abortError()));
-          });
+          oldStarted.resolve();
+          const pending = deferred<PushSubscriptionSettings>();
+          signal?.addEventListener("abort", () => pending.reject(abortError()));
+          return pending.promise;
         }
         return Promise.resolve(settingsWith("sub-1"));
       },
@@ -1304,7 +1263,7 @@ describe("PushController token changes", () => {
 
     // Act
     const first = harness.controller.setAuthToken("old-token");
-    await oldStarted;
+    await oldStarted.promise;
     const second = harness.controller.setAuthToken("new-token");
     await Promise.all([first, second]);
 

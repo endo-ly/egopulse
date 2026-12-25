@@ -165,8 +165,31 @@ function loadSw(clients: FakeClient[] = []): SwEnvironment {
   };
 }
 
+interface ChatPayload {
+  title: string;
+  body: string;
+  tag: string;
+  path: string;
+  chat_id: number;
+}
+
+function chatPayload(overrides: Partial<ChatPayload> = {}): ChatPayload {
+  return {
+    title: "Lyre",
+    body: "Done",
+    tag: "chat-7",
+    path: "/agents/lyre/chat/s/chat:7",
+    chat_id: 7,
+    ...overrides,
+  };
+}
+
 function pushEvent(data: { json: () => unknown } | null) {
   return { data };
+}
+
+function chatPush(overrides: Partial<ChatPayload> = {}) {
+  return pushEvent({ json: () => chatPayload(overrides) });
 }
 
 describe("Service Worker push handling", () => {
@@ -192,14 +215,11 @@ describe("Service Worker push handling", () => {
     // Act
     await env.fire(
       "push",
-      pushEvent({
-        json: () => ({
-          title: "Lyre",
-          body: "Hello",
-          tag: "chat-1",
-          path: "/agents/lyre/chat/s/chat:1",
-          chat_id: 1,
-        }),
+      chatPush({
+        body: "Hello",
+        tag: "chat-1",
+        path: "/agents/lyre/chat/s/chat:1",
+        chat_id: 1,
       }),
     );
 
@@ -287,18 +307,7 @@ describe("Service Worker push handling", () => {
     const env = loadSw([client]);
 
     // Act
-    await env.fire(
-      "push",
-      pushEvent({
-        json: () => ({
-          title: "Lyre",
-          body: "Done",
-          tag: "chat-7",
-          path: "/agents/lyre/chat/s/chat:7",
-          chat_id: 7,
-        }),
-      }),
-    );
+    await env.fire("push", chatPush());
 
     // Assert
     expect(client.messages).toEqual([{ type: "egopulse:active-chat-query" }]);
@@ -311,18 +320,7 @@ describe("Service Worker push handling", () => {
     const env = loadSw([client]);
 
     // Act
-    await env.fire(
-      "push",
-      pushEvent({
-        json: () => ({
-          title: "Lyre",
-          body: "Done",
-          tag: "chat-7",
-          path: "/agents/lyre/chat/s/chat:7",
-          chat_id: 7,
-        }),
-      }),
-    );
+    await env.fire("push", chatPush());
 
     // Assert
     expect(env.showNotification).toHaveBeenCalledTimes(1);
@@ -335,18 +333,7 @@ describe("Service Worker push handling", () => {
     const env = loadSw([hidden]);
 
     // Act
-    await env.fire(
-      "push",
-      pushEvent({
-        json: () => ({
-          title: "Lyre",
-          body: "Done",
-          tag: "chat-7",
-          path: "/agents/lyre/chat/s/chat:7",
-          chat_id: 7,
-        }),
-      }),
-    );
+    await env.fire("push", chatPush());
 
     // Assert
     expect(hidden.messages).toEqual([]);
@@ -357,18 +344,11 @@ describe("Service Worker push handling", () => {
     // Arrange
     const client = makeClient({ chatId: 7 });
     const env = loadSw([client]);
-    const payload = {
-      title: "Lyre",
-      body: "Done",
-      tag: "chat-7",
-      path: "/agents/lyre/chat/s/chat:7",
-      chat_id: 7,
-    };
 
     // Act: first event is suppressed, then the page moves away.
-    await env.fire("push", pushEvent({ json: () => payload }));
+    await env.fire("push", chatPush());
     client.reply = { chat_id: null };
-    await env.fire("push", pushEvent({ json: () => payload }));
+    await env.fire("push", chatPush());
 
     // Assert
     expect(client.messages).toHaveLength(2);
@@ -382,22 +362,9 @@ describe("Service Worker push handling", () => {
     let completed = false;
 
     // Act
-    const done = env
-      .fire(
-        "push",
-        pushEvent({
-          json: () => ({
-            title: "Lyre",
-            body: "Done",
-            tag: "chat-7",
-            path: "/agents/lyre/chat/s/chat:7",
-            chat_id: 7,
-          }),
-        }),
-      )
-      .then(() => {
-        completed = true;
-      });
+    const done = env.fire("push", chatPush()).then(() => {
+      completed = true;
+    });
     await env.flushMicrotasks();
 
     // Assert: it waits for the 500ms response window before deciding.

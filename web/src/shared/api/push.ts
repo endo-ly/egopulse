@@ -8,12 +8,7 @@ export interface PushSubscriptionSettings {
   show_preview: boolean;
 }
 
-export type PushSettingsPatch = Partial<
-  Pick<
-    PushSubscriptionSettings,
-    "notify_turn_completed" | "notify_turn_failed" | "notify_pulse" | "show_preview"
-  >
->;
+export type PushSettingsPatch = Partial<Omit<PushSubscriptionSettings, "id">>;
 
 export interface PushSubscriptionPayload {
   endpoint: string;

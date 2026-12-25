@@ -3,7 +3,6 @@ import type {
   PushSettingsPatch,
   PushSubscriptionPayload,
   PushSubscriptionSettings,
-  PushTestStatus,
 } from "../api/push";
 import { decodeBase64Url } from "./encoding";
 
@@ -201,7 +200,7 @@ export class PushController {
   }
 
   private enqueue(task: () => Promise<void>): Promise<void> {
-    const run = this.queue.then(task, task).catch(() => {});
+    const run = this.queue.then(task, task);
     this.queue = run;
     return run;
   }
@@ -217,7 +216,7 @@ export class PushController {
       this.abortController = controller;
       const ctx: RunContext = { token, signal: controller.signal, operation };
       try {
-        const idle = await this.perform(ctx, ctx.operation);
+        const idle = await this.perform(ctx);
         if (epoch !== this.epoch) return;
         this.setState(settle(idle));
       } catch (error) {
@@ -267,10 +266,8 @@ export class PushController {
     return { kind: "not-subscribed" };
   }
 
-  private async perform(
-    ctx: RunContext,
-    operation: PushOperation,
-  ): Promise<PushIdleState> {
+  private async perform(ctx: RunContext): Promise<PushIdleState> {
+    const operation = ctx.operation;
     switch (operation.kind) {
       case "sync":
         return this.startupOperation(ctx);
@@ -290,9 +287,8 @@ export class PushController {
   }
 
   private async startupOperation(ctx: RunContext): Promise<PushIdleState> {
-    const unsupported = this.detectUnsupported();
-    if (unsupported) return { kind: "unsupported", reason: unsupported };
-    if (this.platform.getPermission() === "denied") return { kind: "denied" };
+    const initial = this.baseState();
+    if (initial.kind !== "not-subscribed") return initial;
     if (!ctx.token) return { kind: "checking" };
 
     await this.platform.registerServiceWorker();
@@ -304,16 +300,14 @@ export class PushController {
 
     if (!subscription) {
       if (savedId !== null) {
-        this.platform.saveSubscriptionId(null);
         await this.deleteServerSubscriptionBestEffort(ctx, savedId);
+        this.platform.saveSubscriptionId(null);
       }
       return this.baseState();
     }
 
     if (savedId === null) {
-      await subscription.unsubscribe();
-      ctx.signal.throwIfAborted();
-      this.platform.saveSubscriptionId(null);
+      await this.clearLocalSubscription(ctx);
       return this.baseState();
     }
 
@@ -327,20 +321,15 @@ export class PushController {
       return this.createAndRegister(ctx, keyBytes);
     }
 
-    try {
-      const settings = await this.api.syncPushSubscription(
+    const result = await this.withNotFoundCleanup(ctx, () =>
+      this.api.syncPushSubscription(
         ctx.token,
         savedId,
         payloadOf(subscription),
         ctx.signal,
-      );
-      ctx.signal.throwIfAborted();
-      return { kind: "enabled", settings };
-    } catch (error) {
-      if (ctx.signal.aborted || !isNotFound(error)) throw error;
-      await this.removeLocalSubscription(ctx);
-      return this.baseState();
-    }
+      ),
+    );
+    return result.ok ? { kind: "enabled", settings: result.value } : result.state;
   }
 
   private async recreateOperation(ctx: RunContext): Promise<PushIdleState> {
@@ -352,10 +341,10 @@ export class PushController {
   }
 
   private async enableOperation(ctx: RunContext): Promise<PushIdleState> {
-    if (this.platform.getPermission() === "denied") return { kind: "denied" };
+    const initial = this.baseState();
+    if (initial.kind !== "not-subscribed") return initial;
     const permission = await this.platform.requestPermission();
     ctx.signal.throwIfAborted();
-    if (permission === "denied") return { kind: "denied" };
     if (permission !== "granted") return this.baseState();
 
     const keyBytes = decodeBase64Url(
@@ -373,9 +362,7 @@ export class PushController {
     ctx.signal.throwIfAborted();
 
     if (subscription !== null && !matchesKey(subscription, keyBytes)) {
-      await subscription.unsubscribe();
-      ctx.signal.throwIfAborted();
-      this.platform.saveSubscriptionId(null);
+      await this.clearLocalSubscription(ctx);
       subscription = null;
     }
     if (subscription === null) {
@@ -398,53 +385,33 @@ export class PushController {
     patch: PushSettingsPatch,
     settings: PushSubscriptionSettings,
   ): Promise<PushIdleState> {
-    try {
-      const updated = await this.api.updatePushSubscription(
+    const result = await this.withNotFoundCleanup(ctx, () =>
+      this.api.updatePushSubscription(
         ctx.token,
         settings.id,
         patch,
         ctx.signal,
-      );
-      ctx.signal.throwIfAborted();
-      return { kind: "enabled", settings: updated };
-    } catch (error) {
-      if (ctx.signal.aborted || !isNotFound(error)) throw error;
-      await this.removeLocalSubscription(ctx);
-      return this.baseState();
-    }
+      ),
+    );
+    return result.ok ? { kind: "enabled", settings: result.value } : result.state;
   }
 
   private async testOperation(
     ctx: RunContext,
     settings: PushSubscriptionSettings,
   ): Promise<PushIdleState> {
-    let status: PushTestStatus;
-    try {
-      status = await this.api.sendTestPushNotification(
-        ctx.token,
-        settings.id,
-        ctx.signal,
-      );
-      ctx.signal.throwIfAborted();
-    } catch (error) {
-      if (ctx.signal.aborted || !isNotFound(error)) throw error;
-      await this.removeLocalSubscription(ctx);
-      return this.baseState();
-    }
-    if (status === "sent") return { kind: "enabled", settings };
-    await this.removeLocalSubscription(ctx);
+    const result = await this.withNotFoundCleanup(ctx, () =>
+      this.api.sendTestPushNotification(ctx.token, settings.id, ctx.signal),
+    );
+    if (!result.ok) return result.state;
+    if (result.value === "sent") return { kind: "enabled", settings };
+    await this.clearLocalSubscription(ctx);
     return this.baseState();
   }
 
   private async disableOperation(ctx: RunContext): Promise<PushIdleState> {
     const id = this.platform.loadSubscriptionId();
-    const subscription = await this.platform.getSubscription();
-    ctx.signal.throwIfAborted();
-    if (subscription !== null) {
-      await subscription.unsubscribe();
-      ctx.signal.throwIfAborted();
-    }
-    this.platform.saveSubscriptionId(null);
+    await this.clearLocalSubscription(ctx);
     if (id !== null) {
       await this.deleteServerSubscriptionBestEffort(ctx, id);
     }
@@ -452,22 +419,17 @@ export class PushController {
   }
 
   private async clearAllOperation(ctx: RunContext): Promise<PushIdleState> {
-    const unsupported = this.detectUnsupported();
     let localError: unknown = null;
-    if (!unsupported) {
+    if (this.detectUnsupported()) {
+      this.platform.saveSubscriptionId(null);
+    } else {
       try {
-        const subscription = await this.platform.getSubscription();
-        ctx.signal.throwIfAborted();
-        if (subscription !== null) {
-          await subscription.unsubscribe();
-          ctx.signal.throwIfAborted();
-        }
+        await this.clearLocalSubscription(ctx);
       } catch (error) {
         if (ctx.signal.aborted) throw error;
         localError = error;
       }
     }
-    if (localError === null) this.platform.saveSubscriptionId(null);
 
     let serverError: unknown = null;
     try {
@@ -504,13 +466,28 @@ export class PushController {
     ctx.signal.throwIfAborted();
   }
 
-  private async removeLocalSubscription(ctx: RunContext): Promise<void> {
+  private async withNotFoundCleanup<T>(
+    ctx: RunContext,
+    request: () => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false; state: PushIdleState }> {
+    try {
+      const value = await request();
+      ctx.signal.throwIfAborted();
+      return { ok: true, value };
+    } catch (error) {
+      if (ctx.signal.aborted || !isNotFound(error)) throw error;
+      await this.clearLocalSubscription(ctx);
+      return { ok: false, state: this.baseState() };
+    }
+  }
+
+  private async clearLocalSubscription(ctx: RunContext): Promise<void> {
     const subscription = await this.platform.getSubscription();
     ctx.signal.throwIfAborted();
-    this.platform.saveSubscriptionId(null);
     if (subscription !== null) {
       await subscription.unsubscribe();
       ctx.signal.throwIfAborted();
     }
+    this.platform.saveSubscriptionId(null);
   }
 }
