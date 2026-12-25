@@ -531,6 +531,7 @@ mod tests {
             config_path: None,
             run_hub: super::super::RunHub::default(),
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         }
     }
 

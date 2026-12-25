@@ -24,6 +24,7 @@ pub struct PushSubscriptionSettings {
 /// Partial update of [`PushSubscriptionSettings`]. Omitted fields keep their
 /// stored value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PushSubscriptionSettingsPatch {
     pub notify_turn_completed: Option<bool>,
     pub notify_turn_failed: Option<bool>,
@@ -272,6 +273,26 @@ impl Database {
         Ok(())
     }
 
+    /// Deletes one subscription only when its stored endpoint still equals
+    /// `endpoint`, so a delivery failure for an old endpoint cannot remove a
+    /// subscription that was updated while the send was in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if the database write fails.
+    pub fn delete_push_subscription_for_endpoint(
+        &self,
+        id: &str,
+        endpoint: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self.get_conn()?;
+        let deleted = conn.execute(
+            "DELETE FROM push_subscriptions WHERE id = ?1 AND endpoint = ?2",
+            params![id, endpoint],
+        )?;
+        Ok(deleted > 0)
+    }
+
     /// Deletes every push subscription.
     ///
     /// # Errors
@@ -347,11 +368,10 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns the generation error unchanged, or a [`StorageError`] if the
-    /// database transaction fails.
+    /// Returns a [`StorageError`] if the database transaction fails.
     pub fn ensure_vapid_keys<F>(&self, generate: F) -> Result<VapidKeys, StorageError>
     where
-        F: FnOnce() -> Result<VapidKeys, StorageError>,
+        F: FnOnce() -> VapidKeys,
     {
         let mut conn = self.get_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -359,7 +379,7 @@ impl Database {
             tx.commit()?;
             return Ok(keys);
         }
-        let keys = generate()?;
+        let keys = generate();
         tx.execute("DELETE FROM push_subscriptions", [])?;
         let now = chrono::Utc::now().to_rfc3339();
         tx.execute(
@@ -649,6 +669,43 @@ mod tests {
     }
 
     #[test]
+    fn delete_for_endpoint_keeps_subscription_updated_while_sending() {
+        // Arrange
+        let (db, _dir) = test_db();
+        let created = db
+            .register_push_subscription("https://push.example/old", "key", "auth", "agent")
+            .expect("register");
+        db.sync_push_subscription(
+            &created.id,
+            "https://push.example/new",
+            "key-new",
+            "auth-new",
+        )
+        .expect("sync");
+
+        // Act: a gone response for the old endpoint must not delete the row.
+        let stale_deleted = db
+            .delete_push_subscription_for_endpoint(&created.id, "https://push.example/old")
+            .expect("delete stale");
+        let current_deleted = db
+            .delete_push_subscription_for_endpoint(&created.id, "https://push.example/new")
+            .expect("delete current");
+        let repeat_deleted = db
+            .delete_push_subscription_for_endpoint(&created.id, "https://push.example/new")
+            .expect("delete repeated");
+
+        // Assert
+        assert!(!stale_deleted);
+        assert!(current_deleted);
+        assert!(!repeat_deleted);
+        assert!(
+            db.get_push_subscription(&created.id)
+                .expect("get")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn ensure_vapid_keys_generates_once_and_deletes_subscriptions() {
         // Arrange
         let (db, _dir) = test_db();
@@ -660,19 +717,19 @@ mod tests {
         let generated = db
             .ensure_vapid_keys(|| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(VapidKeys {
+                VapidKeys {
                     public_key: "public-1".to_string(),
                     private_key: "private-1".to_string(),
-                })
+                }
             })
             .expect("generate");
         let reused = db
             .ensure_vapid_keys(|| {
                 calls.fetch_add(1, Ordering::SeqCst);
-                Ok(VapidKeys {
+                VapidKeys {
                     public_key: "public-2".to_string(),
                     private_key: "private-2".to_string(),
-                })
+                }
             })
             .expect("reuse");
 
@@ -684,29 +741,6 @@ mod tests {
             db.list_push_subscriptions_for_kind(NotificationKind::TurnCompleted)
                 .expect("list")
                 .is_empty()
-        );
-    }
-
-    #[test]
-    fn ensure_vapid_keys_generation_error_leaves_existing_state_untouched() {
-        // Arrange
-        let (db, _dir) = test_db();
-        db.register_push_subscription("https://push.example/kept", "key", "auth", "agent")
-            .expect("register");
-
-        // Act
-        let error = db
-            .ensure_vapid_keys(|| Err(StorageError::InvalidInput("no key".to_string())))
-            .expect_err("generation failure");
-
-        // Assert
-        assert!(matches!(error, StorageError::InvalidInput(_)));
-        assert_eq!(db.get_vapid_keys().expect("get keys"), None);
-        assert_eq!(
-            db.list_push_subscriptions_for_kind(NotificationKind::TurnCompleted)
-                .expect("list")
-                .len(),
-            1
         );
     }
 
@@ -728,10 +762,10 @@ mod tests {
                         barrier.wait();
                         db.ensure_vapid_keys(|| {
                             let call = calls.fetch_add(1, Ordering::SeqCst);
-                            Ok(VapidKeys {
+                            VapidKeys {
                                 public_key: format!("public-{call}"),
                                 private_key: format!("private-{call}"),
-                            })
+                            }
                         })
                         .expect("ensure keys")
                     })

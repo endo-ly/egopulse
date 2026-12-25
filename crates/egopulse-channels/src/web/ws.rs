@@ -1077,6 +1077,7 @@ mod tests {
             config_path: None,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         }
     }
 

@@ -33,6 +33,7 @@ WebUI・外部 voice client・Webhook 送信元が利用する REST API およ�
    - [8.2 Webhook](#82-webhook)
 9. [エラーレスポンス](#9-エラーレスポンス)
 10. [静的アセット](#10-静的アセット)
+11. [Web Push 通知](#11-web-push-通知)
 
 ---
 
@@ -782,6 +783,10 @@ Content-Type: application/json
 | `chain_terminated` | `429` | 同一 origin の chain が既に終了している |
 | `shutdown` | `429` | Runtime が shutdown 中 |
 | `request_conflict` | `409` | 同一 `messageId` / `request_key` が別本文で再利用された |
+| `invalid_subscription` | `400` | Push 購読の `endpoint` が https URL でない、または鍵情報が空 |
+| `invalid_patch` | `400` | Push 購読設定の更新本文が不正 |
+| `push_delivery_failed` | `502` | テスト通知の送信に失敗（購読は保持） |
+| `not_found` | `404` | Push 購読 ID またはメッセージ等の対象が存在しない |
 | `internal` / `internal_error` | `500` | サーバー内部エラー |
 
 ---
@@ -796,3 +801,60 @@ Content-Type: application/json
 | `GET /assets/*` | JS / CSS / 画像等の静的ファイル |
 
 その他のパスはすべて `index.html` にフォールバックする（SPA ルーティング）。
+
+---
+
+## 11. Web Push 通知
+
+すべて Bearer 認証（`channels.web.auth_token`）配下に置く。JSON は snake_case。購読オブジェクトは秘密情報を含めない。
+
+### 購読オブジェクト
+
+```json
+{
+  "id": "550e8400-e29b-41d4-a716-446655440000",
+  "notify_turn_completed": true,
+  "notify_turn_failed": true,
+  "notify_pulse": true,
+  "show_preview": false
+}
+```
+
+`endpoint` / `p256dh` / `auth` / VAPID 秘密鍵は応答・ログに含めない。新規作成時は種別がすべて有効・プレビュー無効の既定値になる。
+
+### エンドポイント
+
+| 操作 | 応答 |
+|---|---|
+| `GET /api/push/vapid-public-key` | `{"public_key": "<base64url(パディングなし)、非圧縮65バイト点>"}`。未生成なら鍵ペアを生成して返す |
+| `POST /api/push/subscriptions` | 本文 `{"endpoint": string, "keys": {"p256dh": string, "auth": string}}`。`endpoint` が未登録なら新規作成し、登録済みなら鍵情報と User-Agent を更新して ID と設定を保持する。購読オブジェクトを返す |
+| `PUT /api/push/subscriptions/{id}` | 本文は POST と同じ。新規作成せず、`endpoint` と鍵情報だけを更新して設定を保持する。不在は `404` |
+| `PATCH /api/push/subscriptions/{id}` | 本文は `notify_turn_completed` / `notify_turn_failed` / `notify_pulse` / `show_preview` の部分集合。購読オブジェクトを返す。不在は `404` |
+| `DELETE /api/push/subscriptions/{id}` | 1 件を冪等に削除し `{"ok": true}` を返す |
+| `DELETE /api/push/subscriptions` | すべての購読を削除し `{"ok": true}` を返す |
+| `POST /api/push/subscriptions/{id}/test` | その購読へテスト通知を 1 件送る。成功は `{"status": "sent"}`、送信先不存在は購読を削除して `{"status": "gone"}`、購読不在は `404`、その他の送信失敗は `502` |
+
+- `endpoint` は https URL、`p256dh` と `auth` は空でないことが必須。
+- テスト通知の payload は `chat_id` を持たず、`path` は `/config`、`tag` は固定値になる。
+
+### Push payload
+
+```json
+{
+  "title": "Default Agent",
+  "body": "新しい応答があります",
+  "tag": "chat-1",
+  "path": "/agents/default/chat/s/chat:1",
+  "chat_id": 1
+}
+```
+
+| フィールド | 型 | 説明 |
+|---|---|---|
+| `title` | `string` | 通知の件名。agent の表示名、失敗時は `{表示名} — 失敗`、Pulse は `Pulse · {表示名}` |
+| `body` | `string` | 本文。プレビュー有効時はメッセージ先頭 200 字（空白・改行を 1 行へ正規化）、無効時は種別ごとの固定文 |
+| `tag` | `string` | 会話通知は `chat-{chat_id}`。同一タグの通知は後発で置き換える |
+| `path` | `string` | 遷移先。会話通知は `/agents/{agent_id}/chat/s/chat:{chat_id}`、テスト通知は `/config` |
+| `chat_id` | `number` | 対象会話 ID。テスト通知では省略 |
+
+サーバーは各購読の公開鍵で payload を暗号化し、VAPID 署名付きで送信する。TTL は 24 時間、緊急度は `normal`、会話通知は `Topic: chat-{chat_id}` を付ける。送信先不存在（404 / 410）の購読は削除し、認証不整合（401 / 403）は警告を記録して保持し、その他の失敗・タイムアウトは記録のみで購読を保持する。

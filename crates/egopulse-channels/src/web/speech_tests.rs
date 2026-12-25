@@ -130,6 +130,7 @@ fn fixture_with(engine: &str, edit: impl FnOnce(&mut Config)) -> Fixture {
         instance_lock_held: false,
         run_hub: RunHub::default(),
         active_ws_connections: Arc::new(AtomicUsize::new(0)),
+        push: crate::web::push::test_transport(),
     });
     Fixture { dir, router, state }
 }

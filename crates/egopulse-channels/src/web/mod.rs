@@ -33,6 +33,7 @@ mod config;
 pub(crate) mod health;
 mod metrics;
 mod pulse;
+mod push;
 mod sessions;
 mod sleep;
 mod speech;
@@ -167,6 +168,7 @@ pub(crate) struct WebState {
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) run_hub: RunHub,
     pub(crate) active_ws_connections: Arc<AtomicUsize>,
+    push: push::PushTransport,
 }
 
 #[derive(Clone, Debug)]
@@ -521,6 +523,21 @@ pub async fn run_server(
         egopulse_core::observability::status::ChannelState::Running,
     );
 
+    let push = push::PushTransport::http().map_err(|error| {
+        EgoPulseError::Channel(egopulse_core::error::ChannelError::SendFailed(format!(
+            "failed to initialize push client: {error}"
+        )))
+    })?;
+    let notification_rx = turn.notification_events.subscribe();
+    let dispatcher_shutdown = shutdown.child_token();
+    let dispatcher_task = push::spawn_dispatcher(
+        Arc::clone(&turn.db),
+        Arc::clone(&turn.config_manager),
+        push.clone(),
+        notification_rx,
+        dispatcher_shutdown.clone(),
+    );
+
     let web_state = WebState {
         config_path: turn.config_path.clone(),
         turn,
@@ -528,21 +545,25 @@ pub async fn run_server(
         instance_lock_held,
         run_hub: RunHub::default(),
         active_ws_connections: Arc::new(AtomicUsize::new(0)),
+        push,
     };
     let app = build_router(web_state);
 
     let shutdown_signal = async move { shutdown.cancelled().await };
 
-    axum::serve(listener, app)
+    let result = axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal)
         .await
         .map_err(|error| {
             EgoPulseError::Channel(egopulse_core::error::ChannelError::SendFailed(format!(
                 "server error: {error}"
             )))
-        })?;
-
-    Ok(())
+        });
+    dispatcher_shutdown.cancel();
+    if let Err(error) = dispatcher_task.await {
+        tracing::warn!(%error, "push dispatcher task failed");
+    }
+    result
 }
 
 fn build_router(web_state: WebState) -> Router {
@@ -620,6 +641,7 @@ fn build_router(web_state: WebState) -> Router {
         .route("/api/metrics", get(metrics::get_metrics))
         .route("/api/status", get(health::status))
         .route("/telemetry", get(health::telemetry_handler))
+        .merge(push::router())
         .route_layer(middleware::from_fn_with_state(
             web_state.clone(),
             auth::require_http_auth,
@@ -873,6 +895,7 @@ mod tests {
             instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         });
         (router, app_state)
     }
@@ -893,6 +916,7 @@ mod tests {
             instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         })
     }
 
@@ -911,6 +935,7 @@ mod tests {
             instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         });
         (router, app_state)
     }
@@ -1314,6 +1339,7 @@ mod tests {
             instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         })
     }
 
@@ -1606,6 +1632,7 @@ mod tests {
             instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         });
 
         let payload = serde_json::json!({
@@ -1714,6 +1741,7 @@ mod tests {
             instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         });
 
         let payload = serde_json::json!({
@@ -1806,6 +1834,7 @@ mod tests {
             instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         });
 
         let response = app
@@ -1924,6 +1953,7 @@ mod tests {
             instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         });
 
         // Each post carries a distinct `event_id` so it is a distinct message
@@ -2016,6 +2046,7 @@ mod tests {
             instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         });
 
         // Fill the origin tracker to capacity with distinct origins. No turns
@@ -2115,6 +2146,7 @@ mod attachment_api_tests {
             instance_lock_held: false,
             run_hub: RunHub::default(),
             active_ws_connections: Arc::new(AtomicUsize::new(0)),
+            push: crate::web::push::test_transport(),
         });
         (router, app_state)
     }

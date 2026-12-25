@@ -14,7 +14,7 @@ SQLite（WAL モード）データベースのテーブル定義・制約・マ�
 
 ## 1. 全体構成
 
-DB ファイルは `{state_root}/runtime/egopulse.db`（通常スコープ、`SCHEMA_VERSION = 29`）。DDL の正本は `src/storage/migration.rs`。
+DB ファイルは `{state_root}/runtime/egopulse.db`（通常スコープ、`SCHEMA_VERSION = 30`）。DDL の正本は `src/storage/migration.rs`。
 
 ```text
 egopulse.db (SQLite / WAL mode)
@@ -38,7 +38,9 @@ egopulse.db (SQLite / WAL mode)
 ├── turn_runs                — Turn 実行状態機械
 ├── turn_origins             — origin（人間入力の chain）ごとの実行数・終端理由
 ├── recoveries               — 失敗した Turn / Pulse run の回復台帳
-└── agent_avatars            — WebUI 用 agent アイコン画像（BLOB）
+├── agent_avatars            — WebUI 用 agent アイコン画像（BLOB）
+├── push_subscriptions       — Web Push 購読レコード
+└── vapid_keys               — VAPID 署名鍵（単一レコード）
 ```
 
 ---
@@ -331,6 +333,39 @@ Turn 実行状態機械の台帳。複合 UNIQUE `(chat_id, request_key)`。
 
 config から削除されたエージェントの行は残存しても無害（一覧 API は config 上のエージェントだけ返す）。
 
+### push_subscriptions
+
+Web Push 通知の購読レコード。1 行が 1 台のブラウザ環境に対応する。
+
+| カラム | 型 | 制約 | 説明 |
+|---|---|---|---|
+| `id` | TEXT | PK | 購読 ID（UUID v4） |
+| `endpoint` | TEXT | NOT NULL, UNIQUE | Push サービスの送信先 URL |
+| `p256dh` | TEXT | NOT NULL | payload 暗号化用の端末公開鍵 |
+| `auth` | TEXT | NOT NULL | payload 暗号化用の共有秘密 |
+| `user_agent` | TEXT | NOT NULL | 登録時の User-Agent |
+| `notify_turn_completed` | INTEGER | NOT NULL DEFAULT `1`, CHECK(`0`/`1`) | ターン完了通知の可否 |
+| `notify_turn_failed` | INTEGER | NOT NULL DEFAULT `1`, CHECK(`0`/`1`) | ターン失敗通知の可否 |
+| `notify_pulse` | INTEGER | NOT NULL DEFAULT `1`, CHECK(`0`/`1`) | Pulse 通知の可否 |
+| `show_preview` | INTEGER | NOT NULL DEFAULT `0`, CHECK(`0`/`1`) | 本文プレビューの可否 |
+| `created_at` / `updated_at` | TEXT | NOT NULL | 登録・更新時刻（RFC 3339） |
+
+- `endpoint` と `auth` は秘密情報として扱い、API 応答・ログには含めない。
+- `endpoint` をキーにした登録では既存行の鍵情報と `user_agent` を更新し、ID と設定を保持する。同期更新では ID を保持したまま `endpoint` と鍵情報だけを更新する。
+
+### vapid_keys
+
+Web Push の VAPID 署名鍵。`id = 1` の単一行だけを許可する。
+
+| カラム | 型 | 制約 | 説明 |
+|---|---|---|---|
+| `id` | INTEGER | PK, CHECK(`id = 1`) | 単一レコード制約 |
+| `private_key` | TEXT | NOT NULL | ES256 秘密鍵（Base64URL） |
+| `public_key` | TEXT | NOT NULL | 非圧縮 P-256 公開鍵（Base64URL） |
+| `created_at` | TEXT | NOT NULL | 生成時刻（RFC 3339） |
+
+鍵の生成と既存購読の全削除は同じトランザクションで行う。生成は公開鍵取得 API の内部だけで行い、送信側は読み取りのみで、鍵がなければ送信しない。
+
 ### db_meta
 
 | キー | 説明 |
@@ -352,7 +387,7 @@ config から削除されたエージェントの行は残存しても無害（�
 
 ### マイグレーション機構
 
-バージョンベースのインクリメンタル方式（現行 `SCHEMA_VERSION = 29`）。
+バージョンベースのインクリメンタル方式（現行 `SCHEMA_VERSION = 30`）。
 
 - 起動時に DDL/DML より前に `db_meta.schema_version` を読み取る。対応版より新しい場合は `storage_unsupported_schema_version` で起動を拒否し、データと版番号を書き換えない。
 - 既存 DB があればマイグレーション前にバックアップを取得する（バックアップ失敗時は起動を拒否）。
@@ -378,7 +413,7 @@ config から削除されたエージェントの行は残存しても無害（�
 
 含まれるテーブル（`egopulse.db` と同スキーマ）: `chats`, `messages`, `messages_fts`, `sessions`, `tool_calls`, `llm_usage_logs`, `turn_runs`, `turn_origins`, `recoveries`（`source_kind = 'pulse'` 行は持たない）, `db_meta`, `schema_migrations`。
 
-- Sleep Batch・Pulse は `secret.db` に接続しないため、`sleep_*` / `pulse_runs` / `episode_*` / `memory_snapshots` は含めない。
+- Sleep Batch・Pulse は `secret.db` に接続しないため、`sleep_*` / `pulse_runs` / `episode_*` / `memory_snapshots` は含めない。Web Push の `push_subscriptions` / `vapid_keys` も含めない。
 - `egopulse.db` と同じスケジュール・`VACUUM INTO` で `secret-YYYYMMDD-HHMMSS.db` として独立に世代管理バックアップする（`secret.db` が無い環境では作成しない）。
 
 ---
