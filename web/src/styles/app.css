@@ -39,7 +39,7 @@
 
   .app-shell {
     display: grid;
-    grid-template-columns: 200px 1fr;
+    grid-template-columns: 260px 1fr;
     grid-template-rows: 1fr;
     grid-template-areas:
       "sidebar main";
@@ -969,6 +969,13 @@
     color: var(--color-text);
   }
 
+  /* md range keeps the persistent sidebar narrower so Main stays usable. */
+  @media (max-width: 1023px) {
+    .app-shell {
+      grid-template-columns: 240px 1fr;
+    }
+  }
+
   @media (max-width: 639px) {
     .app-shell {
       grid-template-columns: 1fr;
@@ -983,7 +990,7 @@
       top: 0;
       left: 0;
       bottom: 0;
-      width: 200px;
+      width: 260px;
       max-width: 80vw;
       z-index: 900;
       transform: translateX(-100%);
