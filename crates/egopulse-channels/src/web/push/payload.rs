@@ -148,10 +148,6 @@ mod tests {
         let payload = PushPayload::test_notification();
 
         // Assert
-        assert_eq!(payload.chat_id, None);
-        assert_eq!(payload.path, "/config");
-        assert_eq!(payload.body, "通知のテストです");
-        assert_eq!(payload.tag, TEST_TAG);
         assert_eq!(
             serde_json::to_value(&payload).expect("json"),
             serde_json::json!({

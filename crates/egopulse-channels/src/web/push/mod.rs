@@ -7,29 +7,12 @@ mod sender;
 
 use std::sync::Arc;
 
-use egopulse_core::config::ConfigManager;
-use egopulse_core::conversation::NotificationEvent;
-use egopulse_storage::storage::Database;
 use tokio::sync::Semaphore;
-use tokio::sync::broadcast;
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 use self::sender::{HttpPushSender, PushSender};
 
-pub(super) fn router() -> axum::Router<crate::web::WebState> {
-    api::router()
-}
-
-pub(super) fn spawn_dispatcher(
-    db: Arc<Database>,
-    config_manager: Arc<ConfigManager>,
-    transport: PushTransport,
-    receiver: broadcast::Receiver<NotificationEvent>,
-    shutdown: CancellationToken,
-) -> JoinHandle<()> {
-    dispatcher::PushDispatcher::new(db, config_manager, transport, receiver).spawn(shutdown)
-}
+pub(super) use api::router;
+pub(super) use dispatcher::spawn_dispatcher;
 
 const MAX_CONCURRENT_SENDS: usize = 8;
 

@@ -18,7 +18,7 @@ use egopulse_storage::storage::{
 
 use super::dispatcher::deliver_to_subscription;
 use super::payload::PushPayload;
-use super::sender::{PushSendOutcome, generate_vapid_keys};
+use super::sender::{PushDelivery, generate_vapid_keys};
 use crate::web::{
     ApiError, ApiResult, WebState, api_error, bad_request, internal_error, not_found,
 };
@@ -47,6 +47,14 @@ fn validate_subscription(payload: &SubscriptionPayload) -> Result<(), ApiError> 
     Ok(())
 }
 
+fn parse_subscription(
+    payload: Result<Json<SubscriptionPayload>, JsonRejection>,
+) -> Result<SubscriptionPayload, ApiError> {
+    let payload = parse_json_body(payload, "invalid_subscription")?;
+    validate_subscription(&payload)?;
+    Ok(payload)
+}
+
 fn parse_json_body<T>(
     payload: Result<Json<T>, JsonRejection>,
     error_code: &str,
@@ -66,7 +74,7 @@ fn storage_error(error: StorageError, operation: &'static str) -> ApiError {
     }
 }
 
-pub(super) fn router() -> Router<WebState> {
+pub(in crate::web) fn router() -> Router<WebState> {
     Router::new()
         .route("/api/push/vapid-public-key", get(get_vapid_public_key))
         .route(
@@ -101,9 +109,7 @@ async fn register_subscription(
     headers: HeaderMap,
     payload: Result<Json<SubscriptionPayload>, JsonRejection>,
 ) -> Result<Json<PushSubscriptionSettings>, ApiError> {
-    let payload = parse_json_body(payload, "invalid_subscription")?;
-    validate_subscription(&payload)?;
-    let SubscriptionPayload { endpoint, keys } = payload;
+    let SubscriptionPayload { endpoint, keys } = parse_subscription(payload)?;
     let user_agent = headers
         .get(header::USER_AGENT)
         .and_then(|value| value.to_str().ok())
@@ -123,9 +129,7 @@ async fn sync_subscription(
     Path(id): Path<String>,
     payload: Result<Json<SubscriptionPayload>, JsonRejection>,
 ) -> Result<Json<PushSubscriptionSettings>, ApiError> {
-    let payload = parse_json_body(payload, "invalid_subscription")?;
-    validate_subscription(&payload)?;
-    let SubscriptionPayload { endpoint, keys } = payload;
+    let SubscriptionPayload { endpoint, keys } = parse_subscription(payload)?;
     let settings = call_blocking(Arc::clone(&state.turn.db), move |db| {
         db.sync_push_subscription(&id, &endpoint, &keys.p256dh, &keys.auth)
     })
@@ -190,15 +194,14 @@ async fn send_test_notification(
         })?;
 
     let payload = PushPayload::test_notification();
-    let outcome =
-        deliver_to_subscription(&state.turn.db, &state.push, &keys, subscription, &payload).await;
-    let status = match outcome {
-        PushSendOutcome::Sent => "sent",
-        PushSendOutcome::Gone => "gone",
-        PushSendOutcome::AuthMismatch { .. } | PushSendOutcome::Failed { .. } => {
-            return Err(api_error(StatusCode::BAD_GATEWAY, "push_delivery_failed"));
-        }
-    };
+    let status =
+        match deliver_to_subscription(&state.turn.db, &state.push, &keys, subscription, &payload)
+            .await
+        {
+            Ok(PushDelivery::Sent) => "sent",
+            Ok(PushDelivery::Gone) => "gone",
+            Err(_) => return Err(api_error(StatusCode::BAD_GATEWAY, "push_delivery_failed")),
+        };
     Ok(Json(json!({"status": status})))
 }
 
@@ -224,11 +227,13 @@ mod tests {
 
     use super::super::PushTransport;
     use super::super::payload::PushPayload;
-    use super::super::sender::{PushSendOutcome, PushSender, TestOutcome};
+    use super::super::sender::{PushDelivery, PushSendError, PushSender};
     use crate::web::{RunHub, WebState, build_router};
 
+    type Outcome = fn() -> Result<PushDelivery, PushSendError>;
+
     struct FixedSender {
-        outcome: TestOutcome,
+        outcome: Outcome,
         attempts: Mutex<Vec<(String, PushPayload)>>,
     }
 
@@ -239,12 +244,12 @@ mod tests {
             _keys: &VapidKeys,
             subscription: &PushSubscription,
             payload: &PushPayload,
-        ) -> PushSendOutcome {
+        ) -> Result<PushDelivery, PushSendError> {
             self.attempts
                 .lock()
                 .expect("attempts")
                 .push((subscription.settings.id.clone(), payload.clone()));
-            self.outcome.build()
+            (self.outcome)()
         }
     }
 
@@ -255,7 +260,7 @@ mod tests {
         sender: Arc<FixedSender>,
     }
 
-    fn fixture(outcome: TestOutcome) -> Fixture {
+    fn fixture(outcome: Outcome) -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config = test_config(dir.path().to_str().expect("utf8"));
         config
@@ -387,7 +392,7 @@ mod tests {
     #[tokio::test]
     async fn push_routes_require_bearer_authentication() {
         // Arrange
-        let fx = fixture(TestOutcome::Sent);
+        let fx = fixture(|| Ok(PushDelivery::Sent));
         let cases = [
             (Method::GET, "/api/push/vapid-public-key".to_string(), None),
             (
@@ -428,7 +433,7 @@ mod tests {
     #[tokio::test]
     async fn vapid_public_key_is_generated_once_as_uncompressed_point() {
         // Arrange
-        let fx = fixture(TestOutcome::Sent);
+        let fx = fixture(|| Ok(PushDelivery::Sent));
 
         // Act
         let first = fetch_public_key(&fx.router).await;
@@ -452,20 +457,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscription_registration_validates_input_and_hides_secrets() {
+    async fn subscription_registration_rejects_invalid_input() {
         // Arrange
-        let fx = fixture(TestOutcome::Sent);
+        let fx = fixture(|| Ok(PushDelivery::Sent));
         let endpoint = "https://push.example/secret-endpoint";
         let p256dh = "secret-p256dh";
         let auth = "secret-auth";
-
-        // Act / Assert: invalid payloads are rejected.
-        for body in [
+        let invalid_bodies = [
             subscription_body("http://push.example/a", p256dh, auth),
             subscription_body("not-a-url", p256dh, auth),
             subscription_body(endpoint, "", auth),
             subscription_body(endpoint, p256dh, "   "),
-        ] {
+        ];
+
+        // Act / Assert
+        for body in invalid_bodies {
             let (status, response) = call(
                 &fx.router,
                 Method::POST,
@@ -479,7 +485,18 @@ mod tests {
             assert_eq!(response["ok"], false);
             assert_eq!(response["error"], "invalid_subscription");
         }
+        assert_eq!(count_subscriptions(&fx.state), 0);
+    }
 
+    #[tokio::test]
+    async fn subscription_registration_hides_secrets_and_stores_user_agent() {
+        // Arrange
+        let fx = fixture(|| Ok(PushDelivery::Sent));
+        let endpoint = "https://push.example/secret-endpoint";
+        let p256dh = "secret-p256dh";
+        let auth = "secret-auth";
+
+        // Act
         let (status, response) = call(
             &fx.router,
             Method::POST,
@@ -527,7 +544,7 @@ mod tests {
     #[tokio::test]
     async fn post_upsert_and_put_sync_preserve_settings_without_creating_records() {
         // Arrange
-        let fx = fixture(TestOutcome::Sent);
+        let fx = fixture(|| Ok(PushDelivery::Sent));
         let created =
             register_subscription(&fx.router, "https://push.example/first", "key-1", "auth-1")
                 .await;
@@ -608,7 +625,7 @@ mod tests {
     #[tokio::test]
     async fn patch_updates_only_given_fields_and_reports_missing_subscription() {
         // Arrange
-        let fx = fixture(TestOutcome::Sent);
+        let fx = fixture(|| Ok(PushDelivery::Sent));
         let created =
             register_subscription(&fx.router, "https://push.example/patch", "key", "auth").await;
         let id = created["id"].as_str().expect("id");
@@ -656,7 +673,7 @@ mod tests {
     #[tokio::test]
     async fn deletes_are_idempotent_and_delete_all_removes_every_subscription() {
         // Arrange
-        let fx = fixture(TestOutcome::Sent);
+        let fx = fixture(|| Ok(PushDelivery::Sent));
         let first =
             register_subscription(&fx.router, "https://push.example/one", "key", "auth").await;
         let second =
@@ -720,7 +737,7 @@ mod tests {
     #[tokio::test]
     async fn test_notification_sends_fixed_payload_and_reports_sent() {
         // Arrange
-        let fx = fixture(TestOutcome::Sent);
+        let fx = fixture(|| Ok(PushDelivery::Sent));
         fetch_public_key(&fx.router).await;
         let created =
             register_subscription(&fx.router, "https://push.example/test", "key", "auth").await;
@@ -749,7 +766,7 @@ mod tests {
     #[tokio::test]
     async fn test_notification_gone_removes_subscription() {
         // Arrange
-        let fx = fixture(TestOutcome::Gone);
+        let fx = fixture(|| Ok(PushDelivery::Gone));
         fetch_public_key(&fx.router).await;
         let created =
             register_subscription(&fx.router, "https://push.example/gone", "key", "auth").await;
@@ -773,7 +790,11 @@ mod tests {
     #[tokio::test]
     async fn test_notification_failures_return_bad_gateway_and_keep_subscription() {
         // Arrange / Act / Assert
-        for outcome in [TestOutcome::AuthMismatch, TestOutcome::Failed] {
+        let failures: [Outcome; 2] = [
+            || Err(PushSendError::AuthRejected(401)),
+            || Err(PushSendError::HttpStatus(500)),
+        ];
+        for outcome in failures {
             let fx = fixture(outcome);
             fetch_public_key(&fx.router).await;
             let created =
@@ -796,11 +817,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_notification_without_keys_or_subscription_fails_without_sending() {
+    async fn test_notification_rejects_missing_subscription() {
         // Arrange
-        let fx = fixture(TestOutcome::Sent);
-        let (status, _) = send_test_notification(&fx.router, "missing").await;
+        let fx = fixture(|| Ok(PushDelivery::Sent));
+
+        // Act
+        let (status, response) = send_test_notification(&fx.router, "missing").await;
+
+        // Assert
         assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(response["error"], "not_found");
+        assert!(fx.sender.attempts.lock().expect("attempts").is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_notification_without_vapid_keys_fails_without_sending() {
+        // Arrange
+        let fx = fixture(|| Ok(PushDelivery::Sent));
         let stored = fx
             .state
             .db

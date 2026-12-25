@@ -9,6 +9,8 @@ use egopulse_core::error::StorageError;
 
 use super::Database;
 
+const SETTINGS_COLUMNS: &str =
+    "id, notify_turn_completed, notify_turn_failed, notify_pulse, show_preview";
 const SUBSCRIPTION_COLUMNS: &str = "id, endpoint, p256dh, auth, notify_turn_completed, notify_turn_failed, notify_pulse, show_preview";
 
 /// Settings of one push subscription, safe to expose outside storage.
@@ -33,7 +35,6 @@ pub struct PushSubscriptionSettingsPatch {
 }
 
 /// A stored push subscription including its delivery secrets.
-#[derive(Clone, PartialEq, Eq)]
 pub struct PushSubscription {
     pub endpoint: String,
     pub p256dh: String,
@@ -44,7 +45,6 @@ pub struct PushSubscription {
 impl fmt::Debug for PushSubscription {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PushSubscription")
-            .field("id", &self.settings.id)
             .field("endpoint", &"<redacted>")
             .field("p256dh", &"<redacted>")
             .field("auth", &"<redacted>")
@@ -88,19 +88,6 @@ fn row_to_subscription(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushSubscrip
     })
 }
 
-fn read_settings_locked(
-    tx: &rusqlite::Transaction<'_>,
-    id: &str,
-) -> Result<PushSubscriptionSettings, StorageError> {
-    tx.query_row(
-        "SELECT id, notify_turn_completed, notify_turn_failed, notify_pulse, show_preview
-         FROM push_subscriptions WHERE id = ?1",
-        params![id],
-        row_to_settings,
-    )
-    .map_err(Into::into)
-}
-
 fn read_vapid_keys(handle: &rusqlite::Connection) -> Result<Option<VapidKeys>, StorageError> {
     let keys = handle
         .query_row(
@@ -126,7 +113,7 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns [`StorageError`] if the database transaction fails.
+    /// Returns [`StorageError`] if the database write fails.
     pub fn register_push_subscription(
         &self,
         endpoint: &str,
@@ -134,44 +121,24 @@ impl Database {
         auth: &str,
         user_agent: &str,
     ) -> Result<PushSubscriptionSettings, StorageError> {
-        let mut conn = self.get_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let conn = self.get_conn()?;
         let now = chrono::Utc::now().to_rfc3339();
-        let existing_id: Option<String> = tx
-            .query_row(
-                "SELECT id FROM push_subscriptions WHERE endpoint = ?1",
-                params![endpoint],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let id = match existing_id {
-            Some(id) => {
-                tx.execute(
-                    "UPDATE push_subscriptions
-                     SET p256dh = ?2,
-                         auth = ?3,
-                         user_agent = ?4,
-                         updated_at = ?5
-                     WHERE id = ?1",
-                    params![&id, p256dh, auth, user_agent, &now],
-                )?;
-                id
-            }
-            None => {
-                let id = uuid::Uuid::new_v4().to_string();
-                tx.execute(
-                    "INSERT INTO push_subscriptions
-                         (id, endpoint, p256dh, auth, user_agent,
-                          notify_turn_completed, notify_turn_failed, notify_pulse,
-                          show_preview, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 1, 1, 1, 0, ?6, ?6)",
-                    params![&id, endpoint, p256dh, auth, user_agent, &now],
-                )?;
-                id
-            }
-        };
-        let settings = read_settings_locked(&tx, &id)?;
-        tx.commit()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let settings = conn.query_row(
+            &format!(
+                "INSERT INTO push_subscriptions
+                     (id, endpoint, p256dh, auth, user_agent, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+                 ON CONFLICT(endpoint) DO UPDATE SET
+                     p256dh = excluded.p256dh,
+                     auth = excluded.auth,
+                     user_agent = excluded.user_agent,
+                     updated_at = excluded.updated_at
+                 RETURNING {SETTINGS_COLUMNS}"
+            ),
+            params![&id, endpoint, p256dh, auth, user_agent, &now],
+            row_to_settings,
+        )?;
         Ok(settings)
     }
 
@@ -194,31 +161,27 @@ impl Database {
     ) -> Result<PushSubscriptionSettings, StorageError> {
         let mut conn = self.get_conn()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let exists: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM push_subscriptions WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if exists.is_none() {
-            return Err(StorageError::NotFound(format!("push_subscription:{id}")));
-        }
         let now = chrono::Utc::now().to_rfc3339();
         tx.execute(
             "DELETE FROM push_subscriptions WHERE endpoint = ?1 AND id <> ?2",
             params![endpoint, id],
         )?;
-        tx.execute(
-            "UPDATE push_subscriptions
-             SET endpoint = ?2,
-                 p256dh = ?3,
-                 auth = ?4,
-                 updated_at = ?5
-             WHERE id = ?1",
-            params![id, endpoint, p256dh, auth, &now],
-        )?;
-        let settings = read_settings_locked(&tx, id)?;
+        let settings = tx
+            .query_row(
+                &format!(
+                    "UPDATE push_subscriptions
+                     SET endpoint = ?2,
+                         p256dh = ?3,
+                         auth = ?4,
+                         updated_at = ?5
+                     WHERE id = ?1
+                     RETURNING {SETTINGS_COLUMNS}"
+                ),
+                params![id, endpoint, p256dh, auth, &now],
+                row_to_settings,
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(format!("push_subscription:{id}")))?;
         tx.commit()?;
         Ok(settings)
     }
@@ -228,37 +191,38 @@ impl Database {
     /// # Errors
     ///
     /// Returns [`StorageError::NotFound`] when `id` does not exist, or another
-    /// [`StorageError`] if the transaction fails.
+    /// [`StorageError`] if the database write fails.
     pub fn update_push_subscription_settings(
         &self,
         id: &str,
         patch: PushSubscriptionSettingsPatch,
     ) -> Result<PushSubscriptionSettings, StorageError> {
-        let mut conn = self.get_conn()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let conn = self.get_conn()?;
         let now = chrono::Utc::now().to_rfc3339();
-        let changed = tx.execute(
-            "UPDATE push_subscriptions
-             SET notify_turn_completed = COALESCE(?2, notify_turn_completed),
-                 notify_turn_failed = COALESCE(?3, notify_turn_failed),
-                 notify_pulse = COALESCE(?4, notify_pulse),
-                 show_preview = COALESCE(?5, show_preview),
-                 updated_at = ?6
-             WHERE id = ?1",
-            params![
-                id,
-                patch.notify_turn_completed,
-                patch.notify_turn_failed,
-                patch.notify_pulse,
-                patch.show_preview,
-                &now
-            ],
-        )?;
-        if changed == 0 {
-            return Err(StorageError::NotFound(format!("push_subscription:{id}")));
-        }
-        let settings = read_settings_locked(&tx, id)?;
-        tx.commit()?;
+        let settings = conn
+            .query_row(
+                &format!(
+                    "UPDATE push_subscriptions
+                     SET notify_turn_completed = COALESCE(?2, notify_turn_completed),
+                         notify_turn_failed = COALESCE(?3, notify_turn_failed),
+                         notify_pulse = COALESCE(?4, notify_pulse),
+                         show_preview = COALESCE(?5, show_preview),
+                         updated_at = ?6
+                     WHERE id = ?1
+                     RETURNING {SETTINGS_COLUMNS}"
+                ),
+                params![
+                    id,
+                    patch.notify_turn_completed,
+                    patch.notify_turn_failed,
+                    patch.notify_pulse,
+                    patch.show_preview,
+                    &now
+                ],
+                row_to_settings,
+            )
+            .optional()?
+            .ok_or_else(|| StorageError::NotFound(format!("push_subscription:{id}")))?;
         Ok(settings)
     }
 

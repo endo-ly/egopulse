@@ -44,12 +44,12 @@ pub(super) enum PushSendError {
     InvalidHeader(#[source] axum::http::header::InvalidHeaderValue),
     #[error("http request failed: {}", error_chain(.0))]
     Http(#[source] reqwest::Error),
+    #[error("push service rejected VAPID authentication: HTTP {0}")]
+    AuthRejected(u16),
     #[error("push service returned HTTP {0}")]
     HttpStatus(u16),
     #[error("push delivery timed out")]
     Timeout,
-    #[error("push transport is unavailable")]
-    Unavailable,
 }
 
 /// Joins an error with its sources, because reqwest keeps the cause of a
@@ -61,13 +61,11 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         .join(": ")
 }
 
-/// Classification of one delivery attempt for a subscription.
-#[derive(Debug)]
-pub(super) enum PushSendOutcome {
+/// Successful delivery classification for one subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PushDelivery {
     Sent,
     Gone,
-    AuthMismatch { status: u16 },
-    Failed { reason: PushSendError },
 }
 
 #[async_trait]
@@ -77,7 +75,7 @@ pub(super) trait PushSender: Send + Sync {
         keys: &VapidKeys,
         subscription: &PushSubscription,
         payload: &PushPayload,
-    ) -> PushSendOutcome;
+    ) -> Result<PushDelivery, PushSendError>;
 }
 
 /// Generates a VAPID key pair in the text form stored in the database.
@@ -109,13 +107,16 @@ impl HttpPushSender {
             .build()?;
         Ok(Self { client })
     }
+}
 
-    async fn send_inner(
+#[async_trait]
+impl PushSender for HttpPushSender {
+    async fn send(
         &self,
         keys: &VapidKeys,
         subscription: &PushSubscription,
         payload: &PushPayload,
-    ) -> Result<PushSendOutcome, PushSendError> {
+    ) -> Result<PushDelivery, PushSendError> {
         let private_bytes = URL_SAFE_NO_PAD
             .decode(&keys.private_key)
             .map_err(PushSendError::InvalidVapidPrivateKey)?;
@@ -171,52 +172,11 @@ impl HttpPushSender {
             .await
             .map_err(|error| PushSendError::Http(error.without_url()))?;
         let status = response.status().as_u16();
-        Ok(match status {
-            200..=299 => PushSendOutcome::Sent,
-            404 | 410 => PushSendOutcome::Gone,
-            401 | 403 => PushSendOutcome::AuthMismatch { status },
-            _ => PushSendOutcome::Failed {
-                reason: PushSendError::HttpStatus(status),
-            },
-        })
-    }
-}
-
-#[async_trait]
-impl PushSender for HttpPushSender {
-    async fn send(
-        &self,
-        keys: &VapidKeys,
-        subscription: &PushSubscription,
-        payload: &PushPayload,
-    ) -> PushSendOutcome {
-        match self.send_inner(keys, subscription, payload).await {
-            Ok(outcome) => outcome,
-            Err(reason) => PushSendOutcome::Failed { reason },
-        }
-    }
-}
-
-/// Copyable delivery result that fake senders turn into a [`PushSendOutcome`].
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(super) enum TestOutcome {
-    Sent,
-    Gone,
-    AuthMismatch,
-    Failed,
-}
-
-#[cfg(test)]
-impl TestOutcome {
-    pub(super) fn build(self) -> PushSendOutcome {
-        match self {
-            Self::Sent => PushSendOutcome::Sent,
-            Self::Gone => PushSendOutcome::Gone,
-            Self::AuthMismatch => PushSendOutcome::AuthMismatch { status: 401 },
-            Self::Failed => PushSendOutcome::Failed {
-                reason: PushSendError::HttpStatus(500),
-            },
+        match status {
+            200..=299 => Ok(PushDelivery::Sent),
+            404 | 410 => Ok(PushDelivery::Gone),
+            401 | 403 => Err(PushSendError::AuthRejected(status)),
+            _ => Err(PushSendError::HttpStatus(status)),
         }
     }
 }
@@ -304,7 +264,7 @@ mod tests {
         let outcome = sender.send(&keys, &subscription, &expected_payload).await;
 
         // Assert
-        assert!(matches!(outcome, PushSendOutcome::Sent));
+        assert!(matches!(outcome, Ok(PushDelivery::Sent)));
         let requests = server.received_requests().await.expect("requests");
         assert_eq!(requests.len(), 1);
         let request = &requests[0];
@@ -367,7 +327,7 @@ mod tests {
             .await;
 
         // Assert
-        assert!(matches!(outcome, PushSendOutcome::Sent));
+        assert!(matches!(outcome, Ok(PushDelivery::Sent)));
         let requests = server.received_requests().await.expect("requests");
         assert!(!requests[0].headers.contains_key("topic"));
         assert_eq!(header(&requests[0].headers, "urgency"), "normal");
@@ -398,12 +358,7 @@ mod tests {
             .await;
 
         // Assert
-        assert!(matches!(
-            outcome,
-            PushSendOutcome::Failed {
-                reason: PushSendError::HttpStatus(302)
-            }
-        ));
+        assert!(matches!(outcome, Err(PushSendError::HttpStatus(302))));
         let requests = server.received_requests().await.expect("requests");
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].url.path(), "/redirect");
@@ -425,19 +380,16 @@ mod tests {
                 .send(&keys, &subscription, &PushPayload::test_notification())
                 .await;
             match status {
-                200..=299 => assert!(matches!(outcome, PushSendOutcome::Sent), "status {status}"),
-                404 | 410 => assert!(matches!(outcome, PushSendOutcome::Gone), "status {status}"),
+                200..=299 => {
+                    assert!(matches!(outcome, Ok(PushDelivery::Sent)), "status {status}")
+                }
+                404 | 410 => assert!(matches!(outcome, Ok(PushDelivery::Gone)), "status {status}"),
                 401 | 403 => assert!(
-                    matches!(outcome, PushSendOutcome::AuthMismatch { status: actual } if actual == status),
+                    matches!(outcome, Err(PushSendError::AuthRejected(actual)) if actual == status),
                     "status {status}"
                 ),
                 _ => assert!(
-                    matches!(
-                        outcome,
-                        PushSendOutcome::Failed {
-                            reason: PushSendError::HttpStatus(actual)
-                        } if actual == status
-                    ),
+                    matches!(outcome, Err(PushSendError::HttpStatus(actual)) if actual == status),
                     "status {status}"
                 ),
             }
@@ -461,10 +413,9 @@ mod tests {
             .await;
 
         // Assert
-        let PushSendOutcome::Failed { reason } = outcome else {
+        let Err(reason @ PushSendError::Http(_)) = outcome else {
             panic!("expected failure, got {outcome:?}");
         };
-        assert!(matches!(reason, PushSendError::Http(_)));
         let message = reason.to_string();
         assert!(message.to_lowercase().contains("refused"), "{message}");
         assert!(!message.contains(&endpoint), "{message}");

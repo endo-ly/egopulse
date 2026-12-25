@@ -679,7 +679,7 @@ async fn persist_origin_terminal_reason(
     let identifier = origin_id.clone();
     let reason = reason.to_string();
 
-    let _ = retry_durable_storage_write(
+    retry_durable_storage_write(
         state,
         &identifier,
         "upsert_turn_origin",
