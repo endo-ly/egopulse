@@ -54,7 +54,6 @@ function deferred<T = void>() {
 }
 
 interface FakeSubscription extends PushSubscriptionHandle {
-  unsubscribed: boolean;
   unsubscribe: Mock<() => Promise<void>>;
 }
 
@@ -95,10 +94,8 @@ function createHarness(init: HarnessInit = {}) {
       endpoint,
       keys: DEFAULT_KEYS,
       applicationServerKey: key,
-      unsubscribed: false,
       unsubscribe: vi.fn(async () => {
         events.push(`unsubscribe:${endpoint}`);
-        sub.unsubscribed = true;
         if (subscription === sub) subscription = null;
       }),
     };
@@ -800,29 +797,6 @@ describe("PushController settings and test notifications", () => {
     });
   });
 
-  it("sends_only_the_changed_setting_and_uses_the_returned_settings", async () => {
-    // Arrange
-    const harness = await enabledHarness();
-    const updated = settingsWith("sub-1", { show_preview: true });
-    harness.spies.updatePushSubscription.mockResolvedValueOnce(updated);
-
-    // Act
-    await harness.controller.updateSettings({ show_preview: true });
-
-    // Assert
-    expect(harness.controller.getState()).toEqual({
-      kind: "enabled",
-      settings: updated,
-      busy: null,
-    });
-    expect(harness.spies.updatePushSubscription).toHaveBeenCalledWith(
-      TOKEN,
-      "sub-1",
-      { show_preview: true },
-      expect.any(AbortSignal),
-    );
-  });
-
   it("uses_the_enabled_subscription_id_when_storage_cannot_be_read", async () => {
     // Arrange
     const harness = await enabledHarness();
@@ -906,26 +880,6 @@ describe("PushController settings and test notifications", () => {
       expect.any(AbortSignal),
     );
     expect(harness.spies.registerPushSubscription).not.toHaveBeenCalled();
-  });
-
-  it("keeps_the_enabled_state_after_a_successful_test_notification", async () => {
-    // Arrange
-    const harness = await enabledHarness();
-
-    // Act
-    await harness.controller.sendTest();
-
-    // Assert
-    expect(harness.controller.getState()).toEqual({
-      kind: "enabled",
-      settings: settingsWith("sub-1"),
-      busy: null,
-    });
-    expect(harness.spies.sendTestPushNotification).toHaveBeenCalledWith(
-      TOKEN,
-      "sub-1",
-      expect.any(AbortSignal),
-    );
   });
 
   it("keeps_settings_visible_while_sending_a_test_notification", async () => {

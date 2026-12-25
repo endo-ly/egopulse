@@ -4,16 +4,13 @@ import swSource from "../../../../public/sw.js?raw";
 
 class FakePort {
   onmessage: ((event: { data: unknown }) => void) | null = null;
-  closed = false;
   peer: FakePort | null = null;
 
   postMessage(data: unknown): void {
     this.peer?.onmessage?.({ data });
   }
 
-  close(): void {
-    this.closed = true;
-  }
+  close(): void {}
 }
 
 class FakeMessageChannel {
@@ -32,7 +29,6 @@ interface FakeClient {
   autoReply: boolean;
   reply: { chat_id: number | null };
   messages: unknown[];
-  transferredPorts: FakePort[];
   postMessage: Mock;
   focus: Mock<() => Promise<void>>;
 }
@@ -70,16 +66,12 @@ function makeClient(
     autoReply: options.autoReply ?? true,
     reply: { chat_id: options.chatId ?? null },
     messages: [],
-    transferredPorts: [],
     postMessage: vi.fn(),
     focus: vi.fn(async () => {}),
   };
   client.postMessage = vi.fn((message: unknown, transfer?: FakePort[]) => {
     client.messages.push(message);
-    if (transfer?.[0]) {
-      client.transferredPorts.push(transfer[0]);
-      if (client.autoReply) transfer[0].postMessage(client.reply);
-    }
+    if (client.autoReply) transfer?.[0]?.postMessage(client.reply);
   });
   return client;
 }

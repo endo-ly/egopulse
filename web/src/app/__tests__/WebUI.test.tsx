@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setUnsavedChanges } from "../../shared/lib/unsaved";
+import { createFakeServiceWorkerContainer } from "../../shared/push/__tests__/fakeServiceWorkerContainer";
 import { WebUI } from "../WebUI";
 
 // The screens themselves fetch and stream; this test only exercises how the
@@ -93,26 +94,12 @@ vi.mock("../../shared/api/sessions", () => ({
 }));
 
 function stubServiceWorkerContainer() {
-  const listeners = new Set<(event: MessageEvent) => void>();
-  const container = {
-    addEventListener: vi.fn((type: string, listener: (event: MessageEvent) => void) => {
-      if (type === "message") listeners.add(listener);
-    }),
-    removeEventListener: vi.fn((type: string, listener: (event: MessageEvent) => void) => {
-      if (type === "message") listeners.delete(listener);
-    }),
-  };
+  const worker = createFakeServiceWorkerContainer();
   Object.defineProperty(globalThis.navigator, "serviceWorker", {
     configurable: true,
-    value: container,
+    value: worker.container,
   });
-  return {
-    dispatch(data: unknown, ports: { postMessage: (data: unknown) => void }[] = []) {
-      for (const listener of [...listeners]) {
-        listener({ data, ports } as unknown as MessageEvent);
-      }
-    },
-  };
+  return worker;
 }
 
 function queryActiveChatId(serviceWorker: ReturnType<typeof stubServiceWorkerContainer>) {

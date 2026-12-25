@@ -15,6 +15,11 @@ function requireServiceWorkerContainer(): ServiceWorkerContainer {
   return container;
 }
 
+/** Registering an already registered worker returns the existing registration. */
+async function registerServiceWorker(): Promise<void> {
+  await requireServiceWorkerContainer().register("/sw.js");
+}
+
 function notificationApi(): typeof Notification | null {
   const value = (globalThis as { Notification?: typeof Notification }).Notification;
   return value ?? null;
@@ -53,9 +58,7 @@ export function createBrowserPlatform(): PushPlatform {
       if (!notification) return "default";
       return notification.requestPermission();
     },
-    registerServiceWorker: async () => {
-      await requireServiceWorkerContainer().register("/sw.js");
-    },
+    registerServiceWorker,
     getSubscription: async () => {
       const container = requireServiceWorkerContainer();
       const registration = await container.getRegistration();
@@ -64,10 +67,8 @@ export function createBrowserPlatform(): PushPlatform {
       return subscription ? toHandle(subscription) : null;
     },
     subscribe: async (applicationServerKey: Uint8Array) => {
-      const container = requireServiceWorkerContainer();
-      const existing = await container.getRegistration();
-      if (!existing) await container.register("/sw.js");
-      const registration = await container.ready;
+      await registerServiceWorker();
+      const registration = await requireServiceWorkerContainer().ready;
       const subscription = await registration.pushManager.subscribe({
         userVisibleOnly: true,
         applicationServerKey: applicationServerKey.slice(),

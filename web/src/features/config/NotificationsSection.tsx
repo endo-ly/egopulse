@@ -93,7 +93,7 @@ function SettingsRows({
 
 function BusyStatus({ operation }: { operation: PushBusyOperation }) {
   return (
-    <div className="notification-status" aria-live="polite">
+    <div className="inline-status" aria-live="polite">
       <Spinner size="sm" />
       <span>{BUSY_LABELS[operation]}</span>
     </div>
@@ -103,7 +103,7 @@ function BusyStatus({ operation }: { operation: PushBusyOperation }) {
 function StateBody({ state }: { state: PushState }) {
   if (state.kind === "checking") {
     return (
-      <div className="notification-status" aria-live="polite">
+      <div className="inline-status" aria-live="polite">
         <Spinner size="sm" />
         <span>Checking this device…</span>
       </div>
