@@ -1582,6 +1582,8 @@
 
     .config-section-head {
       flex-direction: column;
+      /* Chrome shifts the scroll position on every relayout around a wrapping column. */
+      flex-wrap: nowrap;
       align-items: flex-start;
     }
 
