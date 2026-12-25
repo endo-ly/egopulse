@@ -20,7 +20,7 @@ use crate::turn::observer::TurnObserverRegistry;
 use crate::turn::scheduler::{ActiveTurnTracker, TurnScheduler, TurnTracker};
 use egopulse_core::assets::AssetStore;
 use egopulse_core::config::{Config, ConfigManager};
-use egopulse_core::conversation::{ConversationEventBus, ConversationScope};
+use egopulse_core::conversation::{ConversationEventBus, ConversationScope, NotificationEventBus};
 use egopulse_core::observability::status::RuntimeStatus;
 use egopulse_core::ports::TurnSupervisor;
 use egopulse_core::ports::channel::{ChannelAdapter, ChannelDirectory};
@@ -254,6 +254,7 @@ pub fn build_state_with_config(
         usage_calibrator: Arc::new(UsageCalibrator::new()),
         active_turns: Arc::new(ActiveTurnTracker::new()),
         conversation_events: Arc::new(ConversationEventBus::default()),
+        notification_events: Arc::new(NotificationEventBus::default()),
         turn_scheduler: Arc::new(TurnScheduler::new()),
         turn_tracker: Arc::new(TurnTracker::new()),
         turn_observers: Arc::new(TurnObserverRegistry::new()),

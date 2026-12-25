@@ -8,7 +8,7 @@ use egopulse_core::error::StorageError;
 ///
 /// スキーマを変更する際はこの値をインクリメントし、
 /// `run_migrations` に対応する `if version < N` ブロックを追加する。
-pub(super) const SCHEMA_VERSION: i64 = 29;
+pub(super) const SCHEMA_VERSION: i64 = 30;
 
 /// `db_meta` に格納されたスキーマバージョンを読み取る。
 ///
@@ -1446,6 +1446,39 @@ pub(super) fn run_migrations(conn: &Connection) -> Result<(), StorageError> {
         set_schema_version_in_tx(&tx, 29, "normalize persisted message taxonomy")?;
         tx.commit()?;
         version = 29;
+    }
+
+    if version < 30 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS push_subscriptions (
+                id TEXT PRIMARY KEY,
+                endpoint TEXT NOT NULL UNIQUE,
+                p256dh TEXT NOT NULL,
+                auth TEXT NOT NULL,
+                user_agent TEXT NOT NULL,
+                notify_turn_completed INTEGER NOT NULL DEFAULT 1
+                    CHECK (notify_turn_completed IN (0, 1)),
+                notify_turn_failed INTEGER NOT NULL DEFAULT 1
+                    CHECK (notify_turn_failed IN (0, 1)),
+                notify_pulse INTEGER NOT NULL DEFAULT 1
+                    CHECK (notify_pulse IN (0, 1)),
+                show_preview INTEGER NOT NULL DEFAULT 0
+                    CHECK (show_preview IN (0, 1)),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS vapid_keys (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                private_key TEXT NOT NULL,
+                public_key TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );",
+        )?;
+        set_schema_version_in_tx(&tx, 30, "add push subscriptions and VAPID keys")?;
+        tx.commit()?;
+        version = 30;
     }
 
     debug_assert_eq!(version, SCHEMA_VERSION, "all migrations applied");
@@ -4101,7 +4134,7 @@ mod tests {
         super::run_migrations(&conn).expect("migrate v27 to v28");
 
         // Assert: existing events keep defaults for the new recall columns.
-        assert_eq!(schema_version(&conn), 29);
+        assert_eq!(schema_version(&conn), super::SCHEMA_VERSION);
         let (legacy_kind, legacy_sender): (String, String) = conn
             .query_row(
                 "SELECT message_kind, sender_kind FROM messages WHERE id = 'msg-tool'",
@@ -4183,7 +4216,7 @@ mod tests {
         super::run_migrations(&conn).expect("migrate v28 to v29");
 
         // Assert
-        assert_eq!(schema_version(&conn), 29);
+        assert_eq!(schema_version(&conn), super::SCHEMA_VERSION);
         let agent_send: (String, String) = conn
             .query_row(
                 "SELECT sender_kind, message_kind FROM messages WHERE id = 'agent-send'",
@@ -4221,6 +4254,64 @@ mod tests {
             )
             .expect("ordinary row");
         assert_eq!(ordinary_content, "literal [tool_call] read");
+    }
+
+    #[test]
+    fn migration_v29_to_v30_adds_push_tables_and_single_vapid_constraint() {
+        // Arrange: a v29 database without the push tables.
+        let conn = rusqlite::Connection::open_in_memory().expect("conn");
+        super::run_migrations(&conn).expect("fresh migrations");
+        conn.execute_batch(
+            "DROP TABLE push_subscriptions;
+             DROP TABLE vapid_keys;
+             UPDATE db_meta SET value = '29' WHERE key = 'schema_version';",
+        )
+        .expect("seed v29");
+
+        // Act
+        super::run_migrations(&conn).expect("migrate v29 to v30");
+
+        // Assert: both tables exist and the VAPID table accepts one row only.
+        assert_eq!(schema_version(&conn), super::SCHEMA_VERSION);
+        conn.execute(
+            "INSERT INTO vapid_keys (id, private_key, public_key, created_at)
+             VALUES (1, 'private', 'public', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("insert first vapid row");
+        let second_vapid = conn.execute(
+            "INSERT INTO vapid_keys (id, private_key, public_key, created_at)
+             VALUES (2, 'private-2', 'public-2', '2026-01-01T00:00:00Z')",
+            [],
+        );
+        assert!(second_vapid.is_err(), "vapid_keys must hold a single row");
+        conn.execute(
+            "INSERT INTO push_subscriptions
+                 (id, endpoint, p256dh, auth, user_agent, created_at, updated_at)
+             VALUES ('sub-1', 'https://push.example/a', 'key', 'auth', 'agent', 't', 't')",
+            [],
+        )
+        .expect("insert push subscription");
+        let duplicate_endpoint = conn.execute(
+            "INSERT INTO push_subscriptions
+                 (id, endpoint, p256dh, auth, user_agent, created_at, updated_at)
+             VALUES ('sub-2', 'https://push.example/a', 'key', 'auth', 'agent', 't', 't')",
+            [],
+        );
+        assert!(duplicate_endpoint.is_err(), "endpoint must be unique");
+
+        // Assert: the secret database never gains web push storage.
+        let secret = rusqlite::Connection::open_in_memory().expect("secret conn");
+        super::run_secret_migrations(&secret).expect("secret migrations");
+        let push_tables: i64 = secret
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE name IN ('push_subscriptions', 'vapid_keys')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("secret push table count");
+        assert_eq!(push_tables, 0);
     }
 
     #[test]

@@ -116,6 +116,17 @@ pub struct RecoveredTurnRun {
     pub recovered_to: TurnRunState,
 }
 
+/// Result of a terminal Turn transition.
+///
+/// Carries the conversation id, the terminal state, and the id of the message
+/// that records the outcome in the conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnTerminalTransition {
+    pub chat_id: i64,
+    pub message_id: String,
+    pub state: TurnRunState,
+}
+
 /// Per-origin execution count rehydrated from `turn_runs` after a restart.
 /// The in-memory `TurnTracker` is
 /// rebuilt from these so a chain that already consumed turns before a crash
@@ -200,12 +211,14 @@ fn transition_locked(
 /// stay bounded by their runaway limits.
 ///
 /// The message id is derived from the Turn, so a repeated call inserts nothing.
+///
+/// Returns the conversation id and the deterministic failure entry id.
 fn record_turn_failure_locked(
     tx: &rusqlite::Transaction<'_>,
     turn_id: &str,
     public_message: &str,
     class: FailureClass,
-) -> Result<(), StorageError> {
+) -> Result<(i64, String), StorageError> {
     let (chat_id, root_with_request): (i64, bool) = tx.query_row(
         &format!(
             "SELECT chat_id,
@@ -217,9 +230,10 @@ fn record_turn_failure_locked(
         params![turn_id],
         |row| Ok((row.get(0)?, row.get::<_, Option<bool>>(1)?.unwrap_or(false))),
     )?;
+    let message_id = turn_failure_message_id(turn_id);
     let entry = FailureEntry {
         chat_id,
-        message_id: turn_failure_message_id(turn_id),
+        message_id: message_id.clone(),
         turn_id: Some(turn_id.to_string()),
         text: public_message.to_string(),
         event: SystemEventKind::TurnFailure,
@@ -231,7 +245,7 @@ fn record_turn_failure_locked(
         root_with_request.then_some(class),
         Some(&entry),
     )?;
-    Ok(())
+    Ok((chat_id, message_id))
 }
 
 /// Returns the deterministic id of the conversation entry for a failed Turn.
@@ -844,11 +858,18 @@ impl Database {
     /// id, and stamps `finished_at`. Allowed from `model_completed` (final
     /// response, no tools) and `tools_completed` (finalize after tools).
     ///
+    /// Returns the conversation id, terminal state, and final message id of the
+    /// completed Turn.
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError::Conflict`] when the current state cannot
     /// finalize.
-    pub fn complete_turn(&self, turn_id: &str, final_message_id: &str) -> Result<(), StorageError> {
+    pub fn complete_turn(
+        &self,
+        turn_id: &str,
+        final_message_id: &str,
+    ) -> Result<TurnTerminalTransition, StorageError> {
         let mut conn = self.get_conn()?;
         let tx = conn.transaction()?;
         let current = read_state_locked(&tx, turn_id)?;
@@ -861,7 +882,7 @@ impl Database {
             )));
         }
         let now = chrono::Utc::now().to_rfc3339();
-        tx.execute(
+        let chat_id: i64 = tx.query_row(
             "UPDATE turn_runs
              SET state = 'completed',
                  final_message_id = ?2,
@@ -869,11 +890,17 @@ impl Database {
                  updated_at = ?3,
                  error_kind = NULL,
                  error_message = NULL
-             WHERE turn_id = ?1",
+             WHERE turn_id = ?1
+             RETURNING chat_id",
             params![turn_id, final_message_id, &now],
+            |row| row.get(0),
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(TurnTerminalTransition {
+            chat_id,
+            message_id: final_message_id.to_string(),
+            state: TurnRunState::Completed,
+        })
     }
 
     /// Terminates the Turn as `failed` or `uncertain` with a sanitized error
@@ -893,6 +920,9 @@ impl Database {
     /// `failure.diagnostic` goes to `turn_runs`; `failure.public` goes to the
     /// conversation and must be safe for a user to read.
     ///
+    /// Returns the conversation id, terminal state, and failure message id of
+    /// the failed Turn.
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError::Conflict`] when the row is already terminal, or
@@ -902,7 +932,7 @@ impl Database {
         turn_id: &str,
         to: TurnRunState,
         failure: super::TurnFailure,
-    ) -> Result<(), StorageError> {
+    ) -> Result<TurnTerminalTransition, StorageError> {
         if !matches!(to, TurnRunState::Failed | TurnRunState::Uncertain) {
             return Err(StorageError::InvalidInput(format!(
                 "fail target must be failed or uncertain, got {to}"
@@ -933,9 +963,14 @@ impl Database {
                 &now
             ],
         )?;
-        record_turn_failure_locked(&tx, turn_id, &failure.public, failure.class)?;
+        let (chat_id, message_id) =
+            record_turn_failure_locked(&tx, turn_id, &failure.public, failure.class)?;
         tx.commit()?;
-        Ok(())
+        Ok(TurnTerminalTransition {
+            chat_id,
+            message_id,
+            state: to,
+        })
     }
 
     /// Atomically fails a turn **and** records the origin's terminal stop
@@ -957,6 +992,9 @@ impl Database {
     /// `GET /api/history` is written in this same transaction (see
     /// [`Self::fail_turn`]).
     ///
+    /// Returns `None` when the Turn was already terminal and only the origin
+    /// was updated; otherwise returns the terminal transition.
+    ///
     /// # Errors
     ///
     /// Returns [`StorageError`] if the transaction fails.
@@ -967,7 +1005,7 @@ impl Database {
         failure: super::TurnFailure,
         origin_id: &str,
         terminal_reason: &str,
-    ) -> Result<(), StorageError> {
+    ) -> Result<Option<TurnTerminalTransition>, StorageError> {
         if !matches!(to, TurnRunState::Failed | TurnRunState::Uncertain) {
             return Err(StorageError::InvalidInput(format!(
                 "fail target must be failed or uncertain, got {to}"
@@ -979,7 +1017,9 @@ impl Database {
 
         // Turn failure (idempotent for already-terminal turns).
         let current = read_state_locked(&tx, turn_id)?;
-        if !current.is_terminal() {
+        let transition = if current.is_terminal() {
+            None
+        } else {
             if !TurnRunState::can_transition(current, to) {
                 return Err(StorageError::Conflict(format!(
                     "fail rejected from state {current} to {to}"
@@ -1001,8 +1041,14 @@ impl Database {
                     &now
                 ],
             )?;
-            record_turn_failure_locked(&tx, turn_id, &failure.public, failure.class)?;
-        }
+            let (chat_id, message_id) =
+                record_turn_failure_locked(&tx, turn_id, &failure.public, failure.class)?;
+            Some(TurnTerminalTransition {
+                chat_id,
+                message_id,
+                state: to,
+            })
+        };
 
         // Origin terminal reason (idempotent upsert).
         tx.execute(
@@ -1015,7 +1061,7 @@ impl Database {
         )?;
 
         tx.commit()?;
-        Ok(())
+        Ok(transition)
     }
 
     /// Atomically terminates a durable Turn whose persisted request cannot be
@@ -1680,9 +1726,17 @@ mod tests {
         db.begin_turn_model_iteration(&turn_id, 2, "hash-2")
             .expect("begin iter 2");
         db.complete_turn_model(&turn_id).expect("complete model 2");
-        db.complete_turn(&turn_id, "final-1").expect("complete");
+        let transition = db.complete_turn(&turn_id, "final-1").expect("complete");
 
         // Assert
+        assert_eq!(
+            transition,
+            TurnTerminalTransition {
+                chat_id: 1,
+                message_id: "final-1".to_string(),
+                state: TurnRunState::Completed,
+            }
+        );
         let run = db.get_turn_run(&turn_id).expect("get");
         assert_eq!(run.state, TurnRunState::Completed);
         assert_eq!(run.final_message_id.as_deref(), Some("final-1"));
@@ -1770,14 +1824,23 @@ mod tests {
         commit_input(&db, &turn_id, &mut rev);
 
         // Act
-        db.fail_turn(
-            &turn_id,
-            TurnRunState::Failed,
-            TurnFailure::shared("llm_error", "boom"),
-        )
-        .expect("fail");
+        let transition = db
+            .fail_turn(
+                &turn_id,
+                TurnRunState::Failed,
+                TurnFailure::shared("llm_error", "boom"),
+            )
+            .expect("fail");
 
         // Assert
+        assert_eq!(
+            transition,
+            TurnTerminalTransition {
+                chat_id: 1,
+                message_id: format!("turn-failure:{turn_id}"),
+                state: TurnRunState::Failed,
+            }
+        );
         let run = db.get_turn_run(&turn_id).expect("get");
         assert_eq!(run.state, TurnRunState::Failed);
         assert_eq!(run.error_kind.as_deref(), Some("llm_error"));
@@ -2169,26 +2232,33 @@ mod tests {
         };
 
         // First call: fails the turn and terminates the origin.
-        db.fail_turn_and_terminate_origin(
-            &run.turn_id,
-            TurnRunState::Failed,
-            TurnFailure::shared("llm_error", "boom"),
-            "origin-idem",
-            "llm_failure",
-        )
-        .expect("first");
+        let first = db
+            .fail_turn_and_terminate_origin(
+                &run.turn_id,
+                TurnRunState::Failed,
+                TurnFailure::shared("llm_error", "boom"),
+                "origin-idem",
+                "llm_failure",
+            )
+            .expect("first");
 
         // Second call: the turn is already terminal (skipped), origin upsert
         // is idempotent. Must not error.
-        db.fail_turn_and_terminate_origin(
-            &run.turn_id,
-            TurnRunState::Failed,
-            TurnFailure::shared("llm_error", "boom"),
-            "origin-idem",
-            "llm_failure",
-        )
-        .expect("idempotent retry");
+        let second = db
+            .fail_turn_and_terminate_origin(
+                &run.turn_id,
+                TurnRunState::Failed,
+                TurnFailure::shared("llm_error", "boom"),
+                "origin-idem",
+                "llm_failure",
+            )
+            .expect("idempotent retry");
 
+        let first = first.expect("first call transitions the turn");
+        assert_eq!(first.chat_id, 1);
+        assert_eq!(first.state, TurnRunState::Failed);
+        assert_eq!(first.message_id, format!("turn-failure:{}", run.turn_id));
+        assert!(second.is_none(), "already-terminal turn has no transition");
         assert_eq!(state(&db, &run.turn_id), TurnRunState::Failed);
     }
 

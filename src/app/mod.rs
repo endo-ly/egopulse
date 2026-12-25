@@ -16,7 +16,7 @@ use egopulse_core::builtin_skills::expand_builtin_skills;
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use egopulse_core::config::BotId;
 use egopulse_core::config::{Config, ConfigManager};
-use egopulse_core::conversation::ConversationEventBus;
+use egopulse_core::conversation::{ConversationEventBus, NotificationEventBus};
 use egopulse_core::error::{ChannelError, EgoPulseError};
 use egopulse_core::observability::metrics;
 use egopulse_core::observability::status::{ChannelState, RuntimeStatus};
@@ -215,6 +215,7 @@ impl Foundation {
             usage_calibrator: Arc::new(UsageCalibrator::new()),
             active_turns: Arc::new(ActiveTurnTracker::new()),
             conversation_events: Arc::new(ConversationEventBus::default()),
+            notification_events: Arc::new(NotificationEventBus::default()),
             turn_scheduler: Arc::new(TurnScheduler::new()),
             turn_tracker: Arc::new(TurnTracker::new()),
             turn_observers: Arc::new(TurnObserverRegistry::new()),

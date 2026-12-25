@@ -38,34 +38,65 @@ pub struct ConversationChanged {
     pub chat_id: i64,
 }
 
-/// In-process fan-out for [`ConversationChanged`] notifications.
-pub struct ConversationEventBus {
-    sender: broadcast::Sender<ConversationChanged>,
+/// In-process fan-out for cloned events of type `T`.
+///
+/// A slow receiver detects dropped events through the lagged error returned by
+/// the [`broadcast::Receiver`]; the bus does not buffer history or replay.
+pub struct BroadcastEventBus<T> {
+    sender: broadcast::Sender<T>,
 }
 
-impl ConversationEventBus {
+impl<T: Clone> BroadcastEventBus<T> {
     /// Creates a bus with room for `capacity` unread events per subscriber.
     pub fn new(capacity: usize) -> Self {
         let (sender, _) = broadcast::channel(capacity);
         Self { sender }
     }
 
-    /// Publishes a change notification. Dropped when nobody is listening.
-    pub fn publish(&self, event: ConversationChanged) {
+    /// Publishes an event. Dropped when nobody is listening.
+    pub fn publish(&self, event: T) {
         let _ = self.sender.send(event);
     }
 
-    /// Subscribes to future change notifications.
-    pub fn subscribe(&self) -> broadcast::Receiver<ConversationChanged> {
+    /// Subscribes to future events. Lagged receivers discover missed events
+    /// from their next receive result.
+    pub fn subscribe(&self) -> broadcast::Receiver<T> {
         self.sender.subscribe()
     }
 }
 
-impl Default for ConversationEventBus {
+impl<T: Clone> Default for BroadcastEventBus<T> {
     fn default() -> Self {
         Self::new(256)
     }
 }
+
+/// In-process fan-out for [`ConversationChanged`] notifications.
+pub type ConversationEventBus = BroadcastEventBus<ConversationChanged>;
+
+/// Meaning-level notification kinds emitted when a durable event completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationKind {
+    TurnCompleted,
+    TurnFailed,
+    PulseNotify,
+}
+
+/// Notification that a user-visible event completed in a conversation.
+///
+/// Carries identities only: notification text is built from storage by the
+/// consumer. The scope is part of the event so a consumer can discard secret
+/// conversations before reading any content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationEvent {
+    pub kind: NotificationKind,
+    pub scope: ConversationScope,
+    pub chat_id: i64,
+    pub message_id: String,
+}
+
+/// In-process fan-out for [`NotificationEvent`] notifications.
+pub type NotificationEventBus = BroadcastEventBus<NotificationEvent>;
 
 /// Identifies the external conversation surface mapped to a persisted session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

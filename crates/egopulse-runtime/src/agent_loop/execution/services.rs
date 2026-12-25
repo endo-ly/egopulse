@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use crate::llm::LlmProvider;
 use crate::tools::ToolRegistry;
 use egopulse_core::config::{Config, ConfigManager, ResolvedLlmConfig};
-use egopulse_core::conversation::{ConversationEventBus, ConversationScope};
+use egopulse_core::conversation::{ConversationEventBus, ConversationScope, NotificationEventBus};
 use egopulse_core::error::EgoPulseError;
 use egopulse_core::skills::SkillManager;
 use egopulse_storage::memory::MemoryLoader;
@@ -40,6 +40,7 @@ pub struct TurnServices {
     pub assets: Arc<egopulse_core::assets::AssetStore>,
     pub usage_calibrator: Arc<crate::llm::calibration::UsageCalibrator>,
     pub conversation_events: Arc<ConversationEventBus>,
+    pub notification_events: Arc<NotificationEventBus>,
 }
 
 impl TurnServices {

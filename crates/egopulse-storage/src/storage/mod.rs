@@ -99,6 +99,7 @@ mod meta;
 mod metrics;
 mod migration;
 mod pulse;
+mod push;
 mod recall;
 mod recovery;
 mod sleep;
@@ -110,13 +111,18 @@ pub use metrics::{
     AgentActivity, FailureRecord, FailureSource, PulseIntentionUsage, SleepRunCount,
     SleepUsageMinute, ToolCallCount, TurnFact, UsageMinute,
 };
+pub use push::{
+    PushSubscription, PushSubscriptionSettings, PushSubscriptionSettingsPatch, VapidKeys,
+};
 pub use recall::{
     EpisodeSearchFilter, MessageSearchFilter, RecalledMessage, RollupSearchFilter, SearchTokens,
 };
 pub use recovery::{FailureEntry, Recovery, RecoveryPlan};
 pub use tool::{ClaimOutcome, ClaimParams, ReadOnlyToolOutcome, canonical_tool_input, input_hash};
 pub use turn::RecoveredOrigin;
-pub use turn::{AcceptOutcome, AcceptTurnParams, TurnRun, turn_failure_message_id};
+pub use turn::{
+    AcceptOutcome, AcceptTurnParams, TurnRun, TurnTerminalTransition, turn_failure_message_id,
+};
 
 /// Resolved storage endpoints for a conversation scope.
 ///
