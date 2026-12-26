@@ -1,6 +1,7 @@
 import { memo } from "react";
 import type { ChatMessage } from "../../shared/api/types";
 import { useCopyButton } from "../../shared/hooks/useCopyButton";
+import { Button } from "../../shared/ui/Button";
 import { MarkdownRenderer } from "../../shared/ui/MarkdownRenderer";
 import { MessageHeader } from "./MessageHeader";
 import { PulseTrace } from "./PulseTrace";
@@ -9,8 +10,11 @@ import type { PulseTraceData } from "./timelineEntries";
 
 export interface MessageBubbleProps {
   message: ChatMessage;
+  /** False when an earlier row of the same turn already names the sender. */
+  showHeader?: boolean;
   /** agent id → avatar object URL; assistant messages use it when present. */
   agentAvatars?: Record<string, string>;
+  agentLabels?: Record<string, string>;
   /** Folded activation trace when this message is a delivered Pulse output. */
   pulseTrace?: PulseTraceData;
   /** Bearer token used for attachment blobs and speech requests. */
@@ -23,7 +27,9 @@ export interface MessageBubbleProps {
 
 export const MessageBubble = memo(function MessageBubble({
   message,
+  showHeader = true,
   agentAvatars,
+  agentLabels,
   pulseTrace,
   authToken,
   chatId,
@@ -44,12 +50,15 @@ export const MessageBubble = memo(function MessageBubble({
 
   return (
     <div className={cls}>
-      <MessageHeader
-        senderId={message.sender_id}
-        senderKind={message.sender_kind}
-        timestamp={message.timestamp}
-        agentAvatars={agentAvatars}
-      />
+      {showHeader && (
+        <MessageHeader
+          senderId={message.sender_id}
+          senderKind={message.sender_kind}
+          timestamp={message.timestamp}
+          agentAvatars={agentAvatars}
+          agentLabels={agentLabels}
+        />
+      )}
       {pulseTrace && <PulseTrace trace={pulseTrace} authToken={authToken} />}
       <div className={isFailure ? "message-body run-error" : "message-body"}>
         {message.sender_kind === "assistant" ? (
@@ -65,8 +74,9 @@ export const MessageBubble = memo(function MessageBubble({
       )}
       {showCopy && (
         <div className="message-actions">
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="sm"
             className="message-action-btn message-copy-btn"
             data-feedback={copyLabel !== "Copy" ? "true" : undefined}
             aria-label={copyLabel === "Copy" ? "Copy response" : copyLabel}
@@ -74,7 +84,7 @@ export const MessageBubble = memo(function MessageBubble({
           >
             <CopyIcon />
             <span>{copyLabel}</span>
-          </button>
+          </Button>
           {speechChatId !== undefined && (
             <SpeechButton chatId={speechChatId} messageId={message.id} authToken={authToken ?? ""} />
           )}
@@ -87,8 +97,6 @@ export const MessageBubble = memo(function MessageBubble({
 function CopyIcon() {
   return (
     <svg
-      width="13"
-      height="13"
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"

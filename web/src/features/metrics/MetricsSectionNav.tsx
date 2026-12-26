@@ -57,14 +57,14 @@ export function MetricsSectionNav({ authToken, filters }: MetricsSectionNavProps
   };
 
   return (
-    <nav className="agent-section-nav" aria-label="Metrics sections">
-      <h2 className="section-title">SECTIONS</h2>
-      <ul className="context-list">
+    <nav className="context-nav" aria-label="Metrics sections">
+      <h2 className="eyebrow section-title">Sections</h2>
+      <ul className="row-list">
         {METRICS_SECTIONS.map((section) => {
           const summary = summaries[section.id];
           return (
             <li key={section.id}>
-              <button type="button" className="context-row" onClick={() => jump(section.id)}>
+              <button type="button" className="list-row context-row" onClick={() => jump(section.id)}>
                 <span className="context-icon">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                     {ICONS[section.id]}

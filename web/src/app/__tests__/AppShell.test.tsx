@@ -24,32 +24,31 @@ afterEach(() => {
 });
 
 describe("App shell", () => {
-  it("desktop_renders_sidebar_and_main_without_topbar", () => {
+  it("desktop_renders_sidebar_and_main_without_menu_button", () => {
     mockViewport(false);
     const { container } = render(<App />);
 
     expect(container.querySelector(".app-shell")).not.toBeNull();
     expect(container.querySelector(".sidebar")).not.toBeNull();
     expect(container.querySelector(".main")).not.toBeNull();
-    expect(container.querySelector(".topbar")).toBeNull();
+    expect(screen.queryByRole("button", { name: /open sidebar/i })).toBeNull();
     expect(container.querySelector(".sidebar")?.className).toContain("open");
   });
 
-  it("mobile_renders_slim_topbar_and_sidebar_overlay", () => {
+  it("mobile_renders_menu_button_and_sidebar_overlay", () => {
     mockViewport(true);
     const { container } = render(<App />);
 
     expect(container.querySelector(".app-shell")).not.toBeNull();
-    expect(container.querySelector(".topbar")).not.toBeNull();
     expect(container.querySelector(".main")).not.toBeNull();
 
     const sidebar = container.querySelector(".sidebar");
     expect(sidebar?.className).toContain("closed");
     expect(sidebar?.className).not.toContain("open");
 
-    expect(screen.queryByRole("button", { name: /toggle sidebar/i })).not.toBeNull();
+    expect(screen.queryByRole("button", { name: /open sidebar/i })).not.toBeNull();
 
-    fireEvent.click(screen.getByRole("button", { name: /toggle sidebar/i }));
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
 
     expect(container.querySelector(".sidebar")?.className).toContain("open");
     expect(container.querySelector(".sidebar-backdrop")).not.toBeNull();
@@ -98,7 +97,7 @@ describe("App shell", () => {
     );
     const sidebar = () => container.querySelector(".sidebar") as HTMLElement;
     const openSidebar = () =>
-      fireEvent.click(screen.getByRole("button", { name: /toggle sidebar/i }));
+      fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
 
     // Arrange: session tap
     openSidebar();
@@ -148,7 +147,7 @@ describe("App shell", () => {
     const { container } = render(<App />);
 
     // Arrange
-    fireEvent.click(screen.getByRole("button", { name: /toggle sidebar/i }));
+    fireEvent.click(screen.getByRole("button", { name: /open sidebar/i }));
     expect(container.querySelector(".sidebar")?.className).toContain("open");
 
     // Act
@@ -266,6 +265,20 @@ describe("App shell", () => {
     ).toContain("open");
   });
 
+  it("mobile_swipe_inside_a_dialog_leaves_the_sidebar_closed", () => {
+    // Arrange
+    mockViewport(true);
+    const { container } = render(<App main={<div role="dialog">Crop</div>} />);
+    const dialog = screen.getByRole("dialog");
+
+    // Act
+    fireEvent.touchStart(dialog, { touches: [{ clientX: 100, clientY: 300 }] });
+    fireEvent.touchEnd(dialog, { changedTouches: [{ clientX: 300, clientY: 300 }] });
+
+    // Assert
+    expect(container.querySelector(".sidebar")?.className).toContain("closed");
+  });
+
   it("mobile_vertical_scroll_does_not_toggle_sidebar", () => {
     mockViewport(true);
     const { container } = render(<App />);
@@ -323,8 +336,8 @@ describe("App shell", () => {
     );
 
     expect(screen.getByText("EgoPulse")).toBeTruthy();
-    expect(screen.getByText("AGENTS")).toBeTruthy();
-    expect(screen.getByText("SESSIONS")).toBeTruthy();
+    expect(screen.getByText("Agents")).toBeTruthy();
+    expect(screen.getByText("Sessions")).toBeTruthy();
     expect(screen.getByText("Lyre")).toBeTruthy();
     // Named sessions show their display name; unnamed ones fall back to the preview.
     expect(screen.getByText("Web Chat")).toBeTruthy();
@@ -362,7 +375,7 @@ describe("App shell", () => {
     const { rerender } = render(<App {...props} activeTab="chat" />);
 
     // Assert: chat shows sessions
-    expect(screen.getByText("SESSIONS")).toBeTruthy();
+    expect(screen.getByText("Sessions")).toBeTruthy();
     expect(screen.queryByRole("navigation", { name: "Agent sections" })).toBeNull();
 
     // Act
@@ -370,7 +383,7 @@ describe("App shell", () => {
     fireEvent.click(screen.getByRole("button", { name: /Soul/ }));
 
     // Assert: agent shows its section list
-    expect(screen.queryByText("SESSIONS")).toBeNull();
+    expect(screen.queryByText("Sessions")).toBeNull();
     expect(screen.getByRole("navigation", { name: "Agent sections" })).toBeTruthy();
     expect(onChangeAgentView).toHaveBeenCalledWith({ section: "soul" });
 
@@ -378,7 +391,7 @@ describe("App shell", () => {
     rerender(<App {...props} activeTab="metrics" />);
 
     // Assert: global screens do not show agent sections
-    expect(screen.queryByText("SESSIONS")).toBeNull();
+    expect(screen.queryByText("Sessions")).toBeNull();
     expect(screen.queryByRole("navigation", { name: "Agent sections" })).toBeNull();
   });
 });

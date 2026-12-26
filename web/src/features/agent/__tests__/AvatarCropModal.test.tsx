@@ -57,7 +57,7 @@ describe("AvatarCropModal", () => {
     );
 
     expect(screen.getByTestId("cropper-stub")).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /apply/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
     expect(onApply).toHaveBeenCalledWith(CROPPED);
@@ -81,7 +81,7 @@ describe("AvatarCropModal", () => {
     expect(onApply).not.toHaveBeenCalled();
   });
 
-  it("avatar_crop_waits_for_upload_before_accepting_another_apply", async () => {
+  it("avatar_crop_waits_for_upload_before_accepting_another_save", async () => {
     let resolveApply!: () => void;
     const onApply = vi.fn(
       () => new Promise<void>((resolve) => {
@@ -92,18 +92,18 @@ describe("AvatarCropModal", () => {
       <AvatarCropModal file={FILE} onCancel={vi.fn()} onApply={onApply} />,
     );
 
-    const apply = screen.getByRole("button", { name: /apply/i });
-    fireEvent.click(apply);
-    expect((apply as HTMLButtonElement).disabled).toBe(true);
-    expect(apply.getAttribute("aria-busy")).toBe("true");
+    const save = screen.getByRole("button", { name: "Save" });
+    fireEvent.click(save);
+    expect((save as HTMLButtonElement).disabled).toBe(true);
+    expect(save.getAttribute("aria-busy")).toBe("true");
 
     await waitFor(() => expect(onApply).toHaveBeenCalledTimes(1));
-    fireEvent.click(apply);
+    fireEvent.click(save);
     expect(onApply).toHaveBeenCalledTimes(1);
 
     resolveApply();
     await waitFor(() =>
-      expect((apply as HTMLButtonElement).disabled).toBe(false),
+      expect((save as HTMLButtonElement).disabled).toBe(false),
     );
   });
 

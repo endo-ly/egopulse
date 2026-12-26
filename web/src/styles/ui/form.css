@@ -1,0 +1,236 @@
+/* Text fields, selects, and textareas share one look: a sunken well with a
+   quiet edge that brightens on hover and once more while typing. */
+.input {
+  width: 100%;
+  min-width: 0;
+  height: var(--control-md);
+  padding: 0 var(--space-md);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sunken);
+  color: var(--color-text);
+  font-size: var(--control-text);
+  transition: border-color var(--motion-fast) ease;
+}
+
+.input:hover:not(:disabled) {
+  border-color: var(--color-border-control);
+}
+
+/* The outline shows only in forced-colors mode, which replaces every border
+   color with the same one. */
+.input:focus-visible:not(:disabled) {
+  outline: 2px solid transparent;
+  border-color: var(--color-text-subtle);
+}
+
+.input::placeholder,
+.input-bare::placeholder {
+  color: var(--color-text-subtle);
+  opacity: 1;
+}
+
+.input[aria-invalid="true"]:not(:disabled) {
+  border-color: var(--color-danger);
+}
+
+.input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.input-sm {
+  height: var(--control-sm);
+  padding: 0 var(--space-sm);
+  border-radius: var(--radius-sm);
+  font-size: max(var(--text-xs), calc(var(--control-text) - 2px));
+}
+
+@media (pointer: coarse) {
+  .input-sm {
+    font-size: var(--control-text);
+  }
+}
+
+textarea.input {
+  height: auto;
+  padding: var(--space-sm) var(--space-md);
+  line-height: var(--leading-normal);
+  resize: vertical;
+}
+
+.input-mono {
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+}
+
+/* A filled block that holds a bare field next to its own controls. The border
+   shows only in forced-colors mode, where the fill disappears. */
+.input-group {
+  display: flex;
+  align-items: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-raised);
+}
+
+.input-bare {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: none;
+  color: var(--color-text);
+  font-size: var(--text-base);
+}
+
+.select {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+}
+
+.select > select {
+  padding-right: var(--space-2xl);
+  appearance: none;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.select > .input-sm {
+  padding-right: var(--space-xl);
+}
+
+.select option {
+  background: var(--color-surface-raised);
+  color: var(--color-text);
+}
+
+.select-chevron {
+  position: absolute;
+  top: 50%;
+  right: var(--space-sm);
+  width: var(--icon-md);
+  height: var(--icon-md);
+  color: var(--color-text-subtle);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.checkbox,
+.radio {
+  display: inline-grid;
+  flex-shrink: 0;
+  place-content: center;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  border: 1px solid var(--color-border-control);
+  border-radius: var(--radius-xs);
+  background: var(--color-surface-sunken);
+  appearance: none;
+  cursor: pointer;
+}
+
+.radio {
+  border-radius: var(--radius-full);
+}
+
+.checkbox::before,
+.radio::before {
+  width: 10px;
+  height: 10px;
+  background: var(--color-on-primary);
+  content: "";
+  transform: scale(0);
+}
+
+.checkbox::before {
+  clip-path: polygon(14% 44%, 0 65%, 40% 95%, 100% 18%, 82% 5%, 38% 65%);
+}
+
+.radio::before {
+  border-radius: var(--radius-full);
+}
+
+.checkbox:hover:not(:disabled),
+.radio:hover:not(:disabled) {
+  border-color: var(--color-text-subtle);
+}
+
+.checkbox:checked,
+.radio:checked {
+  border-color: var(--color-primary);
+  background: var(--color-primary);
+}
+
+.checkbox:checked::before {
+  transform: scale(1);
+}
+
+.radio:checked::before {
+  transform: scale(0.8);
+}
+
+.checkbox:disabled,
+.radio:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.range {
+  --range-track: 4px;
+  --range-thumb: 16px;
+
+  height: var(--control-sm);
+  margin: 0;
+  background: transparent;
+  appearance: none;
+  cursor: pointer;
+}
+
+.range::-webkit-slider-runnable-track {
+  height: var(--range-track);
+  border-radius: var(--radius-full);
+  background: var(--color-border-strong);
+}
+
+.range::-moz-range-track {
+  height: var(--range-track);
+  border-radius: var(--radius-full);
+  background: var(--color-border-strong);
+}
+
+/* Centered on the track. */
+.range::-webkit-slider-thumb {
+  width: var(--range-thumb);
+  height: var(--range-thumb);
+  margin-top: calc((var(--range-track) - var(--range-thumb)) / 2);
+  border-radius: var(--radius-full);
+  background: var(--color-text);
+  appearance: none;
+}
+
+.range::-moz-range-thumb {
+  width: var(--range-thumb);
+  height: var(--range-thumb);
+  border: none;
+  border-radius: var(--radius-full);
+  background: var(--color-text);
+}
+
+/* The mark is a background, which forced-colors mode drops. */
+@media (forced-colors: active) {
+  .checkbox,
+  .radio {
+    appearance: auto;
+  }
+}
+
+.check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-sm);
+  min-height: var(--control-xs);
+  cursor: pointer;
+}

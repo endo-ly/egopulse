@@ -4,6 +4,9 @@ import type { RunRef } from "../../app/router";
 import { fetchPulseRuns } from "../../shared/api/pulse";
 import { fetchSleepRuns } from "../../shared/api/sleep";
 import type { AgentPulse, PulseRun, RunPage, SessionEntry, SleepOutlook, SleepRun } from "../../shared/api/types";
+import { Button, TextLink } from "../../shared/ui/Button";
+import { Checkbox } from "../../shared/ui/form";
+import { SegmentedControl } from "../../shared/ui/SegmentedControl";
 import { Spinner } from "../../shared/ui/Spinner";
 import { useAgentQuery } from "./agentQuery";
 import { sleepWillRun, upcomingItems, type UpcomingItem } from "./outlook";
@@ -56,20 +59,20 @@ function Upcoming({ pulse, outlook, sessions, onOpenIntention, onOpenSleep }: Ti
   const items = upcomingItems(pulse, outlook);
   return (
     <section className="timeline-section" aria-label="Upcoming">
-      <h2 className="timeline-heading">Upcoming</h2>
+      <h2 className="section-heading">Upcoming</h2>
       {pulse.enabled === false && <p className="timeline-note">Pulse is off for this agent.</p>}
       {items.length === 0 ? (
         <p className="timeline-note">
           Nothing scheduled. Ask the agent in chat to check in on something at a set time.
         </p>
       ) : (
-        <ul className="timeline-rows">
+        <ul className="row-list">
           {items.map((item) => (
             <li key={item.kind === "pulse" ? `pulse:${item.intention.id}` : "sleep"}>
               {/* A row is what will happen; it opens where that is set up. */}
               <button
                 type="button"
-                className="timeline-row"
+                className="list-row timeline-row"
                 aria-label={
                   item.kind === "pulse"
                     ? `Open intention ${item.intention.id} in Pulse`
@@ -166,11 +169,11 @@ function pageCursor(page: RunPage<{ id: string; started_at: string }>): string |
 
 type HistoryFilter = "all" | "pulse" | "sleep" | "issues";
 
-const HISTORY_FILTERS: readonly { id: HistoryFilter; label: string }[] = [
-  { id: "all", label: "All" },
-  { id: "pulse", label: "Pulse" },
-  { id: "sleep", label: "Sleep" },
-  { id: "issues", label: "Issues" },
+const HISTORY_FILTERS: readonly { value: HistoryFilter; label: string }[] = [
+  { value: "all", label: "All" },
+  { value: "pulse", label: "Pulse" },
+  { value: "sleep", label: "Sleep" },
+  { value: "issues", label: "Issues" },
 ];
 
 function matchesHistoryFilter(item: TimelineRun, filter: HistoryFilter): boolean {
@@ -247,7 +250,7 @@ function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
   let body;
   if (pulseRuns.data === undefined || sleepRuns.data === undefined) {
     body = error ? (
-      <p className="timeline-note timeline-note-error">{error.message}</p>
+      <p className="timeline-note danger">{error.message}</p>
     ) : (
       <div className="timeline-loading">
         <Spinner size="sm" />
@@ -267,8 +270,8 @@ function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
         <>
           {days.map((day) => (
             <div key={day.key} className="timeline-day-group">
-              <h3 className="timeline-day-heading">{formatDay(day.at)}</h3>
-              <ul className="timeline-rows">
+              <h3 className="eyebrow">{formatDay(day.at)}</h3>
+              <ul className="row-list">
                 {day.entries.flatMap((entry) =>
                   entryRows(entry, expandedQuiet).map((row) =>
                     row.kind === "quiet" ? (
@@ -291,11 +294,11 @@ function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
             </div>
           ))}
           {hasMore && (
-            <button type="button" className="timeline-more" onClick={loadEarlier} disabled={loadingOlder}>
+            <Button size="sm" className="timeline-more" onClick={loadEarlier} disabled={loadingOlder}>
               {loadingOlder ? "Loading…" : "Load earlier"}
-            </button>
+            </Button>
           )}
-          {olderError !== null && <p className="timeline-note timeline-note-error">{olderError}</p>}
+          {olderError !== null && <p className="timeline-note danger">{olderError}</p>}
         </>
       );
   }
@@ -303,24 +306,18 @@ function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
   return (
     <section className="timeline-section" aria-label="History">
       <div className="timeline-heading-row">
-        <h2 className="timeline-heading">History</h2>
+        <h2 className="section-heading">History</h2>
         <div className="timeline-controls">
-          <div className="timeline-filters" role="group" aria-label="History filter">
-            {HISTORY_FILTERS.map((option) => (
-              <button
-                key={option.id}
-                type="button"
-                className="timeline-filter"
-                aria-pressed={filter === option.id}
-                onClick={() => setFilter(option.id)}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl
+            size="sm"
+            label="History filter"
+            value={filter}
+            options={HISTORY_FILTERS}
+            onChange={setFilter}
+          />
           {filter !== "issues" && (
-            <label className="timeline-toggle">
-              <input type="checkbox" checked={showQuiet} onChange={(event) => setShowQuiet(event.target.checked)} />
+            <label className="check-label timeline-toggle">
+              <Checkbox checked={showQuiet} onChange={(event) => setShowQuiet(event.target.checked)} />
               Show quiet runs
             </label>
           )}
@@ -329,9 +326,7 @@ function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
       {paged !== null && (
         <div className="timeline-paused-bar" role="status">
           <span>Live updates paused while viewing earlier runs.</span>
-          <button
-            type="button"
-            className="text-link"
+          <TextLink
             onClick={() => {
               setPaged(null);
               setOlderError(null);
@@ -340,7 +335,7 @@ function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
             }}
           >
             Back to latest
-          </button>
+          </TextLink>
         </div>
       )}
       {body}
@@ -373,7 +368,7 @@ function QuietRow({ items, onExpand }: { items: TimelineRun[]; onExpand: () => v
   const first = items[0].run.started_at;
   const last = items[items.length - 1].run.started_at;
   return (
-    <button type="button" className="timeline-row timeline-row-quiet" onClick={onExpand}>
+    <button type="button" className="list-row timeline-row timeline-row-quiet" onClick={onExpand}>
       <span className="timeline-time">
         <span className="timeline-clock">
           {formatClock(last)}–{formatClock(first)}
@@ -435,7 +430,7 @@ function RunRow({
   return (
     <button
       type="button"
-      className="timeline-row"
+      className="list-row timeline-row"
       data-quiet={isQuiet(item) || undefined}
       aria-current={open || undefined}
       onClick={onOpen}

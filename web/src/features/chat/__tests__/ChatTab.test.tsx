@@ -101,7 +101,7 @@ describe("ChatTab", () => {
     // Assert
     const row = container.querySelector(".timeline-messages")?.firstElementChild as HTMLElement;
     expect(row.querySelector(".thinking-dots")).toBeTruthy();
-    expect(row.querySelector(".message-avatar img")?.getAttribute("src")).toBe(
+    expect(row.querySelector(".avatar img")?.getAttribute("src")).toBe(
       "blob:lyre-avatar",
     );
   });
@@ -151,7 +151,7 @@ describe("ChatTab", () => {
     // Assert
     const toolRow = container.querySelectorAll(".timeline-messages > *")[1] as HTMLElement;
     expect(toolRow.querySelector(".tool-card")).toBeTruthy();
-    expect(toolRow.querySelector(".message-avatar img")?.getAttribute("src")).toBe(
+    expect(toolRow.querySelector(".avatar img")?.getAttribute("src")).toBe(
       "blob:lyre-avatar",
     );
   });
@@ -186,6 +186,35 @@ describe("ChatTab", () => {
     const toolRow = container.querySelectorAll(".timeline-messages > *")[2] as HTMLElement;
     expect(toolRow.querySelector(".tool-card")).toBeTruthy();
     expect(toolRow.querySelector(".message-header")).toBeNull();
+  });
+
+  it("reply_after_a_tool_row_does_not_repeat_the_header", () => {
+    // Arrange
+    const tool: ChatMessage = {
+      id: "tool:call-1",
+      sender_id: "assistant",
+      sender_kind: "assistant",
+      content: JSON.stringify({ tool: "read", status: "success", result: "ok" }),
+      timestamp: "2026-07-04T00:00:02.000Z",
+      message_kind: "tool_call",
+    };
+    const otherRun = { ...messages[1], id: "pulse", pulse: { run_id: "run-1", role: "output" as const, intention_id: null } };
+
+    // Act
+    const { container } = render(
+      <ChatTab
+        channel="web"
+        readOnly={false}
+        agentId="lyre"
+        entries={[messages[0], tool, messages[1], { ...tool, id: "tool:call-2" }, otherRun].map((message) => ({ message }))}
+      />,
+    );
+
+    // Assert: the first tool row introduces the turn; a Pulse output is a turn of its own.
+    const headers = [...container.querySelectorAll(".timeline-messages > *")].map(
+      (row) => row.querySelector(".message-header") !== null,
+    );
+    expect(headers).toEqual([true, true, false, false, true]);
   });
 
   it("renders_older_history_progress_and_start_marker", () => {

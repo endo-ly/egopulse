@@ -1,0 +1,48 @@
+/* A full-width clickable row. Features add their own columns on top. */
+.list-row {
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-sm);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text);
+  font-size: var(--text-sm);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--motion-fast) ease;
+}
+
+.list-row:not(:disabled):hover {
+  background: var(--color-hover);
+}
+
+.list-row[aria-current],
+.list-row.active {
+  background: var(--color-selected);
+  color: var(--color-text-strong);
+}
+
+.list-row:disabled {
+  cursor: default;
+}
+
+/* Rows sit against the edge of scrolling lists, which clip outer outlines. */
+.list-row:focus-visible {
+  outline-offset: -2px;
+}
+
+.row-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-2xs);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Inside a card the row text lines up with the card's title, and only the
+   hover background reaches past it. */
+.card .row-list {
+  margin-inline: calc(var(--space-sm) * -1);
+}

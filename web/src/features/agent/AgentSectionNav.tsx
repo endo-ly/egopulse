@@ -44,7 +44,6 @@ interface NavItem {
   view: AgentView;
   label: string;
   icon: ReactNode;
-  lane?: "pulse" | "sleep";
   summary: string | null;
   attention?: boolean;
 }
@@ -148,7 +147,6 @@ export function AgentSectionNav({ agentId, authToken, section, onChangeView }: A
       view: AGENT_PULSE,
       label: "Pulse",
       icon: PULSE_ICON,
-      lane: "pulse",
       summary: pulse.data ? pulseSummary(pulse.data) : null,
       attention: Boolean(pulse.data?.error),
     },
@@ -160,13 +158,11 @@ export function AgentSectionNav({ agentId, authToken, section, onChangeView }: A
       <li key={item.section}>
         <button
           type="button"
-          className={`context-row ${current ? "active" : ""}`}
+          className={`list-row context-row ${current ? "active" : ""}`}
           aria-current={current ? "page" : undefined}
           onClick={() => onChangeView(item.view)}
         >
-          <span className="context-icon" data-lane={item.lane}>
-            {item.icon}
-          </span>
+          <span className="context-icon">{item.icon}</span>
           <span className="context-text">
             <span className="context-title-row">
               <span className="context-title">{item.label}</span>
@@ -180,13 +176,13 @@ export function AgentSectionNav({ agentId, authToken, section, onChangeView }: A
   };
 
   return (
-    <nav className="agent-section-nav" aria-label="Agent sections">
+    <nav className="context-nav" aria-label="Agent sections">
       <div className="context-scroll">
-        <ul className="context-list">{renderItem(overviewItem)}</ul>
-        <h2 className="section-title">CONTEXT</h2>
-        <ul className="context-list">{contextItems.map(renderItem)}</ul>
-        <h2 className="section-title">AUTONOMY</h2>
-        <ul className="context-list">{autonomyItems.map(renderItem)}</ul>
+        <ul className="row-list">{renderItem(overviewItem)}</ul>
+        <h2 className="eyebrow section-title">Context</h2>
+        <ul className="row-list">{contextItems.map(renderItem)}</ul>
+        <h2 className="eyebrow section-title">Autonomy</h2>
+        <ul className="row-list">{autonomyItems.map(renderItem)}</ul>
       </div>
     </nav>
   );

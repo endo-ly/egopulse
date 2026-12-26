@@ -7,6 +7,7 @@ import {
 } from "react";
 import { loadDraft, saveDraft } from "./draftStorage";
 import { matchSlashCommands } from "./slashCommands";
+import { IconButton } from "../../shared/ui/Button";
 import { randomId } from "../../shared/lib/random";
 
 export interface ComposerProps {
@@ -144,7 +145,7 @@ export function Composer({ onSubmit, disabled, storageKey }: ComposerProps) {
   };
 
   return (
-    <div className="composer-input-wrapper">
+    <div className="input-group composer-input-wrapper">
       {showSuggestPopup && (
         <ul className="command-suggest" role="listbox">
           {matches.map((cmd, i) => (
@@ -163,7 +164,7 @@ export function Composer({ onSubmit, disabled, storageKey }: ComposerProps) {
       )}
       <textarea
         ref={textareaRef}
-        className="composer-textarea"
+        className="input-bare composer-textarea"
         value={text}
         placeholder="Type a message…"
         disabled={disabled || submitting}
@@ -177,8 +178,8 @@ export function Composer({ onSubmit, disabled, storageKey }: ComposerProps) {
         onKeyDown={handleKeyDown}
         rows={1}
       />
-      <button
-        type="button"
+      <IconButton
+        size="md"
         className="btn-primary composer-send"
         disabled={disabled || submitting || !text.trim()}
         onClick={submit}
@@ -186,8 +187,6 @@ export function Composer({ onSubmit, disabled, storageKey }: ComposerProps) {
         title="Send message"
       >
         <svg
-          width="16"
-          height="16"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
@@ -199,7 +198,7 @@ export function Composer({ onSubmit, disabled, storageKey }: ComposerProps) {
           <line x1="12" y1="19" x2="12" y2="5" />
           <polyline points="5 12 12 5 19 12" />
         </svg>
-      </button>
+      </IconButton>
     </div>
   );
 }

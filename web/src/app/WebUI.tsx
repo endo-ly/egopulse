@@ -524,6 +524,11 @@ export function WebUI() {
     [agentsState.data],
   );
 
+  const agentLabels = useMemo(
+    () => Object.fromEntries((agentsState.data ?? []).map((agent) => [agent.id, agent.label])),
+    [agentsState.data],
+  );
+
   useEffect(() => releaseSpeechAudio, []);
 
   const timelineEntries = useMemo(
@@ -608,6 +613,7 @@ export function WebUI() {
       storageKey={selectedSession}
       jumpRequest={messageJump ?? undefined}
       agentAvatars={agentAvatars}
+      agentLabels={agentLabels}
       waitingForAssistant={isWaitingForAssistant(transport.state)}
       onLoadOlder={history.loadOlder}
       onRetryOlder={history.retryOlder}
@@ -654,7 +660,6 @@ export function WebUI() {
         onUpdateSession={handleUpdateSession}
         authToken={authToken}
         agentAvatars={agentAvatars}
-        onAvatarChanged={() => invalidateQueries("agents")}
         unreadSessionKeys={unreadSessionKeys}
         main={
           activeTab === "chat" ? (
@@ -668,6 +673,7 @@ export function WebUI() {
               authToken={authToken}
               view={agentView}
               avatarUrl={agentAvatars[selectedAgent]}
+              onAvatarChanged={() => invalidateQueries("agents")}
               sessions={sessions}
               onChangeView={handleChangeAgentView}
               onOpenSession={handleSelectSession}

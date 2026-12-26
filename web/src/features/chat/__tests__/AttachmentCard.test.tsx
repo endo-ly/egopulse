@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { AttachmentCard } from "../AttachmentCard";
 import { apiFetchBlob } from "../../../shared/api/client";
 import type { AttachmentInfo } from "../../../shared/api/types";
@@ -148,9 +148,7 @@ describe("AttachmentCard", () => {
     );
 
     // Act: retry succeeds.
-    fireEvent.click(
-      container.querySelector(".attachment-card-retry") as HTMLButtonElement,
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     // Assert
     await waitFor(() => expect(container.querySelector("audio")).toBeTruthy());

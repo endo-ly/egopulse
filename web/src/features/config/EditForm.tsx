@@ -3,6 +3,8 @@ import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from "rea
 import { ConfigConflictError } from "../../shared/api/config";
 import { setUnsavedChanges } from "../../shared/lib/unsaved";
 import { Button } from "../../shared/ui/Button";
+import { Checkbox, Input, Radio, Select, Textarea } from "../../shared/ui/form";
+import { CLOSE_ICON } from "../../shared/ui/icons";
 
 export type SecretChange = { action: "keep" } | { action: "replace"; value: string } | { action: "remove" };
 type FieldValue = string | number | boolean | string[] | null | SecretChange;
@@ -198,7 +200,7 @@ export function EditForm({ formId, specs, values, validateAll, onSave, onCancel,
       <div className="config-form-footer">
         {changed.length > 0 ? (
           <div className="change-list" aria-live="polite">
-            <h4>{changed.length === 1 ? "1 change" : `${changed.length} changes`}</h4>
+            <h4 className="card-title">{changed.length === 1 ? "1 change" : `${changed.length} changes`}</h4>
             <ul>
               {changed.map((spec) => (
                 <li key={spec.key}>
@@ -207,7 +209,7 @@ export function EditForm({ formId, specs, values, validateAll, onSave, onCancel,
                   <span className="change-arrow" aria-label="to">→</span>
                   <span className="change-to">{displayValue(spec, draft[spec.key], draft)}</span>
                   {spec.key in conflicts && (
-                    <span className="change-conflict">Also changed elsewhere; saving replaces it</span>
+                    <span className="change-conflict warning">Also changed elsewhere; saving replaces it</span>
                   )}
                 </li>
               ))}
@@ -217,7 +219,7 @@ export function EditForm({ formId, specs, values, validateAll, onSave, onCancel,
           <p className="change-none">No changes yet</p>
         )}
         <div className="config-form-actions">
-          <Button variant="secondary" type="button" onClick={onCancel} disabled={saving}>
+          <Button onClick={onCancel} disabled={saving}>
             Cancel
           </Button>
           <Button
@@ -264,14 +266,14 @@ function Field({
     );
   } else if (spec.kind === "toggle") {
     control = (
-      <label className="toggle">
-        <input id={id} type="checkbox" checked={Boolean(value)} onChange={(e) => onChange(e.target.checked)} />
+      <label className="check-label">
+        <Checkbox id={id} checked={Boolean(value)} onChange={(e) => onChange(e.target.checked)} />
         <span>{value ? "On" : "Off"}</span>
       </label>
     );
   } else if (spec.kind === "select") {
     control = (
-      <select
+      <Select
         id={id}
         value={value === null ? "" : String(value)}
         aria-describedby={describedBy}
@@ -283,11 +285,11 @@ function Field({
             {option.label}
           </option>
         ))}
-      </select>
+      </Select>
     );
   } else if (spec.kind === "number") {
     control = (
-      <input
+      <Input
         id={id}
         type="number"
         inputMode="decimal"
@@ -302,8 +304,9 @@ function Field({
     );
   } else if (spec.kind === "textarea") {
     control = (
-      <textarea
+      <Textarea
         id={id}
+        className="input-mono"
         rows={4}
         spellCheck={false}
         value={String(value ?? "")}
@@ -319,23 +322,23 @@ function Field({
     const selected = value as string[] | null;
     control = (
       <div className="choice-group" role="group" aria-labelledby={`${id}-label`}>
-        <label className="choice">
-          <input type="radio" name={id} checked={selected === null} onChange={() => onChange(null)} />
+        <label className="check-label">
+          <Radio name={id} checked={selected === null} onChange={() => onChange(null)} />
           All agents
         </label>
-        <label className="choice">
-          <input type="radio" name={id} checked={selected !== null} onChange={() => onChange(selected ?? [])} />
+        <label className="check-label">
+          <Radio name={id} checked={selected !== null} onChange={() => onChange(selected ?? [])} />
           Only these
         </label>
         {selected !== null && (
-          <div className="choice-chips">
+          <div className="chip-list choice-chips">
             {options.map((option) => {
               const on = selected.includes(option.value);
               return (
                 <button
                   key={option.value}
                   type="button"
-                  className={`chip ${on ? "on" : ""}`}
+                  className="chip"
                   aria-pressed={on}
                   onClick={() =>
                     onChange(on ? selected.filter((v) => v !== option.value) : [...selected, option.value])
@@ -363,7 +366,7 @@ function Field({
     const listId = options.length > 0 ? `${id}-options` : undefined;
     control = (
       <>
-        <input
+        <Input
           id={id}
           type="text"
           value={value === null ? "" : String(value)}
@@ -385,19 +388,19 @@ function Field({
   }
 
   return (
-    <div className={`config-field ${error ? "has-error" : ""}`}>
+    <div className="config-field">
       <label id={`${id}-label`} htmlFor={id} className="config-field-label">
         {spec.label}
       </label>
       <div className="config-field-control">
         {control}
         {(error || spec.hint) && (
-          <span id={hintId} className={error ? "config-field-error" : "config-field-hint"}>
+          <span id={hintId} className={error ? "config-field-hint danger" : "config-field-hint"}>
             {error ?? spec.hint}
           </span>
         )}
         {warning && (
-          <span className="config-field-warning" role="status">
+          <span className="config-field-hint warning" role="status">
             {warning}
           </span>
         )}
@@ -415,18 +418,18 @@ function ListInput({ id, values, onChange }: { id: string; values: string[]; onC
   };
   return (
     <div className="list-input">
-      <ul>
+      <ul className="chip-list">
         {values.map((value) => (
           <li key={value} className="chip on">
             {value}
             <button type="button" aria-label={`Remove ${value}`} onClick={() => onChange(values.filter((v) => v !== value))}>
-              ×
+              {CLOSE_ICON}
             </button>
           </li>
         ))}
       </ul>
       <div className="list-input-add">
-        <input
+        <Input
           id={id}
           type="text"
           value={entry}
@@ -439,7 +442,7 @@ function ListInput({ id, values, onChange }: { id: string; values: string[]; onC
             }
           }}
         />
-        <Button variant="secondary" type="button" onClick={add} disabled={entry.trim() === ""}>
+        <Button onClick={add} disabled={entry.trim() === ""}>
           Add
         </Button>
       </div>
@@ -463,7 +466,7 @@ function SecretInput({
   if (value.action === "replace") {
     return (
       <div className="secret-input">
-        <input
+        <Input
           id={id}
           type="password"
           autoComplete="off"
@@ -471,7 +474,7 @@ function SecretInput({
           placeholder="Paste the new key"
           onChange={(e) => onChange({ action: "replace", value: e.target.value })}
         />
-        <Button variant="secondary" type="button" onClick={() => onChange({ action: "keep" })}>
+        <Button onClick={() => onChange({ action: "keep" })}>
           {unset ? "Cancel key" : "Keep current"}
         </Button>
       </div>
@@ -482,17 +485,16 @@ function SecretInput({
       <span className="secret-state">
         {value.action === "remove" ? "Will be removed" : unset ? "Not set" : "Unchanged"}
       </span>
-      <Button variant="secondary" type="button" onClick={() => onChange({ action: "replace", value: "" })}>
+      <Button onClick={() => onChange({ action: "replace", value: "" })}>
         {unset ? "Set key" : "Replace"}
       </Button>
       {unset ? null : value.action === "remove" ? (
-        <Button variant="secondary" type="button" onClick={() => onChange({ action: "keep" })}>
+        <Button onClick={() => onChange({ action: "keep" })}>
           Undo
         </Button>
       ) : (
         <Button
           variant="danger"
-          type="button"
           onClick={() => onChange({ action: "remove" })}
           disabled={Boolean(removeDisabledReason)}
           title={removeDisabledReason}

@@ -32,7 +32,7 @@ describe("MessageBubble", () => {
       expect(row).toBeTruthy();
       const header = row?.querySelector(".message-header");
       expect(header).toBeTruthy();
-      const avatar = header?.querySelector(".message-avatar");
+      const avatar = header?.querySelector(".avatar");
       // User messages render no avatar; all others do.
       expect(avatar !== null).toBe(kind !== "user");
       const time = header?.querySelector(".message-time");
@@ -141,6 +141,16 @@ describe("MessageBubble", () => {
     expect(container.querySelector(".pulse-trace")).toBeNull();
   });
 
+  it("assistant_message_goes_by_the_agents_display_name", () => {
+    // Arrange / Act
+    const { container } = render(
+      <MessageBubble message={msg({ sender_id: "lyre" })} agentLabels={{ lyre: "Lyre" }} />,
+    );
+
+    // Assert
+    expect(container.querySelector(".message-sender")?.textContent).toBe("Lyre");
+  });
+
   it("assistant_avatar_uses_image_and_letter_fallback", () => {
     const withImage = render(
       <MessageBubble
@@ -148,7 +158,7 @@ describe("MessageBubble", () => {
         agentAvatars={{ lyre: "blob:lyre-avatar" }}
       />,
     );
-    const imageAvatar = withImage.container.querySelector(".message-avatar");
+    const imageAvatar = withImage.container.querySelector(".avatar");
     expect(imageAvatar?.querySelector("img")?.getAttribute("src")).toBe(
       "blob:lyre-avatar",
     );
@@ -158,7 +168,7 @@ describe("MessageBubble", () => {
     const withoutImage = render(
       <MessageBubble message={msg({ sender_id: "lyre" })} agentAvatars={{}} />,
     );
-    const letterAvatar = withoutImage.container.querySelector(".message-avatar");
+    const letterAvatar = withoutImage.container.querySelector(".avatar");
     expect(letterAvatar?.querySelector("img")).toBeNull();
     expect(letterAvatar?.textContent).toBe("L");
   });

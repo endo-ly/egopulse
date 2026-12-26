@@ -1,6 +1,7 @@
 import { useState } from "react";
+import { DisclosureChevron } from "../../shared/ui/DisclosureChevron";
 import { Spinner } from "../../shared/ui/Spinner";
-import { ToolCard, ToolChevronIcon } from "./ToolCard";
+import { ToolCard } from "./ToolCard";
 import { formatDuration, splitToolSummary } from "./toolFormat";
 import {
   sumToolDurations,
@@ -64,7 +65,7 @@ export function ToolGroup({ items, defaultExpanded = false }: ToolGroupProps) {
         aria-expanded={expanded}
         onClick={() => setExpanded((open) => !open)}
       >
-        <ToolChevronIcon />
+        <DisclosureChevron />
         <span className="tool-group-summary" title={fullSummary}>
           {isRunning && activeParts ? (
             <>
@@ -80,7 +81,7 @@ export function ToolGroup({ items, defaultExpanded = false }: ToolGroupProps) {
           ) : (
             <>
               <span className="tool-card-name">{items.length} tool calls</span>
-              <span className="tool-group-sep" aria-hidden="true">
+              <span aria-hidden="true">
                 ·
               </span>
               <span className="tool-card-args">{namesSummary}</span>

@@ -1,0 +1,72 @@
+/* Heading levels: screen title > section heading > card title > eyebrow. */
+.panel-title {
+  margin: 0;
+  color: var(--color-text-strong);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+  line-height: var(--leading-tight);
+}
+
+.panel-description {
+  margin: 0;
+  color: var(--color-text-subtle);
+  font-size: var(--text-sm);
+}
+
+.section-heading {
+  margin: 0;
+  color: var(--color-text-strong);
+  font-size: var(--text-base);
+  font-weight: var(--weight-semibold);
+}
+
+.card-title {
+  margin: 0;
+  color: var(--color-text-strong);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-semibold);
+}
+
+.eyebrow {
+  margin: 0;
+  color: var(--color-text-subtle);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
+}
+
+/* Labels that come from data ("web", "global") still read as labels. */
+.eyebrow::first-letter,
+.badge::first-letter {
+  text-transform: uppercase;
+}
+
+.muted {
+  color: var(--color-text-subtle);
+}
+
+.muted-strong {
+  color: var(--color-text-muted);
+}
+
+.danger {
+  color: var(--color-danger);
+}
+
+.warning {
+  color: var(--color-warning);
+}
+
+.line-counts {
+  color: var(--color-text-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.count-add {
+  color: var(--color-success);
+}
+
+.count-remove {
+  color: var(--color-danger);
+}

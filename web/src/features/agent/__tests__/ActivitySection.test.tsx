@@ -177,6 +177,7 @@ function renderPanel(
       sessions={[...sessions]}
       onChangeView={onChangeView}
       onOpenSession={onOpenSession}
+      onAvatarChanged={vi.fn()}
     />,
   );
   return { ...utils, onChangeView, onOpenSession };
@@ -478,6 +479,7 @@ describe("ActivitySection and PulseSection in AgentPanel", () => {
         sessions={[...SESSIONS]}
         onChangeView={onChangeView}
         onOpenSession={vi.fn()}
+        onAvatarChanged={vi.fn()}
       />,
     );
 
@@ -638,6 +640,7 @@ describe("ActivitySection and PulseSection in AgentPanel", () => {
         sessions={[...SESSIONS]}
         onChangeView={vi.fn()}
         onOpenSession={vi.fn()}
+        onAvatarChanged={vi.fn()}
       />,
     );
 
@@ -664,6 +667,7 @@ describe("ActivitySection and PulseSection in AgentPanel", () => {
         sessions={[...SESSIONS]}
         onChangeView={vi.fn()}
         onOpenSession={vi.fn()}
+        onAvatarChanged={vi.fn()}
       />,
     );
 
@@ -690,6 +694,7 @@ describe("ActivitySection and PulseSection in AgentPanel", () => {
         sessions={[...SESSIONS]}
         onChangeView={vi.fn()}
         onOpenSession={vi.fn()}
+        onAvatarChanged={vi.fn()}
       />,
     );
 

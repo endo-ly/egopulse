@@ -1,0 +1,182 @@
+.btn,
+.icon-btn {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--color-text-muted);
+  line-height: var(--leading-none);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) ease,
+    border-color var(--motion-fast) ease,
+    color var(--motion-fast) ease,
+    opacity var(--motion-fast) ease;
+}
+
+.btn {
+  height: var(--control-md);
+  padding: 0 var(--space-base);
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.btn-sm {
+  height: var(--control-sm);
+  padding: 0 var(--space-sm);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-xs);
+}
+
+.btn-primary {
+  background: var(--color-primary);
+  color: var(--color-on-primary);
+}
+
+.btn-secondary {
+  border-color: var(--color-border-strong);
+  color: var(--color-text);
+}
+
+.btn-danger {
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.icon-btn {
+  width: var(--control-sm);
+  height: var(--control-sm);
+  border-radius: var(--radius-sm);
+}
+
+.icon-btn-xs {
+  width: var(--control-xs);
+  height: var(--control-xs);
+}
+
+.icon-btn-md {
+  width: var(--control-md);
+  height: var(--control-md);
+}
+
+.btn-ghost:hover,
+.btn-secondary:hover,
+.icon-btn:hover {
+  background: var(--color-hover);
+  color: var(--color-text-strong);
+}
+
+.btn-primary:hover {
+  background: var(--color-primary-hover);
+}
+
+.btn-danger:hover {
+  border-color: var(--color-danger);
+}
+
+.btn[aria-pressed="true"],
+.icon-btn[aria-current],
+.icon-btn[aria-expanded="true"] {
+  background: var(--color-selected);
+  color: var(--color-text-strong);
+}
+
+.btn:disabled,
+.icon-btn:disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.text-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--color-accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.text-link:hover {
+  text-decoration: underline;
+}
+
+.segmented {
+  display: inline-flex;
+  flex-shrink: 0;
+  width: fit-content;
+  height: var(--control-md);
+  padding: var(--space-2xs);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface-sunken);
+}
+
+.segmented-sm {
+  height: var(--control-sm);
+  border-radius: var(--radius-sm);
+}
+
+.segmented button {
+  min-width: var(--control-md);
+  padding: 0 var(--space-md);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+  line-height: var(--leading-none);
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) ease,
+    color var(--motion-fast) ease;
+}
+
+.segmented-sm button {
+  padding: 0 var(--space-sm);
+  border-radius: var(--radius-xs);
+  font-size: var(--text-xs);
+}
+
+.segmented button:hover {
+  color: var(--color-text-strong);
+}
+
+.segmented button[aria-pressed="true"] {
+  background: var(--color-selected);
+  color: var(--color-text-strong);
+}
+
+/* Icons are drawn to fill the box their control gives them. */
+.btn svg,
+.icon-btn svg {
+  width: var(--icon-lg);
+  height: var(--icon-lg);
+}
+
+.btn-sm svg,
+.icon-btn-xs svg {
+  width: var(--icon-md);
+  height: var(--icon-md);
+}
+
+/* Points right while closed, down while open. */
+.disclosure-chevron {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--color-text-subtle);
+  transition: transform var(--motion-fast) ease;
+}
+
+.disclosure-chevron svg {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
+
+[aria-expanded="true"] > .disclosure-chevron {
+  transform: rotate(90deg);
+}

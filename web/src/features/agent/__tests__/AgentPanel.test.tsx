@@ -147,6 +147,7 @@ function renderPanel(section: AgentSection, overrides: Partial<Parameters<typeof
     onChangeView: vi.fn(),
     onOpenSession: vi.fn(),
     onOpenConfigAgents: vi.fn(),
+    onAvatarChanged: vi.fn(),
     ...overrides,
   };
   render(<AgentPanel {...props} />);
@@ -252,7 +253,7 @@ describe("AgentPanel", () => {
     });
 
     // Assert: usage counts only this agent's sessions and shows Sleep progress
-    const stats = document.querySelector(".agent-stats") as HTMLElement;
+    const stats = document.querySelector(".stat-grid") as HTMLElement;
     expect(stats.textContent).toContain("Sessions2");
     expect(stats.textContent).toContain("Discord 1 · Web 1");
     expect(stats.textContent).toContain("Last active5m");

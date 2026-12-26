@@ -6,6 +6,8 @@ import {
   type ReactNode,
 } from "react";
 
+import { Button } from "../../shared/ui/Button";
+
 export interface TimelineProps {
   children?: ReactNode;
   /** Session identity; changing it starts the new transcript at the latest row. */
@@ -169,15 +171,13 @@ export function Timeline({
         {children}
       </div>
       {showJumpButton && (
-        <button
-          type="button"
+        <Button
+          size="sm"
           className="jump-to-latest"
           aria-label="Jump to latest"
           onClick={jumpToLatest}
         >
           <svg
-            width="13"
-            height="13"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
@@ -190,7 +190,7 @@ export function Timeline({
             <path d="m19 12-7 7-7-7" />
           </svg>
           <span>Latest</span>
-        </button>
+        </Button>
       )}
     </div>
   );

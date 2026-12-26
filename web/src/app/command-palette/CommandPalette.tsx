@@ -128,7 +128,7 @@ export function CommandPalette({
       >
         <input
           ref={inputRef}
-          className="palette-input"
+          className="input-bare palette-input"
           type="text"
           placeholder="Search or jump…"
           value={query}
@@ -141,14 +141,14 @@ export function CommandPalette({
         <div className="palette-list">
           {Array.from(sections.entries()).map(([sectionName, sectionItems]) => (
             <div key={sectionName} className="palette-section">
-              <div className="palette-section-title">{sectionName}</div>
+              <div className="eyebrow palette-section-title">{sectionName}</div>
               {sectionItems.map((item) => {
                 const idx = runningIndex++;
                 return (
                   <button
                     key={item.id}
                     type="button"
-                    className={`palette-item ${idx === activeIndex ? "active" : ""}`}
+                    className={`list-row palette-item ${idx === activeIndex ? "active" : ""}`}
                     disabled={item.disabled}
                     onClick={item.onSelect}
                     onMouseEnter={() => setActiveIndex(idx)}

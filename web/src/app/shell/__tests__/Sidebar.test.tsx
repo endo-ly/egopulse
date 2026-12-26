@@ -96,11 +96,11 @@ describe("Sidebar", () => {
     renderSidebar();
 
     // Assert
-    expect(screen.getByText("ok")).toBeTruthy();
-    expect(document.querySelector(".dot-live")).not.toBeNull();
+    expect(screen.getByText("Connected")).toBeTruthy();
+    expect(document.querySelector(".dot-success")).not.toBeNull();
     const footer = document.querySelector(".sidebar-footer") as HTMLElement;
-    const globals = Array.from(footer.querySelectorAll("button.footer-tab"));
-    expect(globals.map((button) => button.textContent)).toEqual(["Metrics", "Config"]);
+    const globals = Array.from(footer.querySelectorAll("button"));
+    expect(globals.map((button) => button.getAttribute("aria-label"))).toEqual(["Metrics", "Config"]);
     for (const button of globals) {
       expect(button.hasAttribute("disabled")).toBe(false);
     }

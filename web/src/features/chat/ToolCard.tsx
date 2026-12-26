@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useCopyButton } from "../../shared/hooks/useCopyButton";
+import { Button } from "../../shared/ui/Button";
 import { DiffViewer } from "../../shared/ui/DiffViewer";
+import { DisclosureChevron } from "../../shared/ui/DisclosureChevron";
 import { Spinner } from "../../shared/ui/Spinner";
 import type { ToolEventData } from "../../shared/api/types";
 import {
@@ -51,7 +53,7 @@ export function ToolCard({ event, defaultExpanded, startedAt }: ToolCardProps) {
         aria-expanded={expanded}
         onClick={() => setExpanded((e) => !e)}
       >
-        <ToolChevronIcon />
+        <DisclosureChevron />
         <span className="tool-card-icon" aria-hidden="true">
           <CategoryIcon category={category} />
         </span>
@@ -111,7 +113,7 @@ function ToolInputSection({ event }: { event: ToolEventData }) {
     return (
       <div className="tool-card-section">
         <div className="tool-card-section-header">
-          <span className="tool-card-section-label">
+          <span className="eyebrow tool-card-section-label">
             Diff ({editData.edits.length}{" "}
             {editData.edits.length === 1 ? "edit" : "edits"})
           </span>
@@ -178,40 +180,22 @@ function ToolCodeSection({
   return (
     <div className="tool-card-section">
       <div className="tool-card-section-header">
-        <span className="tool-card-section-label">{label}</span>
+        <span className="eyebrow tool-card-section-label">{label}</span>
         {copyable && (
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="sm"
             className="code-block-copy"
             onClick={() => copy(text)}
           >
             {copyLabel}
-          </button>
+          </Button>
         )}
       </div>
       <pre className="tool-card-io">
         <code>{text}</code>
       </pre>
     </div>
-  );
-}
-
-export function ToolChevronIcon() {
-  return (
-    <svg
-      className="tool-card-chevron"
-      width="12"
-      height="12"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.25"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="m9 18 6-6-6-6" />
-    </svg>
   );
 }
 

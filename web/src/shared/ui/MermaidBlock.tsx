@@ -1,5 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useCopyButton } from "../hooks/useCopyButton";
+import { Button } from "./Button";
+import { mermaidThemeVariables } from "./mermaidTheme";
 
 interface MermaidBlockProps {
   code: string;
@@ -18,7 +20,8 @@ function loadMermaid() {
       const api = mod.default;
       api.initialize({
         startOnLoad: false,
-        theme: "dark",
+        theme: "base",
+        themeVariables: mermaidThemeVariables(),
         securityLevel: "strict",
         suppressErrorRendering: true,
       });
@@ -76,22 +79,24 @@ export function MermaidBlock({ code }: MermaidBlockProps) {
         <span className="code-block-lang">mermaid</span>
         <div className="code-block-actions">
           {state.status === "ready" && (
-            <button
-              type="button"
-              className="code-block-action"
+            <Button
+            variant="ghost"
+            size="sm"
+            className="code-block-action"
               aria-pressed={view === "source"}
               onClick={() => setView((v) => (v === "diagram" ? "source" : "diagram"))}
             >
               {view === "diagram" ? "Source" : "Diagram"}
-            </button>
+            </Button>
           )}
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="sm"
             className="code-block-copy"
             onClick={() => copy(code)}
           >
             {copyLabel}
-          </button>
+          </Button>
         </div>
       </div>
       {state.status === "error" && (

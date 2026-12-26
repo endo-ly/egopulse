@@ -4,6 +4,8 @@ import { fetchAgentMemory, fetchMemoryHistory } from "../../shared/api/agents";
 import { MEMORY_LAYERS, type MemoryChange, type SleepOutlook } from "../../shared/api/types";
 import { countLineChanges } from "../../shared/lib/diff";
 import { formatRelativeTime } from "../../shared/lib/format";
+import { Button } from "../../shared/ui/Button";
+import { DisclosureChevron } from "../../shared/ui/DisclosureChevron";
 import { DiffViewer } from "../../shared/ui/DiffViewer";
 import { MOON_ICON } from "../../shared/ui/icons";
 import { EmptyState } from "../../shared/ui/EmptyState";
@@ -39,7 +41,7 @@ export function MemorySection({
     <div className="agent-page">
       <NextSleepCard outlook={sleepOutlook} onOpenActivity={onOpenActivity} />
       <section className="agent-page-section" aria-labelledby="memory-files-title">
-        <h2 id="memory-files-title" className="run-section-title">
+        <h2 id="memory-files-title" className="section-heading">
           Files
         </h2>
         <QueryState state={memoryState}>
@@ -71,7 +73,7 @@ export function MemorySection({
       </section>
 
       <section className="agent-page-section" aria-labelledby="memory-changes-title">
-        <h2 id="memory-changes-title" className="run-section-title">
+        <h2 id="memory-changes-title" className="section-heading">
           Changes
         </h2>
         <QueryState state={historyState}>
@@ -83,7 +85,7 @@ export function MemorySection({
                 description="Changes that sleep batches publish to memory are listed here."
               />
             ) : (
-              <ol className="memory-changes">
+              <ol className="card memory-changes">
                 {changes.map((change, index) => (
                   <MemoryChangeItem
                     key={`${change.run_id}:${change.file}`}
@@ -117,7 +119,7 @@ function MemoryChangeItem({
   );
 
   return (
-    <li className="memory-change" data-open={open || undefined}>
+    <li className="memory-change">
       <div className="memory-change-row">
         <button
           type="button"
@@ -125,26 +127,23 @@ function MemoryChangeItem({
           aria-expanded={open}
           onClick={() => setOpen((value) => !value)}
         >
-          <span className="memory-change-chevron" aria-hidden="true">
-            ›
-          </span>
+          <DisclosureChevron />
           <span className="memory-change-file">{change.file}</span>
           <time dateTime={change.created_at} title={new Date(change.created_at).toLocaleString()}>
             {formatRelativeTime(change.created_at)}
           </time>
-          <span className="tab-switch-count">
+          <span className="line-counts">
             <span className="count-add">+{counts.add}</span>{" "}
             <span className="count-remove">−{counts.remove}</span>
           </span>
         </button>
-        <button
-          type="button"
-          className="doc-card-action"
+        <Button
+          size="sm"
           onClick={() => onOpenSleepRun(change.run_id)}
           title="Open sleep run"
         >
           Sleep run #{change.run_id.slice(0, 6)}
-        </button>
+        </Button>
       </div>
       {open && (
         <DiffViewer before={change.content_before} after={change.content_after} fileName={change.file} />

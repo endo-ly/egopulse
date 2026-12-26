@@ -1,0 +1,390 @@
+.chat-tab {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* === Timeline === */
+
+/* Notices and the jump button float over the transcript inside this box. */
+.timeline-stage {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.timeline {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-lg);
+  min-width: 0;
+  min-height: 0;
+  padding: var(--space-lg);
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+/* Replies, tool calls, dates, and the composer share one centered column. The
+   user's own messages sit at the right edge of the screen instead. */
+.message-row:not(.bubble-user, .bubble-system),
+.timeline-date-separator,
+.composer-input-wrapper,
+.readonly-banner {
+  align-self: center;
+  width: min(var(--layout-reading), 100%);
+}
+
+.composer-input-wrapper,
+.readonly-banner {
+  margin: 0 auto;
+}
+
+.timeline-messages,
+.timeline-day-entry {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+  min-width: 0;
+}
+
+.timeline-history-start {
+  align-self: center;
+  color: var(--color-text-subtle);
+  font-size: var(--text-xs);
+}
+
+.timeline-older-loading,
+.timeline-older-error,
+.jump-to-latest {
+  position: absolute;
+  left: 50%;
+  z-index: var(--z-floating);
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-popover);
+  transform: translateX(-50%);
+}
+
+.timeline-older-loading,
+.timeline-older-error {
+  top: var(--space-md);
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  width: max-content;
+  max-width: min(360px, calc(100% - var(--space-xl)));
+  padding: var(--space-sm) var(--space-md);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
+.timeline-older-error {
+  border-color: var(--color-danger);
+  color: var(--color-danger);
+}
+
+.jump-to-latest {
+  bottom: var(--space-base);
+  padding: 0 var(--space-md);
+  border-radius: var(--radius-full);
+}
+
+/* Opaque, because it sits on top of message text. */
+.jump-to-latest:hover {
+  border-color: var(--color-border-control);
+  background: var(--color-surface-raised);
+}
+
+.timeline-date-separator {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.timeline-date-separator::before,
+.timeline-date-separator::after {
+  flex: 1;
+  height: 1px;
+  background: var(--color-border);
+  content: "";
+}
+
+.search-highlight:not(.timeline-day-entry),
+.timeline-day-entry.search-highlight > .message-row {
+  border-radius: var(--radius-sm);
+  background: var(--color-warning-soft);
+  transition: background var(--motion-slow) ease;
+}
+
+/* === Messages === */
+
+/* Rows far outside the viewport skip layout and paint, which keeps a long
+   history responsive. */
+.message-row {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
+.message-row.bubble-user {
+  align-items: flex-end;
+  align-self: flex-end;
+  max-width: min(600px, 85%);
+}
+
+.message-row.bubble-system {
+  align-self: center;
+  max-width: 60%;
+}
+
+.message-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-sm);
+  margin-bottom: var(--space-xs);
+}
+
+.message-sender {
+  color: var(--color-text-strong);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+}
+
+.message-time {
+  color: var(--color-text-subtle);
+  font-size: var(--text-xs);
+}
+
+.message-body {
+  min-width: 0;
+  max-width: 100%;
+  font-size: var(--text-base);
+  line-height: var(--leading-relaxed);
+  overflow-wrap: break-word;
+}
+
+.bubble-user .message-body,
+.bubble-system .message-body,
+.bubble-failure .message-body {
+  padding: var(--space-md) var(--space-base);
+  border-radius: var(--radius-xl);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.bubble-user .message-body {
+  background: var(--color-bubble-user);
+  color: var(--color-on-bubble-user);
+}
+
+.bubble-system .message-body {
+  background: var(--color-surface-raised);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+.bubble-failure .message-body {
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+}
+
+.message-truncation-notice {
+  margin-top: var(--space-xs);
+  color: var(--color-text-subtle);
+  font-size: var(--text-xs);
+}
+
+/* Pulled left so the first icon lines up with the text above it. */
+.message-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+  margin-top: var(--space-xs);
+  margin-left: calc(var(--space-sm) * -1);
+}
+
+.message-action-btn {
+  color: var(--color-text-subtle);
+}
+
+.message-speech-error {
+  font-size: var(--text-xs);
+}
+
+.thinking-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.thinking-dots span {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-text-muted);
+  animation: thinking-bounce 1.2s infinite ease-in-out;
+}
+
+.thinking-dots span:nth-child(2) {
+  animation-delay: 150ms;
+}
+
+.thinking-dots span:nth-child(3) {
+  animation-delay: 300ms;
+}
+
+@keyframes thinking-bounce {
+  0%,
+  80%,
+  100% {
+    opacity: 0.25;
+  }
+
+  40% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+
+/* === Composer === */
+
+.composer {
+  flex-shrink: 0;
+  padding: var(--space-sm) var(--space-lg) calc(var(--space-lg) + env(safe-area-inset-bottom));
+}
+
+.composer-input-wrapper {
+  position: relative;
+  align-items: flex-end;
+  gap: var(--space-sm);
+  padding: var(--space-sm) var(--space-sm) var(--space-sm) var(--space-base);
+  border-radius: var(--radius-2xl);
+}
+
+/* The vertical padding makes one line exactly as tall as the send button. */
+.composer-textarea {
+  max-height: 200px;
+  padding: calc((var(--control-md) - 1lh) / 2) 0;
+  line-height: var(--leading-normal);
+  resize: none;
+  overflow-y: auto;
+}
+
+.composer-send {
+  border-radius: var(--radius-full);
+}
+
+/* Nothing to send yet: part of the field, not a faded button. */
+.composer-send:disabled {
+  background: var(--color-selected);
+  color: var(--color-text-subtle);
+  opacity: 1;
+}
+
+/* Offset by the border, so its edges meet the field's. */
+.command-suggest {
+  position: absolute;
+  right: -1px;
+  bottom: calc(100% + var(--space-sm));
+  left: -1px;
+  z-index: var(--z-floating);
+  max-height: 240px;
+  margin: 0;
+  padding: var(--space-xs);
+  overflow-y: auto;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-popover);
+  list-style: none;
+}
+
+.suggest-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  min-height: var(--control-md);
+  padding: 0 var(--space-md);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.suggest-item:hover {
+  background: var(--color-hover);
+}
+
+.suggest-item.selected {
+  background: var(--color-selected);
+}
+
+.suggest-name {
+  min-width: 80px;
+  color: var(--color-text-strong);
+  font-size: var(--text-sm);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+
+.suggest-desc {
+  overflow: hidden;
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.readonly-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-md);
+  padding: var(--space-md) var(--space-base);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-raised);
+  color: var(--color-text-muted);
+  font-size: var(--text-sm);
+}
+
+@media (hover: hover) {
+  .message-action-btn {
+    opacity: 0;
+  }
+
+  .message-row:hover .message-action-btn,
+  .message-row:focus-within .message-action-btn,
+  .message-action-btn[data-feedback="true"] {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 639px) {
+  .timeline,
+  .composer {
+    padding-right: var(--space-base);
+    padding-left: var(--space-base);
+  }
+
+  .composer {
+    padding-bottom: calc(var(--space-base) + env(safe-area-inset-bottom));
+  }
+
+  /* The first message starts below the menu button. */
+  .timeline {
+    padding-top: calc(var(--control-md) + var(--space-base));
+  }
+
+  .message-row.bubble-system {
+    max-width: 100%;
+  }
+}

@@ -26,29 +26,31 @@ agent 画面は Sidebar の選択 agent を対象とし、agent を切り替え�
 
 ### Sidebar と Context Section
 
-Desktop は Sidebar と Main の 2 領域、Mobile（`< 640px`）は高さ 44px の Top Bar（hamburger / StatusDot / 検索）と Sidebar overlay で構成する。
+Desktop は Sidebar と Main の 2 領域、Mobile（`< 640px`）は全画面の Main と Sidebar overlay で構成する。Mobile では左上に浮かぶメニューボタンか右スワイプで Sidebar を開き、接続に異常があるときはボタンにドットを付ける。
 
 | 領域 | 契約 |
 |---|---|
 | Brand Row | 左に製品名、右端に検索ボタン（Command Palette）と collapse ボタン |
-| Nav | agent 画面（Chat / Agent）のミニタブ。現在位置を `aria-current="page"` で示し、Agent タブに異常ドットを表示する |
-| Agents | 設定済み全 agent（`/api/agents`）。選択中を強調し、`default` タグを付与。アバター画像はアップロード・トリミング可（[api.md §4.2](../api.md#42-アバター)）。StatusDot は未読セッションがある agent を示す |
-| Context Section | 表示中の画面に応じて切り替わる。Chat は SESSIONS、Agent は Overview / CONTEXT / AUTONOMY の各セクション一覧（名前 + 実効値の 1 行要約）、グローバル画面は各セクション一覧 |
-| Footer | 左に WS 接続状態（`ok` / `degraded`）、右にグローバル画面（Metrics / Config） |
+| Nav | agent 画面（Chat / Agent）を横並びの切替で示し、3 つ以上ではアイコンの下にラベルを置く。現在位置を `aria-current="page"` で示し、Agent タブに異常ドットを表示する |
+| Agents | 設定済み全 agent（`/api/agents`）。アバター（画像または頭文字）と名前を並べ、選択中を強調し、既定 agent に `Default` を添える。右端のドットは未読セッションがあることを示す |
+| Context Section | 表示中の画面に応じて切り替わる。Chat は Sessions、Agent は Overview / Context / Autonomy の各セクション一覧（名前 + 実効値の 1 行要約）、グローバル画面は各セクション一覧 |
+| Footer | 左に WS 接続状態（`Connected` / `Reconnecting` / `Offline`）、右にグローバル画面（Metrics / Config） |
 | Collapse | Desktop で 48px の icon-only 幅に縮小可能。状態は `?sidebar=collapsed` で保持 |
 
-Chat 画面の Context Section（SESSIONS）:
+Chat 画面の Context Section（Sessions）:
 
-- 選択 agent のセッションを `PINNED` / `ACTIVE` / `ARCHIVED`（折りたたみ）に分け、サーバー返却順（ピン留め → 最終更新降順）で並べる
-- 各行は channel ミニバッジ + 表示名 + 最終メッセージ 1 行（未読は太字 + バッジ右下のドット）。行末の `⋯` / 右クリックで Rename / Pin / Archive / Copy session ID
-- ヘッダーに channel フィルタ（`All` / `Web` / `Discord` / `Telegram` / `CLI` / `TUI` / `Voice`）と New Session（`+`）
+- 選択 agent のセッションを `Pinned` / `Active` / `Archived`（折りたたみ）に分け、サーバー返却順（ピン留め → 最終更新降順）で並べる
+- 各行は channel アイコン + 表示名 + 最終メッセージ 1 行（未読は太字 + 右端のドット）。行末の `⋯` / 右クリックで Rename / Pin / Archive / Copy session ID
+- ヘッダーに channel フィルタと New Session（`+`）。フィルタの選択肢は選択 agent のセッションがある channel だけで、2 つ以上あるときに表示する。絞り込み中はボタンに channel 名を示す
 - New Session は任意名で draft セッションを作成して Chat へ遷移し、初回送信の ACK 時に chat レコードと名前を永続化する
 
 ### レスポンシブと状態表示
 
+Agent / Metrics / Config の本文は同じ中央の列（最大 `1040px`）に置き、画面を切り替えても見出しと本文の左右端を動かさない。Chat は返答と入力欄を同じ列（最大 `850px`）に置き、自分の発言は画面の右端に寄せる。文章の折り返し幅はチャットの返答も Agent の文書も `720px` で、Command Palette の幅もこれに揃える。
+
 | 幅 | Sidebar | 2 ペイン画面（Activity 等） | DiffViewer 既定 |
 |---|---|---|---|
-| `< 640px`（`sm`） | hamburger overlay（左右スワイプ開閉可。開閉は URL 非保持） | 1 ペイン（詳細時は全画面） | unified |
+| `< 640px`（`sm`） | overlay（メニューボタン・左右スワイプで開閉。開閉は URL 非保持） | 1 ペイン（詳細時は全画面） | unified |
 | `640–1023px`（`md`） | 常時表示 | 1 ペイン | unified |
 | `>= 1024px`（`lg`） | 常時表示（collapse 可） | 一覧 + 詳細の 2 ペイン | split |
 
@@ -125,11 +127,21 @@ Command Palette は検索対象にサーバー状態キャッシュのみを使�
 
 ## 6. UI 共通規約
 
-色・余白・角丸・タイポグラフィ・シャドウ・モーションの正本は `web/src/styles/theme.css`。
+見た目の値はすべてデザイントークンで管理し、正本は `web/src/styles/tokens/` とする。
 
-- **スタイルとアイコン**: カスタムクラスをコンポーネント単位でまとめ、Tailwind の arbitrary inline value 混在を避ける。外部アイコンライブラリは導入せず、24×24 の SVG コンポーネントで内製する
+| 層 | 役割 | 参照できる場所 |
+|---|---|---|
+| テーマ | 用途ごとの色と影（背景・文字・枠線・操作・状態など）。`<html>` の `data-theme` で切り替わる | 全スタイル |
+| 尺度 | 文字・余白・角丸・部品の高さ・アイコンの大きさ・レイアウト幅・重なり順・モーション。テーマによらず共通 | 全スタイル |
+
+- **テーマ**: 提供するのはダークのみ。テーマの追加は用途ごとの色を定義するファイルを 1 つ足して行い、部品や画面のスタイルは変更しない
+- **色の使い分け**: 主操作のボタンとチェック状態は紫、リンク・未読・進行中・キーボード操作時のフォーカス枠はシアン、正常は緑、注意は黄、失敗は赤。枠線と選択中の行は無彩色とし、入力欄のフォーカスは枠線を明るくして示す。Chat の入力欄とツールカードは枠線を持たず、背景色で区別する
+- **共通部品**: ボタン・入力欄・選択肢・切替・カード・表・一覧行・バッジは `web/src/shared/ui/` と `web/src/styles/ui/` の共通部品を使い、画面固有のスタイルは配置だけを担う。入力欄とボタンは同じ高さの尺度を共有し、タッチ端末では一段大きくなる
+- **スタイルの検査**: 色や尺度外の値の直書き、未定義・未使用のトークン、コントラスト不足は `npm test --prefix web` が失敗として検出する
+- **部品一覧**: 開発サーバーの `/styleguide.html` で全トークンと共通部品を確認できる（本番ビルドには含まれない）
+- **アイコン**: 外部アイコンライブラリは導入せず、24×24 の SVG コンポーネントで内製する
 - **アクセシビリティ**: 操作要素のキーボード到達性、`:focus-visible`、icon-only button の `aria-label`、Modal / Palette の focus trap と復帰、ライブ領域（timeline・Metrics 数値）の `aria-live="polite"`、コントラスト比（本文 7:1 以上 / 補助 4.5:1 以上）を満たす。`prefers-reduced-motion: reduce` ではアニメーションを即時化する
-- **Badge 例外**: 通常の channel バッジは単色 muted 表現だが、SESSIONS の 16px 単一文字ミニバッジ（`W` / `D` / `T` / `C` / `U` / `V`）のみ channel 別色を使い、正式名を tooltip / `aria-label` で補う
+- **channel の表示**: 無彩色で統一し、セッション一覧ではアイコンで示して正式名を tooltip / `aria-label` で補う
 - **Modal / Toast**: Modal は backdrop click・`Esc` で閉じ、`role="dialog"` / `aria-modal="true"` / `aria-labelledby` を持つ。Toast は右上に最大 4 件まで表示し、自動消去は info/success 4 秒・warning 6 秒・error 8 秒（hover 中は一時停止）。`role` は info/success が `status`、warning/error が `alert`
 
 ## 7. PWA と Web Push 通知

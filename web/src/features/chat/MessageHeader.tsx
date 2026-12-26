@@ -1,4 +1,5 @@
 import type { ChatMessage } from "../../shared/api/types";
+import { AgentAvatar } from "../../shared/ui/AgentAvatar";
 
 interface MessageHeaderProps {
   senderId: string;
@@ -6,14 +7,8 @@ interface MessageHeaderProps {
   timestamp?: string;
   /** agent id → avatar object URL; assistant rows use it when present. */
   agentAvatars?: Record<string, string>;
-}
-
-function senderLabel(
-  senderId: string,
-  senderKind: ChatMessage["sender_kind"],
-): string {
-  if (senderKind === "user") return "You";
-  return senderId;
+  /** agent id → display name; anyone else goes by their sender id. */
+  agentLabels?: Record<string, string>;
 }
 
 function formatTimestamp(ts: string): string {
@@ -28,34 +23,24 @@ function formatTimestamp(ts: string): string {
   return `${mo}/${dd} ${hh}:${mm}`;
 }
 
-function avatarLetter(senderId: string): string {
-  return (senderId[0] ?? "?").toUpperCase();
-}
-
 /** Avatar, sender label, and optional timestamp shared by every timeline row. */
 export function MessageHeader({
   senderId,
   senderKind,
   timestamp,
   agentAvatars,
+  agentLabels,
 }: MessageHeaderProps) {
   const avatarSrc =
     senderKind === "assistant" ? agentAvatars?.[senderId] : undefined;
+  const name = senderKind === "user" ? "You" : (agentLabels?.[senderId] ?? senderId);
 
   return (
     <div className="message-header">
       {senderKind !== "user" && (
-        <div className="message-avatar">
-          {avatarSrc ? (
-            <img src={avatarSrc} alt="" />
-          ) : (
-            avatarLetter(senderId)
-          )}
-        </div>
+        <AgentAvatar name={name} url={avatarSrc} size="md" />
       )}
-      <span className="message-sender">
-        {senderLabel(senderId, senderKind)}
-      </span>
+      <span className="message-sender">{name}</span>
       {timestamp && (
         <span className="message-time" title={timestamp}>
           {formatTimestamp(timestamp)}

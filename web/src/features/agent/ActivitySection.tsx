@@ -1,5 +1,7 @@
 import type { RunRef } from "../../app/router";
 import type { AgentPulse, SessionEntry, SleepOutlook, SleepRun } from "../../shared/api/types";
+import { IconButton } from "../../shared/ui/Button";
+import { CLOSE_ICON } from "../../shared/ui/icons";
 import { LaneGlyph, ProblemsBanner } from "./parts";
 import { PulseRunBody } from "./PulseRunBody";
 import { SleepRunBody } from "./SleepRunBody";
@@ -40,9 +42,11 @@ export function ActivitySection({
     <div className="schedule-panel" data-detail={run !== null || undefined}>
       <div className="schedule-main">
         <div className="schedule-column">
-          <header className="schedule-head">
-            <h1 className="panel-title">Activity</h1>
-            <p className="panel-description">What this agent does on its own: what comes next, and what happened.</p>
+          <header className="screen-header">
+            <div className="screen-header-text">
+              <h1 className="panel-title">Activity</h1>
+              <p className="panel-description">What this agent does on its own: what comes next, and what happened.</p>
+            </div>
           </header>
           <ProblemsBanner agentId={agentId} pulse={pulse} lastSleep={lastSleep} onOpenRun={onOpenRun} />
           <Timeline
@@ -96,13 +100,13 @@ function RunDetail({
   return (
     <aside className="run-detail" aria-label={label}>
       <div className="run-detail-bar">
-        <span className="routine-kind" data-lane={run.kind}>
+        <span className="card-title lane-title" data-lane={run.kind}>
           <LaneGlyph kind={run.kind} />
           {label}
         </span>
-        <button type="button" className="run-detail-close" aria-label="Close" onClick={onClose}>
-          ×
-        </button>
+        <IconButton aria-label="Close" onClick={onClose}>
+          {CLOSE_ICON}
+        </IconButton>
       </div>
       <div className="run-detail-body">
         {run.kind === "pulse" ? (

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { apiFetchBlob } from "../../shared/api/client";
 import type { AttachmentInfo } from "../../shared/api/types";
+import { Button, TextLink } from "../../shared/ui/Button";
 import { Spinner } from "../../shared/ui/Spinner";
 
 export interface AttachmentCardProps {
@@ -117,7 +118,7 @@ export function AttachmentCard({
   const isAudio = attachment.content_type.startsWith("audio/");
 
   return (
-    <div className="attachment-card">
+    <div className="card attachment-card">
       <div className="attachment-card-header">
         <span className="attachment-card-icon" aria-hidden="true">
           {isAudio ? <SpeakerIcon /> : <FileIcon />}
@@ -141,8 +142,8 @@ export function AttachmentCard({
       ) : null}
       <div className="attachment-card-actions">
         {isAudio && state.status !== "ready" ? (
-          <button
-            type="button"
+          <Button
+            size="sm"
             className="attachment-card-action"
             onClick={() => void load()}
             disabled={state.status === "loading"}
@@ -154,27 +155,21 @@ export function AttachmentCard({
             ) : (
               "Load audio"
             )}
-          </button>
+          </Button>
         ) : null}
-        <button
-          type="button"
+        <Button
+          size="sm"
           className="attachment-card-action"
           onClick={() => void download()}
           disabled={state.status === "loading"}
         >
           {state.status === "loading" ? "Loading…" : "Download"}
-        </button>
+        </Button>
       </div>
       {state.status === "error" && (
-        <p className="attachment-card-error" role="alert">
+        <p className="attachment-card-error danger" role="alert">
           Failed to load attachment: {state.message}{" "}
-          <button
-            type="button"
-            className="attachment-card-retry"
-            onClick={() => void load()}
-          >
-            Retry
-          </button>
+          <TextLink onClick={() => void load()}>Retry</TextLink>
         </p>
       )}
     </div>

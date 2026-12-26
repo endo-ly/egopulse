@@ -6,6 +6,7 @@ import { ToolGroup } from "./ToolGroup";
 import { AttachmentCard } from "./AttachmentCard";
 import { Composer } from "./Composer";
 import { ReadOnlyBanner } from "./ReadOnlyBanner";
+import { Button } from "../../shared/ui/Button";
 import { Spinner } from "../../shared/ui/Spinner";
 import { parseToolEvent, toolAttachments, toolCaption } from "./toolEvent";
 import { groupConsecutiveTools } from "./toolGroup";
@@ -28,6 +29,8 @@ export interface ChatTabProps {
   jumpRequest?: { index: number; seq: number };
   /** agent id → avatar object URL; absent entries fall back to the letter. */
   agentAvatars?: Record<string, string>;
+  /** agent id → display name. */
+  agentLabels?: Record<string, string>;
   /** Assistant progress as UI state: rendered as a typing indicator row. */
   waitingForAssistant?: boolean;
   /** Loads the next older history page. */
@@ -56,6 +59,18 @@ function startsAssistantTurn(entries: TimelineEntry[], index: number): boolean {
   if (index === 0) return true;
   const previous = entries[index - 1].message;
   return previous.sender_kind !== "assistant" && previous.sender_kind !== "tool";
+}
+
+/** A reply that follows a tool row of the same run belongs to a turn already introduced above it. */
+function continuesTurn(entries: TimelineEntry[], index: number): boolean {
+  if (index === 0) return false;
+  const current = entries[index].message;
+  const previous = entries[index - 1].message;
+  return (
+    current.sender_kind === "assistant" &&
+    parseToolEvent(previous) !== null &&
+    (previous.pulse?.run_id ?? null) === (current.pulse?.run_id ?? null)
+  );
 }
 
 function localDateKey(timestamp: string | undefined): string | null {
@@ -88,6 +103,7 @@ export function ChatTab({
   storageKey,
   jumpRequest,
   agentAvatars,
+  agentLabels,
   waitingForAssistant = false,
   onLoadOlder,
   onRetryOlder,
@@ -163,6 +179,7 @@ export function ChatTab({
                       senderKind="assistant"
                       timestamp={firstMessage.timestamp}
                       agentAvatars={agentAvatars}
+                      agentLabels={agentLabels}
                     />
                   )}
                   <ToolGroup items={row.items} />
@@ -185,6 +202,7 @@ export function ChatTab({
                         senderKind="assistant"
                         timestamp={m.timestamp}
                         agentAvatars={agentAvatars}
+                        agentLabels={agentLabels}
                       />
                     )}
                     {attachments.map((attachment) => (
@@ -207,6 +225,7 @@ export function ChatTab({
                       senderKind="assistant"
                       timestamp={m.timestamp}
                       agentAvatars={agentAvatars}
+                      agentLabels={agentLabels}
                     />
                   )}
                   <ToolCard event={toolEvent} startedAt={m.timestamp} />
@@ -218,7 +237,9 @@ export function ChatTab({
               <MessageBubble
                 key={dateLabel ? undefined : m.id}
                 message={m}
+                showHeader={!continuesTurn(entries, row.startIndex)}
                 agentAvatars={agentAvatars}
+                agentLabels={agentLabels}
                 pulseTrace={pulseTrace}
                 authToken={authToken}
                 chatId={chatId}
@@ -233,6 +254,7 @@ export function ChatTab({
                   senderId={agentId}
                   senderKind="assistant"
                   agentAvatars={agentAvatars}
+                  agentLabels={agentLabels}
                 />
               )}
               <div className="message-body">
@@ -255,9 +277,9 @@ export function ChatTab({
           <div className="timeline-older-error" role="alert">
             <span>{olderError}</span>
             {onRetryOlder && (
-              <button type="button" onClick={onRetryOlder}>
+              <Button size="sm" onClick={onRetryOlder}>
                 Retry
-              </button>
+              </Button>
             )}
           </div>
         )}

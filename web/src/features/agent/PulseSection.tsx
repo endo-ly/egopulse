@@ -1,5 +1,6 @@
 import type { AgentPulse, PulseIntention, SessionEntry } from "../../shared/api/types";
 import { channelLabel, formatRelativeTime } from "../../shared/lib/format";
+import { TextLink } from "../../shared/ui/Button";
 import { EmptyState } from "../../shared/ui/EmptyState";
 import { PULSE_ICON } from "../../shared/ui/icons";
 import { QueryState } from "../../shared/ui/QueryState";
@@ -107,7 +108,7 @@ function Intentions({
       : pulse.intentions.find((intention) => intention.id === intentionId);
   return (
     <div className="skills-layout">
-      <ul className="skills-list" aria-label="Intentions">
+      <ul className="row-list" aria-label="Intentions">
         {pulse.intentions.map((intention) => {
           const on = pulse.enabled === true && intention.enabled;
           const current = intention.id === active?.id;
@@ -115,7 +116,7 @@ function Intentions({
             <li key={intention.id}>
               <button
                 type="button"
-                className={`skill-row ${current ? "active" : ""}`}
+                className={`list-row skill-row ${current ? "active" : ""}`}
                 data-inactive={!on || undefined}
                 aria-current={current ? "true" : undefined}
                 onClick={() => onSelectIntention(intention.id)}
@@ -179,7 +180,7 @@ function IntentionDetail({
   return (
     <section className="skill-detail" aria-label={intention.id}>
       <header className="run-detail-head">
-        <h2 className="run-detail-title">{intention.id}</h2>
+        <h2 className="run-detail-title section-heading">{intention.id}</h2>
         <MetaLine
           items={[
             <OutcomeLabel key="state" tone={on ? "success" : "idle"}>
@@ -207,9 +208,9 @@ function IntentionDetail({
             {sessionKey !== null ? (
               <>
                 {" "}
-                <button type="button" className="text-link" onClick={() => onOpenSession(sessionKey)}>
+                <TextLink onClick={() => onOpenSession(sessionKey)}>
                   Open in Chat
-                </button>
+                </TextLink>
               </>
             ) : on ? (
               <p className="field-warning">
@@ -225,14 +226,14 @@ function IntentionDetail({
       </dl>
       <DocumentCard eyebrow="Attention" path={`PULSE.yaml · ${intention.id}`} content={intention.attention} />
       <section className="run-detail-section" aria-label="Recent firings">
-        <h3 className="run-detail-section-title">Recent firings</h3>
+        <h3 className="card-title">Recent firings</h3>
         {intention.recent_runs.length === 0 ? (
           <p className="field-note">No firings recorded yet.</p>
         ) : (
-          <ul className="pulse-recent-list">
+          <ul className="row-list">
             {intention.recent_runs.map((run) => (
               <li key={run.id}>
-                <button type="button" className="pulse-recent-row" onClick={() => onOpenRun(run.id)}>
+                <button type="button" className="list-row pulse-recent-row" onClick={() => onOpenRun(run.id)}>
                   <StatusDot tone={pulseTone(run.status)} />
                   <span>
                     <OutcomeLabel tone={pulseTone(run.status)}>{pulseOutcomeLabel(run)}</OutcomeLabel>

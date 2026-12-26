@@ -7,15 +7,19 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { Card } from "../../shared/ui/Card";
+import { Button, IconButton } from "../../shared/ui/Button";
+import { ChannelIcon } from "../../shared/ui/ChannelIcon";
+import { DisclosureChevron } from "../../shared/ui/DisclosureChevron";
 import { EmptyState } from "../../shared/ui/EmptyState";
+import { Input } from "../../shared/ui/form";
+import { MORE_ICON, PLUS_ICON } from "../../shared/ui/icons";
 import { StatusDot } from "../../shared/ui/StatusDot";
 import { copyText } from "../../shared/lib/clipboard";
-import { channelLabel, channelShortLabel } from "../../shared/lib/format";
-
+import { channelLabel } from "../../shared/lib/format";
 import { sessionSubtitle, sessionTitle } from "../../shared/lib/session";
 import type { SessionEntry } from "../../shared/api/types";
 import type { SessionPatch } from "../../shared/api/sessions";
+import { ChannelFilter } from "./ChannelFilter";
 
 export interface SessionsSectionProps {
   sessions: SessionEntry[];
@@ -27,28 +31,6 @@ export interface SessionsSectionProps {
   /** Session keys with messages newer than the last view. */
   unreadSessionKeys?: ReadonlySet<string>;
 }
-
-const CHANNEL_FILTERS = [
-  "all",
-  "web",
-  "discord",
-  "telegram",
-  "cli",
-  "tui",
-  "voice",
-] as const;
-
-type ChannelFilter = (typeof CHANNEL_FILTERS)[number];
-
-const CHANNEL_LABELS: Record<ChannelFilter, string> = {
-  all: "All",
-  web: "Web",
-  discord: "Discord",
-  telegram: "Telegram",
-  cli: "CLI",
-  tui: "TUI",
-  voice: "Voice",
-};
 
 function emptyIcon(path: string): ReactNode {
   return (
@@ -231,81 +213,70 @@ function SessionRow({
 
   return (
     <li onContextMenu={handleContextMenu}>
-      <Card active={active} onClick={renaming ? undefined : onSelect}>
-        <div className={`session-item${unread ? " unread" : ""}`}>
-          <span
-            className="session-channel"
-            data-channel={session.channel}
-            role="img"
-            aria-label={
-              unread
-                ? `${channelLabel(session.channel)} (unread)`
-                : channelLabel(session.channel)
-            }
-            title={channelLabel(session.channel)}
+      <div className={`session-item${unread ? " unread" : ""}`}>
+        {renaming ? (
+          <Input
+            size="sm"
+            value={draft}
+            autoFocus
+            maxLength={200}
+            aria-label="Session name"
+            onChange={(event) => setDraft(event.target.value)}
+            onBlur={commitRename}
+            onKeyDown={(event) => {
+              event.stopPropagation();
+              if (event.key === "Enter") {
+                event.currentTarget.blur();
+              }
+              if (event.key === "Escape") {
+                cancelRenameRef.current = true;
+                event.currentTarget.blur();
+              }
+            }}
+          />
+        ) : (
+          <button
+            type="button"
+            className="list-row session-open"
+            aria-current={active ? "true" : undefined}
+            onClick={onSelect}
           >
-            {channelShortLabel(session.channel)}
-            {unread ? (
-              <StatusDot tone="unread" className="session-channel-dot" />
-            ) : null}
-          </span>
-          {renaming ? (
-            <input
-              className="session-rename-input"
-              value={draft}
-              autoFocus
-              maxLength={200}
-              aria-label="Session name"
-              onChange={(event) => setDraft(event.target.value)}
-              onClick={(event) => event.stopPropagation()}
-              onBlur={commitRename}
-              onKeyDown={(event) => {
-                event.stopPropagation();
-                if (event.key === "Enter") {
-                  event.currentTarget.blur();
-                }
-                if (event.key === "Escape") {
-                  cancelRenameRef.current = true;
-                  event.currentTarget.blur();
-                }
-              }}
-            />
-          ) : (
+            <ChannelIcon channel={session.channel} className="session-channel" />
             <span className="session-text">
               <span className="session-title">{sessionTitle(session)}</span>
               {subtitle ? <span className="session-preview">{subtitle}</span> : null}
             </span>
-          )}
-          {copyState !== "idle" ? (
-            <span className="session-copied" role="status">
-              {copyState === "copied" ? "Copied" : "Copy failed"}
-            </span>
-          ) : null}
-          {onUpdateSession ? (
-            <div className="session-actions">
-              <button
-                ref={triggerRef}
-                type="button"
-                className="session-menu-btn"
-                aria-label="Session actions"
-                aria-haspopup="menu"
-                aria-expanded={menu !== null}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  toggleMenu();
-                }}
-              >
-                ⋯
-              </button>
-            </div>
-          ) : null}
-        </div>
-      </Card>
+            {unread ? (
+              <span className="session-unread" role="img" aria-label="Unread">
+                <StatusDot tone="unread" />
+              </span>
+            ) : null}
+          </button>
+        )}
+        {copyState !== "idle" ? (
+          <span className="session-copied" role="status">
+            {copyState === "copied" ? "Copied" : "Copy failed"}
+          </span>
+        ) : null}
+        {onUpdateSession ? (
+          <IconButton
+            ref={triggerRef}
+            size="xs"
+            className="session-menu-btn"
+            aria-label="Session actions"
+            aria-haspopup="menu"
+            aria-expanded={menu !== null}
+            onClick={toggleMenu}
+          >
+            {MORE_ICON}
+          </IconButton>
+        ) : null}
+      </div>
       {menu && onUpdateSession
         ? createPortal(
             <div
               ref={menuRef}
-              className="session-menu"
+              className="menu session-menu"
               role="menu"
               aria-label="Session actions"
               style={{ top: menu.y, left: menu.x }}
@@ -367,14 +338,18 @@ export function SessionsSection({
   onUpdateSession,
   unreadSessionKeys,
 }: SessionsSectionProps) {
-  const [channelFilter, setChannelFilter] = useState<ChannelFilter>("all");
+  const [chosenChannel, setChosenChannel] = useState<string | null>(null);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
 
-  const agentSessions = sessions
-    .filter((s) => s.agent_id === selectedAgent)
-    .filter((s) => channelFilter === "all" || s.channel === channelFilter);
+  const allAgentSessions = sessions.filter((s) => s.agent_id === selectedAgent);
+  const channels = [...new Set(allAgentSessions.map((s) => s.channel))].sort((a, b) =>
+    channelLabel(a).localeCompare(channelLabel(b)),
+  );
+  // Agents use different channels, so a choice made for one may not fit the next.
+  const channelFilter = chosenChannel !== null && channels.includes(chosenChannel) ? chosenChannel : null;
+  const agentSessions = allAgentSessions.filter((s) => channelFilter === null || s.channel === channelFilter);
 
   // Archived sessions take precedence over the pin flag so a pinned session can
   // be archived without losing its pin state.
@@ -396,42 +371,19 @@ export function SessionsSection({
   return (
     <div className="sessions-section">
       <div className="sessions-header">
-        <h2 className="section-title">SESSIONS</h2>
+        <h2 className="eyebrow section-title">Sessions</h2>
         <div className="sessions-header-actions">
-          <select
-            className="channel-filter"
-            value={channelFilter}
-            onChange={(e) => setChannelFilter(e.target.value as ChannelFilter)}
-            aria-label="Filter sessions by channel"
-          >
-            {CHANNEL_FILTERS.map((c) => (
-              <option key={c} value={c}>
-                {CHANNEL_LABELS[c]}
-              </option>
-            ))}
-          </select>
+          {channels.length > 1 && (
+            <ChannelFilter channels={channels} value={channelFilter} onChange={setChosenChannel} />
+          )}
           {onNewSession && (
-            <button
-              type="button"
-              className="sessions-new-btn"
+            <IconButton
               onClick={() => setCreating((open) => !open)}
               aria-label="New Session"
               title="New Session"
             >
-              <svg
-                width="15"
-                height="15"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.5"
-                strokeLinecap="round"
-                aria-hidden="true"
-              >
-                <line x1="12" y1="5" x2="12" y2="19" />
-                <line x1="5" y1="12" x2="19" y2="12" />
-              </svg>
-            </button>
+              {PLUS_ICON}
+            </IconButton>
           )}
         </div>
       </div>
@@ -448,8 +400,8 @@ export function SessionsSection({
               onNewSession(name === "" ? undefined : name);
             }}
           >
-            <input
-              className="session-rename-input"
+            <Input
+              size="sm"
               value={newName}
               autoFocus
               maxLength={200}
@@ -464,9 +416,9 @@ export function SessionsSection({
                 }
               }}
             />
-            <button type="submit" className="sessions-create-submit">
+            <Button type="submit" size="sm">
               Create
-            </button>
+            </Button>
           </form>
           <p id="session-name-hint" className="sessions-create-hint">
             The name is saved after the first message.
@@ -475,46 +427,39 @@ export function SessionsSection({
       ) : null}
 
       {agentSessions.length === 0 ? (
-        sessions.some((s) => s.agent_id === selectedAgent) ? (
-          <EmptyState
-            icon={NO_SESSIONS_ICON}
-            title="No matches"
-            description={`No ${CHANNEL_LABELS[channelFilter]} sessions for this agent.`}
-          />
-        ) : (
-          <EmptyState
-            icon={NO_SESSIONS_ICON}
-            title="No sessions"
-            description="No sessions yet. Start a new conversation."
-          />
-        )
+        <EmptyState
+          icon={NO_SESSIONS_ICON}
+          title="No sessions"
+          description="No sessions yet. Start a new conversation."
+        />
       ) : (
         // The groups share one scroll region below the fixed header.
         <div className="sessions-scroll">
           {pinned.length > 0 ? (
             <div className="sessions-group">
-              <h3 className="sessions-group-title">PINNED</h3>
-              <ul className="sessions-list">{pinned.map(renderRow)}</ul>
+              <h3 className="eyebrow sessions-group-title">Pinned</h3>
+              <ul className="row-list sessions-list">{pinned.map(renderRow)}</ul>
             </div>
           ) : null}
           {active.length > 0 ? (
             <div className="sessions-group">
-              <h3 className="sessions-group-title">ACTIVE</h3>
-              <ul className="sessions-list">{active.map(renderRow)}</ul>
+              <h3 className="eyebrow sessions-group-title">Active</h3>
+              <ul className="row-list sessions-list">{active.map(renderRow)}</ul>
             </div>
           ) : null}
           {archived.length > 0 ? (
             <div className="sessions-group">
               <button
                 type="button"
-                className="sessions-group-toggle"
+                className="eyebrow sessions-group-toggle"
                 aria-expanded={archivedOpen}
                 onClick={() => setArchivedOpen((open) => !open)}
               >
-                ARCHIVED ({archived.length})
+                Archived ({archived.length})
+                <DisclosureChevron />
               </button>
               {archivedOpen ? (
-                <ul className="sessions-list">{archived.map(renderRow)}</ul>
+                <ul className="row-list sessions-list">{archived.map(renderRow)}</ul>
               ) : null}
             </div>
           ) : null}

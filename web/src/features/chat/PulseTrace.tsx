@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import type { ChatMessage } from "../../shared/api/types";
+import { DisclosureChevron } from "../../shared/ui/DisclosureChevron";
 import { MarkdownRenderer } from "../../shared/ui/MarkdownRenderer";
 import { AttachmentCard } from "./AttachmentCard";
 import { ToolCard } from "./ToolCard";
@@ -43,7 +44,7 @@ export function PulseTrace({ trace, authToken }: PulseTraceProps) {
           onClick={() => setExpanded((open) => !open)}
         >
           {label}
-          <ChevronIcon />
+          <DisclosureChevron />
         </button>
       ) : (
         <span className="pulse-trace-summary">{label}</span>
@@ -119,25 +120,6 @@ function PulseIcon() {
       aria-hidden="true"
     >
       <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
-    </svg>
-  );
-}
-
-function ChevronIcon() {
-  return (
-    <svg
-      className="pulse-trace-chevron"
-      width="12"
-      height="12"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2.25"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="m9 18 6-6-6-6" />
     </svg>
   );
 }

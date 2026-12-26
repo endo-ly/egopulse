@@ -14,6 +14,8 @@ import rehypeKatex from "rehype-katex";
 import rehypeHighlight from "rehype-highlight";
 import { useCopyButton } from "../hooks/useCopyButton";
 import { MermaidBlock } from "./MermaidBlock";
+import { Button, IconButton } from "./Button";
+import { CLOSE_ICON } from "./icons";
 import { Modal } from "./Modal";
 
 const FOLD_THRESHOLD = 20;
@@ -91,16 +93,12 @@ function MarkdownImage({ node: _, src, alt, ...props }: ImgProps & { node?: unkn
       <Modal open={open} onClose={() => setOpen(false)} labelledBy={titleId}>
         <div className="markdown-lightbox">
           <div className="markdown-lightbox-header">
-            <span id={titleId} className="markdown-lightbox-title">
+            <span id={titleId} className="card-title markdown-lightbox-title">
               {caption}
             </span>
-            <button
-              type="button"
-              className="code-block-action"
-              onClick={() => setOpen(false)}
-            >
-              Close
-            </button>
+            <IconButton aria-label="Close" onClick={() => setOpen(false)}>
+              {CLOSE_ICON}
+            </IconButton>
           </div>
           <div className="markdown-lightbox-body">
             <img className="markdown-lightbox-img" src={src} alt={alt ?? ""} />
@@ -252,21 +250,23 @@ function CodeBlockPre({ node: _, children, ...props }: PreProps & { node?: unkno
       <div className="code-block-header">
         <span className="code-block-lang">{language ?? ""}</span>
         <div className="code-block-actions">
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="sm"
             className="code-block-action"
             aria-pressed={wrapped}
             onClick={() => setWrapped((w) => !w)}
           >
             {wrapped ? "No wrap" : "Wrap"}
-          </button>
-          <button
-            type="button"
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
             className="code-block-copy"
             onClick={() => copy(rawText)}
           >
             {copyLabel}
-          </button>
+          </Button>
         </div>
       </div>
       <div className={bodyCls}>
@@ -274,14 +274,14 @@ function CodeBlockPre({ node: _, children, ...props }: PreProps & { node?: unkno
       </div>
       {isLong && (
         <div className="code-block-footer">
-          <button
-            type="button"
+          <Button
+            size="sm"
             className="code-block-fold"
             aria-expanded={expanded}
             onClick={() => setExpanded((e) => !e)}
           >
             {expanded ? "Collapse" : `Show all (${lineCount} lines)`}
-          </button>
+          </Button>
         </div>
       )}
     </div>

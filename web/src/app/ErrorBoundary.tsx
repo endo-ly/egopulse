@@ -1,5 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
+import { Button } from "../shared/ui/Button";
+
 interface ErrorBoundaryProps {
   children: ReactNode;
 }
@@ -32,16 +34,10 @@ export class ErrorBoundary extends Component<
 
     return (
       <div className="crash-screen" role="alert">
-        <div className="crash-screen-panel">
-          <h1 className="crash-screen-title">Something went wrong</h1>
+        <div className="card crash-screen-panel">
+          <h1 className="section-heading">Something went wrong</h1>
           <p className="crash-screen-message">{error.message}</p>
-          <button
-            type="button"
-            className="btn-secondary crash-screen-reload"
-            onClick={() => globalThis.location.reload()}
-          >
-            Reload
-          </button>
+          <Button onClick={() => globalThis.location.reload()}>Reload</Button>
         </div>
       </div>
     );

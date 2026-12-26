@@ -47,12 +47,12 @@ export function SkillsSection({ authToken }: { authToken: string }) {
             : skills[0].name;
         return (
           <div className="skills-layout">
-            <ul className="skills-list" aria-label="Skills">
+            <ul className="row-list" aria-label="Skills">
               {skills.map((skill) => (
                 <li key={skill.name}>
                   <button
                     type="button"
-                    className={`skill-row ${skill.name === active ? "active" : ""}`}
+                    className={`list-row skill-row ${skill.name === active ? "active" : ""}`}
                     aria-current={skill.name === active ? "true" : undefined}
                     onClick={() => setSelected(skill.name)}
                   >
@@ -121,14 +121,14 @@ function SkillBody({ skill, authToken }: { skill: SkillDetail; authToken: string
       </dl>
 
       {skill.files.length > 0 && (
-        <div className="skill-files" role="tablist" aria-label="Skill files">
+        <div className="chip-list" role="tablist" aria-label="Skill files">
           {[SKILL_MD, ...skill.files.map((entry) => entry.path)].map((path) => (
             <button
               key={path}
               type="button"
               role="tab"
               aria-selected={path === file}
-              className={`skill-file ${path === file ? "active" : ""}`}
+              className="chip skill-file"
               onClick={() => setFile(path)}
             >
               {path}
@@ -162,7 +162,7 @@ function SkillFileView({
   const note = fileState.error ? UNPREVIEWABLE[fileState.error.message] : undefined;
   if (note) {
     return (
-      <article className="doc-card" data-tone="inactive">
+      <article className="card doc-card" data-tone="inactive">
         <header className="doc-card-header">
           <code className="doc-card-path">{`${skill.path}/${path}`}</code>
         </header>

@@ -1,6 +1,7 @@
 import { fetchPulseRunDetail } from "../../shared/api/pulse";
 import type { AgentPulse, PulseRunDetail, SessionEntry } from "../../shared/api/types";
 import { formatDuration } from "../../shared/lib/format";
+import { TextLink } from "../../shared/ui/Button";
 import { MarkdownRenderer } from "../../shared/ui/MarkdownRenderer";
 import { QueryState } from "../../shared/ui/QueryState";
 import { useAgentQuery } from "./agentQuery";
@@ -75,7 +76,7 @@ function PulseRunContent({
   return (
     <>
       <header className="run-detail-head">
-        <h2 className="run-detail-title">
+        <h2 className="run-detail-title section-heading">
           {canOpen ? (
             <button
               type="button"
@@ -111,15 +112,15 @@ function PulseRunContent({
         {delivery && (
           <>
             Sent to {deliveryLabel(delivery.channel, session, null)}{" "}
-            <button type="button" className="text-link" onClick={() => onOpenSession(delivery.session_key)}>
+            <TextLink onClick={() => onOpenSession(delivery.session_key)}>
               Open in Chat
-            </button>{" "}
+            </TextLink>{" "}
           </>
         )}
         {canOpen ? (
-          <button type="button" className="text-link" onClick={() => onOpenIntention(run.intention_id)}>
+          <TextLink onClick={() => onOpenIntention(run.intention_id)}>
             Open intention
-          </button>
+          </TextLink>
         ) : (
           <span className="field-note">
             {definitionUnavailable
@@ -130,7 +131,7 @@ function PulseRunContent({
       </p>
 
       <section className="run-detail-section" aria-label="Attention">
-        <h3 className="run-detail-section-title">Attention</h3>
+        <h3 className="card-title">Attention</h3>
         {run.attention_snapshot === null ? (
           <p className="field-note">Not recorded for this run.</p>
         ) : (
@@ -146,7 +147,7 @@ function PulseOutcome({ run }: { run: PulseRunDetail }) {
     case "running":
       return <p className="field-note">Still running.</p>;
     case "failed":
-      return <pre className="row-error">{run.error_message ?? "Unknown error"}</pre>;
+      return <pre className="row-error danger">{run.error_message ?? "Unknown error"}</pre>;
     case "skipped":
       return (
         <p className="field-warning">
@@ -155,7 +156,7 @@ function PulseOutcome({ run }: { run: PulseRunDetail }) {
       );
     case "success":
       return run.output_kind === "notify" && run.output_text ? (
-        <div className="message-card">
+        <div className="card message-card">
           <MarkdownRenderer content={run.output_text} />
         </div>
       ) : (
