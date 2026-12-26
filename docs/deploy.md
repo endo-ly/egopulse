@@ -252,7 +252,7 @@ curl -sS -H "Authorization: Bearer <channels.web.auth_token>" \
 
 リポジトリのリリース手順（セルフホスト利用者は不要）。リリースは `Cargo.toml` の `version` 変更で駆動される。
 
-1. `Cargo.toml` の `version` を更新して `main` へマージすると CI が実行される。
+1. `Cargo.toml` の `[workspace.package]` version を更新し、`cargo metadata --offline` で `Cargo.lock` を同期してから `main` へマージすると CI が実行される。`Cargo.lock` にはワークスペースの各パッケージ（root と `crates/*`）の version が個別に記録されるため、手動で文字列を書き換えるとエントリを取りこぼし、CI の `--locked` が失敗する。lock の同期は Cargo に行わせる。
 2. CI 成功をトリガーに release workflow が起動し、タグ `v{version}` を最新 Release と比較する。
 3. 未公開のバージョンであれば Web アセットと各ターゲットのリリースバイナリをビルドし、`SHA256SUMS.txt` とともに GitHub Release を作成する。同一バージョンなら何もしない。
 
