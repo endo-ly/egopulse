@@ -16,55 +16,144 @@ interface Declaration {
   value: string;
 }
 
+function parse(path: string, css: string): Declaration[] {
+  const text = withoutComments(css);
+  return [...text.matchAll(/(?<=[{;]\s*)([\w-]+)\s*:\s*([^;{}]+);/g)].map((match) => ({
+    at: `${path}:${text.slice(0, match.index).split("\n").length}`,
+    property: match[1],
+    value: match[2].replace(/\s+/g, " ").trim(),
+  }));
+}
+
 function declarations(include: (path: string) => boolean): Declaration[] {
   return Object.entries(styles)
     .filter(([path]) => include(path))
-    .flatMap(([path, css]) => {
-      const text = withoutComments(css);
-      return [...text.matchAll(/(?<=[{;]\s*)([\w-]+)\s*:\s*([^;{}]+);/g)].map((match) => ({
-        at: `${path}:${text.slice(0, match.index).split("\n").length}`,
-        property: match[1],
-        value: match[2].replace(/\s+/g, " ").trim(),
-      }));
-    });
+    .flatMap(([path, css]) => parse(path, css));
 }
 
 const components = declarations((path) => !isTokenFile(path));
 const tokens = declarations(isTokenFile);
-const show = ({ at, property, value }: Declaration) => `${at} ${property}: ${value}`;
 
-const COLOR_LITERAL = /#[0-9a-f]{3,8}\b|\b(?:rgba?|hsla?|oklch|oklab|lab|lch|hwb)\(/i;
+const COLOR_LITERAL = /#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})\b|\b(?:rgba?|hsla?|oklch|oklab|lab|lch|hwb)\(/i;
+const COLOR_NAME =
+  /(?<![\w-])(?:black|white|gr[ae]y|silver|red|maroon|crimson|tomato|coral|salmon|orange|gold|yellow|olive|green|lime|teal|aqua|cyan|turquoise|blue|navy|indigo|purple|violet|magenta|fuchsia|pink|brown|beige|ivory|(?:dark|light|medium|deep|pale|hot|dodger|royal|sky|slate|steel)[a-z]+)(?![\w-])/i;
 
-describe("component styles", () => {
-  it("take_every_color_from_a_semantic_token", () => {
-    const offenders = components.filter(({ value }) => COLOR_LITERAL.test(value));
+/** What each property must look like when its values come from the scale. */
+const SCALES: Record<string, RegExp> = {
+  // `em` sizes scale prose with its surroundings.
+  "font-size": /^(var\(--(text|control-text)|max\(var\(--text|inherit$|[\d.]+em$)/,
+  "font-weight": /^var\(--weight-/,
+  "font-family": /^(var\(--font-|inherit$)/,
+  "line-height": /^var\(--leading-/,
+  "border-radius": /^(inherit|(0|var\(--radius-[\w]+\))( (0|var\(--radius-[\w]+\)))*)$/,
+  "z-index": /^var\(--z-/,
+  "box-shadow": /^(var\(--shadow-|(inset )?0 0 0 \d+px var\(--)/,
+};
 
-    expect(offenders.map(show)).toEqual([]);
+/**
+ * Page widths are shared between screens and distinctive enough to recognize by
+ * value. Other sizes belong to one component, where an equal number does not
+ * mean the same thing, so they are not checked.
+ */
+const PAGE_WIDTHS = new Map(
+  tokens
+    .filter(({ property, value }) => property.startsWith("--layout-") && /^\d+px$/.test(value))
+    .map(({ property, value }) => [value, property]),
+);
+
+const BREAKPOINTS = ["639px", "640px", "767px", "1023px"];
+const unknownBreakpoint = (text: string) =>
+  [...text.matchAll(/\((?:min|max)-width:\s*(\d+px)\)/g)].some((match) => !BREAKPOINTS.includes(match[1]));
+
+function problemWith({ property, value }: Declaration): string | null {
+  if (COLOR_LITERAL.test(value)) return "color literal";
+  if (/color|background|border|outline|fill|stroke|shadow/.test(property) && COLOR_NAME.test(value)) return "color name";
+  if (SCALES[property]?.test(value) === false) return "not from the scale";
+  if (/^(gap|row-gap|column-gap|padding|margin)/.test(property) && /\d+px/.test(value)) return "spacing literal";
+  if (property.startsWith("transition") && /\d+m?s\b/.test(value.replace("0.01ms", ""))) return "duration literal";
+  if (/^(max-)?width$/.test(property)) {
+    const named = value.match(/\d+px/g)?.find((size) => PAGE_WIDTHS.has(size));
+    if (named) return `use ${PAGE_WIDTHS.get(named)}`;
+  }
+  return null;
+}
+
+function styleProblems(path: string, css: string): string[] {
+  const found = parse(path, css).flatMap((declaration) => {
+    const problem = problemWith(declaration);
+    return problem ? [`${declaration.at} ${declaration.property}: ${declaration.value} (${problem})`] : [];
+  });
+  const text = withoutComments(css);
+  const icons = [...text.matchAll(/(?:^|[\s>])svg\s*\{([^}]*)\}/g)].filter(([, body]) => /(?:width|height):\s*\d+px/.test(body));
+  return [
+    ...found,
+    ...icons.map(([rule]) => `${path} ${rule.replace(/\s+/g, " ").trim()} (icon size literal)`),
+    ...(unknownBreakpoint(text) ? [`${path} (unknown breakpoint)`] : []),
+  ];
+}
+
+function sourceProblems(path: string, source: string): string[] {
+  const code = source.replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
+  return [
+    COLOR_LITERAL.test(code) && "color literal",
+    /style=\{\{[^}]*\d+px/.test(code) && "inline length",
+    unknownBreakpoint(code) && "unknown breakpoint",
+  ].flatMap((problem) => (problem ? [`${path} (${problem})`] : []));
+}
+
+describe("design values", () => {
+  it("in_component_styles_come_from_tokens", () => {
+    const problems = Object.entries(styles)
+      .filter(([path]) => !isTokenFile(path))
+      .flatMap(([path, css]) => styleProblems(path, css));
+
+    expect(problems).toEqual([]);
   });
 
-  it("take_type_radius_layering_and_shadow_values_from_the_scale", () => {
-    const allowed: Record<string, RegExp> = {
-      // `em` sizes scale prose with its surroundings.
-      "font-size": /^(var\(--(text|control-text)|max\(var\(--text|inherit$|[\d.]+em$)/,
-      "font-weight": /^var\(--weight-/,
-      "font-family": /^(var\(--font-|inherit$)/,
-      "line-height": /^var\(--leading-/,
-      "border-radius": /^(inherit|(0|var\(--radius-[\w]+\))( (0|var\(--radius-[\w]+\)))*)$/,
-      "z-index": /^var\(--z-/,
-      "box-shadow": /^(var\(--shadow-|(inset )?0 0 0 \d+px var\(--)/,
-    };
+  it("in_components_come_from_tokens", () => {
+    const problems = Object.entries(sources).flatMap(([path, source]) => sourceProblems(path, source));
 
-    const offenders = components.filter(({ property, value }) => allowed[property]?.test(value) === false);
-
-    expect(offenders.map(show)).toEqual([]);
+    expect(problems).toEqual([]);
   });
 
-  it("take_gaps_and_padding_from_the_spacing_scale", () => {
-    const offenders = components.filter(
-      ({ property, value }) => /^(gap|row-gap|column-gap|padding|margin)/.test(property) && /\d+px/.test(value),
-    );
+  // The checks above pass just as well when they look at nothing.
+  it.each([
+    "color: #ff0000",
+    "color: red",
+    "border: 1px solid white",
+    "background: rgb(0 0 0 / 50%)",
+    "padding: 13px",
+    "margin-top: -18px",
+    "font-size: 13px",
+    "border-radius: 5px",
+    "z-index: 5",
+    "max-width: 1040px",
+    "width: min(260px, 80vw)",
+    "transition: color 120ms ease",
+  ])("style_check_rejects_%s", (declaration) => {
+    expect(styleProblems("sample.css", `.sample { ${declaration}; }`)).toHaveLength(1);
+  });
 
-    expect(offenders.map(show)).toEqual([]);
+  it.each([
+    "@media (max-width: 700px) { .sample { margin: 0; } }",
+    ".sample svg { width: 16px; }",
+  ])("style_check_rejects_%s", (css) => {
+    expect(styleProblems("sample.css", css)).toHaveLength(1);
+  });
+
+  it.each(["height: 180px", "min-height: 24px", "grid-template-columns: 40px 1fr", "border: 1px solid transparent"])(
+    "style_check_leaves_component_sizes_alone_%s",
+    (declaration) => {
+      expect(styleProblems("sample.css", `.sample { ${declaration}; }`)).toEqual([]);
+    },
+  );
+
+  it.each([
+    'const color = "#ff0000";',
+    '<i style={{ width: "16px" }} />',
+    'useMediaQuery("(max-width: 700px)")',
+  ])("source_check_rejects_%s", (source) => {
+    expect(sourceProblems("sample.tsx", source)).toHaveLength(1);
   });
 });
 

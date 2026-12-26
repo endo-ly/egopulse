@@ -260,7 +260,7 @@ li.schedule-alert-item > :nth-child(2) {
 /* The time column fits "HH:MM–HH:MM", the widest value it holds. */
 .timeline-row {
   display: grid;
-  grid-template-columns: 88px 16px minmax(0, 1fr);
+  grid-template-columns: 88px var(--icon-lg) minmax(0, 1fr);
   align-items: start;
   column-gap: var(--space-md);
 }
@@ -484,7 +484,7 @@ li.schedule-alert-item > :nth-child(2) {
 .pipeline-step-icon {
   display: inline-flex;
   justify-content: center;
-  width: 12px;
+  width: var(--icon-sm);
 }
 
 .pipeline-step[data-status="success"] .pipeline-step-icon {
@@ -526,7 +526,7 @@ li.schedule-alert-item > :nth-child(2) {
 
 @media (max-width: 767px) {
   .timeline-row {
-    grid-template-columns: 76px 16px minmax(0, 1fr);
+    grid-template-columns: 76px var(--icon-lg) minmax(0, 1fr);
     column-gap: var(--space-sm);
   }
 }

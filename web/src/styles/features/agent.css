@@ -265,7 +265,7 @@
 
 .agent-activity-row {
   display: grid;
-  grid-template-columns: 16px minmax(120px, 200px) minmax(0, 1fr) auto;
+  grid-template-columns: var(--icon-lg) minmax(120px, 200px) minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--space-md);
 }
@@ -578,7 +578,7 @@
 
 .pulse-recent-row {
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) auto auto;
+  grid-template-columns: var(--icon-lg) minmax(0, 1fr) auto auto;
   align-items: center;
   gap: var(--space-sm);
 }
@@ -599,7 +599,7 @@
   }
 
   .agent-activity-row {
-    grid-template: "icon title time" ". detail detail" / 16px minmax(0, 1fr) auto;
+    grid-template: "icon title time" ". detail detail" / var(--icon-lg) minmax(0, 1fr) auto;
     row-gap: var(--space-2xs);
   }
 
