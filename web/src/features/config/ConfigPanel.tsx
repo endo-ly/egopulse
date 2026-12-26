@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type ReactNode, type RefObject } from "rea
 
 import { patchConfig, type ConfigTarget, type RuntimeConfig } from "../../shared/api/config";
 import { invalidateQueries, setQueryData } from "../../shared/hooks/useServerState";
+import type { PushState } from "../../shared/push/controller";
+import { usePushState } from "../../shared/push/usePushState";
 import { QueryState } from "../../shared/ui/QueryState";
 import { StatusDot } from "../../shared/ui/StatusDot";
 import { Toast } from "../../shared/ui/Toast";
@@ -45,6 +47,7 @@ const ACTIVE_SECTION_OFFSET = 64;
 export function ConfigPanel(props: ConfigPanelProps) {
   const config = useRuntimeConfig(props.authToken);
   const status = useRuntimeStatus(props.authToken);
+  const pushState = usePushState();
   const [editing, setEditing] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -132,9 +135,21 @@ export function ConfigPanel(props: ConfigPanelProps) {
             };
             return (
               <div className="config-page">
-                <ConfigToc config={data} mcp={mcp} active={active} onSelect={props.onSelectSection} />
+                <ConfigToc
+                  config={data}
+                  mcp={mcp}
+                  pushState={pushState}
+                  active={active}
+                  onSelect={props.onSelectSection}
+                />
                 {CONFIG_SECTIONS.map((section) => (
-                  <ConfigSectionFrame key={section} section={section} config={data} mcp={mcp}>
+                  <ConfigSectionFrame
+                    key={section}
+                    section={section}
+                    config={data}
+                    mcp={mcp}
+                    pushState={pushState}
+                  >
                     <ConfigSectionBody section={section} ctx={ctx} />
                   </ConfigSectionFrame>
                 ))}
@@ -155,11 +170,13 @@ export function ConfigPanel(props: ConfigPanelProps) {
 function ConfigToc({
   config,
   mcp,
+  pushState,
   active,
   onSelect,
 }: {
   config: RuntimeConfig;
   mcp: McpStatusSummary | null;
+  pushState: PushState;
   active: ConfigSection;
   onSelect: (section: ConfigSection) => void;
 }) {
@@ -183,7 +200,7 @@ function ConfigToc({
   return (
     <nav ref={barRef} className="config-toc" aria-label="Config sections on this page">
       {CONFIG_SECTIONS.map((section) => {
-        const summary = sectionSummary(section, config, mcp);
+        const summary = sectionSummary(section, config, mcp, pushState);
         const label = SECTION_INFO[section].label;
         return (
           <button
@@ -211,15 +228,17 @@ function ConfigSectionFrame({
   section,
   config,
   mcp,
+  pushState,
   children,
 }: {
   section: ConfigSection;
   config: RuntimeConfig;
   mcp: McpStatusSummary | null;
+  pushState: PushState;
   children: ReactNode;
 }) {
   const info = SECTION_INFO[section];
-  const summary = sectionSummary(section, config, mcp);
+  const summary = sectionSummary(section, config, mcp, pushState);
   const headingId = `${configSectionElementId(section)}-title`;
   return (
     <section id={configSectionElementId(section)} className="config-section" aria-labelledby={headingId}>

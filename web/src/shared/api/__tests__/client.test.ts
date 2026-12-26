@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { apiFetch } from "../client";
 import { AuthRequiredError } from "../auth";
+import { ApiError } from "../errors";
 import { createSessionKey } from "../sessions";
 
 afterEach(() => {
@@ -24,6 +25,20 @@ describe("api client", () => {
         }),
       }),
     );
+  });
+
+  it("api_fetch_keeps_the_http_status_on_api_errors", async () => {
+    // Arrange
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ error: "not found" }), { status: 404 }),
+    );
+
+    // Act / Assert
+    const error = await apiFetch("/api/push/subscriptions/missing", "token").catch(
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).status).toBe(404);
   });
 
   it("api_fetch_maps_unauthorized_to_auth_error", async () => {

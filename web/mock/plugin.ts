@@ -2,6 +2,7 @@ import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Plugin } from "vite";
 import { configMcp, configPayload, configYaml, editExternally, metricsReport, patchConfig, runtimeStatus } from "./metricsConfig";
+import { handlePushApi } from "./push";
 import { speechChunkWav, speechPlan, voiceEnabled } from "./speech";
 
 const AGENTS = [
@@ -1880,6 +1881,24 @@ export function mockApiPlugin(): Plugin | null {
         }
         if (pathname === "/api/config/yaml") {
           return sendJson(res, configYaml());
+        }
+        if (pathname.startsWith("/api/push/")) {
+          let body: unknown = {};
+          if (req.method !== "GET" && req.method !== "DELETE") {
+            try {
+              body = await readJsonBody(req);
+            } catch {
+              res.statusCode = 400;
+              return sendJson(res, { ok: false, error: "invalid_json" });
+            }
+          }
+          const result = handlePushApi(req.method ?? "GET", pathname, body);
+          if (!result) {
+            res.statusCode = 404;
+            return sendJson(res, { ok: false, error: "not_found" });
+          }
+          res.statusCode = result.status;
+          return sendJson(res, result.body);
         }
         // Dev helper: simulates an edit of the YAML file made outside the WebUI.
         if (pathname === "/api/__mock/config-external-edit") {

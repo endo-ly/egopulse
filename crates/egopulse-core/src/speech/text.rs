@@ -1,5 +1,7 @@
 //! Markdown-to-speech text normalization and TTS chunk splitting.
 
+use crate::util::text::collapse_whitespace;
+
 /// Maximum nesting depth honoured by the inline Markdown scanner.
 const MAX_INLINE_DEPTH: usize = 32;
 
@@ -68,10 +70,6 @@ pub fn split_for_tts(text: &str, max_chars: usize) -> Vec<String> {
 
 fn char_count(text: &str) -> usize {
     text.chars().count()
-}
-
-fn normalize_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -689,7 +687,7 @@ fn split_sentences(paragraph: &str) -> Vec<String> {
 
 fn push_sentence(sentences: &mut Vec<String>, slice: &[char]) {
     let raw: String = slice.iter().collect();
-    let normalized = normalize_whitespace(&raw);
+    let normalized = collapse_whitespace(&raw);
     if !normalized.is_empty() {
         sentences.push(normalized);
     }

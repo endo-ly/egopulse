@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 use super::context::TurnContext;
 use super::intake;
 use super::intake::{AcceptedScheduledTurn, accept_scheduled_turn};
+use super::notification::publish_notification;
 use super::observer::{TurnObserver, TurnOutcome};
 use super::progress::ToolProgressCoordinator;
 use crate::agent_loop::{resume_input_committed_turn, resume_tools_completed_turn};
@@ -516,16 +517,20 @@ async fn terminalize_invalid_durable_turn(
     Ok(())
 }
 
-async fn retry_durable_storage_write<Attempt, WriteFuture, IsAlreadyDone>(
+/// Runs a durable storage write until it succeeds or is already complete.
+///
+/// Returns `Some` with the successful attempt's value, or `None` when an error
+/// was classified as already complete by `is_already_done`.
+async fn retry_durable_storage_write<Attempt, WriteFuture, T, IsAlreadyDone>(
     state: &TurnContext,
     identifier: &str,
     operation: &str,
     mut attempt: Attempt,
     is_already_done: IsAlreadyDone,
-) -> Result<(), EgoPulseError>
+) -> Result<Option<T>, EgoPulseError>
 where
     Attempt: FnMut() -> WriteFuture,
-    WriteFuture: std::future::Future<Output = Result<(), egopulse_core::error::StorageError>>,
+    WriteFuture: std::future::Future<Output = Result<T, egopulse_core::error::StorageError>>,
     IsAlreadyDone: Fn(&egopulse_core::error::StorageError) -> bool,
 {
     let mut backoff = Duration::from_millis(50);
@@ -533,7 +538,7 @@ where
 
     loop {
         match attempt().await {
-            Ok(()) => return Ok(()),
+            Ok(result) => return Ok(Some(result)),
             Err(error) if is_already_done(&error) => {
                 tracing::debug!(
                     operation,
@@ -541,7 +546,7 @@ where
                     error = %error,
                     "durable write already completed; treating as success"
                 );
-                return Ok(());
+                return Ok(None);
             }
             Err(error) => {
                 if state.supervisor.is_shutting_down() {
@@ -602,7 +607,7 @@ async fn persist_turn_rejection(
     let reason = reason.to_owned();
     let note = note.to_owned();
 
-    retry_durable_storage_write(
+    let transition = retry_durable_storage_write(
         state,
         &identifier,
         "reject_turn",
@@ -614,21 +619,24 @@ async fn persist_turn_rejection(
             call_blocking(db, move |db| {
                 let run = db.get_turn_run(&turn_id)?;
                 if run.state.is_terminal() {
-                    return Ok(());
+                    return Ok(None);
                 }
                 match run.state {
                     TurnRunState::Accepted | TurnRunState::InputCommitted => {
-                        db.cancel_turn(&turn_id, &reason, &note)
+                        db.cancel_turn(&turn_id, &reason, &note)?;
+                        Ok(None)
                     }
-                    _ => db.fail_turn(
-                        &turn_id,
-                        TurnRunState::Uncertain,
-                        TurnFailure::with_public(
-                            &reason,
-                            &note,
-                            egopulse_core::error::TURN_UNCERTAIN_PUBLIC_MESSAGE,
-                        ),
-                    ),
+                    _ => db
+                        .fail_turn(
+                            &turn_id,
+                            TurnRunState::Uncertain,
+                            TurnFailure::with_public(
+                                &reason,
+                                &note,
+                                egopulse_core::error::TURN_UNCERTAIN_PUBLIC_MESSAGE,
+                            ),
+                        )
+                        .map(Some),
                 }
             })
         },
@@ -640,7 +648,12 @@ async fn persist_turn_rejection(
             )
         },
     )
-    .await
+    .await?
+    .flatten();
+    if let Some(transition) = transition {
+        publish_notification(&state.notification_events, scope, transition.into());
+    }
+    Ok(())
 }
 
 /// Durably records an origin's terminal stop reason in `turn_origins` so a
@@ -680,7 +693,8 @@ async fn persist_origin_terminal_reason(
         },
         |_| false,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Recovers durable tool and turn state on startup for every initialized scope.
@@ -2579,6 +2593,8 @@ mod tests {
             .begin_turn_model_iteration(&run.turn_id, 1, "hash")
             .expect("begin model");
 
+        let mut notifications = state.notification_events.subscribe();
+
         // Act
         persist_turn_rejection(
             &state,
@@ -2612,6 +2628,100 @@ mod tests {
             )
             .expect("failure entry must be persisted");
         assert_eq!(content, egopulse_core::error::TURN_UNCERTAIN_PUBLIC_MESSAGE);
+        assert_eq!(
+            notifications.try_recv().expect("notification"),
+            egopulse_core::conversation::NotificationEvent {
+                kind: egopulse_core::conversation::NotificationKind::TurnFailed,
+                scope: ConversationScope::Normal,
+                chat_id: run.chat_id,
+                message_id: egopulse_storage::storage::turn_failure_message_id(&run.turn_id),
+            }
+        );
+        assert!(
+            notifications.try_recv().is_err(),
+            "one rejection must emit exactly one notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_turn_rejection_cancel_and_terminal_branches_emit_no_notification() {
+        use egopulse_core::conversation::ConversationScope;
+
+        // Arrange: one queued turn that will be cancelled and one already
+        // terminal turn, in the same state.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = crate::test_support::build_state_with_provider(
+            dir.path().to_str().expect("utf8"),
+            Box::new(final_provider()),
+        );
+        let chat_id = state
+            .db
+            .resolve_or_create_chat_id("cli", "cli:rejection-no-notify", "cli", "default")
+            .expect("chat");
+        let accept = |key: &str| match state
+            .db
+            .accept_or_get_turn(egopulse_storage::storage::AcceptTurnParams {
+                chat_id,
+                request_key: key,
+                config_revision: 1,
+                config_fingerprint: Some("fp"),
+                request_payload_hash: "hash",
+                origin_id: None,
+                scheduled_request_json: None,
+            })
+            .expect("accept")
+        {
+            egopulse_storage::storage::AcceptOutcome::Created(run)
+            | egopulse_storage::storage::AcceptOutcome::Existing(run) => run,
+        };
+        let cancelled = accept("cancel-no-notify");
+        let terminal = accept("terminal-no-notify");
+        state
+            .db
+            .fail_turn(
+                &terminal.turn_id,
+                egopulse_storage::storage::TurnRunState::Failed,
+                egopulse_storage::storage::TurnFailure::shared("existing", "already failed"),
+            )
+            .expect("mark terminal");
+        let mut notifications = state.notification_events.subscribe();
+
+        // Act
+        persist_turn_rejection(
+            &state,
+            ConversationScope::Normal,
+            &cancelled.turn_id,
+            "turn_count_exceeded",
+            "cancel queued turn",
+        )
+        .await
+        .expect("cancel rejection");
+        persist_turn_rejection(
+            &state,
+            ConversationScope::Normal,
+            &terminal.turn_id,
+            "turn_count_exceeded",
+            "terminal turn",
+        )
+        .await
+        .expect("terminal rejection");
+
+        // Assert
+        assert!(
+            matches!(
+                notifications.try_recv(),
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+            ),
+            "cancelled and terminal turns must not emit notifications"
+        );
+        assert_eq!(
+            state
+                .db
+                .get_turn_run(&cancelled.turn_id)
+                .expect("get cancelled")
+                .state,
+            egopulse_storage::storage::TurnRunState::Cancelled
+        );
     }
 
     #[tokio::test]

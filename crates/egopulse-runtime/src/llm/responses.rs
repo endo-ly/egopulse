@@ -425,7 +425,7 @@ impl ResponsesAccumulator {
 }
 
 pub(crate) fn preview_body(body: &str) -> String {
-    let normalized = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let normalized = egopulse_core::util::text::collapse_whitespace(body);
     let mut preview = normalized.chars().take(200).collect::<String>();
     if normalized.chars().count() > 200 {
         preview.push_str("...");

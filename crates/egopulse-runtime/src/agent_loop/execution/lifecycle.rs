@@ -1,6 +1,7 @@
 //! Durable Turn acceptance, state transitions, resume validation, and failure.
 
 use crate::agent_loop::TurnServices;
+use crate::turn::notification::publish_notification;
 use egopulse_core::conversation::{ConversationScope, SurfaceContext};
 use egopulse_core::error::{EgoPulseError, StorageError};
 use egopulse_core::turn_contract::StopReason;
@@ -208,10 +209,15 @@ impl<'a> TurnLifecycle<'a> {
     pub(crate) async fn complete(&self, final_message_id: &str) -> Result<(), EgoPulseError> {
         let turn_id = self.turn_id.clone();
         let final_message_id = final_message_id.to_string();
-        call_blocking(self.runtime.db_for(self.scope), move |db| {
+        let transition = call_blocking(self.runtime.db_for(self.scope), move |db| {
             db.complete_turn(&turn_id, &final_message_id)
         })
         .await?;
+        publish_notification(
+            &self.runtime.notification_events,
+            self.scope,
+            transition.into(),
+        );
         Ok(())
     }
 
@@ -256,6 +262,7 @@ impl<'a> TurnLifecycle<'a> {
                 db.fail_turn(&turn_id_for_fail, target, failure)
             })
             .await
+            .map(Some)
         } else {
             let origin_id = self.origin_id.clone();
             let terminal_reason = StopReason::LlmFailure.to_string();
@@ -270,8 +277,16 @@ impl<'a> TurnLifecycle<'a> {
             })
             .await
         };
-        if let Err(record_error) = result {
-            warn!(error = %record_error, turn_id = self.turn_id, "failed to record turn_run failure");
+        match result {
+            Ok(Some(transition)) => publish_notification(
+                &self.runtime.notification_events,
+                self.scope,
+                transition.into(),
+            ),
+            Ok(None) => {}
+            Err(record_error) => {
+                warn!(error = %record_error, turn_id = self.turn_id, "failed to record turn_run failure");
+            }
         }
     }
 
@@ -311,7 +326,7 @@ pub(crate) async fn fail_resume_permanently(
     let reason = reason.to_string();
     let turn_id_for_db = turn_id_owned.clone();
     let reason_for_db = reason.clone();
-    if let Err(error) = call_blocking(runtime.db_for(scope), move |db| {
+    match call_blocking(runtime.db_for(scope), move |db| {
         db.fail_turn(
             &turn_id_for_db,
             target,
@@ -320,7 +335,12 @@ pub(crate) async fn fail_resume_permanently(
     })
     .await
     {
-        warn!(error = %error, %turn_id_owned, "failed to mark unrecoverable resume turn as failed");
+        Ok(transition) => {
+            publish_notification(&runtime.notification_events, scope, transition.into())
+        }
+        Err(error) => {
+            warn!(error = %error, %turn_id_owned, "failed to mark unrecoverable resume turn as failed");
+        }
     }
 }
 
@@ -489,7 +509,7 @@ fn sanitize_error_message(error: &EgoPulseError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_resume, validate_tools_completed_resume};
+    use super::{TurnLifecycle, validate_resume, validate_tools_completed_resume};
     use crate::agent_loop::event::AgentEvent;
     use crate::agent_loop::test_support::{
         RecordingProvider, build_state_with_provider, cli_context,
@@ -497,7 +517,9 @@ mod tests {
     use crate::agent_loop::{process_turn, process_turn_with_events, resolve_chat_id};
     use crate::llm::MessagesResponse;
     use crate::turn::TurnContext;
-    use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+    use egopulse_core::conversation::{
+        ConversationScope, NotificationEvent, NotificationKind, SurfaceContext,
+    };
     use egopulse_core::error::{EgoPulseError, StorageError};
     use egopulse_core::turn_contract::{ScheduledTurn, serialize_scheduled_turn};
     use egopulse_storage::storage::{
@@ -877,6 +899,8 @@ mod tests {
         )
         .await;
 
+        let mut notifications = state.notification_events.subscribe();
+
         // Act
         let error = validate_resume(
             &state.turn_services(),
@@ -898,6 +922,15 @@ mod tests {
                 .db
                 .get_turn_run(&run.turn_id)
                 .expect("failed resume turn"),
+        );
+        assert_eq!(
+            notifications.try_recv().expect("notification"),
+            NotificationEvent {
+                kind: NotificationKind::TurnFailed,
+                scope: ConversationScope::Normal,
+                chat_id: run.chat_id,
+                message_id: egopulse_storage::storage::turn_failure_message_id(&run.turn_id),
+            }
         );
     }
 
@@ -1198,6 +1231,160 @@ mod tests {
         assert_eq!(
             state.db.get_turn_run(&run.turn_id).expect("turn run").state,
             TurnRunState::InputCommitted
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn complete_transition_publishes_turn_completed_notification() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = build_state_with_provider(
+            dir.path().to_str().expect("utf8").to_string(),
+            Box::new(RecordingProvider::new(Vec::new(), Vec::new())),
+        );
+        let context = context_with_request_key("notify-complete", "notify:complete");
+        let snapshot = state.config_manager.current_blocking();
+        let run = seed_input_committed_turn(
+            &state,
+            &context,
+            None,
+            Some(&snapshot.fingerprint),
+            false,
+            true,
+        )
+        .await;
+        let turn_id = run.turn_id.clone();
+        call_blocking(state.db_for(ConversationScope::Normal), move |db| {
+            db.begin_turn_model_iteration(&turn_id, 1, "hash")?;
+            db.complete_turn_model(&turn_id)
+        })
+        .await
+        .expect("advance turn to model_completed");
+        let mut notifications = state.notification_events.subscribe();
+        let runtime = state.turn_services();
+
+        // Act
+        TurnLifecycle::new(&runtime, ConversationScope::Normal, &run.turn_id, "")
+            .complete("final-message")
+            .await
+            .expect("complete turn");
+
+        // Assert
+        assert_eq!(
+            notifications.try_recv().expect("notification"),
+            NotificationEvent {
+                kind: NotificationKind::TurnCompleted,
+                scope: ConversationScope::Normal,
+                chat_id: run.chat_id,
+                message_id: "final-message".to_string(),
+            }
+        );
+        assert!(
+            notifications.try_recv().is_err(),
+            "a single completion must emit exactly one notification"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn fail_transition_publishes_once_and_terminal_turn_emits_nothing() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = build_state_with_provider(
+            dir.path().to_str().expect("utf8").to_string(),
+            Box::new(RecordingProvider::new(Vec::new(), Vec::new())),
+        );
+        let context = context_with_request_key("notify-fail", "notify:fail");
+        let snapshot = state.config_manager.current_blocking();
+        let run = seed_input_committed_turn(
+            &state,
+            &context,
+            None,
+            Some(&snapshot.fingerprint),
+            false,
+            true,
+        )
+        .await;
+        let mut notifications = state.notification_events.subscribe();
+        let runtime = state.turn_services();
+        let lifecycle = TurnLifecycle::new(
+            &runtime,
+            ConversationScope::Normal,
+            &run.turn_id,
+            "origin-fail",
+        );
+        let error = EgoPulseError::Internal("boom".to_string());
+
+        // Act
+        lifecycle.fail(&error).await;
+        lifecycle.fail(&error).await;
+
+        // Assert
+        assert_eq!(
+            notifications.try_recv().expect("notification"),
+            NotificationEvent {
+                kind: NotificationKind::TurnFailed,
+                scope: ConversationScope::Normal,
+                chat_id: run.chat_id,
+                message_id: egopulse_storage::storage::turn_failure_message_id(&run.turn_id),
+            }
+        );
+        assert!(
+            notifications.try_recv().is_err(),
+            "a terminal turn must not emit another notification"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn secret_scope_failure_publishes_secret_scoped_notification() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = build_state_with_provider(
+            dir.path().to_str().expect("utf8").to_string(),
+            Box::new(RecordingProvider::new(Vec::new(), Vec::new())),
+        );
+        let secret_path = dir.path().join("runtime").join("secret.db");
+        state.secret_db = Some(Arc::new(
+            egopulse_storage::test_support::open_secret_database(&secret_path)
+                .expect("open secret database"),
+        ));
+        let mut context = context_with_request_key("notify-secret", "notify:secret");
+        context.scope = ConversationScope::Secret;
+        let snapshot = state.config_manager.current_blocking();
+        let run = seed_input_committed_turn(
+            &state,
+            &context,
+            None,
+            Some(&snapshot.fingerprint),
+            false,
+            true,
+        )
+        .await;
+        let mut notifications = state.notification_events.subscribe();
+        let runtime = state.turn_services();
+        let lifecycle = TurnLifecycle::new(
+            &runtime,
+            ConversationScope::Secret,
+            &run.turn_id,
+            "origin-secret",
+        );
+
+        // Act
+        lifecycle
+            .fail(&EgoPulseError::Internal("secret boom".to_string()))
+            .await;
+
+        // Assert
+        assert_eq!(
+            notifications.try_recv().expect("notification"),
+            NotificationEvent {
+                kind: NotificationKind::TurnFailed,
+                scope: ConversationScope::Secret,
+                chat_id: run.chat_id,
+                message_id: egopulse_storage::storage::turn_failure_message_id(&run.turn_id),
+            }
         );
     }
 }

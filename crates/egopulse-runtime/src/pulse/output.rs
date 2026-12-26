@@ -18,6 +18,7 @@ use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
 use crate::pulse::capsule::HomeSurface;
 use crate::pulse::runner::{ActivationResult, ToolPhase};
 use crate::turn::TurnContext;
+use crate::turn::notification::{NotificationFact, publish_notification};
 use egopulse_core::conversation::{ConversationChanged, ConversationScope, SystemEventKind};
 use egopulse_core::error::{ChannelError, EgoPulseError};
 use egopulse_core::messages::Message;
@@ -240,6 +241,15 @@ async fn handle_notify(
             return Err(e);
         }
     };
+
+    publish_notification(
+        &state.notification_events,
+        ConversationScope::Normal,
+        NotificationFact::Pulse {
+            chat_id,
+            message_id: message_id.clone(),
+        },
+    );
 
     let msg_id_for_update = message_id.clone();
     let output_for_update = output_text.to_string();
@@ -665,6 +675,7 @@ mod tests {
             output_kind: PulseOutputKind::Silent,
             tool_phases: Vec::new(),
         };
+        let mut notifications = state.notification_events.subscribe();
 
         // Act
         let result = handle_output(
@@ -684,6 +695,10 @@ mod tests {
         assert!(result.message_id.is_none());
         assert_eq!(result.output_text, "PULSE_OK");
         assert_eq!(result.output_kind, PulseOutputKind::Silent);
+        assert!(
+            notifications.try_recv().is_err(),
+            "silent pulse output must not emit a notification"
+        );
 
         let run = state
             .db
@@ -1351,6 +1366,100 @@ mod tests {
         assert_eq!(run.message_id.as_deref(), result.message_id.as_deref());
         assert_eq!(run.output_kind, Some(PulseOutputKind::Notify));
         assert_eq!(run.output_text.as_deref(), Some(notification_text));
+    }
+
+    #[tokio::test]
+    async fn notify_publishes_pulse_notify_event_with_persisted_message_id() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = build_test_state(&dir);
+        let agent_id = "lyre";
+        let intention = test_intention("notify_event");
+        let pulse_run_id = "run-notify-event";
+        let chat_id = insert_chat(&state.db, agent_id);
+        create_pulse_run(&state.db, pulse_run_id, agent_id, &intention.id);
+        let home_surface = test_home_surface(chat_id);
+        let activation = ActivationResult {
+            output_text: "Notify event body.".to_string(),
+            output_kind: PulseOutputKind::Notify,
+            tool_phases: Vec::new(),
+        };
+        let mut notifications = state.notification_events.subscribe();
+
+        // Act
+        handle_output(
+            &state,
+            agent_id,
+            &intention,
+            &home_surface,
+            &activation,
+            pulse_run_id,
+        )
+        .await
+        .expect("handle_output");
+
+        // Assert
+        assert_eq!(
+            notifications.try_recv().expect("notification"),
+            egopulse_core::conversation::NotificationEvent {
+                kind: egopulse_core::conversation::NotificationKind::PulseNotify,
+                scope: ConversationScope::Normal,
+                chat_id,
+                message_id: message_id::output(pulse_run_id),
+            }
+        );
+        assert!(
+            notifications.try_recv().is_err(),
+            "one notify output must emit exactly one notification"
+        );
+    }
+
+    #[tokio::test]
+    async fn notify_publishes_event_before_run_success_update() {
+        // Arrange: dropping pulse_runs makes update_pulse_run_success fail
+        // after the conversation history has been persisted.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = build_test_state(&dir);
+        let agent_id = "lyre";
+        let intention = test_intention("notify_event_order");
+        let pulse_run_id = "run-notify-event-order";
+        let chat_id = insert_chat(&state.db, agent_id);
+        create_pulse_run(&state.db, pulse_run_id, agent_id, &intention.id);
+        {
+            let conn = egopulse_storage::test_support::connection(&state.db).expect("pool");
+            conn.execute("DROP TABLE pulse_runs", rusqlite::params![])
+                .expect("drop pulse_runs");
+        }
+        let home_surface = test_home_surface(chat_id);
+        let activation = ActivationResult {
+            output_text: "Persisted before run update.".to_string(),
+            output_kind: PulseOutputKind::Notify,
+            tool_phases: Vec::new(),
+        };
+        let mut notifications = state.notification_events.subscribe();
+
+        // Act
+        let result = handle_output(
+            &state,
+            agent_id,
+            &intention,
+            &home_surface,
+            &activation,
+            pulse_run_id,
+        )
+        .await;
+
+        // Assert
+        assert!(result.is_err(), "run update failure must still surface");
+        assert_eq!(
+            notifications.try_recv().expect("notification"),
+            egopulse_core::conversation::NotificationEvent {
+                kind: egopulse_core::conversation::NotificationKind::PulseNotify,
+                scope: ConversationScope::Normal,
+                chat_id,
+                message_id: message_id::output(pulse_run_id),
+            }
+        );
     }
 
     #[tokio::test]

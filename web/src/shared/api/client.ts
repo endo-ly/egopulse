@@ -1,4 +1,5 @@
 import { AuthRequiredError } from "./auth";
+import { ApiError } from "./errors";
 
 async function request(path: string, authToken: string, options?: RequestInit): Promise<Response> {
   const trimmedToken = authToken.trim();
@@ -26,7 +27,7 @@ async function request(path: string, authToken: string, options?: RequestInit): 
     if (response.status === 401) {
       throw new AuthRequiredError(message);
     }
-    throw new Error(message);
+    throw new ApiError(response.status, message);
   }
 
   return response;

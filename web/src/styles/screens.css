@@ -1029,6 +1029,25 @@
     font-size: var(--text-sm);
   }
 
+  .notification-message {
+    display: grid;
+    gap: var(--space-sm);
+    min-width: 0;
+    color: var(--color-muted);
+    font-size: var(--text-sm);
+  }
+
+  .notification-message p {
+    margin: 0;
+  }
+
+  .notification-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-sm);
+    min-width: 0;
+  }
+
   .config-card {
     display: grid;
     gap: var(--space-md);
@@ -1555,6 +1574,8 @@
 
     .config-section-head {
       flex-direction: column;
+      /* Chrome shifts the scroll position on every relayout around a wrapping column. */
+      flex-wrap: nowrap;
       align-items: flex-start;
     }
 

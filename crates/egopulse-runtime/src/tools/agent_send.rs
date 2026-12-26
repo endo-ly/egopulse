@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde_json::json;
 
 use crate::tools::{Tool, ToolExecutionContext, ToolResult, parse_params, schema_object};
-use egopulse_core::config::{AgentConfig, AgentId};
+use egopulse_core::config::AgentId;
 use egopulse_core::conversation::{ConversationScope, SurfaceContext};
 use egopulse_core::messages::ToolDefinition;
 use egopulse_core::ports::channel::ChannelDirectory;
@@ -68,19 +68,6 @@ impl AgentSendTool {
     fn db_for(&self, scope: ConversationScope) -> Arc<egopulse_storage::storage::Database> {
         super::db_for_scope(&self.db, self.secret_db.as_ref(), scope)
     }
-}
-
-fn agent_label<'a>(
-    agents: &'a std::collections::HashMap<AgentId, AgentConfig>,
-    id: &'a str,
-) -> &'a str {
-    agents
-        .get(&AgentId::new(id))
-        .and_then(|c| {
-            let label = c.label.trim();
-            if label.is_empty() { None } else { Some(label) }
-        })
-        .unwrap_or(id)
 }
 
 /// First 16 hex chars of SHA-256(text) — compact dedup-friendly fingerprint.
@@ -183,8 +170,8 @@ impl Tool for AgentSendTool {
             );
         }
 
-        let from_label = agent_label(agents, &context.agent_id).to_string();
-        let to_label = agent_label(agents, &target_id).to_string();
+        let from_label = config_snapshot.config.agent_display_name(&context.agent_id);
+        let to_label = config_snapshot.config.agent_display_name(&target_id);
         let display_text = format!("[{from_label} → {to_label}] {}", params.message);
 
         // Durable intake context.

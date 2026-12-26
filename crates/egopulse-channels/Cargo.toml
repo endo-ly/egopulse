@@ -16,6 +16,7 @@ channel-telegram = ["dep:teloxide"]
 async-stream = "0.3"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
 chrono = "0.4"
 chrono-tz = "0.10"
 crossterm = { version = "0.29", features = ["event-stream"] }
@@ -40,6 +41,7 @@ tracing = "0.1"
 unicode-width = "0.2"
 url = "2.5"
 uuid = { version = "1", features = ["v4"] }
+web-push-native = { version = "0.6.0", default-features = false, features = ["vapid"] }
 yaml_serde = "0.10"
 
 [dev-dependencies]

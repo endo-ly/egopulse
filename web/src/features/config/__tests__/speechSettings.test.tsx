@@ -87,7 +87,7 @@ describe("speech settings", () => {
     const ready = speechConfig([provider({ id: "a" }), provider({ id: "b" })], "b");
 
     // Act
-    const summaries = [off, empty, ready].map((config) => sectionSummary("speech", config, null));
+    const summaries = [off, empty, ready].map((config) => sectionSummary("speech", config, null, { kind: "not-subscribed", busy: null }));
 
     // Assert
     expect(summaries).toEqual([

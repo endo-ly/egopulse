@@ -1,7 +1,8 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setUnsavedChanges } from "../../shared/lib/unsaved";
+import { createFakeServiceWorkerContainer } from "../../shared/push/__tests__/fakeServiceWorkerContainer";
 import { WebUI } from "../WebUI";
 
 // The screens themselves fetch and stream; this test only exercises how the
@@ -92,6 +93,23 @@ vi.mock("../../shared/api/sessions", () => ({
   updateSession: vi.fn(),
 }));
 
+function stubServiceWorkerContainer() {
+  const worker = createFakeServiceWorkerContainer();
+  Object.defineProperty(globalThis.navigator, "serviceWorker", {
+    configurable: true,
+    value: worker.container,
+  });
+  return worker;
+}
+
+function queryActiveChatId(serviceWorker: ReturnType<typeof stubServiceWorkerContainer>) {
+  const port = { postMessage: vi.fn() };
+  act(() => {
+    serviceWorker.dispatch({ type: "egopulse:active-chat-query" }, [port]);
+  });
+  return (port.postMessage.mock.calls[0]?.[0] as { chat_id: number | null } | undefined)?.chat_id;
+}
+
 describe("WebUI", () => {
   beforeEach(() => {
     globalThis.history.replaceState({}, "", "/agents/lyre/activity");
@@ -101,6 +119,7 @@ describe("WebUI", () => {
     cleanup();
     setUnsavedChanges("config-form", false);
     setUnsavedChanges("agent-file", false);
+    Reflect.deleteProperty(globalThis.navigator, "serviceWorker");
   });
 
   it("opens the chat screen when a session is picked from the command palette", async () => {
@@ -197,6 +216,71 @@ describe("WebUI", () => {
     // Assert: the new session replaces the screen.
     expect(await screen.findByText("chat screen")).toBeTruthy();
     expect(globalThis.location.pathname).toBe("/agents/lyre/chat/s/draft:1");
+    confirm.mockRestore();
+  });
+
+  it("answers_active_chat_queries_from_the_current_screen_state", async () => {
+    // Arrange: a web chat is displayed.
+    globalThis.history.replaceState({}, "", "/agents/lyre/chat/s/chat:1");
+    const serviceWorker = stubServiceWorkerContainer();
+    render(<WebUI />);
+    await screen.findByText("chat screen");
+
+    // Assert: the query uses the displayed session, not the notification URL.
+    expect(queryActiveChatId(serviceWorker)).toBe(1);
+
+    // Act: a push message navigates away to Config.
+    act(() => {
+      serviceWorker.dispatch({ type: "egopulse:navigate", path: "/config" });
+    });
+    await screen.findByText("config screen");
+    expect(globalThis.location.pathname).toBe("/config");
+
+    // Assert: no chat is displayed any more.
+    expect(queryActiveChatId(serviceWorker)).toBeNull();
+
+    // Act: another push message navigates back to the session.
+    act(() => {
+      serviceWorker.dispatch({
+        type: "egopulse:navigate",
+        path: "/agents/lyre/chat/s/chat:1",
+      });
+    });
+    await screen.findByText("chat screen");
+
+    // Assert: the current chat id is answered again.
+    expect(globalThis.location.pathname).toBe("/agents/lyre/chat/s/chat:1");
+    expect(queryActiveChatId(serviceWorker)).toBe(1);
+  });
+
+  it("asks_before_navigating_from_a_push_message_with_unsaved_edits", async () => {
+    // Arrange: the chat is displayed with unsaved edits in a form.
+    globalThis.history.replaceState({}, "", "/agents/lyre/chat/s/chat:1");
+    const serviceWorker = stubServiceWorkerContainer();
+    setUnsavedChanges("config-form", true);
+    const confirm = vi.spyOn(globalThis, "confirm").mockReturnValue(false);
+    render(<WebUI />);
+    await screen.findByText("chat screen");
+
+    // Act: a push navigation is refused.
+    act(() => {
+      serviceWorker.dispatch({ type: "egopulse:navigate", path: "/config" });
+    });
+
+    // Assert: the draft is kept and the screen stays put.
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("chat screen")).toBeTruthy();
+    expect(globalThis.location.pathname).toBe("/agents/lyre/chat/s/chat:1");
+
+    // Act: accept the discard.
+    confirm.mockReturnValue(true);
+    act(() => {
+      serviceWorker.dispatch({ type: "egopulse:navigate", path: "/config" });
+    });
+
+    // Assert: the navigation now goes through.
+    expect(await screen.findByText("config screen")).toBeTruthy();
+    expect(globalThis.location.pathname).toBe("/config");
     confirm.mockRestore();
   });
 

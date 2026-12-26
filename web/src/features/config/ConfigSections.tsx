@@ -28,6 +28,7 @@ import {
 } from "./ConfigCard";
 import { agentTarget, generalTarget, providerTarget, pulseTarget, sleepTarget } from "./configForms";
 import { useConfigMcp, useConfigYaml } from "./configQuery";
+import { NotificationsSection } from "./NotificationsSection";
 import { SpeechSection, VoiceRow } from "./SpeechSection";
 import type { ConfigSection } from "./configSections";
 import type { McpStatusSummary } from "./mcpStatus";
@@ -718,6 +719,7 @@ const SECTION_VIEWS: Record<ConfigSection, ComponentType<SectionProps>> = {
   providers: ProvidersSection,
   speech: SpeechSection,
   channels: ChannelsSection,
+  notifications: NotificationsSection,
   sleep: SleepSection,
   pulse: PulseSection,
   webhooks: WebhooksSection,

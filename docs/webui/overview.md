@@ -101,6 +101,7 @@ Chat 画面の Context Section（SESSIONS）:
 | `egopulse.lastSeen.v1` | セッションごとの既読時刻（未読ドット判定用。初回観測時は既読扱いで初期化） |
 | `egopulse.draft.{sessionKey}` | Chat Composer の入力ドラフト |
 | `egopulse.paletteHistory` | Command Palette の Recent 履歴 |
+| `egopulse.pushSubscriptionId.v1` | デバイス通知の購読 ID（起動時同期に使用） |
 
 プライベートモード等で `localStorage` が使えない場合、各機能は例外を握り潰してメモリ動作へ縮小する。
 
@@ -131,17 +132,20 @@ Command Palette は検索対象にサーバー状態キャッシュのみを使�
 - **Badge 例外**: 通常の channel バッジは単色 muted 表現だが、SESSIONS の 16px 単一文字ミニバッジ（`W` / `D` / `T` / `C` / `U` / `V`）のみ channel 別色を使い、正式名を tooltip / `aria-label` で補う
 - **Modal / Toast**: Modal は backdrop click・`Esc` で閉じ、`role="dialog"` / `aria-modal="true"` / `aria-labelledby` を持つ。Toast は右上に最大 4 件まで表示し、自動消去は info/success 4 秒・warning 6 秒・error 8 秒（hover 中は一時停止）。`role` は info/success が `status`、warning/error が `alert`
 
-## 7. PWA
+## 7. PWA と Web Push 通知
 
-WebSocket 常時接続を前提とするため Service Worker は使わず、manifest とアイコンのみでホーム画面アプリ化する。
+WebSocket 常時接続を前提とするため、通信のキャッシュ・オフライン対応には Service Worker を使わない。manifest とアイコンでホーム画面アプリ化し、Service Worker は Web Push 通知の受信と通知クリックの処理だけに使う（fetch イベントは処理しない）。
 
 | ファイル | 役割 |
 |---|---|
 | `web/public/manifest.webmanifest` | `start_url` / `scope: "/"`、`display: standalone`、`background_color` / `theme_color: "#141416"` |
 | `web/public/pwa-192.png` / `pwa-512.png` / `pwa-maskable-512.png` | アプリ・アダプティブアイコン（maskable は安全領域 80%） |
 | `web/public/apple-touch-icon.png` | iOS ホーム画面アイコン（180px） |
+| `web/public/sw.js` | Push 専用 Service Worker（通知表示・クリック遷移・即時有効化） |
 | `web/index.html` | manifest・`theme-color`・iOS 用メタタグ |
 
 - **Android（Chrome）**: HTTPS 必須。開発時は `npm run dev:mock:https -- --host 0.0.0.0 --port 5173`（自己署名）を使い、本番はリバースプロキシで正規 TLS を終端する（HTTP のままだとショートカット追加止まり）
-- **iOS（Safari）**: 共有メニューの「ホーム画面に追加」（HTTPS 不要）
+- **iOS（Safari）**: 共有メニューの「ホーム画面に追加」（追加自体は HTTPS 不要）。通知には HTTPS（セキュアコンテキスト）が必要で、ホーム画面に追加したアプリから開いた場合にのみ利用できる
 - オフライン時は接続失敗をそのまま表示する
+- 通知の有効化・設定・テスト送信は Config 画面のデバイス通知セクションで行う
+- 表示中のセッションへの通知は表示されず、通知をクリックすると該当セッションを開く

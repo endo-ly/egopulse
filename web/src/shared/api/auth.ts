@@ -1,8 +1,10 @@
+import { ApiError } from "./errors";
+
 export const AUTH_TOKEN_STORAGE_KEY = "egopulse.webAuthToken";
 
-export class AuthRequiredError extends Error {
+export class AuthRequiredError extends ApiError {
   constructor(message: string) {
-    super(message);
+    super(401, message);
     this.name = "AuthRequiredError";
   }
 }

@@ -3,6 +3,7 @@
 pub(crate) mod context;
 pub mod dispatch;
 pub mod intake;
+pub(crate) mod notification;
 pub(crate) mod observer;
 pub(crate) mod progress;
 pub mod scheduler;

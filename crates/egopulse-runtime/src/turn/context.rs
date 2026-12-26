@@ -11,7 +11,7 @@ use crate::speech::SpeechService;
 use crate::tools::ToolRegistry;
 use egopulse_core::assets::AssetStore;
 use egopulse_core::config::{Config, ConfigManager};
-use egopulse_core::conversation::{ConversationEventBus, ConversationScope};
+use egopulse_core::conversation::{ConversationEventBus, ConversationScope, NotificationEventBus};
 use egopulse_core::observability::status::RuntimeStatus;
 use egopulse_core::ports::TurnSupervisor;
 use egopulse_core::ports::channel::ChannelDirectory;
@@ -42,6 +42,7 @@ pub struct TurnContext {
     pub usage_calibrator: Arc<UsageCalibrator>,
     pub active_turns: Arc<ActiveTurnTracker>,
     pub conversation_events: Arc<ConversationEventBus>,
+    pub notification_events: Arc<NotificationEventBus>,
     pub turn_scheduler: Arc<TurnScheduler>,
     pub turn_tracker: Arc<TurnTracker>,
     pub turn_observers: Arc<TurnObserverRegistry>,
@@ -104,6 +105,7 @@ impl TurnContext {
             assets: Arc::clone(&self.assets),
             usage_calibrator: Arc::clone(&self.usage_calibrator),
             conversation_events: Arc::clone(&self.conversation_events),
+            notification_events: Arc::clone(&self.notification_events),
         }
     }
 }

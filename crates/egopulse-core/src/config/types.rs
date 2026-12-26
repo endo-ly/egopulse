@@ -896,6 +896,18 @@ impl Config {
         super::loader::build_config(config_path, true)
     }
 
+    /// Returns the configured display label for `agent_id`, falling back to the
+    /// id when the agent is missing or its label is blank.
+    pub fn agent_display_name(&self, agent_id: &str) -> String {
+        self.agents
+            .get(&AgentId::new(agent_id))
+            .and_then(|agent| {
+                let label = agent.label.trim();
+                (!label.is_empty()).then(|| label.to_string())
+            })
+            .unwrap_or_else(|| agent_id.to_string())
+    }
+
     /// Counts secret fields that reference `env_id` as an `env` SecretRef.
     ///
     /// Used to keep shared references from receiving different values in the
@@ -1138,6 +1150,29 @@ model_instructions: |
             config.model_instructions.as_deref(),
             Some("Be concise.\nAvoid preamble.\n")
         );
+    }
+
+    #[test]
+    fn agent_display_name_uses_trimmed_label_and_falls_back_to_id() {
+        // Arrange
+        let mut config = crate::test_support::test_config("/tmp/agent-display-name");
+        config
+            .agents
+            .get_mut(&AgentId::new("default"))
+            .expect("default")
+            .label = "  Default Agent  ".to_string();
+        config.agents.insert(
+            AgentId::new("blank"),
+            AgentConfig {
+                label: "   ".to_string(),
+                ..Default::default()
+            },
+        );
+
+        // Act / Assert
+        assert_eq!(config.agent_display_name("default"), "Default Agent");
+        assert_eq!(config.agent_display_name("blank"), "blank");
+        assert_eq!(config.agent_display_name("missing"), "missing");
     }
 }
 

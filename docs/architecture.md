@@ -48,7 +48,7 @@ EgoPulse は単一バイナリの Rust（Tokio）製 AI エージェントラン
 |---|---|---|
 | エントリポイント | CLI 引数解析、サブコマンド振り分け | `main.rs` |
 | ランタイム | 依存注入、チャネル起動、Turn 調停、ライフサイクル管理 | `runtime/` |
-| チャネル | 外部プラットフォームとの接続、受信イベントの正規化 | `channels/` |
+| チャネル | 外部プラットフォームとの接続、受信イベントの正規化、Web Push 購読 API と通知配送 | `channels/` |
 | エージェントループ | 会話ターン処理、LLM 呼び出し、ツール実行 | `agent_loop/` |
 | ドメインサービス | LLM 抽象化、ツール、記憶想起、長期記憶バッチ、Pulse、音声合成 | `llm/`, `tools/`, `recall/`, `sleep/`, `pulse/`, `speech/` |
 | インフラ | 永続化、設定、スキル、MCP 接続 | `storage/`, `config/`, `skills.rs`, `tools/mcp.rs` |
@@ -78,6 +78,7 @@ EgoPulse は単一バイナリの Rust（Tokio）製 AI エージェントラン
 - **キュー上限**: セッション単位 32 件、Runtime 全体 512 件。超過時は受付を拒否する。
 - **暴走防止**: 発信起点（origin）ごとの turn 数と終了理由を 24 時間 TTL・上限 4096 件で追跡する。
 - **observer 配送**: live observer はメモリ上に保持する。staged follow-up で複数 Turn を昇格する場合も、各 Turn のイベントを同じ client interaction へ順序付きで配信し、全 Turn 完了後に完了通知を返す。
+- **通知イベント**: 応答の完了確定・失敗確定・Pulse 通知の履歴永続化時だけ、識別子とスコープからなる通知イベントを発行する。本文・件名・送信先は配送側が保存層と現在の設定から解決する。
 
 ---
 
@@ -89,7 +90,7 @@ EgoPulse は単一バイナリの Rust（Tokio）製 AI エージェントラン
 2. SQLite（WAL モード）の初期化とマイグレーションを行う。`secret: true` のチャネル設定がある場合だけ `secret.db` を初期化する。
 3. スキル、MCP サーバー、ツール、チャネルアダプタを登録する。
 4. 障害復旧を行う。実行中だったツール呼び出しは `uncertain` へ遷移させ、中断された Turn は安全に停止して回復を予約し、origin 追跡状態と実行中 Sleep Run の公開整合を復元する。
-5. Local API ソケット、有効チャネル、設定監視、各スケジューラ（Sleep / Pulse / Backup）を起動する。critical task の終了または `SIGINT` / `SIGTERM` を検知すると停止処理へ移行する。
+5. Local API ソケット、有効チャネル、設定監視、各スケジューラ（Sleep / Pulse / Backup）を起動する。Web チャネルは受付開始より前に通知イベントの購読を確立する。critical task の終了または `SIGINT` / `SIGTERM` を検知すると停止処理へ移行する。
 
 ### 停止
 
@@ -111,6 +112,7 @@ EgoPulse は単一バイナリの Rust（Tokio）製 AI エージェントラン
 | ツール進捗表示の分離 | 遅延タイマーと編集間引きは coordinator が一元管理し、チャネル側（Discord / Telegram）は投稿・編集・残置だけを担う |
 | エンジン非依存の音声合成 | `speak` ツールと Web のメッセージ再生は 1 つの合成サービスを共有し、エンジンはプロバイダーの設定で差し替える |
 | 失敗回復の予約 | 失敗の記録と同じトランザクションで回復を予約し、受付を持つ側が同じ会話に新しい回復実行を起動する |
+| Web Push 通知 | 通知は最善努力で配送し、送信失敗は Turn / Pulse の成否に影響させない |
 | ストレージスコープ隔離 | `Normal` / `Secret` の 2 スコープで DB とアーカイブ保存先を物理隔離する（[§5.1](#51-conversationscopeストレージ境界)） |
 
 ### 5.1 ConversationScope（ストレージ境界）
