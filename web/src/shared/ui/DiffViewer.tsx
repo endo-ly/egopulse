@@ -2,6 +2,8 @@ import { useMemo, useState } from "react";
 
 import { computeLineDiff } from "../lib/diff";
 import { useMediaQuery } from "../hooks/useMediaQuery";
+import { Button } from "./Button";
+import { SegmentedControl } from "./SegmentedControl";
 
 type DiffViewerProps = {
   before: string;
@@ -9,11 +11,18 @@ type DiffViewerProps = {
   fileName: string;
 };
 
+type DiffMode = "split" | "unified";
+
+const DIFF_MODES: { value: DiffMode; label: string }[] = [
+  { value: "split", label: "Split" },
+  { value: "unified", label: "Unified" },
+];
+
 const MAX_VISIBLE_LINES = 500;
 
 export function DiffViewer({ before, after, fileName }: DiffViewerProps) {
   const compactViewport = useMediaQuery("(max-width: 1023px)");
-  const [modeOverride, setModeOverride] = useState<"split" | "unified" | null>(null);
+  const [modeOverride, setModeOverride] = useState<DiffMode | null>(null);
   const mode = modeOverride ?? (compactViewport ? "unified" : "split");
 
   const lines = useMemo(() => computeLineDiff(before, after), [before, after]);
@@ -26,21 +35,14 @@ export function DiffViewer({ before, after, fileName }: DiffViewerProps) {
 
   return (
     <div className="diff-container">
-      <div className="diff-toolbar" role="group" aria-label="Diff mode">
-        <button
-          type="button"
-          className={mode === "split" ? "diff-mode-active" : "diff-mode-button"}
-          onClick={() => setModeOverride("split")}
-        >
-          Split
-        </button>
-        <button
-          type="button"
-          className={mode === "unified" ? "diff-mode-active" : "diff-mode-button"}
-          onClick={() => setModeOverride("unified")}
-        >
-          Unified
-        </button>
+      <div className="diff-toolbar">
+        <SegmentedControl
+          size="sm"
+          label="Diff mode"
+          value={mode}
+          options={DIFF_MODES}
+          onChange={setModeOverride}
+        />
       </div>
 
       {mode === "split" ? (
@@ -67,9 +69,9 @@ export function DiffViewer({ before, after, fileName }: DiffViewerProps) {
       )}
 
       {lines.length > MAX_VISIBLE_LINES && !showAll && (
-        <button type="button" className="diff-show-all" onClick={() => setShowAll(true)}>
+        <Button size="sm" className="diff-show-all" onClick={() => setShowAll(true)}>
           Show all {lines.length} lines
-        </button>
+        </Button>
       )}
     </div>
   );

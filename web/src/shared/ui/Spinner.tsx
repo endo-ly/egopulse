@@ -1,4 +1,4 @@
-export type SpinnerSize = "sm" | "md" | "lg";
+export type SpinnerSize = "sm" | "md";
 
 export interface SpinnerProps {
   size?: SpinnerSize;

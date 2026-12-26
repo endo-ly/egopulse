@@ -12,7 +12,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "highlight.js": "^11.11.1",
     "katex": "^0.19.1",
     "mermaid": "^13.0.0",
     "react": "^19.3.1",

@@ -9,7 +9,7 @@ export function ReadOnlyBanner({ channel }: ReadOnlyBannerProps) {
   const label = channelLabel(channel);
   return (
     <div className="readonly-banner">
-      <Badge kind="channel">{label}</Badge>
+      <Badge>{label}</Badge>
       <span className="readonly-text">
         This is a {label} session. To reply, use {label} directly.
       </span>

@@ -4,12 +4,12 @@
 
 ## 1. 構成と URL
 
-Sidebar の Context Section は `Overview`、`CONTEXT`（Soul / Rules / Secret / Memory / Skills）、`AUTONOMY`（Activity / Pulse）で構成する。
+Sidebar の Context Section は `Overview`、`Context`（Soul / Rules / Secret / Memory / Skills）、`Autonomy`（Activity / Pulse）で構成する。
 
 | URL | セクション |
 |---|---|
 | `/agents/:agentId` | Overview |
-| `/agents/:agentId/{soul\|rules\|secret\|memory\|skills}` | CONTEXT 各セクション |
+| `/agents/:agentId/{soul\|rules\|secret\|memory\|skills}` | Context 各セクション |
 | `/agents/:agentId/activity` | Activity |
 | `/agents/:agentId/activity/runs/{pulse\|sleep}/:runId` | Activity + run 詳細 |
 | `/agents/:agentId/pulse` / `/agents/:agentId/pulse/:intentionId` | Pulse（省略時は先頭選択） |
@@ -17,14 +17,14 @@ Sidebar の Context Section は `Overview`、`CONTEXT`（Soul / Rules / Secret /
 - agent 切替時は現在のセクションを維持する（`activity/runs/...` と `pulse/:intentionId` の詳細選択のみ親一覧へ戻す）
 - キャッシュを即時描画しつつ裏で再取得し、可視時 10 秒ポーリングは `Activity` 表示中のみ行う（他セクションは共有キャッシュから反映する）
 - `Agent` ナビタブ、`Overview`、`Activity`、`Pulse` には `PULSE.yaml` パースエラーや直近失敗がある場合に異常ドットを表示する
-- ファイルはパス・適用状態・コピー・Markdown / 原文切替を持つ共通カードで表示する（長文本文は読み幅 `48em` に収め、表・コード・図などはカード幅いっぱいを使う。`Agent` 画面全体の本文幅は最大 `1040px`）
-- Pulse と Sleep は固有色・アイコンで一貫表示する（Pulse: `accent-2` / 波形、Sleep: `accent` / 月）
+- ファイルはパス・適用状態・コピー・Markdown / 原文切替を持つ共通カードで表示する（長文本文は読み幅 `720px` に収め、表・コード・図などはカード幅いっぱいを使う）
+- Pulse と Sleep は固有色・アイコンで一貫表示する（Pulse: 紫 / 波形、Sleep: シアン / 月）
 
 ## 2. セクション仕様
 
 | セクション | 内容 | Sidebar 2 行目要約 |
 |---|---|---|
-| Overview | 問題バナー（該当条件があるときのみ最上部）、アバター・`default` タグ・既定 provider / model・reasoning effort・bot 紐づけ、Stats（非アーカイブセッション数・Last active・Memory 文字数と Sleep 進捗・Skills 数）、チャネル別実効モデルと解決元（[config.md §4](../config.md#4-モデル解決チェーン)。`Edit in Config` で `/config/agents` へ遷移）、コンテキスト構成比（Soul / Rules / Memory。SECRET.md / スキルカタログは条件注記）、`Up next`（直近最大 3 件、Pulse → Pulse / Sleep → Memory）、`Recent activity`（報告ありの Pulse run・`skipped` 除外の Sleep run・記憶変更を統合して最新 5 件） | 既定モデル名 |
+| Overview | 問題バナー（該当条件があるときのみ最上部）、アバター（クリックで画像のアップロード・トリミング・削除。[api.md §4.2](../api.md#42-アバター)）・`Default` タグ・既定 provider / model・reasoning effort・bot 紐づけ、Stats（非アーカイブセッション数・Last active・Memory 文字数と Sleep 進捗・Skills 数）、チャネル別実効モデルと解決元（[config.md §4](../config.md#4-モデル解決チェーン)。`Edit in Config` で `/config/agents` へ遷移）、コンテキスト構成比（Soul / Rules / Memory。SECRET.md / スキルカタログは条件注記）、`Up next`（直近最大 3 件、Pulse → Pulse / Sleep → Memory）、`Recent activity`（報告ありの Pulse run・`skipped` 除外の Sleep run・記憶変更を統合して最新 5 件） | 既定モデル名 |
 | Soul | `agents/{agent_id}/SOUL.md` とグローバル `SOUL.md` を優先順に表示（[system-prompt.md §2](../system-prompt.md#2-soulmd-読み込み)）。状態は `Applied` / `Not used` / `Empty` / `Not created` | 適用パス / `Not set` |
 | Rules | グローバル `AGENTS.md` と agent 別 `AGENTS.md` を注入順に表示（[system-prompt.md §3](../system-prompt.md#3-agentsmd-読み込み)）。不在時は未作成表示 | `N AGENTS.md` / `None` |
 | Secret | `agents/{agent_id}/SECRET.md`。本文は `Reveal` 操作時のみ取得・表示し、`Hide` で再非表示できる | `Secret-scope turns only` / `Not created` |

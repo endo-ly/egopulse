@@ -1,4 +1,5 @@
 import { Button } from "../shared/ui/Button";
+import { Input } from "../shared/ui/form";
 import { Modal } from "../shared/ui/Modal";
 
 export interface AuthModalProps {
@@ -17,19 +18,19 @@ export function AuthModal({
   return (
     <Modal open={true} onClose={() => undefined} labelledBy="auth-modal-title">
       <form
-        className="auth-form"
+        className="modal-body"
         onSubmit={(event) => {
           event.preventDefault();
           onSubmit();
         }}
       >
         <div className="modal-header">
-          <h2 id="auth-modal-title">Web Access Token</h2>
+          <h2 id="auth-modal-title" className="section-heading">Web Access Token</h2>
           <p>{message}</p>
         </div>
-        <label className="auth-token-field">
+        <label className="modal-field">
           <span>Auth Token</span>
-          <input
+          <Input
             type="password"
             value={token}
             autoFocus

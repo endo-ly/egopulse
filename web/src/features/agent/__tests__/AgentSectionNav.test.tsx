@@ -122,7 +122,7 @@ describe("AgentSectionNav", () => {
     const titles = Array.from(nav.querySelectorAll(".context-title")).map((title) => title.textContent);
     expect(titles).toEqual(["Overview", "Soul", "Rules", "Secret", "Memory", "Skills", "Activity", "Pulse"]);
     const groups = Array.from(nav.querySelectorAll(".section-title")).map((heading) => heading.textContent);
-    expect(groups).toEqual(["CONTEXT", "AUTONOMY"]);
+    expect(groups).toEqual(["Context", "Autonomy"]);
     await waitFor(() => expect(nav.querySelectorAll(".context-sub")).toHaveLength(8));
     const summaries = Array.from(nav.querySelectorAll(".context-sub")).map((sub) => sub.textContent);
     expect(summaries).toEqual([

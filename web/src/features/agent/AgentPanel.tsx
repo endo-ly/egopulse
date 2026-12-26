@@ -13,6 +13,8 @@ export interface AgentPanelProps {
   authToken: string;
   view: AgentView;
   avatarUrl: string | undefined;
+  /** Called after the agent's picture changes so lists can refresh. */
+  onAvatarChanged: () => void;
   sessions: SessionEntry[];
   onChangeView: (view: AgentView) => void;
   onOpenSession: (sessionKey: string) => void;
@@ -20,7 +22,6 @@ export interface AgentPanelProps {
 }
 
 const HEADINGS = {
-  overview: { title: "Overview" },
   soul: {
     title: "Soul",
     description: "Identity and persona. The agent's SOUL.md wins; otherwise the global SOUL.md is used.",
@@ -49,7 +50,7 @@ const HEADINGS = {
 
 /** Unified Agent screen: identity, prompt context, memory, and autonomous activity. */
 export function AgentPanel(props: AgentPanelProps) {
-  const { agentId, authToken, view, avatarUrl, sessions, onChangeView, onOpenSession, onOpenConfigAgents } = props;
+  const { agentId, authToken, view, avatarUrl, onAvatarChanged, sessions, onChangeView, onOpenSession, onOpenConfigAgents } = props;
   const { pulse, sleep, lastSleep } = useAgentOutlook(agentId, authToken, {
     poll: view.section === "activity",
   });
@@ -72,22 +73,26 @@ export function AgentPanel(props: AgentPanelProps) {
     );
   }
 
-  const heading = HEADINGS[view.section];
+  // The overview opens with the agent itself, which stands in for a title.
+  const heading = view.section === "overview" ? null : HEADINGS[view.section];
   return (
     <div className="screen-panel">
-      <header className="screen-header">
-        <div className="screen-header-inner">
-          <h1 className="panel-title">{heading.title}</h1>
-          {"description" in heading && <p className="panel-description">{heading.description}</p>}
-        </div>
-      </header>
-      <div className="agent-panel-body">
-        <div className="agent-panel-inner">
+      {heading && (
+        <header className="screen-header">
+          <div className="screen-header-text">
+            <h1 className="panel-title">{heading.title}</h1>
+            <p className="panel-description">{heading.description}</p>
+          </div>
+        </header>
+      )}
+      <div className="screen-body agent-panel-body">
+        <div className="screen-body-inner">
           {view.section === "overview" ? (
             <AgentOverview
               agentId={agentId}
               authToken={authToken}
               avatarUrl={avatarUrl}
+              onAvatarChanged={onAvatarChanged}
               sessions={sessions}
               pulse={pulse.data}
               outlook={sleep.data}

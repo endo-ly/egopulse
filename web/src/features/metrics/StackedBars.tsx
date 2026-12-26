@@ -89,8 +89,7 @@ export function StackedBars({ buckets, series, bucket, timeZone, label }: Stacke
                     y={y}
                     width={7}
                     height={Math.max(0, h - gap)}
-                    rx={segment === visible.length - 1 ? 1 : 0}
-                    fill={s.color}
+                    style={{ fill: s.color }}
                   />
                 );
               })}
@@ -136,7 +135,7 @@ export function StackedBars({ buckets, series, bucket, timeZone, label }: Stacke
             .map((s) => (
               <div key={s.key} className="chart-tooltip-row">
                 <span className="legend-swatch" style={{ background: s.color }} />
-                <span className="chart-tooltip-name">{s.label}</span>
+                <span>{s.label}</span>
                 <span className="chart-tooltip-value">{formatCount(active.values[s.key] ?? 0)}</span>
               </div>
             ))}

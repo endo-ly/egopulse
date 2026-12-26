@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import Cropper from "react-easy-crop";
 
 import { Button } from "../../shared/ui/Button";
+import { Range } from "../../shared/ui/form";
 import { Modal } from "../../shared/ui/Modal";
 import {
   cropImageToAvatar,
@@ -56,9 +57,9 @@ export function AvatarCropModal({ file, onCancel, onApply }: AvatarCropModalProp
       labelledBy="avatar-crop-title"
       closeOnBackdrop={false}
     >
-      <div className="avatar-crop-body">
-        <h2 id="avatar-crop-title" className="avatar-crop-title">
-          Trim icon
+      <div className="modal-body">
+        <h2 id="avatar-crop-title" className="section-heading">
+          Crop picture
         </h2>
         <div className="avatar-crop-area">
           <Cropper
@@ -77,8 +78,7 @@ export function AvatarCropModal({ file, onCancel, onApply }: AvatarCropModalProp
         </div>
         <label className="avatar-crop-zoom">
           Zoom
-          <input
-            type="range"
+          <Range
             min={MIN_ZOOM}
             max={MAX_ZOOM}
             step={0.01}
@@ -86,13 +86,13 @@ export function AvatarCropModal({ file, onCancel, onApply }: AvatarCropModalProp
             onChange={(event) => setZoom(Number(event.target.value))}
           />
         </label>
-        {error && <p className="avatar-crop-error">{error}</p>}
+        {error && <p className="avatar-crop-error danger">{error}</p>}
         <div className="avatar-crop-actions">
-          <Button variant="secondary" onClick={onCancel}>
+          <Button onClick={onCancel} disabled={busy}>
             Cancel
           </Button>
           <Button variant="primary" onClick={handleApply} busy={busy}>
-            Apply
+            Save
           </Button>
         </div>
       </div>

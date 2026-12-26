@@ -1,0 +1,132 @@
+.card {
+  min-width: 0;
+  padding: var(--space-base);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface);
+}
+
+/* Title on the left, a link or a value on the right. */
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  margin-bottom: var(--space-md);
+  font-size: var(--text-sm);
+}
+
+/* Next to a title, a link is secondary; it needs no color of its own. */
+.card-head .text-link {
+  color: var(--color-text-subtle);
+  font-size: var(--text-xs);
+}
+
+.card-head .text-link:hover {
+  color: var(--color-text-strong);
+}
+
+/* Tiles stay equal in width and wrap together. */
+.stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  gap: var(--space-md);
+  margin: 0;
+}
+
+/* A labelled number with a one-line explanation. */
+.stat {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2xs);
+}
+
+.stat dd {
+  margin: 0;
+}
+
+.stat-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-sm);
+  color: var(--color-text-strong);
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+
+.stat.tone-danger .stat-value {
+  color: var(--color-danger);
+}
+
+.stat.tone-warning .stat-value {
+  color: var(--color-warning);
+}
+
+@media (max-width: 639px) {
+  .stat-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.stat-hint {
+  color: var(--color-text-subtle);
+  font-size: var(--text-xs);
+}
+
+.screen-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-lg);
+  height: 100%;
+  min-height: 0;
+  padding: var(--space-lg) var(--space-lg) 0;
+}
+
+.screen-header {
+  display: grid;
+  width: 100%;
+  max-width: var(--layout-content);
+  margin: 0 auto;
+  padding-bottom: var(--space-md);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.screen-header-text {
+  display: grid;
+  gap: var(--space-xs);
+}
+
+/* A header with something on its right side. */
+.screen-header-split {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: var(--space-md);
+}
+
+.screen-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.screen-body-inner {
+  width: 100%;
+  max-width: var(--layout-content);
+  margin: 0 auto;
+  padding-bottom: var(--space-2xl);
+}
+
+@media (max-width: 1023px) {
+  .screen-panel {
+    padding: var(--space-base) var(--space-base) 0;
+  }
+}
+
+@media (max-width: 639px) {
+  .screen-header-split {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: start;
+  }
+}

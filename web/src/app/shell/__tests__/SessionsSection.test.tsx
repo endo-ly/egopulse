@@ -73,8 +73,8 @@ describe("SessionsSection", () => {
     // The list keeps the server order so pinned sessions stay on top.
     expect(titles).toEqual(["Web Chat", "Dev"]);
 
-    const filter = screen.getByLabelText("Filter sessions by channel");
-    fireEvent.change(filter, { target: { value: "web" } });
+    fireEvent.click(screen.getByRole("button", { name: "Filter by channel: All channels" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Web" }));
 
     expect(screen.queryByText("Dev")).toBeNull();
     expect(screen.queryByText("Web Chat")).not.toBeNull();
@@ -84,37 +84,53 @@ describe("SessionsSection", () => {
     cleanup();
   });
 
-  it("sessions_section_shows_empty_state_for_empty_filtered_results", () => {
-    const cases = [
-      {
-        selectedAgent: "vega",
-        channel: undefined,
-        expected: "No sessions yet. Start a new conversation.",
-      },
-      {
-        selectedAgent: "lyre",
-        channel: "tui",
-        expected: "No TUI sessions for this agent",
-      },
-    ];
+  it("sessions_section_invites_a_new_conversation_without_sessions", () => {
+    // Arrange / Act
+    render(
+      <SessionsSection sessions={SESSIONS} selectedAgent="vega" selectedSession="" onSelectSession={() => {}} />,
+    );
 
-    for (const { selectedAgent, channel, expected } of cases) {
-      render(
-        <SessionsSection
-          sessions={SESSIONS}
-          selectedAgent={selectedAgent}
-          selectedSession=""
-          onSelectSession={() => {}}
-        />,
-      );
-      if (channel) {
-        fireEvent.change(screen.getByLabelText("Filter sessions by channel"), {
-          target: { value: channel },
-        });
-      }
-      expect(screen.getByText(new RegExp(expected))).toBeTruthy();
-      cleanup();
-    }
+    // Assert
+    expect(screen.getByText("No sessions yet. Start a new conversation.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /filter by channel/i })).toBeNull();
+  });
+
+  it("sessions_section_offers_only_the_agents_channels_and_drops_a_filter_that_does_not_fit", () => {
+    // Arrange
+    const sessions: SessionEntry[] = [
+      { ...SESSIONS[0], channel: "web" },
+      { ...SESSIONS[1], channel: "discord" },
+      { ...SESSIONS[2], agent_id: "ace", channel: "cli", name: "Ace notes" },
+    ];
+    const section = (agent: string) => (
+      <SessionsSection sessions={sessions} selectedAgent={agent} selectedSession="" onSelectSession={() => {}} />
+    );
+    const { rerender } = render(section("lyre"));
+
+    // Act
+    fireEvent.click(screen.getByRole("button", { name: /filter by channel/i }));
+    const offered = screen.getAllByRole("menuitemradio").map((item) => item.textContent);
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Discord" }));
+    const trigger = screen.getByRole("button", { name: "Filter by channel: Discord" });
+    rerender(section("ace"));
+
+    // Assert
+    expect(offered).toEqual(["All channels", "Discord", "Web"]);
+    expect(trigger.textContent).toBe("Discord");
+    expect(screen.getByText("Ace notes")).toBeTruthy();
+  });
+
+  it("channel_filter_menu_closes_when_focus_leaves_it", () => {
+    // Arrange
+    const sessions = [SESSIONS[0], { ...SESSIONS[1], channel: "discord" }];
+    render(<SessionsSection sessions={sessions} selectedAgent="lyre" selectedSession="" onSelectSession={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: /filter by channel/i }));
+
+    // Act
+    fireEvent.keyDown(screen.getByRole("menuitemradio", { name: "All channels" }), { key: "Tab" });
+
+    // Assert
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 
   it("sessions_section_highlights_unread_sessions", () => {
@@ -130,8 +146,8 @@ describe("SessionsSection", () => {
 
     const unread = screen.getByText("Dev").closest(".session-item");
     const read = screen.getByText("Web Chat").closest(".session-item");
-    expect(unread?.className).toContain("unread");
-    expect(read?.className).not.toContain("unread");
+    expect(within(unread as HTMLElement).getByRole("img", { name: "Unread" })).toBeTruthy();
+    expect(within(read as HTMLElement).queryByRole("img", { name: "Unread" })).toBeNull();
     cleanup();
   });
 
@@ -160,7 +176,7 @@ describe("SessionsSection", () => {
     cleanup();
   });
 
-  it("sessions_section_shows_compact_channel_badges", () => {
+  it("sessions_section_names_each_channel_icon", () => {
     // Arrange
     const sessions: SessionEntry[] = [
       { ...SESSIONS[0], channel: "web" },
@@ -180,9 +196,8 @@ describe("SessionsSection", () => {
     const list = document.querySelector(".sessions-list") as HTMLElement;
 
     // Assert
-    expect(within(list).getByLabelText("Web").textContent).toBe("W");
-    expect(within(list).getByLabelText("Discord").textContent).toBe("D");
-    expect(within(list).getByLabelText("CLI").textContent).toBe("C");
+    const icons = within(list).getAllByRole("img");
+    expect(icons.map((icon) => icon.getAttribute("aria-label"))).toEqual(["Web", "Discord", "CLI"]);
     cleanup();
   });
 
@@ -258,16 +273,16 @@ describe("SessionsSection", () => {
       />,
     );
 
-    // Assert: an archived session stays in ARCHIVED even when pinned.
-    expect(screen.getByText("PINNED")).toBeTruthy();
-    expect(screen.getByText("ACTIVE")).toBeTruthy();
+    // Assert: an archived session stays in Archived even when pinned.
+    expect(screen.getByText("Pinned")).toBeTruthy();
+    expect(screen.getByText("Active")).toBeTruthy();
     expect(screen.getByText("Pinned one")).toBeTruthy();
     expect(screen.getByText("Active one")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /ARCHIVED/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Archived/ })).toBeTruthy();
     expect(screen.queryByText("Archived one")).toBeNull();
 
     // Act
-    fireEvent.click(screen.getByRole("button", { name: /ARCHIVED/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Archived/ }));
 
     // Assert
     expect(screen.getByText("Archived one")).toBeTruthy();

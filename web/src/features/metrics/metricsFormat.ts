@@ -95,27 +95,15 @@ export function kindLabel(kind: string): string {
 /** Fixed order so a kind keeps its color whatever the data holds. */
 export const KIND_ORDER = ["agent_loop", "pulse", "sleep", "compaction"];
 
-/**
- * Categorical series colors stepped for the dark surface, assigned in this
- * fixed order (validated: adjacent CVD ΔE ≥ 8.4, contrast ≥ 3:1 on panel).
- */
-const SERIES_COLORS = [
-  "#3987e5",
-  "#d95926",
-  "#199e70",
-  "#c98500",
-  "#d55181",
-  "#008300",
-  "#9085e9",
-  "#e66767",
-];
+/** Number of `--color-chart-*` tokens a theme defines. */
+const SERIES_COLOR_COUNT = 8;
 
 /** Color for the series at `index`; past the palette, everything is "Other". */
 export function seriesColor(index: number): string {
-  return SERIES_COLORS[index] ?? OTHER_COLOR;
+  return index < SERIES_COLOR_COUNT ? `var(--color-chart-${index + 1})` : OTHER_COLOR;
 }
 
-export const OTHER_COLOR = "#6b7280";
+export const OTHER_COLOR = "var(--color-chart-other)";
 
 /** Bucket axis label: "14:00" for hourly buckets, "Oct 3" for days. */
 export function bucketLabel(iso: string, bucket: "hour" | "day", timeZone: string): string {

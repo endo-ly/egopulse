@@ -5,7 +5,9 @@ import { countLineChanges } from "../../shared/lib/diff";
 import { setUnsavedChanges } from "../../shared/lib/unsaved";
 import { Button } from "../../shared/ui/Button";
 import { DiffViewer } from "../../shared/ui/DiffViewer";
+import { Textarea } from "../../shared/ui/form";
 import { MarkdownRenderer } from "../../shared/ui/MarkdownRenderer";
+import { SegmentedControl } from "../../shared/ui/SegmentedControl";
 
 export interface PromptFileEditorProps {
   /** Unique per layer, for the unsaved-changes guard. */
@@ -21,6 +23,13 @@ export interface PromptFileEditorProps {
   onCancel: () => void;
   onReload: () => void;
 }
+
+type EditorMode = "write" | "preview";
+
+const EDITOR_MODES: { value: EditorMode; label: string }[] = [
+  { value: "write", label: "Write" },
+  { value: "preview", label: "Preview" },
+];
 
 const INDENT = "  ";
 
@@ -86,7 +95,7 @@ export function PromptFileEditor({
   onReload,
 }: PromptFileEditorProps) {
   const [draft, setDraft] = useState(original);
-  const [mode, setMode] = useState<"write" | "preview">("write");
+  const [mode, setMode] = useState<EditorMode>("write");
   // The diff is expensive for large files, so it is computed only while the
   // user has the Changes panel open.
   const [diffOpen, setDiffOpen] = useState(false);
@@ -166,29 +175,18 @@ export function PromptFileEditor({
         </p>
       )}
 
-      <div className="doc-card-editor-tabs" role="group" aria-label="Editor mode">
-        <button
-          type="button"
-          className="doc-card-action"
-          aria-pressed={mode === "write"}
-          onClick={() => setMode("write")}
-        >
-          Write
-        </button>
-        <button
-          type="button"
-          className="doc-card-action"
-          aria-pressed={mode === "preview"}
-          onClick={() => setMode("preview")}
-        >
-          Preview
-        </button>
-      </div>
+      <SegmentedControl
+        size="sm"
+        label="Editor mode"
+        value={mode}
+        options={EDITOR_MODES}
+        onChange={setMode}
+      />
 
       {mode === "write" ? (
-        <textarea
+        <Textarea
           ref={textareaRef}
-          className="doc-card-editor-textarea"
+          className="input-mono doc-card-editor-textarea"
           aria-label="Content"
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
@@ -213,31 +211,32 @@ export function PromptFileEditor({
 
       {dirty && (
         <div className="doc-card-editor-diff">
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="sm"
             className="doc-card-editor-diff-toggle"
             aria-expanded={diffOpen}
             onClick={() => setDiffOpen((open) => !open)}
           >
             Changes
             {counts && (
-              <span className="tab-switch-count">
+              <span className="line-counts">
                 <span className="count-add">+{counts.add}</span>{" "}
                 <span className="count-remove">−{counts.remove}</span>
               </span>
             )}
-          </button>
+          </Button>
           {diffOpen && <DiffViewer before={trimmedOriginal} after={trimmedDraft} fileName="this file" />}
         </div>
       )}
 
       {conflict && (
-        <p className="doc-card-editor-error" role="alert">
+        <p className="doc-card-editor-error danger" role="alert">
           This file changed elsewhere. Reload the latest content before saving again.
         </p>
       )}
       {error && (
-        <p className="doc-card-editor-error" role="alert">
+        <p className="doc-card-editor-error danger" role="alert">
           {error}
         </p>
       )}

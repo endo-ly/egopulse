@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 
 import type { RunRef } from "../../app/router";
 import type { AgentPulse, SleepRun } from "../../shared/api/types";
+import { TextLink } from "../../shared/ui/Button";
 import { MOON_ICON, PULSE_ICON } from "../../shared/ui/icons";
 import { StatusDot, type StatusTone } from "../../shared/ui/StatusDot";
 import { pulseTone, statusTone } from "./runStatus";
@@ -52,7 +53,7 @@ export function PulseParseErrorNotice({ agentId, error }: { agentId: string; err
       <p>
         <code>agents/{agentId}/PULSE.yaml</code> could not be read, so no intention fires until it is fixed.
       </p>
-      <pre className="row-error">{error}</pre>
+      <pre className="row-error danger">{error}</pre>
     </div>
   );
 }
@@ -86,9 +87,9 @@ export function ProblemsBanner({
                 {problemText(problem)}
                 <span className="schedule-alert-time"> · {formatRunTime(problem.startedAt)}</span>
               </span>
-              <button type="button" className="text-link" onClick={() => onOpenRun(problem.run)}>
+              <TextLink onClick={() => onOpenRun(problem.run)}>
                 View
-              </button>
+              </TextLink>
             </li>
           ))}
         </ul>

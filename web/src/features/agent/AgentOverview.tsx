@@ -15,8 +15,11 @@ import type {
 } from "../../shared/api/types";
 import { countLineChanges } from "../../shared/lib/diff";
 import { channelLabel, formatRelativeTime } from "../../shared/lib/format";
+import { TextLink } from "../../shared/ui/Button";
+import { StatTile } from "../../shared/ui/StatTile";
 import { QueryState } from "../../shared/ui/QueryState";
 import { StatusDot } from "../../shared/ui/StatusDot";
+import { AgentAvatarEditor } from "./AgentAvatarEditor";
 import { useAgentQuery } from "./agentQuery";
 import { isSleepScheduled, sleepWillRun, upcomingItems, type UpcomingItem } from "./outlook";
 import { LaneGlyph, OutcomeLabel, ProblemsBanner } from "./parts";
@@ -35,6 +38,7 @@ export interface AgentOverviewProps {
   agentId: string;
   authToken: string;
   avatarUrl: string | undefined;
+  onAvatarChanged: () => void;
   /** All sessions; the overview keeps the ones of this agent. */
   sessions: SessionEntry[];
   pulse: AgentPulse | undefined;
@@ -82,7 +86,12 @@ export function AgentOverview(props: AgentOverviewProps) {
             lastSleep={lastSleep}
             onOpenRun={(run) => onChangeView({ section: "activity", run })}
           />
-          <Hero profile={profile} avatarUrl={props.avatarUrl} />
+          <Hero
+            profile={profile}
+            avatarUrl={props.avatarUrl}
+            authToken={authToken}
+            onAvatarChanged={props.onAvatarChanged}
+          />
           <Stats
             profile={profile}
             sessions={agentSessions}
@@ -124,9 +133,9 @@ function Card({
 }) {
   const id = `agent-card-${title.toLowerCase().replace(/\s+/g, "-")}`;
   return (
-    <section className="agent-card" aria-labelledby={id}>
-      <div className={action ? "agent-card-head" : undefined}>
-        <h2 id={id} className="run-section-title">
+    <section className="card" aria-labelledby={id}>
+      <div className="card-head">
+        <h2 id={id} className="card-title">
           {title}
         </h2>
         {action}
@@ -136,7 +145,17 @@ function Card({
   );
 }
 
-function Hero({ profile, avatarUrl }: { profile: AgentProfile; avatarUrl: string | undefined }) {
+function Hero({
+  profile,
+  avatarUrl,
+  authToken,
+  onAvatarChanged,
+}: {
+  profile: AgentProfile;
+  avatarUrl: string | undefined;
+  authToken: string;
+  onAvatarChanged: () => void;
+}) {
   const primary = profile.llm[0];
   const bindings = [
     ["Discord", profile.bindings.discord_bot],
@@ -145,13 +164,17 @@ function Hero({ profile, avatarUrl }: { profile: AgentProfile; avatarUrl: string
 
   return (
     <section className="agent-hero" aria-label={profile.label}>
-      <span className="agent-hero-avatar" aria-hidden="true">
-        {avatarUrl ? <img src={avatarUrl} alt="" /> : profile.label.slice(0, 1).toUpperCase()}
-      </span>
+      <AgentAvatarEditor
+        agentId={profile.id}
+        label={profile.label}
+        avatarUrl={avatarUrl}
+        authToken={authToken}
+        onChanged={onAvatarChanged}
+      />
       <div className="agent-hero-text">
         <div className="agent-hero-name">
-          <h2>{profile.label}</h2>
-          {profile.is_default && <span className="agent-default-tag">default</span>}
+          <h1 className="panel-title">{profile.label}</h1>
+          {profile.is_default && <span className="badge">default</span>}
         </div>
         <p className="agent-hero-meta">
           <code>{profile.id}</code>
@@ -162,12 +185,12 @@ function Hero({ profile, avatarUrl }: { profile: AgentProfile; avatarUrl: string
           )}
           {profile.reasoning_effort && <span>effort {profile.reasoning_effort}</span>}
         </p>
-        <ul className="agent-hero-bindings">
+        <ul className="chip-list">
           {bindings.length === 0 ? (
-            <li className="agent-hero-binding muted">No bot bindings</li>
+            <li className="chip muted">No bot bindings</li>
           ) : (
             bindings.map(([channel, bot]) => (
-              <li key={channel} className="agent-hero-binding">
+              <li key={channel} className="chip">
                 {channel} <code>{bot}</code>
               </li>
             ))
@@ -202,32 +225,20 @@ function Stats({
       : "No sleep changes yet";
 
   return (
-    <dl className="agent-stats">
-      <Stat
+    <dl className="stat-grid">
+      <StatTile
         label="Sessions"
         value={String(active.length)}
         hint={byChannel.map(([channel, count]) => `${channelLabel(channel)} ${count}`).join(" · ") || "None yet"}
       />
-      <Stat
+      <StatTile
         label="Last active"
         value={lastActive > 0 ? formatRelativeTime(new Date(lastActive).toISOString()) : "—"}
         hint={lastActive > 0 ? new Date(lastActive).toLocaleString() : "No conversations yet"}
       />
-      <Stat label="Memory" value={memoryChars > 0 ? formatChars(memoryChars) : "Empty"} hint={sleepHint} />
-      <Stat label="Skills" value={String(profile.prompt_sources.skills)} hint="Shared by all agents" />
+      <StatTile label="Memory" value={memoryChars > 0 ? formatChars(memoryChars) : "Empty"} hint={sleepHint} />
+      <StatTile label="Skills" value={String(profile.prompt_sources.skills)} hint="Shared by all agents" />
     </dl>
-  );
-}
-
-function Stat({ label, value, hint }: { label: string; value: string; hint: string }) {
-  return (
-    <div className="agent-stat">
-      <dt>{label}</dt>
-      <dd className="agent-stat-value">{value}</dd>
-      <dd className="agent-stat-hint" title={hint}>
-        {hint}
-      </dd>
-    </div>
   );
 }
 
@@ -244,13 +255,13 @@ function ModelCard({
       title="Model"
       action={
         onOpenConfigAgents ? (
-          <button type="button" className="text-link" onClick={onOpenConfigAgents}>
+          <TextLink onClick={onOpenConfigAgents}>
             Edit in Config
-          </button>
+          </TextLink>
         ) : undefined
       }
     >
-      <table className="agent-model-table">
+      <table className="data-table agent-model-table">
         <thead>
           <tr>
             <th scope="col">Channel</th>
@@ -325,12 +336,12 @@ function PromptCard({
             <span key={part.section} data-part={part.section} style={{ flexGrow: part.chars }} />
           ))}
       </div>
-      <ul className="prompt-parts">
+      <ul className="row-list">
         {parts.map((part) => (
           <li key={part.section}>
-            <button type="button" className="prompt-part" onClick={() => onSelectSection(part.section)}>
+            <button type="button" className="list-row prompt-part" onClick={() => onSelectSection(part.section)}>
               <span className="prompt-part-swatch" data-part={part.section} aria-hidden="true" />
-              <span className="prompt-part-label">{part.label}</span>
+              <span>{part.label}</span>
               <span className="prompt-part-detail">{part.detail}</span>
               <span className="prompt-part-size">{part.chars > 0 ? formatChars(part.chars) : "—"}</span>
             </button>
@@ -340,9 +351,9 @@ function PromptCard({
       <p className="agent-card-note">
         {secret.exists ? (
           <>
-            <button type="button" className="text-link" onClick={() => onSelectSection("secret")}>
+            <TextLink onClick={() => onSelectSection("secret")}>
               SECRET.md
-            </button>{" "}
+            </TextLink>{" "}
             is added in secret-scope turns.{" "}
           </>
         ) : null}
@@ -368,15 +379,15 @@ function UpNextCard({
     <Card
       title="Up next"
       action={
-        <button type="button" className="text-link" onClick={() => onChangeView(AGENT_ACTIVITY)}>
+        <TextLink onClick={() => onChangeView(AGENT_ACTIVITY)}>
           View activity
-        </button>
+        </TextLink>
       }
     >
       {items.length === 0 ? (
         <p className="agent-card-note">Nothing scheduled.</p>
       ) : (
-        <ul className="agent-activity">
+        <ul className="row-list">
           {items.map((item) => (
             <UpNextRow
               key={item.kind === "pulse" ? `pulse:${item.intention.id}` : "sleep"}
@@ -415,7 +426,7 @@ function UpNextRow({
     const willRun = sleepWillRun(item.outlook);
     return (
       <li>
-        <button type="button" className="agent-activity-row" onClick={onClick}>
+        <button type="button" className="list-row agent-activity-row" onClick={onClick}>
           <LaneGlyph kind="sleep" />
           <span className="agent-activity-title">Sleep</span>
           <span className="agent-activity-detail">
@@ -432,7 +443,7 @@ function UpNextRow({
   const delivery = describeDelivery(item.intention, pulse.default_delivery, sessions);
   return (
     <li>
-      <button type="button" className="agent-activity-row" onClick={onClick}>
+      <button type="button" className="list-row agent-activity-row" onClick={onClick}>
         <LaneGlyph kind="pulse" />
         <span className="agent-activity-title">{item.intention.id}</span>
         <span className="agent-activity-detail">
@@ -491,22 +502,22 @@ function ActivityCard({
     <Card
       title="Recent activity"
       action={
-        <button type="button" className="text-link" onClick={() => onChangeView(AGENT_ACTIVITY)}>
+        <TextLink onClick={() => onChangeView(AGENT_ACTIVITY)}>
           View all
-        </button>
+        </TextLink>
       }
     >
       {items.length === 0 ? (
         <p className="agent-card-note">No Pulse runs, sleep runs, or memory changes yet.</p>
       ) : (
-        <ul className="agent-activity">
+        <ul className="row-list">
           {items.map((item) => {
             if (item.kind === "pulse") {
               return (
                 <li key={`pulse:${item.run.id}`}>
                   <button
                     type="button"
-                    className="agent-activity-row"
+                    className="list-row agent-activity-row"
                     onClick={() => onChangeView({ section: "activity", run: { kind: "pulse", id: item.run.id } })}
                   >
                     <StatusDot tone={pulseTone(item.run.status)} />
@@ -522,7 +533,7 @@ function ActivityCard({
                 <li key={`sleep:${item.run.id}`}>
                   <button
                     type="button"
-                    className="agent-activity-row"
+                    className="list-row agent-activity-row"
                     onClick={() => onChangeView({ section: "activity", run: { kind: "sleep", id: item.run.id } })}
                   >
                     <StatusDot tone={statusTone(item.run.status)} />
@@ -540,7 +551,7 @@ function ActivityCard({
               <li key={`memory:${item.change.run_id}:${item.change.file}`}>
                 <button
                   type="button"
-                  className="agent-activity-row"
+                  className="list-row agent-activity-row"
                   onClick={() => onChangeView({ section: "memory" })}
                 >
                   <StatusDot tone="idle" />
@@ -563,7 +574,7 @@ function MemoryChangeCount({ change }: { change: MemoryChange }) {
     [change.content_before, change.content_after],
   );
   return (
-    <span className="agent-activity-detail tab-switch-count">
+    <span className="agent-activity-detail line-counts">
       <span className="count-add">+{counts.add}</span> <span className="count-remove">−{counts.remove}</span>
     </span>
   );

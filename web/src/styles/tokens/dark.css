@@ -1,0 +1,79 @@
+/* Dark theme: what each color is for.
+
+   To add a theme, copy this file, change the selector to
+   [data-theme="<name>"], import it in app.css, and set the attribute on
+   <html>. No component stylesheet changes. A purpose that shares its color
+   with another one refers to it. */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surfaces, from the page upward. index.html and manifest.webmanifest repeat
+     --color-bg as the browser chrome color. */
+  --color-bg: #141416;
+  --color-surface: #1a1a1e;
+  --color-surface-raised: #232328;
+  --color-surface-sunken: #0f0f11;
+  --color-overlay: color-mix(in srgb, #000000 60%, transparent);
+
+  /* Text, by emphasis */
+  --color-text-strong: #ffffff;
+  --color-text: #ececf0;
+  --color-text-muted: #b5b5be;
+  --color-text-subtle: #8f8f9b;
+
+  /* Lines. A checkbox is nothing but its edge, so --color-border-control has
+     to be visible on its own (3:1). */
+  --color-border: color-mix(in srgb, var(--color-text) 10%, transparent);
+  --color-border-strong: color-mix(in srgb, var(--color-text) 22%, transparent);
+  --color-border-control: #757580;
+
+  /* Interaction */
+  --color-hover: color-mix(in srgb, var(--color-text) 6%, transparent);
+  --color-selected: color-mix(in srgb, var(--color-text) 11%, transparent);
+  --color-primary: #c084fc;
+  --color-primary-hover: #d8b4fe;
+  --color-on-primary: #141416;
+  --color-accent: #00d4ff;
+
+  /* Status */
+  --color-success: #4ade80;
+  --color-success-soft: color-mix(in srgb, var(--color-success) 12%, transparent);
+  --color-warning: #fbbf24;
+  --color-warning-soft: color-mix(in srgb, var(--color-warning) 10%, transparent);
+  --color-danger: #f87171;
+  --color-danger-soft: color-mix(in srgb, var(--color-danger) 10%, transparent);
+
+  /* Autonomy lanes */
+  --color-pulse: var(--color-primary);
+  --color-sleep: var(--color-accent);
+
+  /* The user's own messages */
+  --color-bubble-user: #155e75;
+  --color-on-bubble-user: #ffffff;
+
+  /* Categorical chart series in fixed order (validated: adjacent CVD
+     delta E >= 8.4, contrast >= 3:1 on --color-surface) */
+  --color-chart-1: #3987e5;
+  --color-chart-2: #d95926;
+  --color-chart-3: #199e70;
+  --color-chart-4: #c98500;
+  --color-chart-5: #d55181;
+  --color-chart-6: #008300;
+  --color-chart-7: #9085e9;
+  --color-chart-8: #e66767;
+  --color-chart-other: var(--color-border-control);
+
+  /* Code */
+  --color-syntax-keyword: #ff7b72;
+  --color-syntax-title: #d8b4fe;
+  --color-syntax-constant: #7dd3fc;
+  --color-syntax-string: #a5d6ff;
+  --color-syntax-symbol: #ffa657;
+  --color-syntax-tag: #86efac;
+  --color-syntax-comment: var(--color-text-subtle);
+
+  /* Elevation */
+  --shadow-popover: 0 8px 24px color-mix(in srgb, #000000 35%, transparent);
+  --shadow-modal: 0 24px 64px color-mix(in srgb, #000000 45%, transparent);
+}

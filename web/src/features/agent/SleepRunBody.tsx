@@ -43,7 +43,7 @@ function SleepRunContent({
 }) {
   return (
     <>
-      <h2 className="run-detail-title">{sleepTitle(run.trigger)}</h2>
+      <h2 className="run-detail-title section-heading">{sleepTitle(run.trigger)}</h2>
       {/* The run's facts and its steps read together, side by side; the memory
           diff needs the whole width below them. */}
       <div className="sleep-run-overview">
@@ -57,7 +57,7 @@ function SleepRunContent({
         {steps.length > 0 && <Pipeline steps={steps} />}
       </div>
       {steps.length === 0 && run.status !== "skipped" && run.error_message && (
-        <pre className="row-error">{run.error_message}</pre>
+        <pre className="row-error danger">{run.error_message}</pre>
       )}
       {PUBLISHED.has(run.status) && <MemoryChanges snapshots={snapshots} />}
     </>
@@ -112,7 +112,7 @@ function Pipeline({ steps }: { steps: SleepRunStep[] }) {
   const failures = steps.filter((step) => step.error_message);
   return (
     <section className="run-detail-section" aria-label="Pipeline">
-      <h3 className="run-detail-section-title">Pipeline</h3>
+      <h3 className="card-title">Pipeline</h3>
       <ol className="pipeline">
         {steps.map((step) => {
           const tokens = step.input_tokens + step.output_tokens;
@@ -131,7 +131,7 @@ function Pipeline({ steps }: { steps: SleepRunStep[] }) {
       {failures.map((step) => (
         <div key={step.step} className="pipeline-failure">
           <span className="pipeline-failure-label">{stepLabel(step.step)} failed</span>
-          <pre className="row-error">{step.error_message}</pre>
+          <pre className="row-error danger">{step.error_message}</pre>
         </div>
       ))}
     </section>
@@ -169,14 +169,14 @@ function MemoryChanges({ snapshots }: { snapshots: MemorySnapshot[] }) {
   return (
     <section className="run-detail-section" aria-label="Memory changes">
       <div className="run-detail-section-head">
-        <h3 className="run-detail-section-title">Memory changes</h3>
+        <h3 className="card-title">Memory changes</h3>
         {active !== undefined && (
-          <div className="file-chips" role="group" aria-label="Changed files">
+          <div className="chip-list" role="group" aria-label="Changed files">
             {changed.map(({ snapshot, counts }) => (
               <button
                 key={snapshot.file}
                 type="button"
-                className="file-chip"
+                className="chip file-chip"
                 aria-pressed={snapshot.file === active.snapshot.file}
                 onClick={() => setSelected(snapshot.file)}
               >

@@ -1,4 +1,5 @@
 import type { SleepOutlook } from "../../shared/api/types";
+import { TextLink } from "../../shared/ui/Button";
 import { QueryState } from "../../shared/ui/QueryState";
 import { isSleepScheduled, sleepWillRun } from "./outlook";
 import { LaneGlyph, OutcomeLabel } from "./parts";
@@ -20,15 +21,15 @@ function nextCheck(outlook: SleepOutlook): string {
 /** Compact Sleep status placed above Memory files so pending input and output stay together. */
 export function NextSleepCard({ outlook, onOpenActivity }: NextSleepCardProps) {
   return (
-    <section className="agent-card next-sleep-card" data-lane="sleep" aria-labelledby="next-sleep-title">
-      <div className="agent-card-head">
-        <h2 id="next-sleep-title" className="run-section-title next-sleep-heading">
+    <section className="card" data-lane="sleep" aria-labelledby="next-sleep-title">
+      <div className="card-head">
+        <h2 id="next-sleep-title" className="card-title lane-title">
           <LaneGlyph kind="sleep" />
           Next sleep
         </h2>
-        <button type="button" className="text-link" onClick={onOpenActivity}>
+        <TextLink onClick={onOpenActivity}>
           View sleep runs
-        </button>
+        </TextLink>
       </div>
       <QueryState state={outlook}>
         {(data) => {

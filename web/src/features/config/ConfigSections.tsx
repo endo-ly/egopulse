@@ -10,7 +10,7 @@ import type {
   ProviderConfigEntry,
   RuntimeConfig,
 } from "../../shared/api/config";
-import { Button } from "../../shared/ui/Button";
+import { Button, TextLink } from "../../shared/ui/Button";
 import { QueryState } from "../../shared/ui/QueryState";
 import { StatusDot } from "../../shared/ui/StatusDot";
 import { formatCount } from "../metrics/metricsFormat";
@@ -78,7 +78,7 @@ function GeneralView({ config }: { config: RuntimeConfig }) {
         />
         <Row label="Timezone" value={g.timezone} isDefault={g.timezone === d.timezone} />
       </Rows>
-      <h4 className="config-subhead">History and compaction</h4>
+      <h4 className="eyebrow">History and compaction</h4>
       <Rows>
         <Row label="History messages" value={g.max_history_messages} isDefault={g.max_history_messages === d.max_history_messages} />
         <Row
@@ -104,7 +104,7 @@ function GeneralView({ config }: { config: RuntimeConfig }) {
       </Rows>
       {g.compaction_model_overrides.length > 0 && (
         <>
-          <h4 className="config-subhead">Compaction overrides</h4>
+          <h4 className="eyebrow">Compaction overrides</h4>
           <Rows>
             {g.compaction_model_overrides.map((entry) => (
               <Row
@@ -145,7 +145,7 @@ function AgentsSection({ ctx }: SectionProps) {
             <span className="card-title-with-id">
               {agent.label}
               <code>{agent.id}</code>
-              {agent.is_default && <span className="agent-default-tag">default</span>}
+              {agent.is_default && <span className="badge">default</span>}
             </span>
           }
           ctx={ctx}
@@ -196,7 +196,7 @@ function AgentView({ agent, config }: { agent: AgentConfigEntry; config: Runtime
             <ul className="profile-list">
               {agent.profiles.map((profile) => (
                 <li key={profile.channel}>
-                  <span className="chip">{profile.channel}</span>
+                  <span className="badge">{profile.channel}</span>
                   {profile.effective ? (
                     <>
                       {providerLabel(profile.effective.provider)} <code>{profile.effective.model}</code>
@@ -232,7 +232,7 @@ function ProvidersSection({ ctx }: SectionProps) {
             <span className="card-title-with-id">
               {provider.label}
               <code>{provider.id}</code>
-              {provider.id === config.general.default_provider && <span className="agent-default-tag">default</span>}
+              {provider.id === config.general.default_provider && <span className="badge">default</span>}
             </span>
           }
           ctx={ctx}
@@ -286,7 +286,7 @@ function BotsTable({ bots, agentLabel }: { bots: BotEntry[]; agentLabel: (id: st
   if (bots.length === 0) return <None>No bots</None>;
   return (
     <div className="config-table-scroll">
-      <table className="metrics-table">
+      <table className="data-table">
         <thead>
           <tr>
             <th scope="col">Bot</th>
@@ -326,7 +326,7 @@ function ChatChannelsTable({
   if (channels.length === 0) return <None>No channels allowed yet</None>;
   return (
     <div className="config-table-scroll">
-      <table className="metrics-table">
+      <table className="data-table">
         <thead>
           <tr>
             <th scope="col">{idLabel}</th>
@@ -380,15 +380,15 @@ function ChannelsSection({ ctx }: SectionProps) {
         </Rows>
       </Card>
       <Card title={<span className="card-title-with-id">Discord <OnOff on={discord.enabled} /></span>}>
-        <h4 className="config-subhead">Bots</h4>
+        <h4 className="eyebrow">Bots</h4>
         <BotsTable bots={discord.bots} agentLabel={agentLabel} />
-        <h4 className="config-subhead">Allowed channels</h4>
+        <h4 className="eyebrow">Allowed channels</h4>
         <ChatChannelsTable channels={discord.channels} agentLabel={agentLabel} idLabel="Channel ID" />
       </Card>
       <Card title={<span className="card-title-with-id">Telegram <OnOff on={telegram.enabled} /></span>}>
-        <h4 className="config-subhead">Bots</h4>
+        <h4 className="eyebrow">Bots</h4>
         <BotsTable bots={telegram.bots} agentLabel={agentLabel} />
-        <h4 className="config-subhead">Allowed chats</h4>
+        <h4 className="eyebrow">Allowed chats</h4>
         <ChatChannelsTable channels={telegram.channels} agentLabel={agentLabel} idLabel="Chat ID" />
       </Card>
       <Card title={<span className="card-title-with-id">Voice <OnOff on={voice.enabled} /></span>}>
@@ -468,9 +468,9 @@ function PulseSection({ ctx }: SectionProps) {
         extra={
           <p className="config-card-foot">
             Whether Pulse runs and what each intention does is set per agent in its PULSE.yaml.{" "}
-            <button type="button" className="text-link" onClick={() => ctx.onOpenPulse(config.general.default_agent)}>
+            <TextLink onClick={() => ctx.onOpenPulse(config.general.default_agent)}>
               Open Pulse
-            </button>
+            </TextLink>
           </p>
         }
       >
@@ -495,7 +495,7 @@ function WebhooksSection({ ctx }: SectionProps) {
         <None>No receivers. Add one under webhooks.receivers in the YAML file.</None>
       ) : (
         <div className="config-table-scroll">
-          <table className="metrics-table">
+          <table className="data-table">
             <thead>
               <tr>
                 <th scope="col">Receiver</th>
@@ -602,13 +602,13 @@ function McpDefinitionsView({ definitions, mcp }: { definitions: McpDefinitions;
               title={
                 <span className="card-title-with-id">
                   {server.name}
-                  <span className="chip">{server.transport === "stdio" ? "stdio" : "HTTP"}</span>
+                  <span className="badge">{server.transport === "stdio" ? "stdio" : "HTTP"}</span>
                 </span>
               }
               action={
                 state && (
                   <span className="inline-status">
-                    <StatusDot tone={state.connected ? "live" : "error"} />
+                    <StatusDot tone={state.connected ? "success" : "error"} />
                     {state.connected ? `Connected, ${state.tools} ${state.tools === 1 ? "tool" : "tools"}` : "Not connected"}
                   </span>
                 )
@@ -650,7 +650,7 @@ function YamlSection({ ctx }: SectionProps) {
       title={<code className="wrap">{ctx.config.config_path}</code>}
       note="Secret values and commands are replaced with ********. Edit the file itself to change anything not editable here."
       action={
-        <Button variant="secondary" type="button" onClick={() => setOpen((value) => !value)}>
+        <Button size="sm" onClick={() => setOpen((value) => !value)}>
           {open ? "Hide file" : "Show file"}
         </Button>
       }
@@ -675,8 +675,7 @@ function YamlView({ authToken, revision }: { authToken: string; revision: number
           <>
             <div className="yaml-toolbar">
               <Button
-                variant="secondary"
-                type="button"
+                size="sm"
                 onClick={() => {
                   void navigator.clipboard
                     ?.writeText(data.content)

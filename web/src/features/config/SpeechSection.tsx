@@ -53,7 +53,7 @@ export function SpeechSection({ ctx }: { ctx: ConfigSectionContext }) {
           title={
             <span className="card-title-with-id">
               <code>{provider.id}</code>
-              {provider.id === tts.default_provider && <span className="agent-default-tag">default</span>}
+              {provider.id === tts.default_provider && <span className="badge">default</span>}
             </span>
           }
           ctx={ctx}
@@ -76,8 +76,7 @@ export function SpeechSection({ ctx }: { ctx: ConfigSectionContext }) {
           <Card title="Providers">
             <div>
               <Button
-                variant="secondary"
-                type="button"
+                size="sm"
                 onClick={() => ctx.onEdit(NEW_SPEECH_PROVIDER_CARD)}
                 disabled={ctx.editing !== null}
                 title={ctx.editing !== null ? "Finish the other edit first" : undefined}
@@ -167,17 +166,17 @@ function RemoveProvider({ provider, ctx }: { provider: SpeechProviderEntry; ctx:
             {tts.default_provider === provider.id &&
               " It is the default, so voices that rely on the default stop working."}
           </span>
-          <Button variant="secondary" type="button" onClick={() => setConfirming(false)} disabled={removing}>
+          <Button size="sm" onClick={() => setConfirming(false)} disabled={removing}>
             Keep
           </Button>
-          <Button variant="danger" type="button" onClick={() => void remove()} busy={removing}>
+          <Button variant="danger" size="sm" onClick={() => void remove()} busy={removing}>
             Confirm removal
           </Button>
         </>
       ) : (
         <Button
           variant="danger"
-          type="button"
+          size="sm"
           onClick={() => setConfirming(true)}
           disabled={ctx.editing !== null}
           aria-label={`Remove ${provider.id}`}
@@ -199,7 +198,7 @@ export function VoiceRow({ voice }: { voice: AgentVoice | null }) {
         <>
           <span className="muted-strong">{voice.file != null ? "File" : "Preset"}</span>{" "}
           <code>{voice.file ?? voice.preset}</code>
-          {voice.file_exists === false && <span className="value-tag warning">File missing</span>}
+          {voice.file_exists === false && <span className="badge badge-warning">File missing</span>}
         </>
       }
       sub={

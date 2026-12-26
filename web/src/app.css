@@ -1,9 +1,31 @@
-@import "tailwindcss";
+/* Layers, lowest priority first. Unlayered CSS would beat all of them. */
+@layer tokens, base, ui, features;
 
-@import "highlight.js/styles/github-dark.css" layer(components);
-@import "katex/dist/katex.min.css" layer(components);
-@import "./styles/theme.css";
-@import "./styles/base.css";
-@import "./styles/components.css";
-@import "./styles/app.css";
-@import "./styles/screens.css";
+@import "tailwindcss/preflight.css" layer(base);
+@import "katex/dist/katex.min.css" layer(base);
+
+@import "./styles/tokens/scale.css" layer(tokens);
+@import "./styles/tokens/dark.css" layer(tokens);
+
+@import "./styles/base.css" layer(base);
+
+@import "./styles/ui/text.css" layer(ui);
+@import "./styles/ui/surface.css" layer(ui);
+@import "./styles/ui/button.css" layer(ui);
+@import "./styles/ui/form.css" layer(ui);
+@import "./styles/ui/list-row.css" layer(ui);
+@import "./styles/ui/table.css" layer(ui);
+@import "./styles/ui/feedback.css" layer(ui);
+@import "./styles/ui/overlay.css" layer(ui);
+@import "./styles/ui/diff.css" layer(ui);
+@import "./styles/ui/markdown.css" layer(ui);
+@import "./styles/ui/syntax.css" layer(ui);
+
+@import "./styles/features/shell.css" layer(features);
+@import "./styles/features/palette.css" layer(features);
+@import "./styles/features/chat.css" layer(features);
+@import "./styles/features/tools.css" layer(features);
+@import "./styles/features/agent.css" layer(features);
+@import "./styles/features/activity.css" layer(features);
+@import "./styles/features/metrics.css" layer(features);
+@import "./styles/features/config.css" layer(features);

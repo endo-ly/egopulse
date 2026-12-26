@@ -106,9 +106,9 @@ export function ConfigPanel(props: ConfigPanelProps) {
   const mcp = summarizeMcp(status.data);
 
   return (
-    <div className="screen-panel config-panel">
-      <header className="screen-header config-header">
-        <div>
+    <div className="screen-panel">
+      <header className="screen-header screen-header-split">
+        <div className="screen-header-text">
           <h1 className="panel-title">Config</h1>
           <p className="panel-description">Every runtime setting in one place. Values are shown as they take effect.</p>
         </div>
@@ -119,7 +119,7 @@ export function ConfigPanel(props: ConfigPanelProps) {
           </div>
         )}
       </header>
-      <div className="agent-panel-body config-body" ref={bodyRef}>
+      <div className="screen-body" ref={bodyRef}>
         <QueryState state={config}>
           {(data) => {
             const ctx: ConfigSectionContext = {
@@ -134,7 +134,7 @@ export function ConfigPanel(props: ConfigPanelProps) {
               onOpenPulse: props.onOpenPulse,
             };
             return (
-              <div className="config-page">
+              <div className="screen-body-inner config-page">
                 <ConfigToc
                   config={data}
                   mcp={mcp}
@@ -207,7 +207,7 @@ function ConfigToc({
             key={section}
             type="button"
             data-section={section}
-            className={`config-toc-item ${section === active ? "active" : ""}`}
+            className={`chip ${section === active ? "on" : ""}`}
             aria-current={section === active ? "location" : undefined}
             title={summary ? `${label}: ${summary.text}` : label}
             onClick={() => {
@@ -244,11 +244,11 @@ function ConfigSectionFrame({
     <section id={configSectionElementId(section)} className="config-section" aria-labelledby={headingId}>
       <header className="config-section-head">
         <div className="config-section-heading">
-          <h2 id={headingId}>{info.label}</h2>
-          <p>{info.description}</p>
+          <h2 id={headingId} className="section-heading">{info.label}</h2>
+          <p className="panel-description">{info.description}</p>
         </div>
         {summary && (
-          <span className={`config-section-summary ${summary.tone ? `tone-${summary.tone}` : ""}`}>{summary.text}</span>
+          <span className={`config-section-summary ${summary.tone ?? ""}`}>{summary.text}</span>
         )}
       </header>
       {children}

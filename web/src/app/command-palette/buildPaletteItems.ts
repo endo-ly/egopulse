@@ -1,6 +1,7 @@
 import { NAV_TABS, type TabId } from "../navigation";
 import type { AgentEntry, ChatMessage, SessionEntry } from "../../shared/api/types";
 import { loadPaletteHistory, pushPaletteHistory } from "./paletteHistory";
+import { channelLabel } from "../../shared/lib/format";
 import { sessionTitle } from "../../shared/lib/session";
 
 export interface PaletteItem {
@@ -114,7 +115,7 @@ function sessionItems(
         id: `session-${session.session_key}`,
         label,
         section: "Sessions",
-        description: session.channel,
+        description: channelLabel(session.channel),
         onSelect: () =>
           selectAndRemember(
             { id: `session-${session.session_key}`, label, section: "Sessions" },

@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, type ReactNode } from "react";
 import { useMediaQuery } from "../shared/hooks/useMediaQuery";
 import { Sidebar } from "./shell/Sidebar";
-import { MobileBar } from "./shell/MobileBar";
+import { MobileMenuButton } from "./shell/MobileMenuButton";
 import { AgentsSection } from "./shell/AgentsSection";
 import { SessionsSection } from "./shell/SessionsSection";
 import { AgentSectionNav } from "../features/agent/AgentSectionNav";
@@ -42,8 +42,6 @@ export interface AppProps {
   main?: ReactNode;
   authToken?: string;
   agentAvatars?: Readonly<Record<string, string>>;
-  /** Called after an agent avatar upload/removal so lists can refresh. */
-  onAvatarChanged?: () => void;
   /** Session keys with messages newer than the last view. */
   unreadSessionKeys?: ReadonlySet<string>;
 }
@@ -75,7 +73,6 @@ export function App({
   main,
   authToken,
   agentAvatars,
-  onAvatarChanged,
   unreadSessionKeys,
 }: AppProps) {
   const isMobile = useMediaQuery(MOBILE_QUERY);
@@ -106,12 +103,16 @@ export function App({
     if (!isMobile) return;
     let startX = 0;
     let startY = 0;
+    let inDialog = false;
     const onTouchStart = (event: TouchEvent) => {
       const touch = event.touches[0];
       startX = touch.clientX;
       startY = touch.clientY;
+      // A dialog handles its own drags, such as moving a picture to crop it.
+      inDialog = event.target instanceof Element && event.target.closest('[role="dialog"]') !== null;
     };
     const onTouchEnd = (event: TouchEvent) => {
+      if (inDialog) return;
       const touch = event.changedTouches[0];
       const dx = touch.clientX - startX;
       const dy = touch.clientY - startY;
@@ -144,7 +145,7 @@ export function App({
     });
   };
 
-  const toggleSidebar = () => setUserOpened((open) => !open);
+  const openSidebar = () => setUserOpened(true);
   const closeSidebar = () => setUserOpened(false);
 
   const unreadAgentIds = useMemo(() => {
@@ -158,7 +159,7 @@ export function App({
     return ids;
   }, [sessions, unreadSessionKeys]);
 
-  // Mobile overlay dismisses on navigation (layout.md §4.5).
+  // Mobile overlay dismisses on navigation.
   const dismissOverlayOnMobile = () => {
     if (isMobile) setUserOpened(false);
   };
@@ -239,9 +240,7 @@ export function App({
               agents={agents}
               selectedAgent={selectedAgent}
               onSelectAgent={handleSelectAgent}
-              authToken={authToken}
               avatarUrls={agentAvatars}
-              onAvatarChanged={onAvatarChanged}
               unreadAgentIds={unreadAgentIds}
             />
           }
@@ -256,14 +255,11 @@ export function App({
         />
       )}
       {isMobile && (
-        <header className="topbar">
-          <MobileBar
-            onOpenPalette={onOpenPalette}
-            onToggleSidebar={toggleSidebar}
-            sidebarOpen={sidebarOpen}
-            healthStatus={healthStatus}
-          />
-        </header>
+        <MobileMenuButton
+          onOpen={openSidebar}
+          sidebarOpen={sidebarOpen}
+          healthStatus={healthStatus}
+        />
       )}
       <main className="main">{main}</main>
     </div>

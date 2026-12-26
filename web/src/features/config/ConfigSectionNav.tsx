@@ -19,9 +19,9 @@ export function ConfigSectionNav({ authToken, activeSection, onSelectSection }: 
   const mcp = summarizeMcp(status.data);
 
   return (
-    <nav className="agent-section-nav" aria-label="Config sections">
-      <h2 className="section-title">SECTIONS</h2>
-      <ul className="context-list">
+    <nav className="context-nav" aria-label="Config sections">
+      <h2 className="eyebrow section-title">Sections</h2>
+      <ul className="row-list">
         {CONFIG_SECTIONS.map((id) => {
           const current = id === activeSection;
           const summary = config.data ? sectionSummary(id, config.data, mcp, pushState) : null;
@@ -29,7 +29,7 @@ export function ConfigSectionNav({ authToken, activeSection, onSelectSection }: 
             <li key={id} className={id === "yaml" ? "context-divider-before" : undefined}>
               <button
                 type="button"
-                className={`context-row ${current ? "active" : ""}`}
+                className={`list-row context-row ${current ? "active" : ""}`}
                 aria-current={current ? "location" : undefined}
                 onClick={() => {
                   scrollToConfigSection(id);

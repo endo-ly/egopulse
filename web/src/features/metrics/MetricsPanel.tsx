@@ -11,7 +11,10 @@ import {
 } from "../../shared/api/metrics";
 import { formatRelativeTime } from "../../shared/lib/format";
 import { EmptyState } from "../../shared/ui/EmptyState";
+import { Select } from "../../shared/ui/form";
 import { QueryState } from "../../shared/ui/QueryState";
+import { SegmentedControl } from "../../shared/ui/SegmentedControl";
+import { StatTile } from "../../shared/ui/StatTile";
 import { StatusDot, type StatusTone } from "../../shared/ui/StatusDot";
 import { statusLabel, statusTone } from "../agent/runStatus";
 import { StackedBars, type StackSeries } from "./StackedBars";
@@ -52,6 +55,8 @@ export interface MetricsPanelProps {
   onOpenRun: (agentId: string, kind: "pulse" | "sleep", runId: string) => void;
 }
 
+const RANGE_OPTIONS = METRICS_RANGES.map((range) => ({ value: range, label: range }));
+
 /** Ids of the scroll targets the sidebar jumps to. */
 export const METRICS_SECTIONS = [
   { id: "health", label: "Health" },
@@ -77,72 +82,64 @@ export function MetricsPanel(props: MetricsPanelProps) {
   const agentLabel = (id: string) => agents.find((agent) => agent.id === id)?.label ?? id;
 
   return (
-    <div className="screen-panel metrics-panel">
-      <header className="screen-header metrics-header">
-        <div className="metrics-header-text">
+    <div className="screen-panel">
+      <header className="screen-header screen-header-split">
+        <div className="screen-header-text">
           <h1 className="panel-title">Metrics</h1>
           <p className="panel-description">Runtime health, token usage, and failures across every agent.</p>
         </div>
         <div className="metrics-filters">
-          <label className="metrics-agent-filter">
-            <span className="sr-only">Agent</span>
-            <select
-              value={filters.agentId ?? ""}
-              onChange={(event) => onChangeFilters({ ...filters, agentId: event.target.value || null })}
-            >
-              <option value="">All agents</option>
-              {agents.map((agent) => (
-                <option key={agent.id} value={agent.id}>
-                  {agent.label}
-                </option>
-              ))}
-            </select>
-          </label>
-          <div className="segmented" role="radiogroup" aria-label="Range">
-            {METRICS_RANGES.map((range) => (
-              <button
-                key={range}
-                type="button"
-                role="radio"
-                aria-checked={filters.range === range}
-                className={filters.range === range ? "active" : ""}
-                onClick={() => onChangeFilters({ ...filters, range })}
-              >
-                {range}
-              </button>
+          <Select
+            aria-label="Agent"
+            value={filters.agentId ?? ""}
+            onChange={(event) => onChangeFilters({ ...filters, agentId: event.target.value || null })}
+          >
+            <option value="">All agents</option>
+            {agents.map((agent) => (
+              <option key={agent.id} value={agent.id}>
+                {agent.label}
+              </option>
             ))}
-          </div>
+          </Select>
+          <SegmentedControl
+            label="Range"
+            value={filters.range}
+            options={RANGE_OPTIONS}
+            onChange={(range) => onChangeFilters({ ...filters, range })}
+          />
         </div>
       </header>
-      <div className="agent-panel-body metrics-body">
-        <Section id="health" title="Health" aside="Live">
-          <QueryState state={status}>{(data) => <HealthView status={data} />}</QueryState>
-        </Section>
-        <QueryState state={report}>
-          {(data) => (
-            <>
-              <Section id="usage" title="Usage" aside={capitalize(rangePhrase(data.range.key))}>
-                <UsageView report={data} agentOrder={agentOrder} agentLabel={agentLabel} />
-              </Section>
-              <Section id="reliability" title="Reliability" aside={capitalize(rangePhrase(data.range.key))}>
-                <ReliabilityView
-                  report={data}
-                  agentLabel={agentLabel}
-                  onOpenSession={props.onOpenSession}
-                  onOpenRun={props.onOpenRun}
-                />
-              </Section>
-              <Section id="agents" title="Agents" aside={`${capitalize(rangePhrase(data.range.key))}, all agents`}>
-                <AgentsTable
-                  rows={data.agents}
-                  highlighted={filters.agentId}
-                  agentOrder={agentOrder}
-                  onOpenAgent={props.onOpenAgent}
-                />
-              </Section>
-            </>
-          )}
-        </QueryState>
+      <div className="screen-body">
+        <div className="screen-body-inner metrics-body">
+          <Section id="health" title="Health" aside="Live">
+            <QueryState state={status}>{(data) => <HealthView status={data} />}</QueryState>
+          </Section>
+          <QueryState state={report}>
+            {(data) => (
+              <>
+                <Section id="usage" title="Usage" aside={capitalize(rangePhrase(data.range.key))}>
+                  <UsageView report={data} agentOrder={agentOrder} agentLabel={agentLabel} />
+                </Section>
+                <Section id="reliability" title="Reliability" aside={capitalize(rangePhrase(data.range.key))}>
+                  <ReliabilityView
+                    report={data}
+                    agentLabel={agentLabel}
+                    onOpenSession={props.onOpenSession}
+                    onOpenRun={props.onOpenRun}
+                  />
+                </Section>
+                <Section id="agents" title="Agents" aside={`${capitalize(rangePhrase(data.range.key))}, all agents`}>
+                  <AgentsTable
+                    rows={data.agents}
+                    highlighted={filters.agentId}
+                    agentOrder={agentOrder}
+                    onOpenAgent={props.onOpenAgent}
+                  />
+                </Section>
+              </>
+            )}
+          </QueryState>
+        </div>
       </div>
     </div>
   );
@@ -157,7 +154,7 @@ function Section({ id, title, aside, children }: { id: MetricsSectionId; title: 
   return (
     <section id={metricsSectionElementId(id)} className="metrics-section" aria-labelledby={headingId}>
       <div className="metrics-section-head">
-        <h2 id={headingId} className="run-section-title">
+        <h2 id={headingId} className="section-heading">
           {title}
         </h2>
         {aside && <span className="metrics-section-aside">{aside}</span>}
@@ -167,32 +164,19 @@ function Section({ id, title, aside, children }: { id: MetricsSectionId; title: 
   );
 }
 
-function Kpi({
-  label,
-  value,
-  hint,
-  tone,
-  change,
-}: {
-  label: string;
-  value: string;
-  hint?: string;
-  tone?: "danger" | "warning";
-  change?: { text: string; direction: "up" | "down" | "flat" } | null;
-}) {
+type Change = ReturnType<typeof formatChange>;
+
+/** A period total next to its change against the previous period. */
+function withChange(value: string, change: Change): ReactNode {
+  if (change === null) return value;
+  const arrow = change.direction === "up" ? "▲" : change.direction === "down" ? "▼" : "";
   return (
-    <div className={`metric-kpi ${tone ? `tone-${tone}` : ""}`}>
-      <dt>{label}</dt>
-      <dd className="metric-kpi-value">
-        {value}
-        {change && (
-          <span className={`metric-change ${change.direction}`} title="Compared with the previous period of the same length">
-            {change.direction === "up" ? "▲" : change.direction === "down" ? "▼" : ""} {change.text}
-          </span>
-        )}
-      </dd>
-      {hint && <dd className="metric-kpi-hint">{hint}</dd>}
-    </div>
+    <>
+      {value}
+      <span className="metric-change" title="Compared with the previous period of the same length">
+        {arrow} {change.text}
+      </span>
+    </>
   );
 }
 
@@ -201,7 +185,7 @@ function Kpi({
 // ---------------------------------------------------------------------------
 
 const CHANNEL_TONE: Record<string, StatusTone> = {
-  running: "live",
+  running: "success",
   starting: "idle",
   stopped: "idle",
   failed: "error",
@@ -217,9 +201,9 @@ function HealthView({ status }: { status: RuntimeStatus }) {
       : "ok";
 
   return (
-    <div className={`health-card verdict-${verdictTone}`} aria-live="polite">
+    <div className={`card health-card verdict-${verdictTone}`} aria-live="polite">
       <div className="health-verdict">
-        <StatusDot tone={verdictTone === "ok" ? "live" : verdictTone === "danger" ? "error" : "warning"} />
+        <StatusDot tone={verdictTone === "ok" ? "success" : verdictTone === "danger" ? "error" : "warning"} />
         <strong>
           {issues.length === 0
             ? "All systems normal"
@@ -280,7 +264,7 @@ function HealthView({ status }: { status: RuntimeStatus }) {
               {status.mcp.connected.map((server) => (
                 <HealthItem
                   key={server.name}
-                  tone="live"
+                  tone="success"
                   name={server.name}
                   state={`${server.tools.length} ${server.tools.length === 1 ? "tool" : "tools"}`}
                 />
@@ -289,15 +273,15 @@ function HealthView({ status }: { status: RuntimeStatus }) {
           )}
         </HealthGroup>
         <HealthGroup title="Runtime">
-          <HealthItem tone={status.db.ok ? "live" : "error"} name="Database" state={status.db.ok ? "ok" : "unavailable"} />
+          <HealthItem tone={status.db.ok ? "success" : "error"} name="Database" state={status.db.ok ? "ok" : "unavailable"} />
           <HealthItem
-            tone={status.bash_sandbox.enabled ? "live" : "warning"}
+            tone={status.bash_sandbox.enabled ? "success" : "warning"}
             name="Bash sandbox"
             state={status.bash_sandbox.enabled ? "isolated" : "not isolated"}
             detail={status.bash_sandbox.reason}
           />
           <HealthItem
-            tone={status.accepting_inputs ? "live" : "warning"}
+            tone={status.accepting_inputs ? "success" : "warning"}
             name="Input"
             state={status.accepting_inputs ? "accepting" : "paused"}
           />
@@ -315,7 +299,7 @@ function activeAgo(iso: string): string {
 function HealthGroup({ title, children }: { title: string; children: ReactNode }) {
   return (
     <div className="health-group">
-      <h3>{title}</h3>
+      <h3 className="eyebrow">{title}</h3>
       <ul>{children}</ul>
     </div>
   );
@@ -341,6 +325,11 @@ function HealthItem({ tone, name, state, detail }: { tone: StatusTone; name: str
 // ---------------------------------------------------------------------------
 
 type UsageSplit = "agent" | "kind";
+
+const SPLIT_OPTIONS: { value: UsageSplit; label: string }[] = [
+  { value: "agent", label: "By agent" },
+  { value: "kind", label: "By use" },
+];
 
 /** Agents keep their sidebar order so each one keeps its color. */
 function agentSeries(report: MetricsReport, agentOrder: string[], agentLabel: (id: string) => string): StackSeries[] {
@@ -401,15 +390,14 @@ function UsageView({
 
   return (
     <div className="metrics-stack">
-      <dl className="metric-kpis">
-        <Kpi
+      <dl className="stat-grid">
+        <StatTile
           label="Tokens"
-          value={formatCount(totals.tokens)}
+          value={withChange(formatCount(totals.tokens), formatChange(totals.tokens, usage.previous_tokens))}
           hint={`${formatCount(totals.input_tokens)} in, ${formatCount(totals.output_tokens)} out`}
-          change={formatChange(totals.tokens, usage.previous_tokens)}
         />
-        <Kpi label="LLM calls" value={formatCount(totals.llm_calls)} hint="Sleep runs not included" />
-        <Kpi
+        <StatTile label="LLM calls" value={formatCount(totals.llm_calls)} hint="Sleep runs not included" />
+        <StatTile
           label="Cache hit"
           value={cacheRate ?? "—"}
           hint={
@@ -418,31 +406,24 @@ function UsageView({
               : `${formatCount(totals.cached_input_tokens)} input tokens from cache`
           }
         />
-        <Kpi
+        <StatTile
           label="Per call"
           value={perCall === null ? "—" : formatCount(perCall)}
           hint="Average input tokens per non-Sleep call"
         />
       </dl>
 
-      <div className="metrics-card">
+      <div className="card metrics-card">
         <div className="metrics-card-head">
-          <h3>Tokens per {range.bucket}</h3>
+          <h3 className="card-title">Tokens per {range.bucket}</h3>
           {!report.agent && (
-          <div className="segmented small" role="radiogroup" aria-label="Split by">
-            {(["agent", "kind"] as const).map((value) => (
-              <button
-                key={value}
-                type="button"
-                role="radio"
-                aria-checked={split === value}
-                className={split === value ? "active" : ""}
-                onClick={() => setSplit(value)}
-              >
-                {value === "agent" ? "By agent" : "By use"}
-              </button>
-            ))}
-          </div>
+            <SegmentedControl
+              size="sm"
+              label="Split by"
+              value={split}
+              options={SPLIT_OPTIONS}
+              onChange={setSplit}
+            />
           )}
         </div>
         <StackedBars
@@ -463,8 +444,8 @@ function UsageView({
       </div>
 
       <div className="metrics-grid-2">
-        <div className="metrics-card">
-          <h3>By use</h3>
+        <div className="card metrics-card">
+          <h3 className="card-title">By use</h3>
           <ShareList
             items={usage.by_kind.map((kind) => ({
               key: kind.kind,
@@ -479,9 +460,9 @@ function UsageView({
             total={totals.tokens}
           />
         </div>
-        <div className="metrics-card">
-          <h3>By model</h3>
-          <table className="metrics-table">
+        <div className="card metrics-card">
+          <h3 className="card-title">By model</h3>
+          <table className="data-table">
             <thead>
               <tr>
                 <th scope="col">Model</th>
@@ -508,9 +489,9 @@ function UsageView({
       </div>
 
       {usage.pulse_intentions.length > 0 && (
-        <div className="metrics-card">
+        <div className="card metrics-card">
           <div className="metrics-card-head">
-            <h3>Pulse intentions</h3>
+            <h3 className="card-title">Pulse intentions</h3>
             <span className="metrics-card-note">Tokens matched to each run by its time window</span>
           </div>
           <PulseIntentionsTable report={report} agentLabel={agentLabel} />
@@ -535,7 +516,7 @@ function ShareList({
           <li key={item.key}>
             <div className="share-row">
               <span className="legend-swatch" style={{ background: item.color }} />
-              <span className="share-label">{item.label}</span>
+              <span>{item.label}</span>
               <span className="share-value">{formatCount(item.value)}</span>
               <span className="share-pct">{formatPercent(item.value, total) ?? "—"}</span>
             </div>
@@ -555,7 +536,7 @@ function PulseIntentionsTable({ report, agentLabel }: { report: MetricsReport; a
   const pulseTotal = report.usage.by_kind.find((kind) => kind.kind === "pulse")?.tokens ?? 0;
   const unattributedTokens = unattributed.input_tokens + unattributed.output_tokens;
   return (
-    <table className="metrics-table">
+    <table className="data-table">
       <thead>
         <tr>
           <th scope="col">Intention</th>
@@ -632,31 +613,30 @@ function ReliabilityView({
 
   return (
     <div className="metrics-stack">
-      <dl className="metric-kpis">
-        <Kpi
+      <dl className="stat-grid">
+        <StatTile
           label="Turns"
-          value={formatCount(turns.total)}
+          value={withChange(formatCount(turns.total), formatChange(turns.total, turns.previous_total))}
           hint={turns.running > 0 ? `${turns.running} still running` : `${formatCount(turns.completed)} completed`}
-          change={formatChange(turns.total, turns.previous_total)}
         />
-        <Kpi
+        <StatTile
           label="Turn failures"
           value={formatPercent(turnFailures, finished) ?? "—"}
           hint={`${turnFailures} failed or uncertain`}
           tone={turnFailures > 0 ? "danger" : undefined}
         />
-        <Kpi
+        <StatTile
           label="Turn duration"
           value={formatLatency(turns.duration_p50_ms)}
           hint={`Median; 95th percentile ${formatLatency(turns.duration_p95_ms)}`}
         />
-        <Kpi
+        <StatTile
           label="Tool failures"
           value={formatPercent(toolFailures, toolCalls) ?? "—"}
           hint={`${formatCount(toolFailures)} of ${formatCount(toolCalls)} calls`}
           tone={toolFailures > 0 ? "warning" : undefined}
         />
-        <Kpi
+        <StatTile
           label="Pulse and Sleep"
           value={runFailures === 0 ? "No failures" : `${runFailures} failed`}
           hint={`${runs.pulse.total} Pulse, ${runs.sleep.total} Sleep runs`}
@@ -665,20 +645,20 @@ function ReliabilityView({
       </dl>
 
       <div className="metrics-grid-2">
-        <div className="metrics-card">
-          <h3>Turn failures by kind</h3>
+        <div className="card metrics-card">
+          <h3 className="card-title">Turn failures by kind</h3>
           <CountList items={report.reliability.turn_failure_kinds} empty="No failed turns" />
         </div>
-        <div className="metrics-card">
-          <h3>Tool failures by kind</h3>
+        <div className="card metrics-card">
+          <h3 className="card-title">Tool failures by kind</h3>
           <CountList items={report.reliability.tool_failure_kinds} empty="No failed tool calls" />
         </div>
       </div>
 
       {failingTools.length > 0 && (
-        <div className="metrics-card">
-          <h3>Tools with failures</h3>
-          <table className="metrics-table">
+        <div className="card metrics-card">
+          <h3 className="card-title">Tools with failures</h3>
+          <table className="data-table">
             <thead>
               <tr>
                 <th scope="col">Tool</th>
@@ -703,12 +683,12 @@ function ReliabilityView({
         </div>
       )}
 
-      <div className="metrics-card">
-        <h3>Recent failures</h3>
+      <div className="card metrics-card">
+        <h3 className="card-title">Recent failures</h3>
         {failures.length === 0 ? (
           <p className="metrics-empty-line">No failed turns or runs in {rangePhrase(report.range.key)}.</p>
         ) : (
-          <ul className="failure-list">
+          <ul className="row-list">
             {failures.map((failure, index) => {
               const open =
                 failure.source === "turn"
@@ -720,11 +700,11 @@ function ReliabilityView({
                     : undefined;
               return (
                 <li key={`${failure.source}-${failure.at}-${index}`}>
-                  <button type="button" className="failure-row" onClick={open} disabled={!open}>
+                  <button type="button" className="list-row failure-row" onClick={open} disabled={!open}>
                     <time dateTime={failure.at} title={new Date(failure.at).toLocaleString()}>
                       {formatRelativeTime(failure.at)}
                     </time>
-                    <span className={`failure-source source-${failure.source}`}>{SOURCE_LABELS[failure.source]}</span>
+                    <span className={`badge failure-source source-${failure.source}`}>{SOURCE_LABELS[failure.source]}</span>
                     <span className="failure-text">
                       <span className="failure-title">
                         {failure.source === "sleep" ? statusLabel(failure.kind) : failure.kind}
@@ -779,8 +759,8 @@ function AgentsTable({
 }) {
   const totalTokens = rows.reduce((sum, row) => sum + row.tokens, 0);
   return (
-    <div className="metrics-card metrics-card-flush">
-      <table className="metrics-table agents-table">
+    <div className="card metrics-card metrics-card-flush">
+      <table className="data-table agents-table">
         <thead>
           <tr>
             <th scope="col">Agent</th>

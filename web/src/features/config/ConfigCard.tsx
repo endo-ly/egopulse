@@ -33,9 +33,9 @@ export function Card({
   children: ReactNode;
 }) {
   return (
-    <section className="config-card">
+    <section className="card config-card">
       <header className="config-card-head">
-        <h3>{title}</h3>
+        <h3 className="card-title">{title}</h3>
         {action}
       </header>
       {note && <p className="config-card-note">{note}</p>}
@@ -66,13 +66,12 @@ export function EditableCard({
   }, [isEditing]);
 
   return (
-    <section ref={ref} className={`config-card ${isEditing ? "editing" : ""}`}>
+    <section ref={ref} className={`card config-card ${isEditing ? "editing" : ""}`}>
       <header className="config-card-head">
-        <h3>{title}</h3>
+        <h3 className="card-title">{title}</h3>
         {edit && !isEditing && (
           <Button
-            variant="secondary"
-            type="button"
+            size="sm"
             onClick={() => ctx.onEdit(cardKey)}
             disabled={ctx.editing !== null}
             title={ctx.editing !== null ? "Finish the other edit first" : undefined}
@@ -125,9 +124,9 @@ export function Row({
       <dd>
         <span className="config-value">
           {value}
-          {isDefault && <span className="value-tag">default</span>}
+          {isDefault && <span className="badge">default</span>}
           {env && (
-            <span className="value-tag env" title={`Set by the ${env} environment variable, which overrides the YAML file`}>
+            <span className="badge badge-warning badge-env" title={`Set by the ${env} environment variable, which overrides the YAML file`}>
               env {env}
             </span>
           )}
@@ -139,7 +138,7 @@ export function Row({
 }
 
 export function OnOff({ on }: { on: boolean }) {
-  return <span className={`on-off ${on ? "on" : "off"}`}>{on ? "On" : "Off"}</span>;
+  return <span className={`badge ${on ? "badge-success" : ""}`}>{on ? "On" : "Off"}</span>;
 }
 
 export function Secret({
@@ -162,7 +161,7 @@ export function Secret({
   }
   if (!secret.configured) {
     return (
-      <span className={`secret ${optional ? "" : "missing"}`}>
+      <span className={`secret ${optional ? "" : "warning"}`}>
         <StatusDot tone={optional ? "idle" : "warning"} />
         {optional ? "Not needed" : "Not set"}
       </span>
@@ -194,7 +193,7 @@ export function None({ children = "None" }: { children?: ReactNode }) {
 export function Chips({ items, empty = "None" }: { items: string[]; empty?: string }) {
   if (items.length === 0) return <None>{empty}</None>;
   return (
-    <span className="chips">
+    <span className="chip-list">
       {items.map((item) => (
         <span key={item} className="chip">
           {item}

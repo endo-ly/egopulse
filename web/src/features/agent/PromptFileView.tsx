@@ -140,17 +140,13 @@ function PromptFileLayers({
                     editing === null ? (
                       <>
                         {onHide && (
-                          <button type="button" className="doc-card-action" onClick={onHide}>
+                          <Button size="sm" onClick={onHide}>
                             Hide
-                          </button>
+                          </Button>
                         )}
-                        <button
-                          type="button"
-                          className="doc-card-action"
-                          onClick={() => startEditing(layer)}
-                        >
+                        <Button size="sm" onClick={() => startEditing(layer)}>
                           Edit
-                        </button>
+                        </Button>
                       </>
                     ) : undefined
                   }

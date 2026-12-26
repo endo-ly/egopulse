@@ -8,6 +8,7 @@ import type {
 import { pushController } from "../../shared/push/instance";
 import { usePushState } from "../../shared/push/usePushState";
 import { Button } from "../../shared/ui/Button";
+import { Checkbox } from "../../shared/ui/form";
 import { Spinner } from "../../shared/ui/Spinner";
 import { Card, Row, Rows } from "./ConfigCard";
 
@@ -69,9 +70,8 @@ function SettingsRows({
           key={setting.key}
           label={setting.label}
           value={
-            <label className="toggle">
-              <input
-                type="checkbox"
+            <label className="check-label">
+              <Checkbox
                 aria-label={setting.label}
                 disabled={disabled}
                 checked={settings[setting.key]}
@@ -139,7 +139,6 @@ function StateBody({ state }: { state: PushState }) {
             <div className="notification-actions">
               <Button
                 variant="primary"
-                type="button"
                 disabled={disabled}
                 busy={busy === "enabling"}
                 onClick={() => void pushController.enable()}
@@ -169,8 +168,6 @@ function StateBody({ state }: { state: PushState }) {
           <SettingsRows settings={state.settings} disabled={disabled} />
           <div className="notification-actions">
             <Button
-              variant="secondary"
-              type="button"
               disabled={disabled}
               busy={busy === "sending-test"}
               onClick={() => void pushController.sendTest()}
@@ -178,8 +175,6 @@ function StateBody({ state }: { state: PushState }) {
               Send test notification
             </Button>
             <Button
-              variant="secondary"
-              type="button"
               disabled={disabled}
               busy={busy === "disabling"}
               onClick={() => void pushController.disable()}
@@ -207,8 +202,6 @@ function StateBody({ state }: { state: PushState }) {
           {settings && <SettingsRows settings={settings} disabled />}
           <div className="notification-actions">
             <Button
-              variant="secondary"
-              type="button"
               disabled={disabled}
               busy={busy === "retrying"}
               onClick={() => void pushController.retry()}
@@ -217,8 +210,6 @@ function StateBody({ state }: { state: PushState }) {
             </Button>
             {state.localSubscribed && (
               <Button
-                variant="secondary"
-                type="button"
                 disabled={disabled}
                 busy={busy === "disabling"}
                 onClick={() => void pushController.disable()}
@@ -252,7 +243,6 @@ export function NotificationsSection() {
         <div className="notification-actions">
           <Button
             variant="danger"
-            type="button"
             disabled={state.kind === "checking" || busy !== null}
             busy={busy === "clearing-all"}
             onClick={() => void pushController.clearAllDevices()}

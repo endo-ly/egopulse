@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 
 import { useCopyButton } from "../../shared/hooks/useCopyButton";
+import { Button, TextLink } from "../../shared/ui/Button";
 import { MarkdownRenderer } from "../../shared/ui/MarkdownRenderer";
 
 type DocumentTone = "applied" | "inactive";
@@ -49,33 +50,31 @@ export function DocumentCard({
   const hasActions = Boolean(actions) || showBodyControls;
 
   return (
-    <article className="doc-card" data-tone={tone}>
+    <article className="card doc-card" data-tone={tone}>
       <header className="doc-card-header">
-        {eyebrow && <span className="doc-card-eyebrow">{eyebrow}</span>}
+        {eyebrow && <span className="eyebrow">{eyebrow}</span>}
         <code className="doc-card-path">{path}</code>
         {status && <span className="doc-card-status">{status}</span>}
         {hasActions && (
           <span className="doc-card-actions">
             {actions}
             {showBodyControls && content && (
-              <button
-                type="button"
-                className="doc-card-action"
+              <Button
+                size="sm"
                 onClick={() => copy(content)}
                 aria-label={copyLabel === "Copy" ? `Copy ${path}` : `${copyLabel} ${path}`}
               >
                 {copyLabel}
-              </button>
+              </Button>
             )}
             {showBodyControls && markdown && (
-              <button
-                type="button"
-                className="doc-card-action"
+              <Button
+                size="sm"
                 aria-pressed={raw}
                 onClick={() => setRaw((value) => !value)}
               >
                 Raw
-              </button>
+              </Button>
             )}
           </span>
         )}
@@ -95,14 +94,13 @@ export function DocumentCard({
             </div>
           )}
           {foldable && (
-            <button
-              type="button"
+            <TextLink
               className="doc-card-fold"
               aria-expanded={expanded}
               onClick={() => setExpanded((value) => !value)}
             >
               {expanded ? "Show less" : `Show all (${lineCount} lines)`}
-            </button>
+            </TextLink>
           )}
         </>
       )}
