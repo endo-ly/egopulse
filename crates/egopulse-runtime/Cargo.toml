@@ -13,7 +13,7 @@ test-support = ["egopulse-core/test-support", "egopulse-storage/test-support"]
 [dependencies]
 async-stream = "0.3"
 async-trait = "0.1"
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 chrono = "0.4"
 chrono-tz = "0.10"
