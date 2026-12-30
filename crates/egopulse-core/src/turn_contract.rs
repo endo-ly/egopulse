@@ -136,7 +136,11 @@ pub fn canonical_request_hash(context: &SurfaceContext, input: &str) -> String {
     let bytes = serde_json::to_vec(&canonical).expect("canonical request serialization");
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
 }
 
 /// Durable serialization of a [`ScheduledTurn`] for crash-safe persistence.
@@ -447,7 +451,11 @@ mod tests {
             use sha2::{Digest, Sha256};
             let mut hasher = Sha256::new();
             hasher.update(&bytes);
-            format!("{:x}", hasher.finalize())
+            hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
         }
 
         let cases = [

@@ -228,7 +228,11 @@ where
         hasher.update(updated_at.as_bytes());
         hasher.update([0u8]);
     }
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
 }
 
 fn week_fingerprint_from_events(events: &[PlannerEvent], week: &WeekPeriod) -> String {
@@ -258,7 +262,11 @@ fn month_fingerprint_from_weeks(
         hasher.update(week.max_ripple.to_le_bytes());
         hasher.update(week.event_count.to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
 }
 
 /// Builds the source fingerprint stored on a week rollup.
@@ -283,7 +291,11 @@ pub(crate) fn month_source_fingerprint(weeks: &[WeekRollupSummary]) -> String {
         hasher.update(week.max_ripple.to_le_bytes());
         hasher.update(week.event_count.to_le_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
 }
 
 const PREVIOUS_MONTH_REFERENCE_CHARS: usize = 2_000;

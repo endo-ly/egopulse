@@ -792,7 +792,11 @@ fn hash_voice_file(
         }
         hasher.update(&buffer[..read]);
     }
-    let fingerprint = format!("{:x}", hasher.finalize());
+    let fingerprint = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     let mut cache = cache.lock().expect("voice hash cache lock");
     if cache.len() >= VOICE_HASH_CACHE_LIMIT {
         cache.clear();

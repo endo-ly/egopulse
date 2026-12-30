@@ -602,7 +602,10 @@ pub fn canonical_tool_input(tool_name: &str, arguments: &serde_json::Value) -> S
 /// SHA-256 hex digest of the canonical input, used as the retry-identity token.
 pub fn input_hash(canonical: &str) -> String {
     let digest = Sha256::digest(canonical.as_bytes());
-    format!("{digest:x}")
+    digest
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
 }
 
 #[cfg(test)]
