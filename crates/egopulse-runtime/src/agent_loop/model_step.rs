@@ -622,7 +622,11 @@ fn model_request_hash(
     if let Some(tools) = tools_json {
         hasher.update(tools.as_bytes());
     }
-    format!("{:x}", hasher.finalize())
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
 }
 
 pub(crate) fn build_assistant_tool_phase(

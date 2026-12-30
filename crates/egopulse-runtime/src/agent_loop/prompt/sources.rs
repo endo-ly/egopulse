@@ -366,7 +366,10 @@ fn read_trimmed_strict(path: &Path) -> io::Result<Option<String>> {
 pub fn prompt_content_hash(content: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
     let canonical = content.unwrap_or_default().trim();
-    format!("{:x}", Sha256::digest(canonical.as_bytes()))
+    Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
 }
 
 /// Writes `content` through a temp file in the same directory, fsyncs it, and

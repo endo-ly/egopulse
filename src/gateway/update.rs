@@ -227,7 +227,10 @@ fn verify_checksum(archive: &[u8], name: &str, manifest: &str) -> Result<(), Gat
             archive_name: name.to_string(),
         })?;
 
-    let actual = format!("{:x}", Sha256::digest(archive));
+    let actual = Sha256::digest(archive)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     if actual == expected {
         return Ok(());
     }
@@ -337,7 +340,10 @@ mod tests {
     #[test]
     fn checksum_is_looked_up_by_archive_name() {
         let archive = b"archive";
-        let digest = format!("{:x}", Sha256::digest(archive));
+        let digest = Sha256::digest(archive)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         let other = "0".repeat(64);
         let manifest = format!("{other}  other.tar.gz\n{digest} *./egopulse.tar.gz\n");
         let error_code = |name| {

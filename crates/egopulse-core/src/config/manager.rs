@@ -97,7 +97,7 @@ impl ConfigSnapshot {
 /// Computes a SHA-256 hex digest of arbitrary bytes.
 fn sha256_hex(bytes: &[u8]) -> String {
     let hash = Sha256::digest(bytes);
-    format!("{hash:x}")
+    hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
 }
 
 /// Fallback fingerprint when the original file is unavailable.

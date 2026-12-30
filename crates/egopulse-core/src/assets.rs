@@ -47,7 +47,10 @@ impl AssetStore {
     /// Parse a `data:<mime>;base64,...` URL, write the decoded bytes to disk (deduplicated by SHA-256).
     pub fn persist_image_data_url(&self, data_url: &str) -> Result<StoredImageAsset, StorageError> {
         let (mime_type, bytes) = parse_image_data_url(data_url)?;
-        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let sha256 = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
         let data_path = self.image_data_path(&sha256);
         let metadata_path = self.image_metadata_path(&sha256);
 

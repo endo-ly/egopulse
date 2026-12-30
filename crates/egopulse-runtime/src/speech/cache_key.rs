@@ -6,7 +6,10 @@ use sha2::{Digest, Sha256};
 
 /// Hashes `bytes` as lowercase hex SHA-256.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>()
 }
 
 /// Fingerprints the provider definition parts that change the synthesized
