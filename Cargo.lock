@@ -1297,7 +1297,7 @@ name = "egopulse"
 version = "2026.12.26"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "clap",
@@ -1333,7 +1333,7 @@ dependencies = [
  "async-stream",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "crossterm",
@@ -1372,7 +1372,7 @@ name = "egopulse-core"
 version = "2026.12.26"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "dirs",
@@ -1404,7 +1404,7 @@ version = "2026.12.26"
 dependencies = [
  "async-stream",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "chrono-tz",
