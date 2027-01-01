@@ -10,6 +10,7 @@ pub mod secrets;
 pub mod types;
 pub mod web_fetch;
 
+pub use loader::is_safe_path_identifier;
 pub use loader::is_valid_base_url;
 pub use loader::resolve_state_root;
 pub use manager::ConfigManager;

@@ -17,6 +17,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASE_TAG: Option<&str> = option_env!("EGOPULSE_RELEASE_TAG");
 const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const CHECKSUM_MANIFEST: &str = "SHA256SUMS.txt";
+const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Replaces the installed binary with the latest GitHub release and restarts the
 /// service when it is installed.
@@ -167,6 +168,14 @@ async fn download_with_progress(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<Vec<u8>, GatewayError> {
+    download_with_progress_limit(client, url, MAX_DOWNLOAD_BYTES).await
+}
+
+async fn download_with_progress_limit(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, GatewayError> {
     const PERCENT_STEP: u64 = 5;
 
     let failed = |source| GatewayError::DownloadFailed { source };
@@ -179,11 +188,30 @@ async fn download_with_progress(
         .map_err(|source| GatewayError::DownloadHttpFailed { source })?;
 
     let total = response.content_length().filter(|total| *total > 0);
+    if let Some(total) = total
+        && total > max_bytes
+    {
+        return Err(GatewayError::DownloadTooLarge {
+            size: total,
+            max_bytes,
+        });
+    }
     let mut bytes = Vec::new();
     let mut reported = 0;
     while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        let downloaded = (bytes.len() as u64).checked_add(chunk.len() as u64).ok_or(
+            GatewayError::DownloadTooLarge {
+                size: u64::MAX,
+                max_bytes,
+            },
+        )?;
+        if downloaded > max_bytes {
+            return Err(GatewayError::DownloadTooLarge {
+                size: downloaded,
+                max_bytes,
+            });
+        }
         bytes.extend_from_slice(&chunk);
-        let downloaded = bytes.len() as u64;
         match total {
             Some(total) => {
                 let percent = downloaded * 100 / total;
@@ -231,7 +259,7 @@ fn verify_checksum(archive: &[u8], name: &str, manifest: &str) -> Result<(), Gat
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    if actual == expected {
+    if actual.eq_ignore_ascii_case(expected) {
         return Ok(());
     }
     Err(GatewayError::ChecksumMismatch {
@@ -274,25 +302,61 @@ fn extract_binary(archive: &[u8], dir: &Path) -> Result<PathBuf, GatewayError> {
     Err(GatewayError::ArchiveBinaryMissing)
 }
 
-/// Swaps `installed` for `new_binary`, keeping the old one as `.egopulse.old`
-/// and putting it back when the swap fails.
+/// Swaps `installed` for `new_binary`, keeping the old one as `.egopulse.old`.
 fn replace_binary(new_binary: &Path, installed: &Path) -> Result<(), GatewayError> {
     let dir = parent_dir(installed, "current binary")?;
     // Staged next to the target: a rename is only atomic within one filesystem.
     let staged = dir.join(".egopulse.new");
     let backup = dir.join(".egopulse.old");
 
-    fs::copy(new_binary, &staged).map_err(io_error("copy new binary", &staged))?;
-    make_executable(&staged).map_err(io_error("set permissions", &staged))?;
-    fs::rename(installed, &backup).map_err(io_error("move current binary aside", installed))?;
+    if let Err(source) = fs::copy(new_binary, &staged) {
+        let _ = fs::remove_file(&staged);
+        return Err(io_error("copy new binary", &staged)(source));
+    }
+    if let Err(source) = make_executable(&staged) {
+        let _ = fs::remove_file(&staged);
+        return Err(io_error("set permissions", &staged)(source));
+    }
 
-    let Err(install) = fs::rename(&staged, installed) else {
-        return Ok(());
-    };
-    Err(match fs::rename(&backup, installed) {
-        Ok(()) => GatewayError::BinaryInstallRolledBack { source: install },
-        Err(rollback) => GatewayError::BinaryInstallRollbackFailed { install, rollback },
-    })
+    #[cfg(unix)]
+    {
+        match fs::remove_file(&backup) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                let _ = fs::remove_file(&staged);
+                return Err(io_error("remove old binary backup", &backup)(source));
+            }
+        }
+        if fs::hard_link(installed, &backup).is_err()
+            && let Err(source) = fs::copy(installed, &backup)
+        {
+            let _ = fs::remove_file(&backup);
+            let _ = fs::remove_file(&staged);
+            return Err(io_error("back up current binary", &backup)(source));
+        }
+        if let Err(source) = fs::rename(&staged, installed) {
+            let _ = fs::remove_file(&staged);
+            return Err(io_error("replace binary", installed)(source));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        if let Err(source) = fs::rename(installed, &backup) {
+            let _ = fs::remove_file(&staged);
+            return Err(io_error("move current binary aside", installed)(source));
+        }
+        let Err(install) = fs::rename(&staged, installed) else {
+            return Ok(());
+        };
+        let _ = fs::remove_file(&staged);
+        Err(match fs::rename(&backup, installed) {
+            Ok(()) => GatewayError::BinaryInstallRolledBack { source: install },
+            Err(rollback) => GatewayError::BinaryInstallRollbackFailed { install, rollback },
+        })
+    }
 }
 
 #[cfg(unix)]
@@ -363,6 +427,99 @@ mod tests {
         );
     }
 
+    #[test]
+    fn checksum_accepts_uppercase_manifest_digest() {
+        // Arrange
+        let archive = b"archive";
+        let digest = Sha256::digest(archive)
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<String>();
+        let manifest = format!("{digest}  egopulse.tar.gz\n");
+
+        // Act
+        let result = verify_checksum(archive, "egopulse.tar.gz", &manifest);
+
+        // Assert
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn download_rejects_content_length_over_limit() {
+        // Arrange
+        let body = vec![0u8; 32];
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let server = wiremock::MockServer::start().await;
+                wiremock::Mock::given(wiremock::matchers::path("/archive"))
+                    .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(body))
+                    .mount(&server)
+                    .await;
+                let client = reqwest::Client::new();
+
+                // Act
+                let result =
+                    download_with_progress_limit(&client, &format!("{}/archive", server.uri()), 16)
+                        .await;
+
+                // Assert
+                assert!(matches!(
+                    result,
+                    Err(GatewayError::DownloadTooLarge { max_bytes: 16, .. })
+                ));
+            });
+    }
+
+    #[test]
+    fn download_rejects_streaming_body_over_limit_without_content_length() {
+        // Arrange
+        let body = [b'x'; 32];
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind");
+                let addr = listener.local_addr().expect("addr");
+                let server = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.expect("accept");
+                    let mut request = vec![0u8; 1024];
+                    let _ = stream.read(&mut request).await;
+                    let headers = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    stream.write_all(headers.as_bytes()).await.expect("headers");
+                    for chunk in body.chunks(8) {
+                        let size = format!("{:x}\r\n", chunk.len());
+                        stream.write_all(size.as_bytes()).await.expect("size");
+                        stream.write_all(chunk).await.expect("chunk");
+                        stream.write_all(b"\r\n").await.expect("crlf");
+                    }
+                    stream.write_all(b"0\r\n\r\n").await.expect("end");
+                });
+                let client = reqwest::Client::new();
+
+                // Act
+                let result =
+                    download_with_progress_limit(&client, &format!("http://{addr}/archive"), 16)
+                        .await;
+                let _ = server.await;
+
+                // Assert
+                assert!(matches!(
+                    result,
+                    Err(GatewayError::DownloadTooLarge { max_bytes: 16, .. })
+                ));
+            });
+    }
+
     fn tar_gz(files: &[(&str, &str)]) -> Vec<u8> {
         let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         let mut archive = tar::Builder::new(encoder);
@@ -409,6 +566,49 @@ mod tests {
         let content = |name: &str| fs::read_to_string(dir.path().join(name)).expect(name);
         assert_eq!(content(BINARY_NAME), "new");
         assert_eq!(content(".egopulse.old"), "old");
+        assert!(!dir.path().join(".egopulse.new").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaced_binary_backup_hard_links_the_previous_binary() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let new_binary = dir.path().join("download");
+        let installed = dir.path().join(BINARY_NAME);
+        fs::write(&new_binary, "new").expect("write new");
+        fs::write(&installed, "old").expect("write old");
+        let old_inode = fs::metadata(&installed).expect("metadata").ino();
+
+        // Act
+        replace_binary(&new_binary, &installed).expect("replace");
+
+        // Assert
+        let backup_inode = fs::metadata(dir.path().join(".egopulse.old"))
+            .expect("backup metadata")
+            .ino();
+        assert_eq!(backup_inode, old_inode);
+    }
+
+    #[test]
+    fn replace_binary_overwrites_a_stale_backup() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let new_binary = dir.path().join("download");
+        let installed = dir.path().join(BINARY_NAME);
+        let backup = dir.path().join(".egopulse.old");
+        fs::write(&new_binary, "new").expect("write new");
+        fs::write(&installed, "current").expect("write old");
+        fs::write(&backup, "stale").expect("write stale backup");
+
+        // Act
+        replace_binary(&new_binary, &installed).expect("replace");
+
+        // Assert
+        assert_eq!(fs::read_to_string(&installed).expect("read"), "new");
+        assert_eq!(fs::read_to_string(&backup).expect("read"), "current");
         assert!(!dir.path().join(".egopulse.new").exists());
     }
 

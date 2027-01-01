@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use tracing::warn;
 
+use egopulse_core::config::is_safe_path_identifier;
 use egopulse_core::observability::metrics;
 
 /// The two long-term memory files published atomically as one bundle.
@@ -176,7 +177,7 @@ impl MemoryLoader {
     /// "file not found", and [`MemoryError::UnsafeAgentId`] for path-traversal
     /// agent ids.
     pub fn load_bundle(&self, agent_id: &str) -> Result<Arc<MemoryBundle>, MemoryError> {
-        if !safe_agent_id(agent_id) {
+        if !is_safe_path_identifier(agent_id) {
             return Err(MemoryError::UnsafeAgentId(agent_id.to_string()));
         }
         let lock = self.lock_for(agent_id);
@@ -212,7 +213,7 @@ impl MemoryLoader {
         base: &MemoryBundle,
         candidate: &MemoryBundle,
     ) -> Result<(), MemoryError> {
-        if !safe_agent_id(agent_id) {
+        if !is_safe_path_identifier(agent_id) {
             return Err(MemoryError::UnsafeAgentId(agent_id.to_string()));
         }
         let lock = self.lock_for(agent_id);
@@ -269,7 +270,7 @@ impl MemoryLoader {
         before: &MemoryBundle,
         after: &MemoryBundle,
     ) -> Result<(), MemoryError> {
-        if !safe_agent_id(agent_id) {
+        if !is_safe_path_identifier(agent_id) {
             return Err(MemoryError::UnsafeAgentId(agent_id.to_string()));
         }
         let lock = self.lock_for(agent_id);
@@ -431,15 +432,6 @@ fn read_file_or_empty(path: &Path) -> Result<String, MemoryError> {
     }
 }
 
-fn safe_agent_id(id: &str) -> bool {
-    let id = id.trim();
-    !id.is_empty()
-        && !id.contains("..")
-        && !id.contains('/')
-        && !id.contains('\\')
-        && !id.contains(':')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,6 +499,21 @@ mod tests {
         let loader = make_loader(dir.path());
         let err = loader.load_bundle("../etc").expect_err("should reject");
         assert!(matches!(err, MemoryError::UnsafeAgentId(_)));
+    }
+
+    #[test]
+    fn load_bundle_rejects_unsafe_identifier_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = make_loader(dir.path());
+        for agent_id in ["", ".", " padded", "trailing ", "a\nb", "a\0b"] {
+            let err = loader
+                .load_bundle(agent_id)
+                .expect_err("unsafe id must be rejected");
+            assert!(
+                matches!(err, MemoryError::UnsafeAgentId(_)),
+                "accepted {agent_id:?}"
+            );
+        }
     }
 
     // --- publish_bundle ---

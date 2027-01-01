@@ -5,6 +5,7 @@ use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveTime, TimeZone, Ut
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
+use egopulse_core::config::is_safe_path_identifier;
 use egopulse_core::error::PulseParseError;
 
 /// Explicit delivery destination for pulse notifications.
@@ -401,15 +402,6 @@ fn pulse_file_path(state_root: &Path, agent_id: &str) -> PathBuf {
     state_root.join("agents").join(agent_id).join("PULSE.yaml")
 }
 
-fn is_safe_agent_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.trim().is_empty()
-        && !id.contains("..")
-        && !id.contains('/')
-        && !id.contains('\\')
-        && !id.contains(':')
-}
-
 /// Format a [`TemporalSchedule`] as a human-readable English string.
 ///
 /// # Examples
@@ -480,7 +472,7 @@ pub fn load_pulse_definition(
     state_root: &Path,
     agent_id: &str,
 ) -> Result<PulseDefinition, PulseParseError> {
-    if !is_safe_agent_id(agent_id) {
+    if !is_safe_path_identifier(agent_id) {
         return Err(PulseParseError::UnsafeAgentId {
             agent_id: agent_id.to_string(),
         });
@@ -512,7 +504,7 @@ pub fn save_pulse_definition(
     agent_id: &str,
     definition: &PulseDefinition,
 ) -> Result<(), PulseParseError> {
-    if !is_safe_agent_id(agent_id) {
+    if !is_safe_path_identifier(agent_id) {
         return Err(PulseParseError::UnsafeAgentId {
             agent_id: agent_id.to_string(),
         });
@@ -1451,6 +1443,14 @@ intentions:
             matches!(err, PulseParseError::UnsafeAgentId { .. }),
             "expected UnsafeAgentId for colon, got: {err}"
         );
+
+        for agent_id in [".", " padded", "trailing ", "foo\nbar", "foo\0bar"] {
+            let err = load_pulse_definition(dir.path(), agent_id).unwrap_err();
+            assert!(
+                matches!(err, PulseParseError::UnsafeAgentId { .. }),
+                "expected UnsafeAgentId for {agent_id:?}, got: {err}"
+            );
+        }
     }
 
     // --- save / load roundtrip tests ---

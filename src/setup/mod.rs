@@ -86,7 +86,7 @@ fn load_existing(
         Err(message) => {
             terminal.print(&format!("WARNING: {message}"));
             if terminal.confirm("Continue with empty defaults?", false)? {
-                Ok(ExistingConfig::default())
+                Ok(ExistingConfig::for_replacement())
             } else {
                 Err(SetupWizardError::Aborted)
             }

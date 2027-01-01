@@ -262,12 +262,14 @@ impl Database {
         let conn = self.get_conn()?;
         let tx = conn.unchecked_transaction()?;
 
-        let is_backfill: bool = tx.query_row(
-            "SELECT trigger_type = 'backfill' FROM sleep_runs WHERE id = ?1 AND agent_id = ?2",
-            params![sleep_run_id, agent_id],
-            |row| row.get(0),
-        )?;
-        if !is_backfill {
+        let is_backfill: Option<bool> = tx
+            .query_row(
+                "SELECT trigger_type = 'backfill' FROM sleep_runs WHERE id = ?1 AND agent_id = ?2",
+                params![sleep_run_id, agent_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if is_backfill != Some(true) {
             tx.rollback()?;
             return Err(StorageError::Conflict(format!(
                 "sleep run '{sleep_run_id}' is not a backfill run"
@@ -402,6 +404,8 @@ impl Database {
                   created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(agent_id, granularity, period_key) DO UPDATE SET
+                 period_start = excluded.period_start,
+                 period_end_exclusive = excluded.period_end_exclusive,
                  summary_md = excluded.summary_md,
                  max_ripple = excluded.max_ripple,
                  event_count = excluded.event_count,
@@ -828,5 +832,75 @@ mod tests {
             .find(|rollup| rollup.period_key == "2025-W02")
             .expect("legacy rollup");
         assert!(legacy.source_fingerprint.is_none());
+    }
+
+    #[test]
+    fn test_upsert_episode_rollup_updates_period_bounds() {
+        let (db, _dir) = test_db();
+        let original = make_test_rollup(
+            "r-bounds",
+            "agent-a",
+            RollupGranularity::Week,
+            "2025-W01",
+            "2024-12-30T00:00:00Z",
+            "2025-01-06T00:00:00Z",
+            3,
+        );
+        db.upsert_episode_rollup(&original).expect("insert");
+
+        let mut updated = original.clone();
+        updated.id = "r-bounds-updated".to_string();
+        updated.period_start = "2024-12-29T00:00:00Z".to_string();
+        updated.period_end_exclusive = "2025-01-05T00:00:00Z".to_string();
+        db.upsert_episode_rollup(&updated).expect("update");
+
+        let loaded = db
+            .list_episode_rollups("agent-a", RollupGranularity::Week, 10)
+            .expect("list");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].period_start, "2024-12-29T00:00:00Z");
+        assert_eq!(loaded[0].period_end_exclusive, "2025-01-05T00:00:00Z");
+    }
+
+    #[test]
+    fn test_replace_backfill_rejects_missing_sleep_run_without_deleting() {
+        let (db, _dir) = test_db();
+        let run_id = db
+            .try_create_sleep_run("agent-a", SleepRunTrigger::Backfill)
+            .expect("try create backfill run")
+            .expect("backfill run");
+        insert_event_for_run(&db, "existing", "2026-11-05T00:00:00Z", &run_id);
+
+        let error = db
+            .replace_backfill_episode_events(
+                "agent-a",
+                Some("2026-11-02T00:00:00Z"),
+                Some("2026-11-09T00:00:00Z"),
+                "missing-run",
+                &[],
+            )
+            .expect_err("missing run must be rejected");
+
+        assert!(matches!(error, StorageError::Conflict(_)), "{error:?}");
+        let conn = db.get_conn().expect("pool");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM episode_events", [], |row| row.get(0))
+            .expect("count events");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn test_replace_backfill_rejects_non_backfill_run() {
+        let (db, _dir) = test_db();
+        let run_id = db
+            .try_create_sleep_run("agent-b", SleepRunTrigger::Manual)
+            .expect("try create manual run")
+            .expect("manual run");
+
+        let error = db
+            .replace_backfill_episode_events("agent-b", None, None, &run_id, &[])
+            .expect_err("manual run must be rejected");
+
+        assert!(matches!(error, StorageError::Conflict(_)), "{error:?}");
     }
 }

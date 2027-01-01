@@ -685,12 +685,18 @@ pub fn parse_duration(input: &str) -> Result<u64, String> {
             .next()
             .ok_or_else(|| format!("missing unit after {value} in duration: {input}"))?;
 
-        match unit {
-            's' => total_secs += value,
-            'm' => total_secs += value * 60,
-            'h' => total_secs += value * 3600,
+        let factor: u64 = match unit {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
             _ => return Err(format!("unknown unit '{unit}' in duration: {input}")),
-        }
+        };
+        let seconds = value
+            .checked_mul(factor)
+            .ok_or_else(|| format!("duration overflows: {input}"))?;
+        total_secs = total_secs
+            .checked_add(seconds)
+            .ok_or_else(|| format!("duration overflows: {input}"))?;
         parsed_something = true;
     }
 
@@ -1079,6 +1085,18 @@ mod tests {
     #[test]
     fn parse_duration_rejects_bare_number() {
         assert!(parse_duration("60").is_err());
+    }
+
+    #[test]
+    fn parse_duration_rejects_multiplication_overflow() {
+        let error = parse_duration("18446744073709551615m").expect_err("must overflow");
+        assert!(error.contains("overflow"), "{error}");
+    }
+
+    #[test]
+    fn parse_duration_rejects_addition_overflow() {
+        let error = parse_duration("18446744073709551615s1s").expect_err("must overflow");
+        assert!(error.contains("overflow"), "{error}");
     }
 
     #[test]

@@ -29,33 +29,23 @@ struct AudioAssetMetadata {
 /// Ensures the private `audio/` directory exists under `assets_dir`.
 pub(super) fn ensure_audio_dir(assets_dir: &Path) -> Result<PathBuf, StorageError> {
     let dir = assets_dir.join("audio");
-    std::fs::create_dir_all(&dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    }
+    super::ensure_private_dir(&dir)?;
     Ok(dir)
 }
 
 fn is_valid_audio_key(key: &str) -> bool {
-    key.len() == 64
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    super::is_valid_asset_key(key)
 }
 
 fn validate_audio_key(key: &str) -> Result<(), StorageError> {
-    if is_valid_audio_key(key) {
-        Ok(())
-    } else {
-        Err(StorageError::InvalidAsset(
-            "audio asset key must be 64 lowercase hex characters".to_string(),
-        ))
-    }
+    super::validate_asset_key("audio", key)
 }
 
-fn write_atomic(dir: &Path, destination: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+pub(super) fn write_atomic(
+    dir: &Path,
+    destination: &Path,
+    bytes: &[u8],
+) -> Result<(), StorageError> {
     let temp_path = dir.join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
     let write_result = (|| -> Result<(), StorageError> {
         let mut options = std::fs::OpenOptions::new();
