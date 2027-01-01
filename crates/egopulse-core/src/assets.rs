@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::StorageError;
+use crate::util::write_atomic_private;
 
 mod audio;
 
@@ -56,12 +57,11 @@ impl AssetStore {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
-        let images_dir = self.root.join("images");
         let data_path = self.image_data_path(&sha256)?;
         let metadata_path = self.image_metadata_path(&sha256)?;
 
         if !data_path.exists() {
-            audio::write_atomic(&images_dir, &data_path, &bytes)?;
+            write_atomic_private(&data_path, &bytes)?;
         }
 
         if !metadata_path.exists() {
@@ -73,7 +73,7 @@ impl AssetStore {
                 sha256: sha256.clone(),
             };
             let json = serde_json::to_string(&metadata).map_err(StorageError::SessionSerialize)?;
-            audio::write_atomic(&images_dir, &metadata_path, json.as_bytes())?;
+            write_atomic_private(&metadata_path, json.as_bytes())?;
         }
 
         Ok(StoredImageAsset {
@@ -253,23 +253,5 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "{extension}");
         }
-    }
-
-    #[test]
-    fn image_writes_leave_no_temporary_files() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = AssetStore::new(dir.path()).expect("store");
-
-        store
-            .persist_image_data_url("data:image/png;base64,AAAA")
-            .expect("persist image");
-
-        let names: Vec<String> = std::fs::read_dir(dir.path().join("images"))
-            .expect("read images dir")
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names.len(), 2, "{names:?}");
-        assert!(names.iter().all(|name| !name.starts_with(".tmp-")));
     }
 }

@@ -2,7 +2,6 @@
 //! with atomic publication and LRU eviction.
 
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -13,9 +12,7 @@ use super::AssetStore;
 use crate::error::StorageError;
 use crate::ports::speech::SynthesizedAudio;
 use crate::speech::media::{AUDIO_MEDIA_TYPES, audio_format_for_extension};
-
-/// Name prefix of files that are still being written.
-const TEMP_PREFIX: &str = ".tmp-";
+use crate::util::{ATOMIC_TEMP_PREFIX, write_atomic_private};
 
 #[derive(Serialize, Deserialize)]
 struct AudioAssetMetadata {
@@ -35,34 +32,6 @@ pub(super) fn ensure_audio_dir(assets_dir: &Path) -> Result<PathBuf, StorageErro
 
 fn validate_audio_key(key: &str) -> Result<(), StorageError> {
     super::validate_asset_key("audio", key)
-}
-
-pub(super) fn write_atomic(
-    dir: &Path,
-    destination: &Path,
-    bytes: &[u8],
-) -> Result<(), StorageError> {
-    let temp_path = dir.join(format!("{TEMP_PREFIX}{}", uuid::Uuid::new_v4()));
-    let write_result = (|| -> Result<(), StorageError> {
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp_path, destination)?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(error);
-    }
-    Ok(())
 }
 
 fn touch_metadata(path: &Path) {
@@ -146,7 +115,7 @@ fn scan_audio_files(dir: &Path) -> std::io::Result<BTreeMap<String, AudioFiles>>
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.starts_with(TEMP_PREFIX) {
+        if name.starts_with(ATOMIC_TEMP_PREFIX) {
             remove_best_effort(&path);
             continue;
         }
@@ -326,7 +295,7 @@ impl AssetStore {
         let body_path = dir.join(format!("{asset_key}.{extension}"));
         let metadata_path = dir.join(format!("{asset_key}.json"));
 
-        write_atomic(&dir, &body_path, &audio.bytes)?;
+        write_atomic_private(&body_path, &audio.bytes)?;
         let metadata = AudioAssetMetadata {
             sha256: asset_key.to_string(),
             mime_type: mime_type.to_string(),
@@ -336,7 +305,7 @@ impl AssetStore {
         };
         let metadata_bytes =
             serde_json::to_vec(&metadata).map_err(StorageError::SessionSerialize)?;
-        write_atomic(&dir, &metadata_path, &metadata_bytes)?;
+        write_atomic_private(&metadata_path, &metadata_bytes)?;
 
         sweep_audio(&dir, asset_key, max_bytes);
         Ok(())

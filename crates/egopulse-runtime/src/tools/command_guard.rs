@@ -3,6 +3,8 @@
 //! AI エージェントによる環境変数ダンプやシークレット窃取を防止するため、
 //! 実行前にコマンド文字列を検証し、危険なパターンをブロックする。
 
+use super::path_guard::is_blocked_proc_segment;
+
 /// ブロック対象のコマンド名（単語境界で照合）。
 const BLOCKED_COMMANDS: &[&str] = &["env", "printenv"];
 
@@ -20,9 +22,7 @@ fn check_blocked_patterns(command: &str) -> Result<(), String> {
         let after = &command[abs_offset + PROC_PREFIX.len()..];
         // "/proc/" の後に "self"・"thread-self"・"<digits>" が続けばブロック
         let segment = after.split('/').next().unwrap_or("");
-        let is_self = matches!(segment, "self" | "thread-self");
-        let is_pid = !segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit());
-        if is_self || is_pid {
+        if is_blocked_proc_segment(segment) {
             return Err(format!(
                 "Access denied: command references /proc/*/..., which exposes process internals.{}",
                 super::GUARD_POLICY_NOTE
@@ -137,7 +137,7 @@ fn resolve_command(words: &[String]) -> Option<(String, usize)> {
         }
         let base = command_basename(word);
         if matches!(base.as_str(), "command" | "exec") {
-            index = skip_wrapper_options(words, index + 1, &base);
+            index = skip_wrapper_options(words, index + 1, &base)?;
             continue;
         }
         return Some((base, index));
@@ -145,22 +145,30 @@ fn resolve_command(words: &[String]) -> Option<(String, usize)> {
     None
 }
 
-fn skip_wrapper_options(words: &[String], mut index: usize, wrapper: &str) -> usize {
+/// ラッパーコマンドのオプションを読み飛ばす。`command` が実行を伴わない
+/// パス・種別の問い合わせ（`-v` / `-V`）だけを行う場合は `None` を返す。
+fn skip_wrapper_options(words: &[String], mut index: usize, wrapper: &str) -> Option<usize> {
     while index < words.len() {
         let option = words[index].as_str();
         if !option.starts_with('-') || option == "-" {
             break;
         }
+        if option == "--" {
+            index += 1;
+            break;
+        }
+        if wrapper == "command"
+            && !option.starts_with("--")
+            && option[1..].chars().any(|ch| matches!(ch, 'v' | 'V'))
+        {
+            return None;
+        }
         index += 1;
         if wrapper == "exec" && option == "-a" {
             index = (index + 1).min(words.len());
-            continue;
-        }
-        if option == "--" {
-            break;
         }
     }
-    index
+    Some(index)
 }
 
 fn command_basename(word: &str) -> String {
@@ -185,38 +193,37 @@ fn is_env_assignment(word: &str) -> bool {
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
-/// シェルの `-c`（および `-lc` / `-ic` 等の合成オプション）に渡された
+/// シェルの `-c`（および `-lc` / `-ce` 等の合成オプション）に渡された
 /// スクリプト文字列を返す。
 fn shell_command_script(words: &[String], command_index: usize) -> Option<String> {
     let mut index = command_index + 1;
+    let mut command_mode = false;
     while index < words.len() {
         let word = words[index].as_str();
         if word == "--" {
-            return None;
+            index += 1;
+            break;
         }
         if word.starts_with("--") {
             index += 1;
             continue;
         }
-        let flags = word.strip_prefix('-')?;
-        if let Some(c_pos) = flags.find('c') {
-            let attached = &flags[c_pos + 1..];
-            if !attached.is_empty() {
-                return Some(attached.to_string());
-            }
-            let next = words.get(index + 1)?;
-            if next == "--" {
-                return words.get(index + 2).cloned();
-            }
-            return Some(next.clone());
+        let Some(flags) = word.strip_prefix('-').or_else(|| word.strip_prefix('+')) else {
+            break;
+        };
+        if flags.is_empty() {
+            break;
         }
-        if flags == "o" {
+        if flags.contains('c') {
+            command_mode = true;
+        }
+        if flags.ends_with('o') {
             index = (index + 2).min(words.len());
             continue;
         }
         index += 1;
     }
-    None
+    command_mode.then(|| words.get(index).cloned()).flatten()
 }
 
 /// シェル文字列をコマンドセグメントごとの単語列とダブルクォート内コマンド置換へ簡易分割する。
@@ -434,80 +441,6 @@ pub(crate) fn check_command(command: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// コマンド文字列を簡易トークン化する。
-///
-/// シェルの完全なパーサーではなく、一般的なケースで十分な精度を確保する。
-/// パイプ `|`、セミコロン `;`、`&&`、`||` で区切られた各セグメントの
-/// 最初の単語をコマンド名として抽出する。
-#[cfg(test)]
-fn tokenize(command: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-
-    for segment in split_command_segments(command) {
-        let trimmed = segment.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        for word in trimmed.split_whitespace() {
-            let w = word.to_string();
-            if !w.is_empty() {
-                tokens.push(w);
-            }
-        }
-    }
-
-    tokens
-}
-
-/// コマンド文字列をパイプ・セミコロン・論理演算子で分割する。
-#[cfg(test)]
-fn split_command_segments(command: &str) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let mut start = 0usize;
-    let chars: Vec<(usize, char)> = command.char_indices().collect();
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        let (byte_pos, ch) = chars[i];
-        if ch == '\'' && !in_double_quote {
-            in_single_quote = !in_single_quote;
-        } else if ch == '"' && !in_single_quote {
-            in_double_quote = !in_double_quote;
-        } else if !in_single_quote && !in_double_quote {
-            if ch == ';' || ch == '\n' {
-                if byte_pos > start {
-                    segments.push(&command[start..byte_pos]);
-                }
-                start = byte_pos + 1;
-            } else if ch == '|' {
-                if byte_pos > start {
-                    segments.push(&command[start..byte_pos]);
-                }
-                start = byte_pos + 1;
-                if i + 1 < chars.len() && chars[i + 1].1 == '|' {
-                    i += 1;
-                    start = chars[i].0 + 1;
-                }
-            } else if ch == '&' && i + 1 < chars.len() && chars[i + 1].1 == '&' {
-                if byte_pos > start {
-                    segments.push(&command[start..byte_pos]);
-                }
-                i += 1;
-                start = chars[i].0 + 1;
-            }
-        }
-        i += 1;
-    }
-
-    if start < command.len() {
-        segments.push(&command[start..]);
-    }
-
-    segments
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,6 +499,13 @@ mod tests {
             "FOO=bar printenv",
             "bash -lc 'env'",
             "bash -ic '/usr/bin/env'",
+            "bash -ce 'env'",
+            "sh -cex 'printenv'",
+            "bash -lcx 'set'",
+            "bash -eo pipefail -c 'env'",
+            "bash -c -e 'env'",
+            "bash +e -c 'env'",
+            "bash -co pipefail 'env'",
             "sh -c 'FOO=bar env'",
             "dash -c 'echo ok; env'",
             "zsh -c 'env'",
@@ -604,6 +544,9 @@ mod tests {
             "bash -c 'echo ok;' env",
             "echo \"\\$(env)\"",
             "echo \"\\`env\\`\"",
+            "command -v env",
+            "command -V env",
+            "command -pv env",
             "echo env",
             "cat /proc/cpuinfo",
             "echo $HOME",
@@ -632,26 +575,5 @@ mod tests {
             !error.contains("echo $VAR"),
             "message must not suggest reading values: {error}"
         );
-    }
-
-    #[test]
-    fn tokenizer_splits_shell_operators() {
-        let cases = [
-            (
-                "echo hello | grep world",
-                vec!["echo", "hello", "grep", "world"],
-            ),
-            (
-                "echo a ; echo b ; echo c",
-                vec!["echo", "a", "echo", "b", "echo", "c"],
-            ),
-            (
-                "echo a && echo b || echo c",
-                vec!["echo", "a", "echo", "b", "echo", "c"],
-            ),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(tokenize(input), expected);
-        }
     }
 }

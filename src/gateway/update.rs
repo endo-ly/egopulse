@@ -305,35 +305,23 @@ fn extract_binary(archive: &[u8], dir: &Path) -> Result<PathBuf, GatewayError> {
 /// Swaps `installed` for `new_binary`, keeping the old one as `.egopulse.old`.
 fn replace_binary(new_binary: &Path, installed: &Path) -> Result<(), GatewayError> {
     let dir = parent_dir(installed, "current binary")?;
+    let suffix = uuid_suffix();
     // Staged next to the target: a rename is only atomic within one filesystem.
-    let staged = dir.join(".egopulse.new");
+    let staged = dir.join(format!(".egopulse.new-{suffix}"));
     let backup = dir.join(".egopulse.old");
 
-    if let Err(source) = fs::copy(new_binary, &staged) {
+    if let Err(error) = stage_binary(new_binary, &staged) {
         let _ = fs::remove_file(&staged);
-        return Err(io_error("copy new binary", &staged)(source));
-    }
-    if let Err(source) = make_executable(&staged) {
-        let _ = fs::remove_file(&staged);
-        return Err(io_error("set permissions", &staged)(source));
+        return Err(error);
     }
 
     #[cfg(unix)]
     {
-        match fs::remove_file(&backup) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => {
-                let _ = fs::remove_file(&staged);
-                return Err(io_error("remove old binary backup", &backup)(source));
-            }
-        }
-        if fs::hard_link(installed, &backup).is_err()
-            && let Err(source) = fs::copy(installed, &backup)
-        {
-            let _ = fs::remove_file(&backup);
+        let backup_tmp = dir.join(format!(".egopulse.old-{suffix}"));
+        if let Err(error) = back_up_installed(installed, &backup_tmp, &backup) {
+            let _ = fs::remove_file(&backup_tmp);
             let _ = fs::remove_file(&staged);
-            return Err(io_error("back up current binary", &backup)(source));
+            return Err(error);
         }
         if let Err(source) = fs::rename(&staged, installed) {
             let _ = fs::remove_file(&staged);
@@ -357,6 +345,60 @@ fn replace_binary(new_binary: &Path, installed: &Path) -> Result<(), GatewayErro
             Err(rollback) => GatewayError::BinaryInstallRollbackFailed { install, rollback },
         })
     }
+}
+
+/// Random suffix that makes sibling staging files unique.
+fn uuid_suffix() -> String {
+    let mut bytes = rand::random::<[u8; 16]>();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn stage_binary(new_binary: &Path, staged: &Path) -> Result<(), GatewayError> {
+    let mut source = fs::File::open(new_binary).map_err(io_error("open new binary", new_binary))?;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(staged)
+        .map_err(io_error("create staged binary", staged))?;
+    io::copy(&mut source, &mut file).map_err(io_error("copy new binary", staged))?;
+    file.sync_all()
+        .map_err(io_error("sync staged binary", staged))?;
+    drop(file);
+    make_executable(staged).map_err(io_error("set permissions", staged))
+}
+
+#[cfg(unix)]
+fn back_up_installed(
+    installed: &Path,
+    backup_tmp: &Path,
+    backup: &Path,
+) -> Result<(), GatewayError> {
+    if fs::hard_link(installed, backup_tmp).is_err() {
+        let mut source =
+            fs::File::open(installed).map_err(io_error("open current binary", installed))?;
+        let mut dest = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(backup_tmp)
+            .map_err(io_error("back up current binary", backup_tmp))?;
+        io::copy(&mut source, &mut dest).map_err(io_error("back up current binary", backup_tmp))?;
+        dest.sync_all()
+            .map_err(io_error("back up current binary", backup_tmp))?;
+    }
+    fs::rename(backup_tmp, backup).map_err(io_error("replace binary backup", backup))
 }
 
 #[cfg(unix)]
@@ -550,6 +592,15 @@ mod tests {
         assert!(matches!(missing, Err(GatewayError::ArchiveBinaryMissing)));
     }
 
+    fn stray_temp_files(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".egopulse.new") || name.starts_with(".egopulse.old-"))
+            .collect()
+    }
+
     #[test]
     fn replaced_binary_is_kept_as_a_backup() {
         // Arrange
@@ -566,7 +617,7 @@ mod tests {
         let content = |name: &str| fs::read_to_string(dir.path().join(name)).expect(name);
         assert_eq!(content(BINARY_NAME), "new");
         assert_eq!(content(".egopulse.old"), "old");
-        assert!(!dir.path().join(".egopulse.new").exists());
+        assert!(stray_temp_files(dir.path()).is_empty());
     }
 
     #[cfg(unix)]
@@ -609,7 +660,60 @@ mod tests {
         // Assert
         assert_eq!(fs::read_to_string(&installed).expect("read"), "new");
         assert_eq!(fs::read_to_string(&backup).expect("read"), "current");
-        assert!(!dir.path().join(".egopulse.new").exists());
+        assert!(stray_temp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn replace_binary_preserves_backup_when_backup_creation_fails() {
+        // Arrange: there is no installed binary to back up, but an older
+        // backup from a previous update exists.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let new_binary = dir.path().join("download");
+        let installed = dir.path().join(BINARY_NAME);
+        let backup = dir.path().join(".egopulse.old");
+        fs::write(&new_binary, "new").expect("write new");
+        fs::write(&backup, "existing").expect("write existing backup");
+
+        // Act
+        let result = replace_binary(&new_binary, &installed);
+
+        // Assert
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_to_string(&backup).expect("read backup"),
+            "existing"
+        );
+        assert!(!installed.exists());
+        assert!(stray_temp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn replace_binary_preserves_backup_when_it_cannot_be_overwritten() {
+        // Arrange: `.egopulse.old` is a non-empty directory, so replacing it
+        // with the new backup fails.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let new_binary = dir.path().join("download");
+        let installed = dir.path().join(BINARY_NAME);
+        let backup = dir.path().join(".egopulse.old");
+        fs::write(&new_binary, "new").expect("write new");
+        fs::write(&installed, "current").expect("write current");
+        fs::create_dir(&backup).expect("create backup dir");
+        fs::write(backup.join("keep"), "keep").expect("write backup content");
+
+        // Act
+        let result = replace_binary(&new_binary, &installed);
+
+        // Assert
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_to_string(&installed).expect("read installed"),
+            "current"
+        );
+        assert_eq!(
+            fs::read_to_string(backup.join("keep")).expect("read backup content"),
+            "keep"
+        );
+        assert!(stray_temp_files(dir.path()).is_empty());
     }
 
     #[test]

@@ -478,6 +478,42 @@ mod tests {
         assert!(tool.is_read_only());
     }
 
+    #[test]
+    fn http_clients_for_private_and_public_fetches_are_distinct_instances() {
+        assert!(!std::ptr::eq(http_client(false), http_client(true)));
+    }
+
+    #[tokio::test]
+    async fn http_clients_enforce_and_allow_private_ip_connections() {
+        // Arrange
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let url = format!("http://localhost:{}/", server.address().port());
+
+        // Act
+        let blocked = http_client(false).get(&url).send().await;
+        let blocked_requests = server.received_requests().await.expect("requests");
+        let allowed = http_client(true).get(&url).send().await;
+        let allowed_requests = server.received_requests().await.expect("requests");
+
+        // Assert
+        assert!(
+            blocked.is_err(),
+            "validated client must reject loopback host before connecting"
+        );
+        assert!(
+            blocked_requests.is_empty(),
+            "blocked request must not reach the server"
+        );
+        let allowed = allowed.expect("private-ip client must connect to localhost");
+        assert_eq!(allowed.status(), reqwest::StatusCode::OK);
+        assert_eq!(allowed_requests.len(), 1);
+    }
+
     #[tokio::test]
     async fn missing_url_returns_error() {
         let tool = make_tool(test_web_fetch_config());

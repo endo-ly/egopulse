@@ -713,6 +713,50 @@ channels:
     }
 
     #[test]
+    fn replacement_mode_backs_up_and_replaces_unparseable_config() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("egopulse.config.yaml");
+        let invalid = "default_provider: [\n";
+        fs::write(&config_path, invalid).expect("write invalid config");
+        let mut existing = ExistingConfig::for_replacement();
+        existing.state_root = Some(dir.path().join("state").to_string_lossy().into_owned());
+
+        // Act
+        let backup = save(&inputs("Partner", "openai"), &existing, &config_path).expect("save");
+
+        // Assert
+        let backup = backup.expect("backup");
+        assert_eq!(fs::read_to_string(backup).expect("read backup"), invalid);
+        assert!(Config::load(Some(&config_path)).is_ok());
+    }
+
+    #[test]
+    fn replacement_mode_still_rejects_unresolved_secret() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("egopulse.config.yaml");
+        let yaml = format!(
+            "state_root: {}/state\ndefault_provider: openai\nproviders:\n  openai:\n    base_url: https://api.openai.com/v1\n    default_model: gpt-4o\n    api_key:\n      source: env\n      id: EGOPULSE_TEST_SETUP_REPLACEMENT_UNRESOLVED\nagents:\n  partner:\n    label: Partner\n",
+            dir.path().display()
+        );
+        fs::write(&config_path, &yaml).expect("write config");
+        let mut existing = ExistingConfig::for_replacement();
+        existing.state_root = Some(dir.path().join("state").to_string_lossy().into_owned());
+
+        // Act
+        let result = save(&inputs("Partner", "openai"), &existing, &config_path);
+
+        // Assert
+        assert!(
+            matches!(result, Err(SetupWizardError::Save(_))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&config_path).expect("read config"), yaml);
+        assert!(!dir.path().join(BACKUP_DIR).exists());
+    }
+
+    #[test]
     fn oldest_backups_are_dropped() {
         // Arrange
         let (dir, config_path, _) = setup_dir("");

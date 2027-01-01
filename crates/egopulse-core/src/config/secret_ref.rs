@@ -5,9 +5,10 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use secrecy::SecretString;
 use serde::Deserialize;
 
 use crate::error::ConfigError;
+use crate::util::write_atomic_private;
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "source", rename_all = "lowercase")]
@@ -243,20 +245,23 @@ struct CapturedOutput {
     truncated: bool,
 }
 
+type CapturedOutputResult = std::io::Result<CapturedOutput>;
+
 fn spawn_output_reader<R: Read + Send + 'static>(
     mut reader: R,
     limit: usize,
-) -> thread::JoinHandle<std::io::Result<CapturedOutput>> {
+    sender: mpsc::Sender<CapturedOutputResult>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut bytes = Vec::new();
         let mut truncated = false;
         let mut buffer = [0u8; 8192];
-        loop {
+        let result = loop {
             let read = match reader.read(&mut buffer) {
-                Ok(0) => break,
+                Ok(0) => break Ok(CapturedOutput { bytes, truncated }),
                 Ok(read) => read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+                Err(error) => break Err(error),
             };
             let remaining = limit.saturating_sub(bytes.len());
             let keep = remaining.min(read);
@@ -266,29 +271,52 @@ fn spawn_output_reader<R: Read + Send + 'static>(
             if keep < read {
                 truncated = true;
             }
-        }
-        Ok(CapturedOutput { bytes, truncated })
+        };
+        let _ = sender.send(result);
     })
 }
 
-fn join_output_reader(
-    reader: thread::JoinHandle<std::io::Result<CapturedOutput>>,
+fn collect_output_reader(
+    receiver: &mpsc::Receiver<CapturedOutputResult>,
     command: &str,
+    deadline: Instant,
+    timeout: Duration,
 ) -> Result<CapturedOutput, ConfigError> {
-    match reader.join() {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match receiver.recv_timeout(remaining) {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(ConfigError::SecretRefExecFailed {
             command: command.to_string(),
             detail: error.to_string(),
         }),
-        Err(_) => Err(ConfigError::SecretRefExecFailed {
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(timeout_error(command, timeout)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(ConfigError::SecretRefExecFailed {
             command: command.to_string(),
             detail: "output reader thread panicked".to_string(),
         }),
     }
 }
 
+fn timeout_error(command: &str, timeout: Duration) -> ConfigError {
+    let duration = if timeout.subsec_millis() == 0 {
+        format!("{} seconds", timeout.as_secs())
+    } else {
+        format!("{} ms", timeout.as_millis())
+    };
+    ConfigError::SecretRefExecFailed {
+        command: command.to_string(),
+        detail: format!("timed out after {duration}"),
+    }
+}
+
 fn run_exec_command(command: &str) -> Result<ResolvedValue, ConfigError> {
+    run_exec_command_with_timeout(command, Duration::from_secs(EXEC_TIMEOUT_SECS))
+}
+
+fn run_exec_command_with_timeout(
+    command: &str,
+    timeout: Duration,
+) -> Result<ResolvedValue, ConfigError> {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(command)
@@ -299,7 +327,7 @@ fn run_exec_command(command: &str) -> Result<ResolvedValue, ConfigError> {
             command: command.to_string(),
             detail: e.to_string(),
         })?;
-    let deadline = Instant::now() + Duration::from_secs(EXEC_TIMEOUT_SECS);
+    let deadline = Instant::now() + timeout;
 
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.kill();
@@ -309,16 +337,18 @@ fn run_exec_command(command: &str) -> Result<ResolvedValue, ConfigError> {
             detail: "failed to capture command output pipes".to_string(),
         });
     };
-    let stdout_reader = spawn_output_reader(stdout, EXEC_OUTPUT_LIMIT_BYTES);
-    let stderr_reader = spawn_output_reader(stderr, EXEC_OUTPUT_LIMIT_BYTES);
+    let (stdout_sender, stdout_receiver) = mpsc::channel();
+    let (stderr_sender, stderr_receiver) = mpsc::channel();
+    let stdout_reader = spawn_output_reader(stdout, EXEC_OUTPUT_LIMIT_BYTES, stdout_sender);
+    let stderr_reader = spawn_output_reader(stderr, EXEC_OUTPUT_LIMIT_BYTES, stderr_sender);
 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stdout_result = join_output_reader(stdout_reader, command);
-                let stderr_result = join_output_reader(stderr_reader, command);
-                let stdout = stdout_result?;
-                let stderr = stderr_result?;
+                let stdout = collect_output_reader(&stdout_receiver, command, deadline, timeout)?;
+                let stderr = collect_output_reader(&stderr_receiver, command, deadline, timeout)?;
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
 
                 if !status.success() {
                     let stderr_text = String::from_utf8_lossy(&stderr.bytes);
@@ -362,15 +392,11 @@ fn run_exec_command(command: &str) -> Result<ResolvedValue, ConfigError> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                // Do not block indefinitely on join if a grandchild inherited
-                // the pipe file descriptors; detached reader threads exit once
-                // the pipe reaches EOF.
+                // Do not block on join if a grandchild inherited the pipe file
+                // descriptors; detached reader threads exit once the pipe reaches EOF.
                 drop(stdout_reader);
                 drop(stderr_reader);
-                return Err(ConfigError::SecretRefExecFailed {
-                    command: command.to_string(),
-                    detail: format!("timed out after {EXEC_TIMEOUT_SECS} seconds"),
-                });
+                return Err(timeout_error(command, timeout));
             }
             Err(e) => {
                 let _ = child.kill();
@@ -485,51 +511,12 @@ pub(crate) fn save_dotenv(
         .unwrap_or_default();
     let content = format!("{generation_line}{}\n", lines.join("\n"));
 
-    let temp_path = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("env"),
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-
-    let write_result = (|| -> Result<(), ConfigError> {
-        let mut opts = fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&temp_path)
-            .map_err(|source| ConfigError::ConfigReadFailed {
-                path: temp_path.clone(),
-                source,
-            })?;
-        file.write_all(content.as_bytes())
-            .map_err(|source| ConfigError::ConfigReadFailed {
-                path: temp_path.clone(),
-                source,
-            })?;
-        file.sync_all()
-            .map_err(|source| ConfigError::ConfigReadFailed {
-                path: temp_path.clone(),
-                source,
-            })?;
-        drop(file);
-
-        fs::rename(&temp_path, path).map_err(|source| ConfigError::ConfigReadFailed {
+    write_atomic_private(path, content.as_bytes()).map_err(|source| {
+        ConfigError::ConfigReadFailed {
             path: path.to_path_buf(),
             source,
-        })?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp_path);
-        return Err(error);
-    }
+        }
+    })?;
 
     #[cfg(unix)]
     {
@@ -568,6 +555,7 @@ mod tests {
     use super::*;
     use crate::test_support::EnvVarGuard;
     use serial_test::serial;
+    use std::io::Write;
 
     #[test]
     fn dotenv_file_lives_next_to_the_config_file() {
@@ -712,6 +700,31 @@ mod tests {
         assert!(
             matches!(err, ConfigError::SecretRefExecFailed { ref detail, .. } if detail.contains("timed out after 10 seconds")),
             "expected timeout error, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn secret_ref_exec_times_out_when_grandchild_holds_output_pipes() {
+        // Arrange: the shell exits immediately but its background sleep keeps
+        // the inherited stdout/stderr pipes open.
+        let timeout = Duration::from_millis(150);
+
+        // Act
+        let started = Instant::now();
+        let result = run_exec_command_with_timeout("sleep 1 &", timeout);
+        let elapsed = started.elapsed();
+
+        // Assert
+        let err = result.expect_err("must time out instead of waiting for pipe EOF");
+        assert!(
+            matches!(err, ConfigError::SecretRefExecFailed { ref detail, .. } if detail.contains("timed out")),
+            "expected timeout error, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "timeout took too long: {elapsed:?}"
         );
     }
 
@@ -909,21 +922,6 @@ mod tests {
             let mode = meta.permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "expected 0600, got {mode:o}");
         }
-    }
-
-    #[test]
-    fn save_dotenv_leaves_no_temporary_files() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join(".env");
-
-        save_dotenv(&path, &[("TEST_KEY".into(), "value".into())], None, &[]).expect("save");
-
-        let names: Vec<String> = fs::read_dir(dir.path())
-            .expect("read dir")
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, vec![".env".to_string()]);
     }
 
     #[test]

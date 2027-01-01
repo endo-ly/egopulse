@@ -450,7 +450,11 @@ fn quote_env_value(value: &str) -> Result<String, GatewayError> {
 /// systemd treats `WorkingDirectory=` as a literal unquoted path after `%`
 /// specifier expansion, so surrounding quotes make the unit fail validation.
 fn escape_systemd_working_dir(value: &str) -> Result<String, GatewayError> {
-    if value.is_empty() || value.chars().any(char::is_control) || value.ends_with('\\') {
+    if value.is_empty()
+        || value != value.trim()
+        || value.chars().any(char::is_control)
+        || value.ends_with('\\')
+    {
         return Err(GatewayError::InvalidUnitValue {
             field: "working directory",
         });
@@ -1091,6 +1095,16 @@ WantedBy=default.target
         let key_error = render_unit(Path::new("/tmp/exe"), Path::new("/tmp/work"), &key_env)
             .expect_err("newline in environment key must fail");
         assert_eq!(key_error.error_code(), "gateway_invalid_unit_value");
+    }
+
+    #[test]
+    fn working_directory_rejects_leading_and_trailing_whitespace() {
+        let env = BTreeMap::new();
+        for path in [" /tmp/work", "/tmp/work "] {
+            let error = render_unit(Path::new("/tmp/exe"), Path::new(path), &env)
+                .expect_err("surrounding whitespace must fail");
+            assert_eq!(error.error_code(), "gateway_invalid_unit_value");
+        }
     }
 
     #[test]

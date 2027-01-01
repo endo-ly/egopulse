@@ -3,7 +3,6 @@
 //! `codex login` が生成する `~/.codex/auth.json` から access_token を読み取り、
 //! JWT の有効期限切れを検知して refresh_token による自動更新を行う。
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -12,6 +11,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use crate::error::ConfigError;
+use crate::util::write_atomic_private;
 
 /// OpenAI トークンリフレッシュエンドポイント。
 const REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
@@ -317,42 +317,11 @@ pub async fn force_refresh_codex_token(http: &reqwest::Client) {
         }
     };
 
-    if let Err(error) = write_atomic(&auth_path, &updated) {
+    if let Err(error) = write_atomic_private(&auth_path, updated.as_bytes()) {
         tracing::warn!(path = %auth_path.display(), %error, "failed to write codex auth");
     }
 
     AUTH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).take();
-}
-
-/// 一時ファイルに書き込み後にリネームして原子的に更新する。
-fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("auth.json");
-    let temp_path = path.with_file_name(format!(".{file_name}.tmp-{}", uuid::Uuid::new_v4()));
-
-    let result = (|| -> std::io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp_path)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp_path, path)?;
-        Ok(())
-    })();
-
-    if let Err(error) = result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(error);
-    }
-    Ok(())
 }
 
 fn extract_jwt_payload(token: &str) -> Option<serde_json::Value> {
@@ -544,62 +513,5 @@ mod tests {
         clear_auth_cache();
         let env_auth = resolve_codex_auth().expect("env");
         assert_eq!(env_auth.bearer_token, "env-override");
-    }
-
-    #[test]
-    fn write_atomic_replaces_content_without_using_fixed_temp_name() {
-        // Arrange
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("auth.json");
-        std::fs::write(&path, "old").expect("write old");
-        let stale_temp = dir.path().join("auth.tmp");
-        std::fs::write(&stale_temp, "keep").expect("write stale temp");
-
-        // Act
-        write_atomic(&path, "new").expect("write atomic");
-
-        // Assert
-        assert_eq!(std::fs::read_to_string(&path).expect("read"), "new");
-        assert_eq!(
-            std::fs::read_to_string(&stale_temp).expect("read stale"),
-            "keep"
-        );
-        let names: Vec<String> = std::fs::read_dir(dir.path())
-            .expect("read dir")
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names.len(), 2, "{names:?}");
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path)
-                .expect("metadata")
-                .permissions()
-                .mode();
-            assert_eq!(mode & 0o777, 0o600);
-        }
-    }
-
-    #[test]
-    fn write_atomic_removes_temp_file_when_rename_fails() {
-        // Arrange: the destination is a directory, so renaming the temp file
-        // over it fails after the temp file has been written.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("auth.json");
-        std::fs::create_dir(&path).expect("create destination dir");
-
-        // Act
-        let result = write_atomic(&path, "new");
-
-        // Assert
-        assert!(result.is_err());
-        let names: Vec<String> = std::fs::read_dir(dir.path())
-            .expect("read dir")
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, vec!["auth.json".to_string()]);
     }
 }

@@ -395,6 +395,12 @@ fn is_path_suffix_boundary(byte: u8) -> bool {
     )
 }
 
+/// `/proc/` 直後のセグメントがプロセス内部情報を指すか判定する。
+pub(super) fn is_blocked_proc_segment(segment: &str) -> bool {
+    matches!(segment, "self" | "thread-self")
+        || (!segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()))
+}
+
 /// `/proc/self/*` `/proc/<pid>/*` へのアクセスを包括的にブロックする。
 fn check_proc_access(lower: &str) -> Result<(), String> {
     let mut start = 0usize;
@@ -402,9 +408,7 @@ fn check_proc_access(lower: &str) -> Result<(), String> {
         let abs = start + offset;
         let after = &lower[abs + "/proc/".len()..];
         let segment = after.split('/').next().unwrap_or("");
-        if matches!(segment, "self" | "thread-self")
-            || (!segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()))
-        {
+        if is_blocked_proc_segment(segment) {
             return Err(format!(
                 "Access denied: command references /proc/*/..., which exposes process internals.{GUARD_POLICY_NOTE}"
             ));
@@ -558,13 +562,8 @@ fn is_blocked(path: &Path, resolved: &Path) -> bool {
 }
 
 fn is_proc_path(path: &str) -> bool {
-    if let Some(after) = path.strip_prefix("/proc/") {
-        let segment = after.split('/').next().unwrap_or("");
-        matches!(segment, "self" | "thread-self")
-            || (!segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()))
-    } else {
-        false
-    }
+    path.strip_prefix("/proc/")
+        .is_some_and(|after| is_blocked_proc_segment(after.split('/').next().unwrap_or("")))
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
