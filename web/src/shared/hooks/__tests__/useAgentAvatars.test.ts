@@ -102,7 +102,6 @@ describe("useAgentAvatars", () => {
 
   it("aborts_in_flight_fetches_and_revokes_partial_urls_on_unmount", async () => {
     const signals: AbortSignal[] = [];
-    let resolveSecond!: (response: Response) => void;
     const fetchMock = vi.fn((path: string, init?: RequestInit) => {
       const signal = init?.signal as AbortSignal;
       signals.push(signal);
@@ -111,8 +110,7 @@ describe("useAgentAvatars", () => {
           new Response(new Blob(["img"], { type: "image/png" })),
         );
       }
-      return new Promise<Response>((resolve, reject) => {
-        resolveSecond = resolve;
+      return new Promise<Response>((_resolve, reject) => {
         signal.addEventListener("abort", () => {
           reject(new DOMException("Aborted", "AbortError"));
         });
@@ -132,10 +130,41 @@ describe("useAgentAvatars", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 
     unmount();
-    resolveSecond(new Response(new Blob(["img"], { type: "image/png" })));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
 
     expect(signals.every((signal) => signal.aborted)).toBe(true);
+    expect(URL.createObjectURL).toHaveBeenCalledTimes(1);
     expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:1");
+  });
+
+  it("ignores_late_resolution_after_unmount_without_leaking_object_url", async () => {
+    let resolveLate!: (response: Response) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveLate = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { unmount } = renderHook(() =>
+      useAgentAvatars(
+        [agent({ avatar_url: "/api/agents/lyre/avatar?v=1" })],
+        "token",
+      ),
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    unmount();
+    await act(async () => {
+      resolveLate(new Response(new Blob(["late"], { type: "image/png" })));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
   });
 });

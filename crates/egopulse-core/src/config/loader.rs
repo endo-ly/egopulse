@@ -1874,12 +1874,7 @@ fn validate_tts_command(
 }
 
 fn validate_voice_file(agent_id: &AgentId, file: &str) -> Result<(), ConfigError> {
-    if file.is_empty()
-        || file.starts_with('.')
-        || file.contains('/')
-        || file.contains('\\')
-        || file.contains("..")
-    {
+    if !is_safe_path_identifier(file) || file.starts_with('.') {
         return Err(invalid_speech(&format!(
             "agents.{agent_id}.voice.file must be a plain file name"
         )));

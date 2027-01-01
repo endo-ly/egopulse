@@ -1106,6 +1106,26 @@ mod tests {
     }
 
     #[test]
+    fn resolve_local_midnight_picks_earliest_on_ambiguous_dst_fallback() {
+        // Arrange: America/Havana fell back from 01:00 CDT (-04:00) to
+        // 00:00 CST (-05:00) on 2024-11-03, making local midnight occur twice.
+        let date = NaiveDate::from_ymd_opt(2024, 11, 3).expect("date");
+        let tz = chrono_tz::America::Havana;
+        let LocalResult::Ambiguous(earliest, latest) =
+            date.and_hms_opt(0, 0, 0).unwrap().and_local_timezone(tz)
+        else {
+            panic!("expected ambiguous local midnight for America/Havana 2024-11-03");
+        };
+        assert_ne!(earliest, latest);
+
+        // Act
+        let resolved = resolve_local_midnight(date, tz);
+
+        // Assert
+        assert_eq!(resolved, earliest);
+    }
+
+    #[test]
     fn week_and_month_rollups_resolve_dst_midnight_zones() {
         // Arrange
         let monday = NaiveDate::from_ymd_opt(2024, 3, 4).expect("date");

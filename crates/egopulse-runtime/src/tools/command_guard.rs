@@ -136,7 +136,7 @@ fn resolve_command(words: &[String]) -> Option<(String, usize)> {
             continue;
         }
         let base = command_basename(word);
-        if matches!(base.as_str(), "command" | "exec") {
+        if matches!(base.as_str(), "command" | "exec" | "builtin") {
             index = skip_wrapper_options(words, index + 1, &base)?;
             continue;
         }
@@ -221,7 +221,7 @@ fn shell_command_script(words: &[String], command_index: usize) -> Option<String
         if word.starts_with('-') && flags.contains('c') {
             command_mode = true;
         }
-        if flags.ends_with('o') {
+        if flags.ends_with(['o', 'O']) {
             index = (index + 2).min(words.len());
             continue;
         }
@@ -512,6 +512,12 @@ mod tests {
             "bash -co pipefail 'env'",
             "bash --rcfile /dev/null -c 'env'",
             "bash --init-file /dev/null -c 'env'",
+            "bash -O extglob -c 'env'",
+            "bash +O extglob -c 'env'",
+            "bash -c -O extglob 'env'",
+            "builtin set",
+            "builtin -- set",
+            "builtin eval 'env'",
             "exec -ca fake env",
             "exec -la fake printenv",
             "sh -c 'FOO=bar env'",
@@ -555,6 +561,7 @@ mod tests {
             "command -v env",
             "command -V env",
             "command -pv env",
+            "builtin echo hello",
             "echo env",
             "cat /proc/cpuinfo",
             "echo $HOME",

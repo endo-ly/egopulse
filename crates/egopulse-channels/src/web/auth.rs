@@ -163,7 +163,7 @@ impl OriginParts {
                 return Some(Self {
                     scheme: None,
                     host: host_part.to_ascii_lowercase(),
-                    port: Some(port_part.parse::<u16>().ok()?),
+                    port: Some(Self::parse_port(port_part)?),
                 });
             }
             let host_part = stripped.strip_suffix(']')?;
@@ -182,14 +182,10 @@ impl OriginParts {
         }
 
         if let Some((host_part, port_part)) = trimmed.split_once(':') {
-            if host_part.is_empty()
-                || port_part.is_empty()
-                || port_part.contains(':')
-                || !port_part.chars().all(|c| c.is_ascii_digit())
-            {
+            if host_part.is_empty() {
                 return None;
             }
-            let port = port_part.parse::<u16>().ok()?;
+            let port = Self::parse_port(port_part)?;
             return Some(Self {
                 scheme: None,
                 host: host_part.to_ascii_lowercase(),
@@ -202,6 +198,13 @@ impl OriginParts {
             host: trimmed.to_ascii_lowercase(),
             port: None,
         })
+    }
+
+    fn parse_port(port_part: &str) -> Option<u16> {
+        if port_part.is_empty() || !port_part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        port_part.parse::<u16>().ok()
     }
 }
 
@@ -391,11 +394,13 @@ mod tests {
         for invalid in [
             "example.com:99999",
             "example.com:abc",
+            "example.com:+10961",
             "example.com:",
             ":8080",
             "[]",
             "[::1]:",
             "[::1]:abc",
+            "[::1]:+10961",
             "[::1]:99999",
             "::1",
             "example.com foo",

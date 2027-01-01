@@ -760,6 +760,21 @@ mod tests {
     }
 
     #[test]
+    fn is_known_agent_recognizes_configured_and_case_insensitive_ids() {
+        // Arrange
+        let mut config = crate::test_support::test_config("/tmp/egopulse-config-resolve-test");
+        config
+            .agents
+            .insert(AgentId::new("lyre"), crate::config::AgentConfig::default());
+
+        // Act / Assert
+        assert!(config.is_known_agent(&AgentId::new("default")));
+        assert!(config.is_known_agent(&AgentId::new("lyre")));
+        assert!(config.is_known_agent(&AgentId::new("LYRE")));
+        assert!(!config.is_known_agent(&AgentId::new("missing")));
+    }
+
+    #[test]
     fn configured_channel_scope_resolves_secret_and_normal_channels() {
         // Arrange
         let config = config_with_channel_scopes();

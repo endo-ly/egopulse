@@ -278,6 +278,8 @@ fn error(status: StatusCode, code: &str, message: &str) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -289,23 +291,81 @@ mod tests {
         );
     }
 
-    #[test]
-    fn config_recognizes_unknown_configured_and_case_insensitive_agents() {
+    struct StubLlm;
+
+    #[async_trait::async_trait]
+    impl egopulse_runtime::llm::LlmProvider for StubLlm {
+        fn provider_name(&self) -> &str {
+            "stub"
+        }
+
+        fn model_name(&self) -> &str {
+            "stub-model"
+        }
+
+        async fn send_message(
+            &self,
+            _system: &str,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
+        ) -> Result<egopulse_runtime::llm::MessagesResponse, egopulse_core::error::LlmError>
+        {
+            Ok(egopulse_runtime::llm::MessagesResponse {
+                content: "voice reply".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: None,
+            })
+        }
+
+        async fn send_message_streaming(
+            &self,
+            system: &str,
+            messages: Arc<Vec<egopulse_core::messages::Message>>,
+            tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
+            on_delta: &(dyn Fn(String) + Send + Sync),
+        ) -> Result<egopulse_runtime::llm::MessagesResponse, egopulse_core::error::LlmError>
+        {
+            let _ = on_delta;
+            self.send_message(system, messages, tools).await
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_turn_normalizes_and_accepts_configured_agent_id() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config =
             egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8 state root"));
-        config.default_agent = AgentId::new("default");
         config.agents.insert(
             AgentId::new("lyre"),
             egopulse_core::config::AgentConfig::default(),
         );
+        let state = egopulse_runtime::test_support::build_state_with_config(
+            config,
+            Some(Arc::new(StubLlm)),
+            None,
+            None,
+            None,
+        );
+        let request = VoiceTurnRequest {
+            text: "hello".to_string(),
+            surface: None,
+            session_key: None,
+            user_id: None,
+            source: None,
+            agent_id: Some("LYRE".to_string()),
+        };
 
-        // Act / Assert
-        assert!(config.is_known_agent(&AgentId::new("default")));
-        assert!(config.is_known_agent(&AgentId::new("lyre")));
-        assert!(config.is_known_agent(&AgentId::new("LYRE")));
-        assert!(!config.is_known_agent(&AgentId::new("missing")));
+        // Act
+        let response = process_request(&state, request)
+            .await
+            .expect("configured agent must be accepted");
+
+        // Assert
+        assert!(response.ok);
+        assert_eq!(response.agent_id, "lyre");
+        assert_eq!(response.response, "voice reply");
     }
 
     #[tokio::test]

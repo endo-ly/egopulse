@@ -289,7 +289,7 @@ fn collect_output_reader(
             command: command.to_string(),
             detail: error.to_string(),
         }),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(timeout_error(command, timeout)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(output_timeout_error(command, timeout)),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(ConfigError::SecretRefExecFailed {
             command: command.to_string(),
             detail: "output reader thread panicked".to_string(),
@@ -298,14 +298,27 @@ fn collect_output_reader(
 }
 
 fn timeout_error(command: &str, timeout: Duration) -> ConfigError {
-    let duration = if timeout.subsec_millis() == 0 {
+    ConfigError::SecretRefExecFailed {
+        command: command.to_string(),
+        detail: format!("timed out after {}", format_timeout(timeout)),
+    }
+}
+
+fn output_timeout_error(command: &str, timeout: Duration) -> ConfigError {
+    ConfigError::SecretRefExecFailed {
+        command: command.to_string(),
+        detail: format!(
+            "timed out waiting for command output after {}",
+            format_timeout(timeout)
+        ),
+    }
+}
+
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.subsec_millis() == 0 {
         format!("{} seconds", timeout.as_secs())
     } else {
         format!("{} ms", timeout.as_millis())
-    };
-    ConfigError::SecretRefExecFailed {
-        command: command.to_string(),
-        detail: format!("timed out after {duration}"),
     }
 }
 
@@ -518,25 +531,6 @@ pub(crate) fn save_dotenv(
         }
     })?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            ConfigError::ConfigReadFailed {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
-    }
-
-    if let Ok(dir) = fs::File::open(parent) {
-        dir.sync_all()
-            .map_err(|source| ConfigError::ConfigReadFailed {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-    }
-
     Ok(())
 }
 
@@ -716,11 +710,16 @@ mod tests {
         let result = run_exec_command_with_timeout("sleep 5 &", timeout);
         let elapsed = started.elapsed();
 
-        // Assert
+        // Assert: the shell exited immediately and timeout occurred while
+        // draining output pipes held open by the background grandchild.
         let err = result.expect_err("must time out instead of waiting for pipe EOF");
         assert!(
-            matches!(err, ConfigError::SecretRefExecFailed { ref detail, .. } if detail.contains("timed out")),
-            "expected timeout error, got {err:?}"
+            matches!(
+                err,
+                ConfigError::SecretRefExecFailed { ref detail, .. }
+                    if detail.contains("waiting for command output")
+            ),
+            "expected output-collection timeout error, got {err:?}"
         );
         assert!(
             elapsed < Duration::from_secs(2),

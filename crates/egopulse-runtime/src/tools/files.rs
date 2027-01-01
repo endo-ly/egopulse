@@ -27,10 +27,8 @@ use super::{
 // ユーティリティ
 // ---------------------------------------------------------------------------
 
-/// Upper bound for reading a file into the `read` tool.
-const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
-/// Upper bound for reading a file into the `edit` tool.
-const MAX_EDIT_BYTES: u64 = 10 * 1024 * 1024;
+/// Upper bound for reading a file into the `read` / `edit` tools (10 MiB).
+const MAX_FILE_READ_BYTES: u64 = 10 * 1024 * 1024;
 
 pub(crate) fn detect_supported_image_mime_type(bytes: &[u8], path: &Path) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
@@ -164,7 +162,7 @@ impl Tool for ReadTool {
             Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
         };
 
-        let bytes = match read_bytes(checked, MAX_READ_BYTES).await {
+        let bytes = match read_bytes(checked, MAX_FILE_READ_BYTES).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return ToolResult::error_with_kind(
@@ -377,29 +375,27 @@ impl Tool for EditTool {
             Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
         };
 
-        let raw_content =
-            match read_bytes(checked.clone(), MAX_EDIT_BYTES)
-                .await
-                .and_then(|bytes| {
-                    String::from_utf8(bytes).map_err(|error| {
-                        io::Error::new(io::ErrorKind::InvalidData, error.utf8_error())
-                    })
-                }) {
-                Ok(content) => content,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return ToolResult::error_with_kind(
-                        ToolErrorKind::NotFound,
-                        format!("File not found: {path}"),
-                    );
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-                    return ToolResult::error_with_kind(
-                        ToolErrorKind::InvalidInput,
-                        format!("Failed to read file: {error}"),
-                    );
-                }
-                Err(error) => return ToolResult::error(format!("Failed to read file: {error}")),
-            };
+        let raw_content = match read_bytes(checked.clone(), MAX_FILE_READ_BYTES)
+            .await
+            .and_then(|bytes| {
+                String::from_utf8(bytes)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+            }) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return ToolResult::error_with_kind(
+                    ToolErrorKind::NotFound,
+                    format!("File not found: {path}"),
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                return ToolResult::error_with_kind(
+                    ToolErrorKind::InvalidInput,
+                    format!("Failed to read file: {error}"),
+                );
+            }
+            Err(error) => return ToolResult::error(format!("Failed to read file: {error}")),
+        };
 
         let (bom, content_without_bom) = strip_bom(&raw_content);
         let original_ending = detect_line_ending(content_without_bom);
@@ -452,14 +448,14 @@ pub(crate) fn parse_edits(input: &serde_json::Value) -> Result<Vec<EditSpec>, St
 }
 
 fn image_read_result(bytes: &[u8], mime_type: &str) -> ToolResult {
-    const MAX_IMAGE_SIZE: usize = 10 * 1024 * 1024;
-    if bytes.len() > MAX_IMAGE_SIZE {
+    let max_image_size = MAX_FILE_READ_BYTES as usize;
+    if bytes.len() > max_image_size {
         return ToolResult::error_with_kind(
             ToolErrorKind::InvalidInput,
             format!(
                 "Image file too large ({}). Maximum size is {}.",
                 format_size(bytes.len()),
-                format_size(MAX_IMAGE_SIZE)
+                format_size(max_image_size)
             ),
         );
     }
@@ -901,7 +897,7 @@ mod tests {
         let (policy, workspace) = test_policy(dir.path());
         let path = workspace.join("huge.txt");
         let file = std::fs::File::create(&path).expect("create");
-        file.set_len(MAX_READ_BYTES + 1).expect("set length");
+        file.set_len(MAX_FILE_READ_BYTES + 1).expect("set length");
         let read = ReadTool::new(workspace, policy);
         let context = crate::test_support::test_tool_context();
 
@@ -924,7 +920,7 @@ mod tests {
         let (policy, workspace) = test_policy(dir.path());
         let path = workspace.join("huge.txt");
         let file = std::fs::File::create(&path).expect("create");
-        file.set_len(MAX_EDIT_BYTES + 1).expect("set length");
+        file.set_len(MAX_FILE_READ_BYTES + 1).expect("set length");
         let edit = EditTool::new(workspace, policy);
         let context = crate::test_support::test_tool_context();
 

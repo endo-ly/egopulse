@@ -18,6 +18,7 @@ const RELEASE_TAG: Option<&str> = option_env!("EGOPULSE_RELEASE_TAG");
 const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const CHECKSUM_MANIFEST: &str = "SHA256SUMS.txt";
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_CHECKSUM_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// Replaces the installed binary with the latest GitHub release and restarts the
 /// service when it is installed.
@@ -234,16 +235,52 @@ async fn fetch_checksum_manifest(
     client: &reqwest::Client,
     url: &str,
 ) -> Result<String, GatewayError> {
-    client
+    fetch_checksum_manifest_limit(client, url, MAX_CHECKSUM_MANIFEST_BYTES).await
+}
+
+async fn fetch_checksum_manifest_limit(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: u64,
+) -> Result<String, GatewayError> {
+    let mut response = client
         .get(url)
         .send()
         .await
         .map_err(|source| GatewayError::ChecksumFetchFailed { source })?
         .error_for_status()
-        .map_err(|source| GatewayError::ChecksumHttpFailed { source })?
-        .text()
+        .map_err(|source| GatewayError::ChecksumHttpFailed { source })?;
+
+    if let Some(total) = response.content_length().filter(|total| *total > 0)
+        && total > max_bytes
+    {
+        return Err(GatewayError::DownloadTooLarge {
+            size: total,
+            max_bytes,
+        });
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|source| GatewayError::ChecksumReadFailed { source })
+        .map_err(|source| GatewayError::ChecksumReadFailed { source })?
+    {
+        let downloaded = (bytes.len() as u64).checked_add(chunk.len() as u64).ok_or(
+            GatewayError::DownloadTooLarge {
+                size: u64::MAX,
+                max_bytes,
+            },
+        )?;
+        if downloaded > max_bytes {
+            return Err(GatewayError::DownloadTooLarge {
+                size: downloaded,
+                max_bytes,
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn verify_checksum(archive: &[u8], name: &str, manifest: &str) -> Result<(), GatewayError> {
@@ -546,6 +583,39 @@ mod tests {
                 assert!(matches!(
                     result,
                     Err(GatewayError::DownloadTooLarge { max_bytes: 16, .. })
+                ));
+            });
+    }
+
+    #[test]
+    fn checksum_manifest_rejects_oversized_response() {
+        // Arrange
+        let body = "a".repeat(64);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let server = wiremock::MockServer::start().await;
+                wiremock::Mock::given(wiremock::matchers::path("/SHA256SUMS.txt"))
+                    .respond_with(wiremock::ResponseTemplate::new(200).set_body_string(body))
+                    .mount(&server)
+                    .await;
+                let client = reqwest::Client::new();
+
+                // Act
+                let result = fetch_checksum_manifest_limit(
+                    &client,
+                    &format!("{}/SHA256SUMS.txt", server.uri()),
+                    32,
+                )
+                .await;
+
+                // Assert
+                assert!(matches!(
+                    result,
+                    Err(GatewayError::DownloadTooLarge { max_bytes: 32, .. })
                 ));
             });
     }

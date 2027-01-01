@@ -138,13 +138,22 @@ pub(crate) fn validate_url(url: &str, config: &WebFetchConfig) -> Result<Url, Ur
     }
 
     if !config.allow_private_ips
-        && let Ok(ip) = host.parse::<IpAddr>()
+        && let Some(ip) = parse_ip_host(host)
         && is_blocked_ip(ip)
     {
         return Err(UrlValidationError::PrivateIpBlocked(ip.to_string()));
     }
 
     Ok(parsed)
+}
+
+/// Parses an IPv4 or (optionally bracketed) IPv6 host literal into [`IpAddr`].
+fn parse_ip_host(host: &str) -> Option<IpAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().ok()
 }
 
 /// A `reqwest` DNS resolver that rejects resolution to blocked IPs before a
@@ -168,7 +177,7 @@ impl Resolve for ValidatedDnsResolver {
 type DnsBoxError = Box<dyn std::error::Error + Send + Sync>;
 
 async fn lookup_host_addrs(host: &str) -> Result<Vec<SocketAddr>, UrlValidationError> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Some(ip) = parse_ip_host(host) {
         return Ok(vec![SocketAddr::new(ip, 0)]);
     }
     // `lookup_host` requires a port; we use 0 as a placeholder.
@@ -674,6 +683,39 @@ mod tests {
     fn blocks_ipv4_mapped_private() {
         assert!(is_blocked_ip(
             IpAddr::from_str("::ffff:192.168.1.1").unwrap()
+        ));
+    }
+
+    #[test]
+    fn validate_url_blocks_bracketed_ipv6_loopback_immediately() {
+        // Arrange
+        let config = default_config();
+
+        // Act
+        let result = validate_url("https://[::1]/secret", &config);
+
+        // Assert
+        assert!(matches!(
+            result,
+            Err(UrlValidationError::PrivateIpBlocked(ref ip)) if ip == "::1"
+        ));
+    }
+
+    #[test]
+    fn ensure_all_addrs_allowed_rejects_mixed_public_and_private_ips() {
+        // Arrange
+        let addrs = [
+            SocketAddr::new(IpAddr::from_str("93.184.216.34").unwrap(), 443),
+            SocketAddr::new(IpAddr::from_str("127.0.0.1").unwrap(), 443),
+        ];
+
+        // Act
+        let result = ensure_all_addrs_allowed("dual.example", &addrs);
+
+        // Assert
+        assert!(matches!(
+            result,
+            Err(UrlValidationError::PrivateIpBlocked(ref ip)) if ip == "127.0.0.1"
         ));
     }
 }

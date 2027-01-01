@@ -1690,6 +1690,48 @@ mod tests {
         assert!(error.contains("exceeds"), "{error}");
     }
 
+    #[tokio::test]
+    async fn read_limited_body_rejects_oversized_chunked_stream_without_content_length() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Arrange: a chunked HTTP response omits Content-Length so only the
+        // streaming chunk-accumulation check can reject it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+                )
+                .await
+                .expect("write chunked response");
+        });
+        let client = reqwest::Client::new();
+
+        // Act
+        let resp = client
+            .get(format!("http://{addr}/stream"))
+            .send()
+            .await
+            .expect("stream response");
+        assert!(
+            resp.content_length().is_none(),
+            "chunked response must not carry Content-Length"
+        );
+        let error = read_limited_body(resp, 4)
+            .await
+            .expect_err("oversized chunked stream must be rejected");
+        let _ = server.await;
+
+        // Assert
+        assert!(error.contains("exceeds"), "{error}");
+    }
+
     #[test]
     fn parse_discord_chat_id_accepts_raw_and_prefixed_values() {
         assert_eq!(parse_discord_chat_id("12345").expect("raw chat id"), 12345);

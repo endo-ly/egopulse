@@ -858,8 +858,17 @@ async fn download_and_save(
     filename: &str,
     workspace_dir: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
+    download_and_save_with_limit(bot, file_id, filename, workspace_dir, MAX_ATTACHMENT_BYTES).await
+}
+
+async fn download_and_save_with_limit(
+    bot: &Bot,
+    file_id: FileId,
+    filename: &str,
+    workspace_dir: &Path,
+    max_bytes: usize,
+) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     let tg_file = bot.get_file(file_id).await?;
-    let max_bytes = MAX_ATTACHMENT_BYTES;
     if usize::try_from(tg_file.size).map_or(true, |size| size > max_bytes) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1767,6 +1776,96 @@ mod tests {
         // Assert: the slash command never reached the Telegram API.
         let requests = server.received_requests().await.expect("requests");
         assert!(requests.is_empty(), "unexpected requests: {requests:?}");
+    }
+
+    #[tokio::test]
+    async fn download_and_save_rejects_oversized_metadata_before_downloading_file() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Arrange
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bottoken/GetFile"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "file_id": "f1",
+                    "file_unique_id": "u1",
+                    "file_size": 100,
+                    "file_path": "docs/large.bin"
+                }
+            })))
+            .mount(&server)
+            .await;
+        let bot = Bot::new("token")
+            .set_api_url(reqwest::Url::parse(&format!("{}/", server.uri())).expect("mock api url"));
+        let workspace = tempfile::tempdir().expect("tempdir");
+
+        // Act
+        let err = download_and_save_with_limit(
+            &bot,
+            FileId("f1".to_string()),
+            "large.bin",
+            workspace.path(),
+            16,
+        )
+        .await
+        .expect_err("oversized file_size must fail before file download");
+
+        // Assert
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1, "must not request file download");
+        assert_eq!(requests[0].url.path(), "/bottoken/GetFile");
+    }
+
+    #[tokio::test]
+    async fn download_and_save_rejects_streaming_body_over_limit() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Arrange: metadata claims small size, but the actual file payload
+        // exceeds the limit.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/bottoken/GetFile"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "ok": true,
+                "result": {
+                    "file_id": "f2",
+                    "file_unique_id": "u2",
+                    "file_size": 8,
+                    "file_path": "sneaky.bin"
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/file/bottoken/sneaky.bin"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(vec![b'z'; 32]))
+            .mount(&server)
+            .await;
+        let bot = Bot::new("token")
+            .set_api_url(reqwest::Url::parse(&format!("{}/", server.uri())).expect("mock api url"));
+        let workspace = tempfile::tempdir().expect("tempdir");
+
+        // Act
+        let err = download_and_save_with_limit(
+            &bot,
+            FileId("f2".to_string()),
+            "sneaky.bin",
+            workspace.path(),
+            16,
+        )
+        .await
+        .expect_err("oversized downloaded payload must fail");
+
+        // Assert
+        assert!(err.to_string().contains("exceeds"), "{err}");
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 2, "must have fetched both GetFile and file");
+        assert!(!workspace.path().join("media").exists());
     }
 
     // --- BotChainState tests ---

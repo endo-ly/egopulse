@@ -478,11 +478,6 @@ mod tests {
         assert!(tool.is_read_only());
     }
 
-    #[test]
-    fn http_clients_for_private_and_public_fetches_are_distinct_instances() {
-        assert!(!std::ptr::eq(http_client(false), http_client(true)));
-    }
-
     #[tokio::test]
     async fn http_clients_enforce_and_allow_private_ip_connections() {
         // Arrange

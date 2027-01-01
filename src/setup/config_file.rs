@@ -175,6 +175,12 @@ pub(super) fn save(
             Err(ConfigError::ConfigParseFailed { .. }) if existing.replace_unreadable => {
                 blank_config()
             }
+            Err(ConfigError::ConfigReadFailed { source, .. })
+                if existing.replace_unreadable
+                    && source.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                blank_config()
+            }
             Err(error) => {
                 return Err(SetupWizardError::Save(format!(
                     "failed to load existing config: {error}"
@@ -728,6 +734,25 @@ channels:
         // Assert
         let backup = backup.expect("backup");
         assert_eq!(fs::read_to_string(backup).expect("read backup"), invalid);
+        assert!(Config::load(Some(&config_path)).is_ok());
+    }
+
+    #[test]
+    fn replacement_mode_backs_up_and_replaces_non_utf8_config() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("egopulse.config.yaml");
+        let invalid_bytes = [0xffu8, 0xfe, 0xfd];
+        fs::write(&config_path, invalid_bytes).expect("write invalid utf8 config");
+        let mut existing = ExistingConfig::for_replacement();
+        existing.state_root = Some(dir.path().join("state").to_string_lossy().into_owned());
+
+        // Act
+        let backup = save(&inputs("Partner", "openai"), &existing, &config_path).expect("save");
+
+        // Assert
+        let backup = backup.expect("backup");
+        assert_eq!(fs::read(backup).expect("read backup"), invalid_bytes);
         assert!(Config::load(Some(&config_path)).is_ok());
     }
 

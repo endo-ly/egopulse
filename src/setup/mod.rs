@@ -78,8 +78,26 @@ fn load_existing(
     terminal: &dyn Terminal,
     config_path: &Path,
 ) -> Result<ExistingConfig, SetupWizardError> {
-    let Ok(yaml) = fs::read_to_string(config_path) else {
-        return Ok(ExistingConfig::default());
+    let yaml = match fs::read_to_string(config_path) {
+        Ok(yaml) => yaml,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExistingConfig::default());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            terminal.print(&format!(
+                "WARNING: Failed to read existing config as UTF-8: {error}"
+            ));
+            return if terminal.confirm("Continue with empty defaults?", false)? {
+                Ok(ExistingConfig::for_replacement())
+            } else {
+                Err(SetupWizardError::Aborted)
+            };
+        }
+        Err(error) => {
+            return Err(SetupWizardError::Save(format!(
+                "failed to read existing config: {error}"
+            )));
+        }
     };
     match ExistingConfig::parse(&yaml) {
         Ok(existing) => Ok(existing),
@@ -895,6 +913,48 @@ channels:
         let untouched = fs::read_to_string(config_path(&declined_home)).expect("read config");
         assert_eq!(untouched, BROKEN);
         accepted.expect("wizard succeeds");
+        saved_config(&accepted_home);
+    }
+
+    #[test]
+    fn non_utf8_config_prompts_before_replacement() {
+        // Arrange: write invalid UTF-8 bytes to the config file.
+        let declined_home = tempfile::tempdir().expect("tempdir");
+        let declined_path = config_path(&declined_home);
+        fs::create_dir_all(declined_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&declined_path, [0xff, 0xfe, 0xfd]).expect("write invalid utf8");
+        let decline_terminal =
+            ScriptedTerminal::new(vec![("Continue with empty defaults", Confirm(false))]);
+
+        let accepted_home = tempfile::tempdir().expect("tempdir");
+        let accepted_path = config_path(&accepted_home);
+        fs::create_dir_all(accepted_path.parent().expect("parent")).expect("mkdir");
+        fs::write(&accepted_path, [0xff, 0xfe, 0xfd]).expect("write invalid utf8");
+        let accept_terminal = ScriptedTerminal::new(
+            [
+                vec![("Continue with empty defaults", Confirm(true))],
+                answers("Partner"),
+                vec![("Save configuration", Confirm(true))],
+            ]
+            .into_iter()
+            .flatten(),
+        );
+
+        // Act
+        let declined = {
+            let _env = EnvVarGuard::set("HOME", declined_home.path());
+            run_wizard(&decline_terminal, &declined_path)
+        };
+        let accepted = {
+            let _env = EnvVarGuard::set("HOME", accepted_home.path());
+            run_wizard(&accept_terminal, &accepted_path)
+        };
+
+        // Assert
+        assert!(matches!(declined, Err(SetupWizardError::Aborted)));
+        assert!(decline_terminal.output().contains("WARNING"));
+        assert_eq!(fs::read(&declined_path).expect("read"), [0xff, 0xfe, 0xfd]);
+        accepted.expect("wizard succeeds after consent");
         saved_config(&accepted_home);
     }
 

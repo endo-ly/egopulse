@@ -1518,6 +1518,86 @@ mod tests {
         manager.shutdown().await;
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn prepared_mcp_call_does_not_hold_manager_lock_while_running() {
+        // Arrange: a stdio MCP server that records when tools/call begins and
+        // sleeps briefly so the caller can acquire a write lock mid-flight.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_root = dir.path().join(".egopulse");
+        let workspace = state_root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let started_marker = dir.path().join("call_started");
+        let slow_server = dir.path().join("slow_mcp.py");
+        std::fs::write(
+            &slow_server,
+            r#"import json, pathlib, sys, time
+marker = pathlib.Path(sys.argv[1])
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    m = msg["method"]
+    if m == "initialize":
+        res = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "slow", "version": "1"}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "slow", "description": "slow", "inputSchema": {"type": "object", "properties": {}}}]}
+    elif m == "tools/call":
+        marker.write_text("started")
+        time.sleep(0.3)
+        res = {"content": [{"type": "text", "text": "slow:ok"}], "isError": False}
+    else:
+        raise RuntimeError(m)
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}), flush=True)
+"#,
+        )
+        .expect("write slow server");
+        let servers = serde_json::json!({"mcpServers": {
+            "slow": {"transport": "stdio", "command": "python3", "args": [slow_server, &started_marker]},
+        }});
+        std::fs::write(state_root.join("mcp.json"), servers.to_string()).expect("write mcp.json");
+        let _home = EnvVarGuard::set("HOME", dir.path());
+
+        let manager = std::sync::Arc::new(tokio::sync::RwLock::new(
+            McpManager::new(&workspace, DotenvFile::default())
+                .await
+                .expect("manager"),
+        ));
+
+        // Act: resolve under the read lock, drop the guard, run call_tool in a
+        // task, wait until the server is mid-call, and acquire a write lock.
+        let prepared = {
+            let guard = manager.read().await;
+            guard
+                .resolve_tool_execution("mcp_slow_slow", &McpScope::all())
+                .expect("prepared call")
+        };
+        let call_handle =
+            tokio::spawn(async move { prepared.call_tool(serde_json::json!({})).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started_marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "slow MCP tool call never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !call_handle.is_finished(),
+            "call must still be in flight when testing write lock acquisition"
+        );
+        let write_guard = tokio::time::timeout(Duration::from_millis(100), manager.write())
+            .await
+            .expect("write lock must not be blocked by an in-flight MCP tool call");
+        drop(write_guard);
+
+        // Assert
+        let output = call_handle.await.expect("join").expect("call_tool");
+        assert_eq!(output, "slow:ok");
+        manager.write().await.shutdown().await;
+    }
+
     #[test]
     fn colliding_tool_names_are_disambiguated_deterministically() {
         // Arrange: both pairs sanitize to `mcp_a_b_c`.
