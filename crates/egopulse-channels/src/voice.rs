@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
+use egopulse_core::config::AgentId;
 use egopulse_core::conversation::SurfaceContext;
 use egopulse_core::ports::channel::ChannelAdapter;
 use egopulse_runtime::turn::TurnContext;
@@ -197,6 +198,13 @@ async fn process_request(
         "agent_id",
     )
     .map_err(validation_error_response)?;
+    if !is_known_agent(config, &agent_id) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_agent_id",
+            "agent_id is not configured",
+        ));
+    }
     let source = request.source.as_deref().unwrap_or("unknown").trim();
     let surface_thread = format!("{surface}:{session_key}");
     let trace_id = Uuid::new_v4().to_string();
@@ -240,6 +248,11 @@ async fn process_request(
     })
 }
 
+fn is_known_agent(config: &egopulse_core::config::Config, agent_id: &str) -> bool {
+    let agent_id = AgentId::new(agent_id);
+    agent_id == config.default_agent || config.agents.contains_key(&agent_id)
+}
+
 fn normalized_component(
     value: Option<&str>,
     fallback: &str,
@@ -277,5 +290,54 @@ mod tests {
             normalized_component(Some(" stackchan "), "voice", "surface").unwrap(),
             "stackchan"
         );
+    }
+
+    #[test]
+    fn voice_agent_must_be_default_or_configured() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8 state root"));
+        config.default_agent = AgentId::new("default");
+        config.agents.insert(
+            AgentId::new("lyre"),
+            egopulse_core::config::AgentConfig::default(),
+        );
+
+        // Act / Assert
+        assert!(is_known_agent(&config, "default"));
+        assert!(is_known_agent(&config, "LYRE"));
+        assert!(!is_known_agent(&config, "missing"));
+    }
+
+    #[tokio::test]
+    async fn voice_turn_rejects_unknown_agent_id() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8 state root"));
+        let state =
+            egopulse_runtime::test_support::build_state_with_config(config, None, None, None, None);
+        let request = VoiceTurnRequest {
+            text: "hello".to_string(),
+            surface: None,
+            session_key: None,
+            user_id: None,
+            source: None,
+            agent_id: Some("missing".to_string()),
+        };
+
+        // Act
+        let response = process_request(&state, request)
+            .await
+            .expect_err("unknown agent must be rejected");
+
+        // Assert
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(payload["error"], "invalid_agent_id");
     }
 }

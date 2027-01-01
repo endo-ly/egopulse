@@ -53,6 +53,7 @@ function setup(
     sessionKey?: string;
     onSessionAccepted?: (sessionKey: string, sourceSessionKey: string) => void;
     onSessionResolved?: (sessionKey: string) => void;
+    onDone?: () => void;
   } = {},
 ) {
   const initialProps = {
@@ -65,6 +66,7 @@ function setup(
       ? { onSessionAccepted: options.onSessionAccepted }
       : {}),
     onSessionResolved: options.onSessionResolved,
+    ...(options.onDone ? { onDone: options.onDone } : {}),
   };
   return renderHook((props) => useChatTransport(props ?? initialProps), {
     initialProps,
@@ -870,6 +872,87 @@ describe("useChatTransport reconnect", () => {
     expect(isWaitingForAssistant(result.current.state)).toBe(false);
     expect(onSessionAccepted).toHaveBeenCalledWith("chat:42", "s1");
     expect(onSessionResolved).not.toHaveBeenCalled();
+  });
+
+  it("chat_transport_finishes_background_run_after_leaving_session", async () => {
+    const onDone = vi.fn();
+    const onSessionAccepted = vi.fn();
+    const onSessionResolved = vi.fn();
+    const { result, ws, rerender } = await connectOpen({
+      sessionKey: "s1",
+      onDone,
+      onSessionAccepted,
+      onSessionResolved,
+    });
+
+    let pending!: Promise<string | null>;
+    await act(async () => {
+      pending = result.current.sendMessage("hello", "draft-1");
+    });
+    const rpcId = lastSentChat(ws).id;
+    await act(async () => {
+      ws.receive({
+        type: "res",
+        id: rpcId,
+        ok: true,
+        payload: { runId: "run-a" },
+      });
+      await pending;
+    });
+
+    // The user leaves for s2 before the run completes.
+    act(() => {
+      rerender({
+        sessionKey: "s2",
+        agentId: "default",
+        authToken: "token",
+        onAuthRequired: vi.fn(),
+        onError: vi.fn(),
+        onSessionAccepted,
+        onSessionResolved,
+        onDone,
+      });
+    });
+    const invalidate = vi.mocked(invalidateQueries);
+    invalidate.mockClear();
+
+    // Act: the run finishes with the canonical session it never reported.
+    act(() => {
+      ws.receive({
+        type: "event",
+        event: "chat",
+        payload: {
+          runId: "run-a",
+          sessionKey: "chat:42",
+          seq: 1,
+          state: "done",
+          terminal: true,
+          message: assistantMessage("turn:a:assistant:1", "Hi"),
+        },
+      });
+    });
+
+    // Assert: the background run still reports its canonical session, refetches,
+    // and fires completion without touching the displayed session.
+    expect(result.current.state.messages).toHaveLength(0);
+    expect(onSessionAccepted).toHaveBeenCalledWith("chat:42", "s1");
+    expect(onSessionResolved).not.toHaveBeenCalled();
+    expect(onDone).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenCalledWith("sessions");
+    expect(invalidate).toHaveBeenCalledWith("history");
+
+    // The terminal run is no longer tracked, so a reconnect does not resubscribe.
+    act(() => ws.close());
+    await act(async () => {
+      vi.advanceTimersByTime(1_000);
+    });
+    const retry = FakeWebSocket.instances[1];
+    act(() => retry.simulateOpen());
+    act(() => retry.receive({ type: "event", event: "connect.challenge" }));
+    act(() => retry.receive({ type: "res", id: "connect", ok: true }));
+    expect(
+      retry.sent.some((sent) => sent.includes('"run.subscribe"')),
+    ).toBe(false);
   });
 
   it("chat_transport_resolves_the_canonical_session_on_ack_and_keeps_streaming", async () => {

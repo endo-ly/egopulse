@@ -73,4 +73,66 @@ describe("useAgentAvatars", () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:2");
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps_retained_urls_and_revokes_once_on_unmount", async () => {
+    const fetchMock = vi.fn(
+      async () => new Response(new Blob(["img"], { type: "image/png" })),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { result, rerender, unmount } = renderHook(
+      ({ authToken }) =>
+        useAgentAvatars([agent({ avatar_url: "/api/agents/lyre/avatar?v=1" })], authToken),
+      { initialProps: { authToken: "token" } },
+    );
+    await waitFor(() => expect(result.current["lyre"]).toBe("blob:1"));
+
+    rerender({ authToken: "token-2" });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(result.current["lyre"]).toBe("blob:1");
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+
+    unmount();
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:1");
+  });
+
+  it("aborts_in_flight_fetches_and_revokes_partial_urls_on_unmount", async () => {
+    const signals: AbortSignal[] = [];
+    let resolveSecond!: (response: Response) => void;
+    const fetchMock = vi.fn((path: string, init?: RequestInit) => {
+      const signal = init?.signal as AbortSignal;
+      signals.push(signal);
+      if (path.includes("lyre")) {
+        return Promise.resolve(
+          new Response(new Blob(["img"], { type: "image/png" })),
+        );
+      }
+      return new Promise<Response>((resolve, reject) => {
+        resolveSecond = resolve;
+        signal.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { unmount } = renderHook(() =>
+      useAgentAvatars(
+        [
+          agent({ avatar_url: "/api/agents/lyre/avatar?v=1" }),
+          agent({ id: "ace", label: "Ace", avatar_url: "/api/agents/ace/avatar?v=1" }),
+        ],
+        "token",
+      ),
+    );
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    unmount();
+    resolveSecond(new Response(new Blob(["img"], { type: "image/png" })));
+
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:1");
+  });
 });

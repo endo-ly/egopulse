@@ -310,10 +310,14 @@ pub(super) async fn resolve_send_request(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         match chat_info {
-            Some(info) => (
-                format!("chat:{chat_id}"),
-                surface_context_from_chat_info(info, actor),
-            ),
+            Some(info) => {
+                let snapshot = state.turn.config_manager.current_blocking();
+                ensure_web_send_allowed(&snapshot.config, &info)?;
+                (
+                    format!("chat:{chat_id}"),
+                    surface_context_from_chat_info(info, actor),
+                )
+            }
             None => {
                 resolve_new_web_session(state, raw_session_key, request.agent_id.as_deref(), actor)
                     .await?
@@ -345,6 +349,40 @@ fn parse_web_message_id(raw: Option<&str>) -> Result<String, ()> {
     let uuid_part = id.strip_prefix("web:").ok_or(())?;
     Uuid::parse_str(uuid_part).map_err(|_| ())?;
     Ok(id.to_string())
+}
+
+fn ensure_web_send_allowed(
+    config: &egopulse_core::config::Config,
+    info: &egopulse_storage::storage::ChatInfo,
+) -> Result<(), (StatusCode, String)> {
+    if !matches!(info.channel.as_str(), "discord" | "telegram") {
+        return Ok(());
+    }
+    let thread = SurfaceContext::surface_thread_from_session_key(
+        &info.channel,
+        &info.external_chat_id,
+        &info.agent_id,
+    );
+    let secret = match info.channel.as_str() {
+        "discord" => thread
+            .parse::<u64>()
+            .ok()
+            .and_then(|id| config.discord_channels().get(&id).map(|c| c.secret))
+            .unwrap_or(false),
+        "telegram" => thread
+            .parse::<i64>()
+            .ok()
+            .and_then(|id| config.telegram_channels().get(&id).map(|c| c.secret))
+            .unwrap_or(false),
+        _ => false,
+    };
+    if secret {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "secret channel conversations cannot be sent from the web UI".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn surface_context_from_chat_info(
@@ -847,16 +885,13 @@ fn spawn_observed_run_publisher(
 mod tests {
     use super::*;
 
-    fn test_web_state_with_agents(dir: &tempfile::TempDir) -> WebState {
+    fn test_web_state_with_config(
+        dir: &tempfile::TempDir,
+        configure: impl FnOnce(&mut egopulse_core::config::Config),
+    ) -> WebState {
         let state_root = dir.path().to_string_lossy().to_string();
         let mut config = egopulse_core::test_support::test_config(&state_root);
-        config.agents.insert(
-            egopulse_core::config::AgentId::new("ace"),
-            egopulse_core::config::AgentConfig {
-                label: "Ace".to_string(),
-                ..Default::default()
-            },
-        );
+        configure(&mut config);
         let app_state =
             egopulse_runtime::test_support::build_state_with_config(config, None, None, None, None);
         WebState {
@@ -868,6 +903,131 @@ mod tests {
             active_ws_connections: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             push: crate::web::push::test_transport(),
         }
+    }
+
+    fn test_web_state_with_agents(dir: &tempfile::TempDir) -> WebState {
+        test_web_state_with_config(dir, |config| {
+            config.agents.insert(
+                egopulse_core::config::AgentId::new("ace"),
+                egopulse_core::config::AgentConfig {
+                    label: "Ace".to_string(),
+                    ..Default::default()
+                },
+            );
+        })
+    }
+
+    #[tokio::test]
+    async fn secret_discord_chat_send_is_forbidden() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_web_state_with_config(&dir, |config| {
+            config.channels.insert(
+                egopulse_core::config::ChannelName::new("discord"),
+                egopulse_core::config::ChannelConfig {
+                    discord_channels: Some(std::collections::HashMap::from([(
+                        123u64,
+                        egopulse_core::config::DiscordChannelConfig {
+                            secret: true,
+                            ..Default::default()
+                        },
+                    )])),
+                    ..Default::default()
+                },
+            );
+        });
+        let chat_id = state
+            .turn
+            .db
+            .resolve_or_create_chat_id("discord", "discord:123:agent:default", "discord", "default")
+            .expect("create discord chat");
+        let request = SendRequest {
+            session_key: Some(format!("chat:{chat_id}")),
+            message: "hello".to_string(),
+            agent_id: None,
+            message_id: Some("web:dddddddd-dddd-dddd-dddd-dddddddddddd".to_string()),
+        };
+
+        // Act
+        let error = resolve_send_request(&state, &request, WEB_ACTOR)
+            .await
+            .expect_err("secret discord chat must be rejected");
+
+        // Assert
+        assert_eq!(error.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn secret_telegram_chat_send_is_forbidden_and_normal_chat_is_allowed() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_web_state_with_config(&dir, |config| {
+            config.channels.insert(
+                egopulse_core::config::ChannelName::new("telegram"),
+                egopulse_core::config::ChannelConfig {
+                    telegram_channels: Some(std::collections::HashMap::from([
+                        (
+                            -100i64,
+                            egopulse_core::config::TelegramChatConfig {
+                                secret: true,
+                                ..Default::default()
+                            },
+                        ),
+                        (
+                            -200i64,
+                            egopulse_core::config::TelegramChatConfig {
+                                secret: false,
+                                ..Default::default()
+                            },
+                        ),
+                    ])),
+                    ..Default::default()
+                },
+            );
+        });
+        let secret_chat_id = state
+            .turn
+            .db
+            .resolve_or_create_chat_id(
+                "telegram",
+                "telegram:-100:agent:default",
+                "telegram",
+                "default",
+            )
+            .expect("create secret telegram chat");
+        let normal_chat_id = state
+            .turn
+            .db
+            .resolve_or_create_chat_id(
+                "telegram",
+                "telegram:-200:agent:default",
+                "telegram",
+                "default",
+            )
+            .expect("create normal telegram chat");
+        let secret_request = SendRequest {
+            session_key: Some(format!("chat:{secret_chat_id}")),
+            message: "hello".to_string(),
+            agent_id: None,
+            message_id: Some("web:dddddddd-dddd-dddd-dddd-dddddddddddd".to_string()),
+        };
+        let normal_request = SendRequest {
+            session_key: Some(format!("chat:{normal_chat_id}")),
+            message: "hello".to_string(),
+            agent_id: None,
+            message_id: Some("web:dddddddd-dddd-dddd-dddd-dddddddddddd".to_string()),
+        };
+
+        // Act / Assert
+        let error = resolve_send_request(&state, &secret_request, WEB_ACTOR)
+            .await
+            .expect_err("secret telegram chat must be rejected");
+        assert_eq!(error.0, StatusCode::FORBIDDEN);
+
+        let resolved = resolve_send_request(&state, &normal_request, WEB_ACTOR)
+            .await
+            .expect("normal telegram chat should be allowed");
+        assert_eq!(resolved.session_key, format!("chat:{normal_chat_id}"));
     }
 
     #[tokio::test]

@@ -14,7 +14,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use reqwest::multipart::{Form, Part};
 use serde_json::json;
-use serenity::builder::{CreateAllowedMentions, CreateMessage};
+use serenity::builder::{CreateAllowedMentions, CreateInteractionResponseFollowup, CreateMessage};
 use serenity::model::application::Command;
 use serenity::model::channel::Message;
 use serenity::model::gateway::Ready;
@@ -806,10 +806,19 @@ impl Handler {
     /// メッセージの添付ファイルをダウンロードしてローカルに保存する。
     async fn save_attachments(&self, workspace_dir: &Path, msg: &Message) -> Vec<PathBuf> {
         let mut saved_paths = Vec::new();
+        let max_bytes = crate::media::MAX_INBOUND_FILE_BYTES;
         for attachment in &msg.attachments {
+            if usize::try_from(attachment.size).map_or(true, |size| size > max_bytes) {
+                warn!(
+                    filename = %attachment.filename,
+                    size = attachment.size,
+                    "attachment exceeds inbound size limit; skipping"
+                );
+                continue;
+            }
             match self.http_client.get(attachment.url.as_str()).send().await {
                 Ok(resp) => match resp.error_for_status() {
-                    Ok(resp) => match resp.bytes().await {
+                    Ok(resp) => match read_limited_body(resp, max_bytes).await {
                         Ok(bytes) => match crate::media::save_inbound_file(
                             workspace_dir,
                             &attachment.filename,
@@ -870,16 +879,6 @@ impl Handler {
         }
 
         let thread = channel_id.to_string();
-        let Some(route_agent_id) = route.agent_id().map(ToString::to_string) else {
-            return;
-        };
-
-        if self
-            .process_text_slash_command(ctx, msg, &channels, &thread, &route_agent_id, &text)
-            .await
-        {
-            return;
-        }
 
         let decision = self.should_process_message(
             &channels,
@@ -896,6 +895,15 @@ impl Handler {
             }
             ReceiveDecision::Accept { reset_chain: false } => {}
             ReceiveDecision::Reject => return,
+        }
+
+        if let Some(agent_id) = route.response_agent_id()
+            && egopulse_runtime::slash_commands::is_slash_command(&text)
+            && self
+                .process_text_slash_command(ctx, msg, &channels, &thread, agent_id, &text)
+                .await
+        {
+            return;
         }
 
         let is_multi_agent = channels.get(&channel_id).is_some_and(|c| c.multi_agent);
@@ -1097,14 +1105,29 @@ impl Handler {
             }
         };
 
+        let mut chunks = split_interaction_response(&response_text).into_iter();
+        let Some(first_chunk) = chunks.next() else {
+            return;
+        };
         if let Err(e) = cmd
             .edit_response(
                 &ctx.http,
-                serenity::builder::EditInteractionResponse::new().content(response_text),
+                serenity::builder::EditInteractionResponse::new().content(first_chunk),
             )
             .await
         {
             tracing::warn!("Discord: failed to edit interaction response: {e}");
+        }
+        for chunk in chunks {
+            if let Err(e) = cmd
+                .create_followup(
+                    &ctx.http,
+                    CreateInteractionResponseFollowup::new().content(chunk),
+                )
+                .await
+            {
+                tracing::warn!("Discord: failed to create interaction followup: {e}");
+            }
         }
     }
 }
@@ -1235,6 +1258,34 @@ fn parse_discord_agent_id(external_chat_id: &str) -> Option<&str> {
     } else {
         Some(agent_id)
     }
+}
+
+/// Discord の Interaction 応答をメッセージ長上限で分割する。
+fn split_interaction_response(response_text: &str) -> Vec<String> {
+    split_text(response_text, DISCORD_MAX_MESSAGE_LEN)
+}
+
+/// 添付ファイルのレスポンスボディを上限付きで読み取る。
+async fn read_limited_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("failed to read attachment body: {e}"))?
+    {
+        let next_len = bytes.len().saturating_add(chunk.len());
+        if next_len > max_bytes {
+            return Err(format!(
+                "attachment exceeds the {} MiB limit",
+                max_bytes / (1024 * 1024)
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 /// Discord Interaction のコマンド名と引数を handle_slash_command が
@@ -1548,6 +1599,64 @@ mod tests {
         let over_limit = format!("{within_limit}a");
         let error = validate_attachment_text(&over_limit).expect_err("over-limit text");
         assert!(error.contains("2000-character limit"));
+    }
+
+    #[test]
+    fn interaction_response_splits_at_message_limit_and_handles_empty() {
+        // Arrange / Act
+        let empty = split_interaction_response("");
+        let exact = split_interaction_response(&"a".repeat(DISCORD_MAX_MESSAGE_LEN));
+        let long_text = "a".repeat(DISCORD_MAX_MESSAGE_LEN + 1);
+        let split = split_interaction_response(&long_text);
+
+        // Assert
+        assert_eq!(empty, vec!["".to_string()]);
+        assert_eq!(exact.len(), 1);
+        assert_eq!(split.len(), 2);
+        assert_eq!(split[0].chars().count(), DISCORD_MAX_MESSAGE_LEN);
+        assert_eq!(split[1].chars().count(), 1);
+        assert_eq!(split.concat(), long_text);
+    }
+
+    #[tokio::test]
+    async fn read_limited_body_rejects_oversized_response() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Arrange
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/exact"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abcd".to_vec()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/over"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"abcde".to_vec()))
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+
+        // Act / Assert
+        let exact = client
+            .get(format!("{}/exact", server.uri()))
+            .send()
+            .await
+            .expect("exact response");
+        assert_eq!(
+            read_limited_body(exact, 4).await.expect("exact limit"),
+            b"abcd"
+        );
+
+        let over = client
+            .get(format!("{}/over", server.uri()))
+            .send()
+            .await
+            .expect("over response");
+        let error = read_limited_body(over, 4)
+            .await
+            .expect_err("oversized body must be rejected");
+        assert!(error.contains("exceeds"), "{error}");
     }
 
     #[test]
@@ -2089,21 +2198,40 @@ mod tests {
     }
 
     #[test]
-    fn text_slash_command_keeps_existing_pre_mention_behavior() {
-        let handler = test_handler_with_bot_id(HashMap::new(), 9999);
-
-        // Bot messages are rejected by sender-type judgment regardless of content
+    fn slash_command_gate_requires_respond_route_and_receive_acceptance() {
+        // Arrange / Act / Assert: ObserveOnly retains an agent for the channel
+        // log but must never be used as a slash-command responder.
+        let observe_handler = test_handler_with_agents(
+            channels(&[(100, &["lyre"], true, true)]),
+            9999,
+            "main",
+            "developer",
+            agents(&[("lyre", Some("main"))]),
+        );
+        let observe_snapshot = snapshot(&observe_handler);
+        let observe_channels = Handler::channels(&observe_snapshot);
+        let observe_route =
+            observe_handler.route_message(&observe_snapshot, &observe_channels, 100, false, false);
         assert_eq!(
-            should_process(&handler, 1111, true, false, 100, false),
+            observe_route,
+            RouteDecision::ObserveOnly {
+                agent_id: "lyre".to_string()
+            }
+        );
+        assert_eq!(observe_route.response_agent_id(), None);
+
+        let mention_handler = test_handler_with_bot_id(channels(&[(100, &[], false, true)]), 9999);
+        assert_eq!(
+            should_process(&mention_handler, 1000, false, false, 100, false),
             ReceiveDecision::Reject
         );
-
-        // Slash commands are recognized independently and processed
-        // before should_process_message in the Handler::message() flow
+        assert_eq!(
+            should_process(&mention_handler, 1111, true, false, 100, false),
+            ReceiveDecision::Reject
+        );
         assert!(egopulse_runtime::slash_commands::is_slash_command(
             "/status"
         ));
-        assert!(egopulse_runtime::slash_commands::is_slash_command("/new"));
     }
 
     #[test]

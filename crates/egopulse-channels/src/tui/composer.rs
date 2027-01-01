@@ -464,9 +464,10 @@ impl Composer {
             self.lines[self.cursor.line].replace_range(start_byte..end_byte, "");
             self.cursor.column = start;
         } else if self.cursor.line > 0 {
-            self.lines.remove(self.cursor.line);
+            let current = self.lines.remove(self.cursor.line);
             self.cursor.line -= 1;
             self.cursor.column = self.lines[self.cursor.line].chars().count();
+            self.lines[self.cursor.line].push_str(&current);
         }
     }
 
@@ -655,6 +656,20 @@ mod tests {
 
         // Assert
         assert_eq!(composer.text(), "");
+    }
+
+    #[test]
+    fn kill_word_joins_deleted_line_with_previous_line() {
+        // Arrange
+        let mut composer = Composer::with_text("hello\nworld");
+        composer.handle(key(KeyCode::Home, KeyModifiers::NONE));
+
+        // Act
+        composer.handle(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+
+        // Assert
+        assert_eq!(composer.text(), "helloworld");
+        assert_eq!(composer.cursor(), Cursor { line: 0, column: 5 });
     }
 
     #[test]

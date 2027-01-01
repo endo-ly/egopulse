@@ -29,7 +29,7 @@ use egopulse_core::conversation::{ConversationScope, SurfaceContext};
 use egopulse_core::ports::channel::{
     ChannelAdapter, PreparedAttachment, ToolProgressHandle, ToolProgressSink,
 };
-use egopulse_core::util::text::{floor_char_boundary, keep_tail, split_text};
+use egopulse_core::util::text::{keep_tail, split_text};
 use egopulse_runtime::slash_commands::{self, SlashCommandOutcome, process_slash_command};
 use egopulse_runtime::turn::TurnContext;
 use egopulse_runtime::turn::intake::{ChannelLogKey, HumanChannelLogMessage};
@@ -37,12 +37,19 @@ use egopulse_runtime::turn::intake::{ChannelLogKey, HumanChannelLogMessage};
 /// Telegram メッセージ長制限 (文字数)。
 const TELEGRAM_MAX_MESSAGE_LEN: usize = 4096;
 
-/// Telegram 添付キャプションの最大長 (UTF-8バイト数)。
-const TELEGRAM_MAX_ATTACHMENT_TEXT_BYTES: usize = 1024;
+/// Telegram 添付キャプションの最大長 (UTF-16 コードユニット数)。
+const TELEGRAM_MAX_ATTACHMENT_TEXT_UNITS: usize = 1024;
 
 fn truncate_attachment_text(text: &str) -> &str {
-    let end = floor_char_boundary(text, TELEGRAM_MAX_ATTACHMENT_TEXT_BYTES);
-    &text[..end]
+    let mut units = 0usize;
+    for (index, ch) in text.char_indices() {
+        let next = units + ch.len_utf16();
+        if next > TELEGRAM_MAX_ATTACHMENT_TEXT_UNITS {
+            return &text[..index];
+        }
+        units = next;
+    }
+    text
 }
 
 /// Bot-to-bot 連鎖の最大深さ（チャット単位）。
@@ -798,6 +805,60 @@ async fn send_telegram_multipart(
     }
 }
 
+/// Telegram から受信したファイルを上限付きのメモリバッファに書き込む。
+struct BoundedBuffer {
+    bytes: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl BoundedBuffer {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedBuffer {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let next_len = self.bytes.len().saturating_add(buf.len());
+        if next_len > self.max_bytes {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "attachment exceeds the {} MiB limit",
+                    self.max_bytes / (1024 * 1024)
+                ),
+            )));
+        }
+        self.bytes.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 /// Telegram からファイルをダウンロードし、`workspace/media/inbound/` に保存する。
 async fn download_and_save(
     bot: &Bot,
@@ -807,18 +868,10 @@ async fn download_and_save(
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     let tg_file = bot.get_file(file_id).await?;
 
-    let temp_path = std::env::temp_dir().join(format!(
-        "egopulse-tg-{}",
-        Utc::now().format("%Y%m%d%H%M%S%3f")
-    ));
-    {
-        let mut dst = tokio::fs::File::create(&temp_path).await?;
-        bot.download_file(&tg_file.path, &mut dst).await?;
-    }
-    let bytes = tokio::fs::read(&temp_path).await?;
-    let _ = tokio::fs::remove_file(&temp_path).await;
+    let mut dst = BoundedBuffer::new(crate::media::MAX_INBOUND_FILE_BYTES);
+    bot.download_file(&tg_file.path, &mut dst).await?;
 
-    let saved = crate::media::save_inbound_file(workspace_dir, filename, &bytes)?;
+    let saved = crate::media::save_inbound_file(workspace_dir, filename, &dst.into_bytes())?;
     Ok(saved)
 }
 
@@ -938,6 +991,18 @@ async fn handle_message(
     let thread = raw_chat_id.to_string();
     let context = handler.make_context(&snapshot, &sender_name, &thread, &route_agent_id);
 
+    // メッセージ受信可否判定
+    let author_is_bot = msg.from.as_ref().is_some_and(|u| u.is_bot);
+    let decision =
+        handler.should_process_message(&snapshot, author_is_bot, is_dm, raw_chat_id, mentions_bot);
+    match decision {
+        ReceiveDecision::Accept { reset_chain: true } => {
+            handler.chain_state.reset(raw_chat_id);
+        }
+        ReceiveDecision::Accept { reset_chain: false } => {}
+        ReceiveDecision::Reject => return Ok(()),
+    }
+
     // スラッシュコマンドインターセプト
     if msg.text().is_some()
         && msg.photo().is_none()
@@ -964,18 +1029,6 @@ async fn handle_message(
             }
             SlashCommandOutcome::NotHandled => {}
         }
-    }
-
-    // メッセージ受信可否判定
-    let author_is_bot = msg.from.as_ref().is_some_and(|u| u.is_bot);
-    let decision =
-        handler.should_process_message(&snapshot, author_is_bot, is_dm, raw_chat_id, mentions_bot);
-    match decision {
-        ReceiveDecision::Accept { reset_chain: true } => {
-            handler.chain_state.reset(raw_chat_id);
-        }
-        ReceiveDecision::Accept { reset_chain: false } => {}
-        ReceiveDecision::Reject => return Ok(()),
     }
 
     // Multi-Agent Room で Channel Log に保存
@@ -1483,14 +1536,63 @@ mod tests {
     // --- Media tests ---
 
     #[test]
-    fn telegram_attachment_text_truncates_at_utf8_byte_boundary() {
-        let text = "あ".repeat(342);
+    fn telegram_attachment_text_truncates_at_utf16_unit_boundary() {
+        // Arrange
+        let within_limit = "あ".repeat(TELEGRAM_MAX_ATTACHMENT_TEXT_UNITS);
+        let over_limit = format!("{within_limit}あ");
 
+        // Act / Assert
+        assert_eq!(truncate_attachment_text(&within_limit), within_limit);
+        assert_eq!(
+            truncate_attachment_text(&over_limit),
+            within_limit,
+            "multi-byte BMP characters count as one UTF-16 unit each"
+        );
+    }
+
+    #[test]
+    fn telegram_attachment_text_truncates_before_surrogate_pair() {
+        // Arrange: 1023 ASCII units leave room for one unit, not a surrogate pair.
+        let text = format!("{}😀", "a".repeat(TELEGRAM_MAX_ATTACHMENT_TEXT_UNITS - 1));
+
+        // Act
         let truncated = truncate_attachment_text(&text);
 
-        assert_eq!(truncated, "あ".repeat(341));
-        assert!(truncated.len() <= TELEGRAM_MAX_ATTACHMENT_TEXT_BYTES);
-        assert!(truncated.len() < text.len());
+        // Assert
+        assert_eq!(
+            truncated.chars().count(),
+            TELEGRAM_MAX_ATTACHMENT_TEXT_UNITS - 1
+        );
+        assert_eq!(
+            truncated.encode_utf16().count(),
+            TELEGRAM_MAX_ATTACHMENT_TEXT_UNITS - 1
+        );
+        assert!(!truncated.contains('😀'));
+
+        // Exactly 1024 units including the surrogate pair fits.
+        let fits = format!("{}😀", "a".repeat(TELEGRAM_MAX_ATTACHMENT_TEXT_UNITS - 2));
+        assert_eq!(truncate_attachment_text(&fits), fits);
+    }
+
+    #[tokio::test]
+    async fn bounded_buffer_accepts_exact_limit_and_rejects_overflow() {
+        use tokio::io::AsyncWriteExt;
+
+        // Arrange
+        let mut exact = BoundedBuffer::new(4);
+        let mut overflow = BoundedBuffer::new(4);
+
+        // Act / Assert
+        exact.write_all(b"abcd").await.expect("exact limit fits");
+        assert_eq!(exact.into_bytes(), b"abcd");
+
+        overflow.write_all(b"abc").await.expect("partial write");
+        let error = overflow
+            .write_all(b"de")
+            .await
+            .expect_err("overflow must fail");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(overflow.into_bytes(), b"abc");
     }
 
     // --- Routing tests (Step 6) ---
@@ -1620,6 +1722,50 @@ mod tests {
             should_process(&handler, true, false, -200, false),
             ReceiveDecision::Reject
         );
+    }
+
+    #[tokio::test]
+    async fn handle_message_rejects_bot_slash_command_before_execution() {
+        use wiremock::MockServer;
+
+        // Arrange: a bot message whose chain is already exhausted cannot run a
+        // slash command even though it explicitly mentions this bot.
+        let server = MockServer::start().await;
+        let bot = Bot::new("token")
+            .set_api_url(reqwest::Url::parse(&format!("{}/", server.uri())).expect("mock api url"));
+        let handler = test_handler_with_agents(
+            channels(&[(-100, &["lyre"], false, true)]),
+            "main",
+            "my_bot",
+            "developer",
+            agents(&[("lyre", Some("main"))]),
+        );
+        for _ in 0..BOT_CHAIN_MAX_DEPTH {
+            assert!(handler.chain_state.check_and_increment(-100));
+        }
+        let message: teloxide::types::Message = serde_json::from_value(serde_json::json!({
+            "message_id": 1,
+            "date": 1,
+            "chat": {"id": -100, "type": "supergroup", "title": "Room"},
+            "from": {
+                "id": 42,
+                "is_bot": true,
+                "first_name": "Other",
+                "username": "other_bot"
+            },
+            "text": "/status@my_bot",
+            "entities": [{"type": "bot_command", "offset": 0, "length": 14}]
+        }))
+        .expect("telegram message");
+
+        // Act
+        handle_message(bot, message, Arc::new(handler))
+            .await
+            .expect("ignored message is not an error");
+
+        // Assert: the slash command never reached the Telegram API.
+        let requests = server.received_requests().await.expect("requests");
+        assert!(requests.is_empty(), "unexpected requests: {requests:?}");
     }
 
     // --- BotChainState tests ---

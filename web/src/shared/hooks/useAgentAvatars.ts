@@ -20,6 +20,7 @@ export function useAgentAvatars(
   authToken: string,
 ): Record<string, string> {
   const [avatars, setAvatars] = useState<Record<string, AvatarEntry>>({});
+  const avatarsRef = useRef<Record<string, AvatarEntry>>({});
   const agentsRef = useRef(agents);
   agentsRef.current = agents;
 
@@ -33,9 +34,11 @@ export function useAgentAvatars(
 
   useEffect(() => {
     let cancelled = false;
+    let pendingUrls: string[] = [];
+    const controller = new AbortController();
 
     void (async () => {
-      const previous = avatars;
+      const previous = avatarsRef.current;
       const next: Record<string, AvatarEntry> = {};
       for (const agent of agentsRef.current) {
         if (!agent.avatar_url) continue;
@@ -45,31 +48,54 @@ export function useAgentAvatars(
           continue;
         }
         try {
-          const blob = await apiFetchBlob(agent.avatar_url, authToken);
+          const blob = await apiFetchBlob(
+            agent.avatar_url,
+            authToken,
+            controller.signal,
+          );
           if (cancelled) return;
+          const url = URL.createObjectURL(blob);
+          pendingUrls.push(url);
           next[agent.id] = {
             source: agent.avatar_url,
-            url: URL.createObjectURL(blob),
+            url,
           };
         } catch {
+          if (cancelled) return;
           // Avatar failures are cosmetic; the letter avatar remains.
         }
       }
 
+      if (cancelled) return;
       for (const [agentId, entry] of Object.entries(previous)) {
         if (next[agentId]?.url !== entry.url) {
           URL.revokeObjectURL(entry.url);
         }
       }
-      if (!cancelled) {
-        setAvatars(next);
-      }
+      avatarsRef.current = next;
+      pendingUrls = [];
+      setAvatars(next);
     })();
 
     return () => {
       cancelled = true;
+      controller.abort();
+      for (const url of pendingUrls) {
+        URL.revokeObjectURL(url);
+      }
+      pendingUrls = [];
     };
   }, [avatarKey, authToken]);
+
+  useEffect(
+    () => () => {
+      for (const entry of Object.values(avatarsRef.current)) {
+        URL.revokeObjectURL(entry.url);
+      }
+      avatarsRef.current = {};
+    },
+    [],
+  );
 
   // Stable identity: consumers use this as a memo boundary.
   return useMemo(
