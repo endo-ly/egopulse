@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::SpeechError;
 
 /// Maximum synthesized audio size accepted from any provider (50 MiB).
-pub const MAX_AUDIO_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_AUDIO_BYTES: usize = crate::attachment::MAX_ATTACHMENT_BYTES;
 
 /// A voice selected for one agent: a model file or a provider preset name.
 #[derive(Debug, Clone, PartialEq, Eq)]

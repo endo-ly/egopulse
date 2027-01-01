@@ -199,7 +199,7 @@ async fn process_request(
     )
     .map_err(validation_error_response)?;
     let agent_id = AgentId::new(&raw_agent_id);
-    if !is_known_agent(config, &agent_id) {
+    if !config.is_known_agent(&agent_id) {
         return Err(error(
             StatusCode::BAD_REQUEST,
             "invalid_agent_id",
@@ -250,10 +250,6 @@ async fn process_request(
     })
 }
 
-fn is_known_agent(config: &egopulse_core::config::Config, agent_id: &AgentId) -> bool {
-    agent_id == &config.default_agent || config.agents.contains_key(agent_id)
-}
-
 fn normalized_component(
     value: Option<&str>,
     fallback: &str,
@@ -294,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_agent_must_be_default_or_configured() {
+    fn config_recognizes_unknown_configured_and_case_insensitive_agents() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let mut config =
@@ -306,9 +302,10 @@ mod tests {
         );
 
         // Act / Assert
-        assert!(is_known_agent(&config, &AgentId::new("default")));
-        assert!(is_known_agent(&config, &AgentId::new("LYRE")));
-        assert!(!is_known_agent(&config, &AgentId::new("missing")));
+        assert!(config.is_known_agent(&AgentId::new("default")));
+        assert!(config.is_known_agent(&AgentId::new("lyre")));
+        assert!(config.is_known_agent(&AgentId::new("LYRE")));
+        assert!(!config.is_known_agent(&AgentId::new("missing")));
     }
 
     #[tokio::test]

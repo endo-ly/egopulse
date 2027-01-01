@@ -275,7 +275,7 @@ fn web_context_for_session(
             )
         })?;
     let agent_id = AgentId::new(raw_agent_id);
-    if !snapshot.config.agents.contains_key(&agent_id) {
+    if !snapshot.config.is_known_agent(&agent_id) {
         return Err((
             StatusCode::BAD_REQUEST,
             format!("unknown agent: {agent_id}"),
@@ -355,28 +355,12 @@ fn ensure_web_send_allowed(
     config: &egopulse_core::config::Config,
     info: &egopulse_storage::storage::ChatInfo,
 ) -> Result<(), (StatusCode, String)> {
-    if !matches!(info.channel.as_str(), "discord" | "telegram") {
-        return Ok(());
-    }
     let thread = SurfaceContext::surface_thread_from_session_key(
         &info.channel,
         &info.external_chat_id,
         &info.agent_id,
     );
-    let secret = match info.channel.as_str() {
-        "discord" => thread
-            .parse::<u64>()
-            .ok()
-            .and_then(|id| config.discord_channels().get(&id).map(|c| c.secret))
-            .unwrap_or(false),
-        "telegram" => thread
-            .parse::<i64>()
-            .ok()
-            .and_then(|id| config.telegram_channels().get(&id).map(|c| c.secret))
-            .unwrap_or(false),
-        _ => false,
-    };
-    if secret {
+    if config.is_secret_channel(&info.channel, &thread) {
         return Err((
             StatusCode::FORBIDDEN,
             "secret channel conversations cannot be sent from the web UI".to_string(),

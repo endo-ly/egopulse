@@ -9,7 +9,9 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use crate::media;
-use egopulse_core::attachment::AttachmentInfo;
+use egopulse_core::attachment::{
+    AttachmentInfo, MAX_ATTACHMENT_BYTES, format_attachment_size_limit_error,
+};
 use egopulse_core::ports::channel::PreparedAttachment;
 
 use super::{ApiError, WebState, internal_error, not_found};
@@ -19,21 +21,10 @@ use super::{ApiError, WebState, internal_error, not_found};
 /// and fetches again when the file is needed later.
 const MEDIA_CACHE_CONTROL: &str = "private, no-store";
 
-/// Upper bound for one Web attachment snapshot.
-///
-/// The value is a delivery policy, not a protocol limit: the Web UI fetches
-/// the whole file as a Blob before playback, and the attachment tool holds the
-/// bytes in memory while preparing them. 50 MiB covers roughly an hour of
-/// 128 kbps audio while keeping those buffers bounded.
-const MAX_WEB_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
-
 /// Validates the size of one Web attachment before it is written.
 fn validate_web_attachment_size(size: usize) -> Result<(), String> {
-    if size > MAX_WEB_ATTACHMENT_BYTES {
-        return Err(format!(
-            "attachment exceeds the {} MiB Web limit",
-            MAX_WEB_ATTACHMENT_BYTES / (1024 * 1024)
-        ));
+    if size > MAX_ATTACHMENT_BYTES {
+        return Err(format_attachment_size_limit_error(MAX_ATTACHMENT_BYTES));
     }
     Ok(())
 }
@@ -228,9 +219,9 @@ mod storage_tests {
     #[test]
     fn web_attachment_size_limit_is_inclusive() {
         // Arrange / Act / Assert
-        assert!(validate_web_attachment_size(MAX_WEB_ATTACHMENT_BYTES).is_ok());
+        assert!(validate_web_attachment_size(MAX_ATTACHMENT_BYTES).is_ok());
         let error =
-            validate_web_attachment_size(MAX_WEB_ATTACHMENT_BYTES + 1).expect_err("over the limit");
+            validate_web_attachment_size(MAX_ATTACHMENT_BYTES + 1).expect_err("over the limit");
         assert!(error.contains("50 MiB"), "{error}");
     }
 

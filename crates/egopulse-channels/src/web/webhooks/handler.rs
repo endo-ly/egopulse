@@ -8,7 +8,6 @@ use crate::web::WebState;
 use crate::web::auth::constant_time_eq;
 use egopulse_core::config::{Config, WebhookReceiverId};
 use egopulse_core::conversation::{ConversationScope, SurfaceContext};
-use egopulse_runtime::turn::intake::channel_scope_from_secret;
 
 pub(super) fn webhook_error(status: StatusCode, code: &str, message: &str) -> Response {
     (
@@ -80,7 +79,7 @@ pub(crate) async fn receive_webhook(
         .agent
         .as_ref()
         .unwrap_or(&config.default_agent);
-    if !config.agents.contains_key(agent_id) {
+    if !config.is_known_agent(agent_id) {
         return webhook_error(
             StatusCode::BAD_REQUEST,
             "invalid_target",
@@ -155,20 +154,12 @@ fn resolve_target_scope(
 ) -> Result<ConversationScope, &'static str> {
     match channel {
         "discord" => config
-            .channels
-            .get("discord")
-            .and_then(|ch| ch.discord_channels.as_ref())
-            .and_then(|channels| thread.parse::<u64>().ok().and_then(|id| channels.get(&id)))
-            .map(|c| channel_scope_from_secret(c.secret))
+            .configured_channel_scope(channel, thread)
             .ok_or("discord target thread is not configured"),
         "telegram" => config
-            .channels
-            .get("telegram")
-            .and_then(|ch| ch.telegram_channels.as_ref())
-            .and_then(|channels| thread.parse::<i64>().ok().and_then(|id| channels.get(&id)))
-            .map(|c| channel_scope_from_secret(c.secret))
+            .configured_channel_scope(channel, thread)
             .ok_or("telegram target thread is not configured"),
-        "web" => Ok(ConversationScope::Normal),
+        "web" => Ok(config.channel_scope(channel, thread)),
         _ => Err("invalid target scope"),
     }
 }

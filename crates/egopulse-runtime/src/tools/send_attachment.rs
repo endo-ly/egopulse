@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 
+use egopulse_core::attachment::{MAX_ATTACHMENT_BYTES, format_attachment_size_limit_error};
 use egopulse_core::conversation::ConversationScope;
 use egopulse_core::messages::ToolDefinition;
 use egopulse_core::ports::channel::{ChannelDirectory, PreparedAttachment};
@@ -21,12 +22,6 @@ use super::{
     Tool, ToolErrorKind, ToolExecutionContext, ToolResult, db_for_scope, resolve_channel_adapter,
     schema_object,
 };
-
-/// Upper bound for reading one attachment into memory.
-///
-/// The bytes are shared by every channel adapter, so this is the global safety
-/// valve; the Web adapter applies its own delivery policy on top.
-const MAX_PREPARED_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
 
 async fn prepare_attachment(
     workspace_dir: &Path,
@@ -63,25 +58,19 @@ async fn prepare_attachment(
     if !metadata.is_file() {
         return Err(format!("File not found: {requested_path}"));
     }
-    if metadata.len() > MAX_PREPARED_ATTACHMENT_BYTES {
-        return Err(format!(
-            "Attachment exceeds the {} MiB limit",
-            MAX_PREPARED_ATTACHMENT_BYTES / (1024 * 1024)
-        ));
+    if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return Err(format_attachment_size_limit_error(MAX_ATTACHMENT_BYTES));
     }
 
     // Bound the read even if the file grows after the metadata check.
     let mut bytes = Vec::new();
     (&mut file)
-        .take(MAX_PREPARED_ATTACHMENT_BYTES + 1)
+        .take(MAX_ATTACHMENT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .await
         .map_err(|e| format!("Failed to read attachment: {e}"))?;
-    if bytes.len() as u64 > MAX_PREPARED_ATTACHMENT_BYTES {
-        return Err(format!(
-            "Attachment exceeds the {} MiB limit",
-            MAX_PREPARED_ATTACHMENT_BYTES / (1024 * 1024)
-        ));
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format_attachment_size_limit_error(MAX_ATTACHMENT_BYTES));
     }
 
     Ok(PreparedAttachment::new(resolved, bytes))
@@ -455,7 +444,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("huge.wav");
         let file = std::fs::File::create(&path).expect("create");
-        file.set_len(MAX_PREPARED_ATTACHMENT_BYTES + 1)
+        file.set_len(MAX_ATTACHMENT_BYTES as u64 + 1)
             .expect("set length");
 
         // Act

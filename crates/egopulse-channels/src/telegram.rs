@@ -23,6 +23,7 @@ use teloxide::prelude::*;
 use teloxide::types::{FileId, MessageEntityKind};
 use tracing::{debug, error, info, warn};
 
+use egopulse_core::attachment::{MAX_ATTACHMENT_BYTES, format_attachment_size_limit_error};
 use egopulse_core::config::TelegramChatConfig;
 use egopulse_core::config::manager::ConfigSnapshot;
 use egopulse_core::conversation::{ConversationScope, SurfaceContext};
@@ -348,13 +349,7 @@ impl TelegramHandler {
     }
 
     fn scope_for_thread(&self, snapshot: &ConfigSnapshot, thread: &str) -> ConversationScope {
-        let channels = Self::channels(snapshot);
-        thread
-            .parse::<i64>()
-            .ok()
-            .and_then(|cid| channels.get(&cid))
-            .map(|c| egopulse_runtime::turn::intake::channel_scope_from_secret(c.secret))
-            .unwrap_or(ConversationScope::Normal)
+        snapshot.config.channel_scope("telegram", thread)
     }
 
     /// テキスト内に @username メンションが含まれているかを判定する。
@@ -834,10 +829,7 @@ impl tokio::io::AsyncWrite for BoundedBuffer {
         if next_len > self.max_bytes {
             return std::task::Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                format!(
-                    "attachment exceeds the {} MiB limit",
-                    self.max_bytes / (1024 * 1024)
-                ),
+                format_attachment_size_limit_error(self.max_bytes),
             )));
         }
         self.bytes.extend_from_slice(buf);
@@ -867,14 +859,11 @@ async fn download_and_save(
     workspace_dir: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     let tg_file = bot.get_file(file_id).await?;
-    let max_bytes = crate::media::MAX_INBOUND_FILE_BYTES;
+    let max_bytes = MAX_ATTACHMENT_BYTES;
     if usize::try_from(tg_file.size).map_or(true, |size| size > max_bytes) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!(
-                "attachment exceeds the {} MiB limit",
-                max_bytes / (1024 * 1024)
-            ),
+            format_attachment_size_limit_error(max_bytes),
         )
         .into());
     }

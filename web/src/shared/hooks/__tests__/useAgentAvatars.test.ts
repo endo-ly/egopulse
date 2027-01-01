@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
-import { renderHook, waitFor } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { useAgentAvatars } from "../useAgentAvatars";
 import type { AgentEntry } from "../../api/types";
 
@@ -88,7 +88,11 @@ describe("useAgentAvatars", () => {
     await waitFor(() => expect(result.current["lyre"]).toBe("blob:1"));
 
     rerender({ authToken: "token-2" });
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(result.current["lyre"]).toBe("blob:1");
     expect(URL.revokeObjectURL).not.toHaveBeenCalled();
 

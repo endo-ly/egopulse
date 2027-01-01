@@ -40,10 +40,6 @@ impl egopulse_core::error::ClassifiedError for MediaError {
     }
 }
 
-/// 受信ファイル1件の上限バイト数 (50 MiB)。
-#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
-pub(crate) const MAX_INBOUND_FILE_BYTES: usize = 50 * 1024 * 1024;
-
 /// 受信ファイルを `workspace/media/inbound/` に保存する。
 ///
 /// `workspace_dir` 直下に `media/inbound/` ディレクトリを作成し、

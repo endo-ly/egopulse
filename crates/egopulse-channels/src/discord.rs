@@ -22,6 +22,7 @@ use serenity::model::id::{GenericChannelId, UserId};
 use serenity::prelude::*;
 use tracing::{error, info, warn};
 
+use egopulse_core::attachment::{MAX_ATTACHMENT_BYTES, format_attachment_size_limit_error};
 use egopulse_core::config::DiscordChannelConfig;
 use egopulse_core::config::manager::ConfigSnapshot;
 use egopulse_core::conversation::{ConversationScope, SurfaceContext};
@@ -582,6 +583,19 @@ struct Handler {
     http_client: reqwest::Client,
 }
 
+/// ルーティングとディスパッチに必要な受信メッセージの項目。
+struct InboundDiscordMessage<'a> {
+    channel_id: u64,
+    message_id: u64,
+    is_dm: bool,
+    author_id: u64,
+    author_name: &'a str,
+    author_is_bot: bool,
+    mentions_bot: bool,
+    text: &'a str,
+    timestamp: &'a str,
+}
+
 impl Handler {
     fn channels(snapshot: &ConfigSnapshot) -> HashMap<u64, DiscordChannelConfig> {
         snapshot.config.discord_channels()
@@ -694,28 +708,19 @@ impl Handler {
     /// [`SurfaceContext`] を構築する。
     fn make_context(
         &self,
-        channels: &HashMap<u64, DiscordChannelConfig>,
+        snapshot: &ConfigSnapshot,
         user: &str,
         thread: &str,
         agent_id: &str,
     ) -> SurfaceContext {
-        let scope = self.scope_for_thread(channels, thread);
+        let scope = self.scope_for_thread(snapshot, thread);
         egopulse_runtime::turn::intake::build_channel_context(
             "discord", user, thread, "discord", agent_id, scope,
         )
     }
 
-    fn scope_for_thread(
-        &self,
-        channels: &HashMap<u64, DiscordChannelConfig>,
-        thread: &str,
-    ) -> ConversationScope {
-        thread
-            .parse::<u64>()
-            .ok()
-            .and_then(|cid| channels.get(&cid))
-            .map(|c| egopulse_runtime::turn::intake::channel_scope_from_secret(c.secret))
-            .unwrap_or(ConversationScope::Normal)
+    fn scope_for_thread(&self, snapshot: &ConfigSnapshot, thread: &str) -> ConversationScope {
+        snapshot.config.channel_scope("discord", thread)
     }
 
     /// メッセージの mention にこの bot が含まれているかを判定する。
@@ -773,40 +778,110 @@ impl Handler {
         ReceiveDecision::Accept { reset_chain: true }
     }
 
-    /// テキスト内のスラッシュコマンドを処理する。コマンドが処理されたら `true` を返す。
-    async fn process_text_slash_command(
+    /// メッセージをルーティングし、受信判定・スラッシュコマンド・Channel Log 保存までを処理する。
+    ///
+    /// エージェントにターンを投入すべきメッセージなら、その `SurfaceContext` を返す。
+    /// 拒否・ObserveOnly・スラッシュコマンド応答済みの場合は `None` を返す。
+    async fn dispatch_message<F, Fut>(
         &self,
-        ctx: &Context,
-        msg: &Message,
-        channels: &HashMap<u64, DiscordChannelConfig>,
-        thread: &str,
-        agent_id: &str,
-        text: &str,
-    ) -> bool {
-        let slash_context = self.make_context(channels, &msg.author.name, thread, agent_id);
-        let sender_id = msg.author.id.get().to_string();
-        let outcome = egopulse_runtime::slash_commands::process_slash_command(
-            &self.turn,
-            &slash_context,
-            text,
-            Some(&sender_id),
-        )
-        .await;
-
-        match outcome {
-            egopulse_runtime::slash_commands::SlashCommandOutcome::Respond(response)
-            | egopulse_runtime::slash_commands::SlashCommandOutcome::Error(response) => {
-                send_discord_response(ctx, msg.channel_id, &response).await;
-                true
-            }
-            egopulse_runtime::slash_commands::SlashCommandOutcome::NotHandled => false,
+        inbound: &InboundDiscordMessage<'_>,
+        deliver_slash_response: F,
+    ) -> Option<SurfaceContext>
+    where
+        F: Fn(u64, String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        if self.is_self_message(inbound.author_id) {
+            return None;
         }
+
+        let snapshot = self.turn.config_manager.current_blocking();
+        let channels = Self::channels(&snapshot);
+        let route = self.route_message(
+            &snapshot,
+            &channels,
+            inbound.channel_id,
+            inbound.is_dm,
+            inbound.mentions_bot,
+        );
+        if route.is_rejected() {
+            return None;
+        }
+
+        let thread = inbound.channel_id.to_string();
+        let decision = self.should_process_message(
+            &channels,
+            inbound.author_id,
+            inbound.author_is_bot,
+            inbound.is_dm,
+            inbound.channel_id,
+            inbound.mentions_bot,
+        );
+
+        match decision {
+            ReceiveDecision::Accept { reset_chain: true } => {
+                self.chain_state.reset(inbound.channel_id);
+            }
+            ReceiveDecision::Accept { reset_chain: false } => {}
+            ReceiveDecision::Reject => return None,
+        }
+
+        if let Some(agent_id) = route.response_agent_id()
+            && egopulse_runtime::slash_commands::is_slash_command(inbound.text)
+        {
+            let slash_context =
+                self.make_context(&snapshot, inbound.author_name, &thread, agent_id);
+            let sender_id = inbound.author_id.to_string();
+            match egopulse_runtime::slash_commands::process_slash_command(
+                &self.turn,
+                &slash_context,
+                inbound.text,
+                Some(&sender_id),
+            )
+            .await
+            {
+                egopulse_runtime::slash_commands::SlashCommandOutcome::Respond(response)
+                | egopulse_runtime::slash_commands::SlashCommandOutcome::Error(response) => {
+                    deliver_slash_response(inbound.channel_id, response).await;
+                    return None;
+                }
+                egopulse_runtime::slash_commands::SlashCommandOutcome::NotHandled => {}
+            }
+        }
+
+        let is_multi_agent = channels
+            .get(&inbound.channel_id)
+            .is_some_and(|c| c.multi_agent);
+        let response_agent_id = route.response_agent_id().map(ToString::to_string);
+
+        let channel_log_chat_id = if is_multi_agent && !inbound.is_dm {
+            egopulse_runtime::turn::intake::store_human_channel_log_message(
+                &self.turn,
+                HumanChannelLogMessage {
+                    key: ChannelLogKey::Discord(inbound.channel_id),
+                    scope: self.scope_for_thread(&snapshot, &thread),
+                    id: format!("cl-{}", inbound.message_id),
+                    sender_id: format!("user:discord:{}", inbound.author_id),
+                    content: inbound.text.to_string(),
+                    timestamp: inbound.timestamp.to_string(),
+                    recipient_agent_id: response_agent_id.clone(),
+                },
+            )
+            .await
+        } else {
+            None
+        };
+
+        let agent_id = response_agent_id?;
+        let mut context = self.make_context(&snapshot, inbound.author_name, &thread, &agent_id);
+        context.channel_log_chat_id = channel_log_chat_id;
+        Some(context)
     }
 
     /// メッセージの添付ファイルをダウンロードしてローカルに保存する。
     async fn save_attachments(&self, workspace_dir: &Path, msg: &Message) -> Vec<PathBuf> {
         let mut saved_paths = Vec::new();
-        let max_bytes = crate::media::MAX_INBOUND_FILE_BYTES;
+        let max_bytes = MAX_ATTACHMENT_BYTES;
         for attachment in &msg.attachments {
             if usize::try_from(attachment.size).map_or(true, |size| size > max_bytes) {
                 warn!(
@@ -863,72 +938,26 @@ impl Handler {
 
     async fn message(&self, ctx: &Context, msg: &Message) {
         let channel_id = msg.channel_id.get();
-        let is_dm = msg.guild_id.is_none();
-        let snapshot = self.turn.config_manager.current_blocking();
-        let channels = Self::channels(&snapshot);
-
-        if self.is_self_message(msg.author.id.get()) {
-            return;
-        }
-
         let text: String = msg.content.to_string();
-        let mentions_bot = self.is_bot_mentioned(msg);
-        let route = self.route_message(&snapshot, &channels, channel_id, is_dm, mentions_bot);
-        if route.is_rejected() {
-            return;
-        }
-
-        let thread = channel_id.to_string();
-
-        let decision = self.should_process_message(
-            &channels,
-            msg.author.id.get(),
-            msg.author.bot(),
-            is_dm,
+        let timestamp = msg.timestamp.to_string();
+        let inbound = InboundDiscordMessage {
             channel_id,
-            mentions_bot,
-        );
-
-        match decision {
-            ReceiveDecision::Accept { reset_chain: true } => {
-                self.chain_state.reset(channel_id);
-            }
-            ReceiveDecision::Accept { reset_chain: false } => {}
-            ReceiveDecision::Reject => return,
-        }
-
-        if let Some(agent_id) = route.response_agent_id()
-            && egopulse_runtime::slash_commands::is_slash_command(&text)
-            && self
-                .process_text_slash_command(ctx, msg, &channels, &thread, agent_id, &text)
-                .await
-        {
-            return;
-        }
-
-        let is_multi_agent = channels.get(&channel_id).is_some_and(|c| c.multi_agent);
-        let response_agent_id = route.response_agent_id().map(ToString::to_string);
-
-        let channel_log_chat_id = if is_multi_agent && !is_dm {
-            egopulse_runtime::turn::intake::store_human_channel_log_message(
-                &self.turn,
-                HumanChannelLogMessage {
-                    key: ChannelLogKey::Discord(channel_id),
-                    scope: self.scope_for_thread(&channels, &thread),
-                    id: format!("cl-{}", msg.id.get()),
-                    sender_id: format!("user:discord:{}", msg.author.id.get()),
-                    content: text.clone(),
-                    timestamp: msg.timestamp.to_string(),
-                    recipient_agent_id: response_agent_id.clone(),
-                },
-            )
-            .await
-        } else {
-            None
+            message_id: msg.id.get(),
+            is_dm: msg.guild_id.is_none(),
+            author_id: msg.author.id.get(),
+            author_name: &msg.author.name,
+            author_is_bot: msg.author.bot(),
+            mentions_bot: self.is_bot_mentioned(msg),
+            text: &text,
+            timestamp: &timestamp,
         };
 
-        // Multi-Agent Room with no agent resolved: save to Channel Log only, do not respond
-        let Some(agent_id) = response_agent_id else {
+        let Some(mut context) = self
+            .dispatch_message(&inbound, |channel_id, response| async move {
+                send_discord_response(ctx, GenericChannelId::new(channel_id), &response).await;
+            })
+            .await
+        else {
             return;
         };
 
@@ -948,14 +977,12 @@ impl Handler {
             return;
         }
 
-        let mut context = self.make_context(&channels, &msg.author.name, &thread, &agent_id);
-        context.channel_log_chat_id = channel_log_chat_id;
         context.origin_id = uuid::Uuid::new_v4().to_string();
         context.request_key = format!("discord:{channel_id}:{}", msg.id.get());
 
         info!(
             channel_id = channel_id,
-            agent = %agent_id, bot = %self.bot_id,
+            agent = %context.agent_id, bot = %self.bot_id,
             sender = %context.surface_user,
             text_length = text.len(),
             attachments = saved_paths.len(),
@@ -1087,7 +1114,7 @@ impl Handler {
         let thread = channel_id.to_string();
 
         let slash_context =
-            self.make_context(&channels, &cmd.user.name, &thread, &interaction_agent);
+            self.make_context(&snapshot, &cmd.user.name, &thread, &interaction_agent);
         let sender_id = cmd.user.id.get().to_string();
 
         let response_text = match egopulse_runtime::slash_commands::process_slash_command(
@@ -1117,6 +1144,7 @@ impl Handler {
             .await
         {
             tracing::warn!("Discord: failed to edit interaction response: {e}");
+            return;
         }
         for chunk in chunks {
             if let Err(e) = cmd
@@ -1274,10 +1302,7 @@ async fn read_limited_body(
         .content_length()
         .is_some_and(|len| usize::try_from(len).map_or(true, |size| size > max_bytes))
     {
-        return Err(format!(
-            "attachment exceeds the {} MiB limit",
-            max_bytes / (1024 * 1024)
-        ));
+        return Err(format_attachment_size_limit_error(max_bytes));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = resp
@@ -1287,10 +1312,7 @@ async fn read_limited_body(
     {
         let next_len = bytes.len().saturating_add(chunk.len());
         if next_len > max_bytes {
-            return Err(format!(
-                "attachment exceeds the {} MiB limit",
-                max_bytes / (1024 * 1024)
-            ));
+            return Err(format_attachment_size_limit_error(max_bytes));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -1899,9 +1921,8 @@ mod tests {
         assert_eq!(
             {
                 let snapshot = snapshot(&handler);
-                let channels = Handler::channels(&snapshot);
                 handler
-                    .make_context(&channels, "user", "123", "developer")
+                    .make_context(&snapshot, "user", "123", "developer")
                     .surface_thread
             },
             "123"
@@ -1918,8 +1939,7 @@ mod tests {
             agents(&[("developer", Some("main"))]),
         );
         let snapshot = snapshot(&handler);
-        let channels = Handler::channels(&snapshot);
-        let context = handler.make_context(&channels, "user", "123", "developer");
+        let context = handler.make_context(&snapshot, "user", "123", "developer");
 
         assert_eq!(context.session_key(), "discord:123:agent:developer");
     }
@@ -2206,41 +2226,138 @@ mod tests {
         );
     }
 
-    #[test]
-    fn slash_command_gate_requires_respond_route_and_receive_acceptance() {
-        // Arrange / Act / Assert: ObserveOnly retains an agent for the channel
-        // log but must never be used as a slash-command responder.
-        let observe_handler = test_handler_with_agents(
+    fn slash_inbound(
+        channel_id: u64,
+        author_id: u64,
+        author_is_bot: bool,
+        mentions_bot: bool,
+    ) -> InboundDiscordMessage<'static> {
+        InboundDiscordMessage {
+            channel_id,
+            message_id: 9001,
+            is_dm: false,
+            author_id,
+            author_name: "tester",
+            author_is_bot,
+            mentions_bot,
+            text: "/status",
+            timestamp: "2026-01-01T00:00:00Z",
+        }
+    }
+
+    #[tokio::test]
+    async fn observe_only_slash_command_records_channel_log_without_response() {
+        // Arrange
+        let handler = test_handler_with_agents(
             channels(&[(100, &["lyre"], true, true)]),
             9999,
             "main",
             "developer",
             agents(&[("lyre", Some("main"))]),
         );
-        let observe_snapshot = snapshot(&observe_handler);
-        let observe_channels = Handler::channels(&observe_snapshot);
-        let observe_route =
-            observe_handler.route_message(&observe_snapshot, &observe_channels, 100, false, false);
-        assert_eq!(
-            observe_route,
-            RouteDecision::ObserveOnly {
-                agent_id: "lyre".to_string()
-            }
-        );
-        assert_eq!(observe_route.response_agent_id(), None);
+        let inbound = slash_inbound(100, 1000, false, false);
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&delivered);
 
-        let mention_handler = test_handler_with_bot_id(channels(&[(100, &[], false, true)]), 9999);
-        assert_eq!(
-            should_process(&mention_handler, 1000, false, false, 100, false),
-            ReceiveDecision::Reject
+        // Act
+        let context = handler
+            .dispatch_message(&inbound, move |_, response| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock().expect("delivered lock").push(response);
+                }
+            })
+            .await;
+
+        // Assert
+        assert!(context.is_none());
+        assert!(delivered.lock().expect("delivered lock").is_empty());
+        let log_chat_id = handler
+            .turn
+            .db
+            .resolve_channel_log_chat_id(100)
+            .expect("channel log chat");
+        let messages = handler
+            .turn
+            .db
+            .get_recent_messages(log_chat_id, 10)
+            .expect("channel log messages");
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, "cl-9001");
+        assert_eq!(messages[0].sender_id, "user:discord:1000");
+        assert_eq!(messages[0].content, "/status");
+        assert_eq!(messages[0].recipient_agent_id, None);
+    }
+
+    #[tokio::test]
+    async fn slash_command_from_bot_over_chain_depth_is_not_executed() {
+        // Arrange
+        let handler = test_handler_with_agents(
+            channels(&[(100, &["lyre"], false, false)]),
+            9999,
+            "main",
+            "developer",
+            agents(&[("lyre", Some("main"))]),
         );
-        assert_eq!(
-            should_process(&mention_handler, 1111, true, false, 100, false),
-            ReceiveDecision::Reject
+        for _ in 0..BOT_CHAIN_MAX_DEPTH {
+            assert!(handler.chain_state.check_and_increment(100));
+        }
+        let inbound = slash_inbound(100, 1111, true, true);
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&delivered);
+
+        // Act
+        let context = handler
+            .dispatch_message(&inbound, move |_, response| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock().expect("delivered lock").push(response);
+                }
+            })
+            .await;
+
+        // Assert
+        assert!(context.is_none());
+        assert!(delivered.lock().expect("delivered lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn allowed_human_slash_command_is_executed_and_delivered() {
+        // Arrange
+        let handler = test_handler_with_agents(
+            channels(&[(100, &["lyre"], false, false)]),
+            9999,
+            "main",
+            "developer",
+            agents(&[("lyre", Some("main"))]),
         );
-        assert!(egopulse_runtime::slash_commands::is_slash_command(
-            "/status"
-        ));
+        let inbound = slash_inbound(100, 1000, false, false);
+        let delivered = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&delivered);
+
+        // Act
+        let context = handler
+            .dispatch_message(&inbound, move |channel_id, response| {
+                let sink = Arc::clone(&sink);
+                async move {
+                    sink.lock()
+                        .expect("delivered lock")
+                        .push((channel_id, response));
+                }
+            })
+            .await;
+
+        // Assert
+        assert!(context.is_none());
+        let delivered = delivered.lock().expect("delivered lock");
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0, 100);
+        assert!(delivered[0].1.contains("Status"), "{}", delivered[0].1);
+        assert!(
+            delivered[0].1.contains("Sender: 1000"),
+            "{}",
+            delivered[0].1
+        );
     }
 
     #[test]
@@ -2533,8 +2650,7 @@ mod tests {
         channels.insert(123u64, secret_channel(&["default"], false, true));
         let handler = test_handler(channels);
         let snapshot = snapshot(&handler);
-        let channels = Handler::channels(&snapshot);
-        let ctx = handler.make_context(&channels, "user", "123", "default");
+        let ctx = handler.make_context(&snapshot, "user", "123", "default");
         assert_eq!(ctx.scope, ConversationScope::Secret);
     }
 
@@ -2544,8 +2660,7 @@ mod tests {
         channels.insert(456u64, secret_channel(&["default"], false, false));
         let handler = test_handler(channels);
         let snapshot = snapshot(&handler);
-        let channels = Handler::channels(&snapshot);
-        let ctx = handler.make_context(&channels, "user", "456", "default");
+        let ctx = handler.make_context(&snapshot, "user", "456", "default");
         assert_eq!(ctx.scope, ConversationScope::Normal);
     }
 
@@ -2554,8 +2669,7 @@ mod tests {
         let channels: HashMap<u64, DiscordChannelConfig> = HashMap::new();
         let handler = test_handler(channels);
         let snapshot = snapshot(&handler);
-        let channels = Handler::channels(&snapshot);
-        let ctx = handler.make_context(&channels, "user", "789", "default");
+        let ctx = handler.make_context(&snapshot, "user", "789", "default");
         assert_eq!(ctx.scope, ConversationScope::Normal);
     }
 

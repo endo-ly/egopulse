@@ -6,6 +6,17 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Maximum attachment size accepted by any channel (50 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
+
+/// Formats the user-facing error for an attachment larger than `max_bytes`.
+pub fn format_attachment_size_limit_error(max_bytes: usize) -> String {
+    format!(
+        "attachment exceeds the {} MiB limit",
+        max_bytes / (1024 * 1024)
+    )
+}
+
 /// A stored attachment that a client can fetch and render later.
 ///
 /// `id` is an opaque `{uuid}.{ext}` token. The original file name is kept only

@@ -478,4 +478,25 @@ mod tests {
         headers.insert(header::HOST, HeaderValue::from_static("[::1]"));
         assert!(!is_ws_origin_allowed(&headers, &config));
     }
+
+    #[test]
+    fn host_fallback_handles_explicit_default_ports() {
+        // Arrange
+        let config = config_with_web(None, None);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://example.com"),
+        );
+        headers.insert(header::HOST, HeaderValue::from_static("example.com:80"));
+
+        // Act / Assert
+        assert!(!is_ws_origin_allowed(&headers, &config));
+
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://example.com"),
+        );
+        assert!(is_ws_origin_allowed(&headers, &config));
+    }
 }
