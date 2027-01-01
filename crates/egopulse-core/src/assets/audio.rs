@@ -33,10 +33,6 @@ pub(super) fn ensure_audio_dir(assets_dir: &Path) -> Result<PathBuf, StorageErro
     Ok(dir)
 }
 
-fn is_valid_audio_key(key: &str) -> bool {
-    super::is_valid_asset_key(key)
-}
-
 fn validate_audio_key(key: &str) -> Result<(), StorageError> {
     super::validate_asset_key("audio", key)
 }
@@ -157,7 +153,7 @@ fn scan_audio_files(dir: &Path) -> std::io::Result<BTreeMap<String, AudioFiles>>
         let Some((key, extension)) = name.split_once('.') else {
             continue;
         };
-        if !is_valid_audio_key(key) {
+        if !super::is_valid_asset_key(key) {
             continue;
         }
         let stat = entry.metadata()?;

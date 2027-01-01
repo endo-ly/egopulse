@@ -955,6 +955,35 @@ describe("useChatTransport reconnect", () => {
     ).toBe(false);
   });
 
+  it("chat_transport_ignores_untracked_done_events_from_other_sessions", async () => {
+    const onDone = vi.fn();
+    const { result, ws } = await connectOpen({
+      sessionKey: "s1",
+      onDone,
+    });
+    const invalidate = vi.mocked(invalidateQueries);
+    invalidate.mockClear();
+
+    act(() => {
+      ws.receive({
+        type: "event",
+        event: "chat",
+        payload: {
+          runId: "foreign-run",
+          sessionKey: "chat:999",
+          seq: 1,
+          state: "done",
+          terminal: true,
+          message: assistantMessage("turn:foreign:assistant:1", "Other"),
+        },
+      });
+    });
+
+    expect(result.current.state.messages).toHaveLength(0);
+    expect(onDone).not.toHaveBeenCalled();
+    expect(invalidate).not.toHaveBeenCalled();
+  });
+
   it("chat_transport_resolves_the_canonical_session_on_ack_and_keeps_streaming", async () => {
     const onSessionResolved = vi.fn();
     const { result, ws, rerender } = await connectOpen({

@@ -192,12 +192,13 @@ async fn process_request(
     }
     let user_id = normalized_component(request.user_id.as_deref(), "voice-user", "user_id")
         .map_err(validation_error_response)?;
-    let agent_id = normalized_component(
+    let raw_agent_id = normalized_component(
         request.agent_id.as_deref(),
         config.default_agent.as_str(),
         "agent_id",
     )
     .map_err(validation_error_response)?;
+    let agent_id = AgentId::new(&raw_agent_id);
     if !is_known_agent(config, &agent_id) {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -205,6 +206,7 @@ async fn process_request(
             "agent_id is not configured",
         ));
     }
+    let agent_id = agent_id.to_string();
     let source = request.source.as_deref().unwrap_or("unknown").trim();
     let surface_thread = format!("{surface}:{session_key}");
     let trace_id = Uuid::new_v4().to_string();
@@ -248,9 +250,8 @@ async fn process_request(
     })
 }
 
-fn is_known_agent(config: &egopulse_core::config::Config, agent_id: &str) -> bool {
-    let agent_id = AgentId::new(agent_id);
-    agent_id == config.default_agent || config.agents.contains_key(&agent_id)
+fn is_known_agent(config: &egopulse_core::config::Config, agent_id: &AgentId) -> bool {
+    agent_id == &config.default_agent || config.agents.contains_key(agent_id)
 }
 
 fn normalized_component(
@@ -305,9 +306,9 @@ mod tests {
         );
 
         // Act / Assert
-        assert!(is_known_agent(&config, "default"));
-        assert!(is_known_agent(&config, "LYRE"));
-        assert!(!is_known_agent(&config, "missing"));
+        assert!(is_known_agent(&config, &AgentId::new("default")));
+        assert!(is_known_agent(&config, &AgentId::new("LYRE")));
+        assert!(!is_known_agent(&config, &AgentId::new("missing")));
     }
 
     #[tokio::test]

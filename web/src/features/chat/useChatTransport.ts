@@ -416,6 +416,9 @@ export function useChatTransport({
           sessionKeyRef.current,
           runsRef.current,
         );
+        if (!visible && !tracking) {
+          return;
+        }
         if (visible) {
           // Stamp the transcript with the agent of the send, not the one
           // currently selected: an agent switch mid-run must not re-attribute

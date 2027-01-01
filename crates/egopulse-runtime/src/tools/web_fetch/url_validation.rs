@@ -157,8 +157,8 @@ impl Resolve for ValidatedDnsResolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_string();
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = lookup_host_addrs(&host).await?.into_iter().collect();
-            ensure_all_addrs_allowed(&host, &addrs)?;
+            let addrs = lookup_host_addrs(&host).await.map_err(DnsBoxError::from)?;
+            ensure_all_addrs_allowed(&host, &addrs).map_err(DnsBoxError::from)?;
             let addrs: Addrs = Box::new(addrs.into_iter());
             Ok(addrs)
         })
@@ -167,35 +167,29 @@ impl Resolve for ValidatedDnsResolver {
 
 type DnsBoxError = Box<dyn std::error::Error + Send + Sync>;
 
-async fn lookup_host_addrs(host: &str) -> Result<Vec<SocketAddr>, DnsBoxError> {
+async fn lookup_host_addrs(host: &str) -> Result<Vec<SocketAddr>, UrlValidationError> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, 0)]);
     }
     // `lookup_host` requires a port; we use 0 as a placeholder.
     let lookup_target = format!("{host}:0");
-    let addrs = tokio::net::lookup_host(&lookup_target).await.map_err(|_| {
-        DnsBoxError::from(UrlValidationError::DnsResolutionFailed(host.to_string()))
-    })?;
+    let addrs = tokio::net::lookup_host(&lookup_target)
+        .await
+        .map_err(|_| UrlValidationError::DnsResolutionFailed(host.to_string()))?;
     let addrs = addrs.collect::<Vec<_>>();
     if addrs.is_empty() {
-        return Err(DnsBoxError::from(UrlValidationError::DnsResolutionFailed(
-            host.to_string(),
-        )));
+        return Err(UrlValidationError::DnsResolutionFailed(host.to_string()));
     }
     Ok(addrs)
 }
 
-fn ensure_all_addrs_allowed(host: &str, addrs: &[SocketAddr]) -> Result<(), DnsBoxError> {
+fn ensure_all_addrs_allowed(host: &str, addrs: &[SocketAddr]) -> Result<(), UrlValidationError> {
     if addrs.is_empty() {
-        return Err(DnsBoxError::from(UrlValidationError::DnsResolutionFailed(
-            host.to_string(),
-        )));
+        return Err(UrlValidationError::DnsResolutionFailed(host.to_string()));
     }
     for addr in addrs {
         if is_blocked_ip(addr.ip()) {
-            return Err(DnsBoxError::from(UrlValidationError::PrivateIpBlocked(
-                addr.ip().to_string(),
-            )));
+            return Err(UrlValidationError::PrivateIpBlocked(addr.ip().to_string()));
         }
     }
     Ok(())
@@ -216,16 +210,8 @@ pub(crate) async fn resolve_dns_and_validate(
         return Ok(());
     }
 
-    let addrs = lookup_host_addrs(host)
-        .await
-        .map_err(|_| UrlValidationError::DnsResolutionFailed(host.to_string()))?;
-    for addr in addrs {
-        if is_blocked_ip(addr.ip()) {
-            return Err(UrlValidationError::PrivateIpBlocked(addr.ip().to_string()));
-        }
-    }
-
-    Ok(())
+    let addrs = lookup_host_addrs(host).await?;
+    ensure_all_addrs_allowed(host, &addrs)
 }
 
 /// Maximum number of HTTP redirects the tool will follow.

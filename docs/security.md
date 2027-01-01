@@ -47,19 +47,19 @@ LLM エージェントによるシークレット窃取と意図しない私有�
 
 ### コマンド検閲（`bash`）
 
-`|`, `;`, `&&`, `||`, 改行で分割した各セグメント先頭と、`bash -c` / `sh -c` / `eval` 内のトークン境界を検査する（クォート内は対象外）。
+シェルのクォート・エスケープ・演算子・コマンド置換（`$(...)` / `` `...` ``）を解釈して各コマンドセグメントを検査し、パス基底名・先頭 `\`・代入・`command` / `exec` ラッパー・シェル経由実行（`sh` / `bash` / `dash` / `zsh` / `ksh` の `-c` 系オプション、`eval`）も再帰的に検証する。
 
 | パターン | 理由 | 回避手段 |
 |---|---|---|
 | `env` / `printenv` | 環境変数の全ダンプ | なし（必要な値は skill の `required_env` で注入） |
 | `set`（引数なし） | シェル変数・関数の全ダンプ | `set -e` 等のオプション付きは許可 |
-| `/proc/self/*`・`/proc/<pid>/*` | プロセス内部情報の読み取り | なし |
+| `/proc/self/*`・`/proc/thread-self/*`・`/proc/<pid>/*` | プロセス内部情報の読み取り | なし |
 
 ### パス検閲（`bash` / `read` / `write` / `edit` / `grep` / `find` / `ls` / `send_attachment`）
 
 - **ディレクトリ**: `.ssh`, `.aws`, `.gnupg`, `.kube`, `.config/gcloud`
 - **ファイル**: `.env`, `.env.local`, `.env.production`, `.env.development`, `auth.json`, `credentials`, `credentials.json`, `token.json`, `secrets.yaml`, `secrets.json`, `id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`（公開鍵含む）, `.netrc`, `.npmrc`
-- **絶対パス**: `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/proc/self/*`, `/proc/<pid>/*`（`/proc/cpuinfo` 等の非数値エントリは許可）
+- **絶対パス**: `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/proc/self/*`, `/proc/thread-self/*`, `/proc/<pid>/*`（`/proc/cpuinfo` 等の非数値エントリは許可）。コマンド内パスは `.` / `..` セグメントを正規化してから照合する
 
 ### ランタイム隔離境界
 
@@ -154,6 +154,7 @@ LLM エージェントによるシークレット窃取と意図しない私有�
 |---|---|---|
 | DB ファイル | `egopulse.db` | `secret.db`（権限 `0600` の独立バックアップ） |
 | Compaction アーカイブ | `runtime/groups/` | `runtime/secret_groups/` |
+| 画像アセット | `runtime/assets/images/`（ディレクトリ `0700`、ファイル `0600`） | ディスク保存せず `secret.db` 内にインライン保持 |
 | 音声キャッシュ | `runtime/assets/audio/` | 保存しない |
 
 - **構造的保証**: Sleep Batch と Pulse は `secret.db` へ接続する経路を持たない。`pulse` ツールは Secret 会話からの呼び出しを拒否する。

@@ -383,7 +383,7 @@ fn render_unit(
         rendered_env.push_str(&format!("Environment={key}={quoted}\n"));
     }
 
-    let working_dir = quote_systemd_value(&working_dir.to_string_lossy(), "working directory")?;
+    let working_dir = escape_systemd_working_dir(&working_dir.to_string_lossy())?;
     let exe = quote_systemd_value(&exe.to_string_lossy(), "executable path")?;
 
     Ok(format!(
@@ -443,6 +443,19 @@ fn validate_env_key(key: &str) -> Result<(), GatewayError> {
 
 fn quote_env_value(value: &str) -> Result<String, GatewayError> {
     quote_systemd_value(value, "environment value")
+}
+
+/// Escapes a `WorkingDirectory=` value for systemd without wrapping it in quotes.
+///
+/// systemd treats `WorkingDirectory=` as a literal unquoted path after `%`
+/// specifier expansion, so surrounding quotes make the unit fail validation.
+fn escape_systemd_working_dir(value: &str) -> Result<String, GatewayError> {
+    if value.is_empty() || value.chars().any(char::is_control) || value.ends_with('\\') {
+        return Err(GatewayError::InvalidUnitValue {
+            field: "working directory",
+        });
+    }
+    Ok(value.replace('%', "%%"))
 }
 
 fn quote_systemd_value(value: &str, field: &'static str) -> Result<String, GatewayError> {
@@ -1033,13 +1046,13 @@ WantedBy=default.target
         // Act
         let unit = render_unit(
             Path::new("/home/my user/100%/egopulse"),
-            Path::new(r#"/home/user/"work"\dir"#),
+            Path::new("/home/my user/100%/work"),
             &env,
         )
         .expect("render");
 
         // Assert
-        assert!(unit.contains(r#"WorkingDirectory="/home/user/\"work\"\\dir""#));
+        assert!(unit.contains("WorkingDirectory=/home/my user/100%%/work\n"));
         assert!(unit.contains(r#"ExecStart="/home/my user/100%%/egopulse" run"#));
     }
 
@@ -1057,6 +1070,17 @@ WantedBy=default.target
         let dir_error = render_unit(Path::new("/tmp/exe"), Path::new("/tmp/bad\rdir"), &good_env)
             .expect_err("carriage return in working dir must fail");
         assert_eq!(dir_error.error_code(), "gateway_invalid_unit_value");
+
+        let trailing_backslash_dir = render_unit(
+            Path::new("/tmp/exe"),
+            Path::new(r"/tmp/trailing\"),
+            &good_env,
+        )
+        .expect_err("trailing backslash in working dir must fail");
+        assert_eq!(
+            trailing_backslash_dir.error_code(),
+            "gateway_invalid_unit_value"
+        );
 
         let value_env = BTreeMap::from([("PATH", "/usr/bin\0bad".to_string())]);
         let value_error = render_unit(Path::new("/tmp/exe"), Path::new("/tmp/work"), &value_env)

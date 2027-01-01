@@ -867,8 +867,19 @@ async fn download_and_save(
     workspace_dir: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error + Send + Sync>> {
     let tg_file = bot.get_file(file_id).await?;
+    let max_bytes = crate::media::MAX_INBOUND_FILE_BYTES;
+    if usize::try_from(tg_file.size).map_or(true, |size| size > max_bytes) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "attachment exceeds the {} MiB limit",
+                max_bytes / (1024 * 1024)
+            ),
+        )
+        .into());
+    }
 
-    let mut dst = BoundedBuffer::new(crate::media::MAX_INBOUND_FILE_BYTES);
+    let mut dst = BoundedBuffer::new(max_bytes);
     bot.download_file(&tg_file.path, &mut dst).await?;
 
     let saved = crate::media::save_inbound_file(workspace_dir, filename, &dst.into_bytes())?;
@@ -1004,7 +1015,8 @@ async fn handle_message(
     }
 
     // スラッシュコマンドインターセプト
-    if msg.text().is_some()
+    if route.response_agent_id().is_some()
+        && msg.text().is_some()
         && msg.photo().is_none()
         && msg.document().is_none()
         && msg.voice().is_none()

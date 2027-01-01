@@ -252,10 +252,12 @@ fn spawn_output_reader<R: Read + Send + 'static>(
         let mut truncated = false;
         let mut buffer = [0u8; 8192];
         loop {
-            let read = reader.read(&mut buffer)?;
-            if read == 0 {
-                break;
-            }
+            let read = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             let remaining = limit.saturating_sub(bytes.len());
             let keep = remaining.min(read);
             if keep > 0 {
@@ -360,8 +362,11 @@ fn run_exec_command(command: &str) -> Result<ResolvedValue, ConfigError> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                // Do not block indefinitely on join if a grandchild inherited
+                // the pipe file descriptors; detached reader threads exit once
+                // the pipe reaches EOF.
+                drop(stdout_reader);
+                drop(stderr_reader);
                 return Err(ConfigError::SecretRefExecFailed {
                     command: command.to_string(),
                     detail: format!("timed out after {EXEC_TIMEOUT_SECS} seconds"),
@@ -370,8 +375,8 @@ fn run_exec_command(command: &str) -> Result<ResolvedValue, ConfigError> {
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                drop(stdout_reader);
+                drop(stderr_reader);
                 return Err(ConfigError::SecretRefExecFailed {
                     command: command.to_string(),
                     detail: e.to_string(),
@@ -381,7 +386,7 @@ fn run_exec_command(command: &str) -> Result<ResolvedValue, ConfigError> {
     }
 }
 
-pub(crate) fn read_dotenv_checked(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
+fn read_dotenv_checked(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
     let contents = match fs::read_to_string(path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
@@ -396,7 +401,7 @@ pub(crate) fn read_dotenv_checked(path: &Path) -> Result<HashMap<String, String>
     Ok(parse_dotenv_contents(&contents))
 }
 
-pub(crate) fn read_dotenv(path: &Path) -> HashMap<String, String> {
+fn read_dotenv(path: &Path) -> HashMap<String, String> {
     read_dotenv_checked(path).unwrap_or_default()
 }
 

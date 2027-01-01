@@ -1270,6 +1270,15 @@ async fn read_limited_body(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| usize::try_from(len).map_or(true, |size| size > max_bytes))
+    {
+        return Err(format!(
+            "attachment exceeds the {} MiB limit",
+            max_bytes / (1024 * 1024)
+        ));
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = resp
         .chunk()

@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use egopulse_core::config::is_safe_path_identifier;
+
 use super::MAX_PROMPT_FILE_BYTES;
 
 const DEFAULT_SOUL_MD: &str = include_str!("../../default_soul.md");
@@ -328,11 +330,7 @@ impl SoulAgentsLoader {
 }
 
 fn safe_agent_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.contains("..")
-        && !id.contains('/')
-        && !id.contains('\\')
-        && !id.contains(':')
+    is_safe_path_identifier(id)
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {

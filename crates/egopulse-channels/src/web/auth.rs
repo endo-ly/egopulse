@@ -151,12 +151,15 @@ impl OriginParts {
 
     fn parse_host(host: &str) -> Option<Self> {
         let trimmed = host.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
             return None;
         }
 
         if let Some(stripped) = trimmed.strip_prefix('[') {
             if let Some((host_part, port_part)) = stripped.split_once("]:") {
+                if host_part.is_empty() || host_part.contains(['[', ']']) {
+                    return None;
+                }
                 return Some(Self {
                     scheme: None,
                     host: host_part.to_ascii_lowercase(),
@@ -164,6 +167,9 @@ impl OriginParts {
                 });
             }
             let host_part = stripped.strip_suffix(']')?;
+            if host_part.is_empty() || host_part.contains(['[', ']']) {
+                return None;
+            }
             return Some(Self {
                 scheme: None,
                 host: host_part.to_ascii_lowercase(),
@@ -171,19 +177,26 @@ impl OriginParts {
             });
         }
 
-        let mut parts = trimmed.rsplitn(2, ':');
-        let maybe_port = parts.next()?;
-        if let Some(host_part) = parts.next()
-            && !maybe_port.is_empty()
-            && maybe_port.chars().all(|c| c.is_ascii_digit())
-            && let Ok(port) = maybe_port.parse::<u16>()
-        {
+        if trimmed.contains(['[', ']']) {
+            return None;
+        }
+
+        if let Some((host_part, port_part)) = trimmed.split_once(':') {
+            if host_part.is_empty()
+                || port_part.is_empty()
+                || port_part.contains(':')
+                || !port_part.chars().all(|c| c.is_ascii_digit())
+            {
+                return None;
+            }
+            let port = port_part.parse::<u16>().ok()?;
             return Some(Self {
                 scheme: None,
                 host: host_part.to_ascii_lowercase(),
                 port: Some(port),
             });
         }
+
         Some(Self {
             scheme: None,
             host: trimmed.to_ascii_lowercase(),
@@ -375,6 +388,24 @@ mod tests {
             })
         );
         assert_eq!(OriginParts::parse_host(""), None);
+        for invalid in [
+            "example.com:99999",
+            "example.com:abc",
+            "example.com:",
+            ":8080",
+            "[]",
+            "[::1]:",
+            "[::1]:abc",
+            "[::1]:99999",
+            "::1",
+            "example.com foo",
+        ] {
+            assert_eq!(
+                OriginParts::parse_host(invalid),
+                None,
+                "invalid host must be rejected: {invalid}"
+            );
+        }
     }
 
     #[test]
