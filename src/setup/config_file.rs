@@ -16,7 +16,7 @@ use egopulse_core::config::{
     AgentId, BotId, ChannelConfig, ChannelName, Config, DiscordBotConfig, ProviderConfig,
     ProviderId, TelegramBotConfig, default_state_root, is_valid_base_url,
 };
-use egopulse_core::error::SetupWizardError;
+use egopulse_core::error::{ConfigError, SetupWizardError};
 use yaml_serde::Value;
 
 use super::SetupInputs;
@@ -40,6 +40,8 @@ pub(super) struct ExistingConfig {
     web_port: u64,
     pub(super) discord_enabled: bool,
     pub(super) telegram_enabled: bool,
+    /// Whether the user explicitly consented to replacing an unreadable config.
+    pub(super) replace_unreadable: bool,
 }
 
 impl Default for ExistingConfig {
@@ -54,11 +56,19 @@ impl Default for ExistingConfig {
             web_port: 10961,
             discord_enabled: false,
             telegram_enabled: false,
+            replace_unreadable: false,
         }
     }
 }
 
 impl ExistingConfig {
+    pub(super) fn for_replacement() -> Self {
+        Self {
+            replace_unreadable: true,
+            ..Self::default()
+        }
+    }
+
     /// # Errors
     ///
     /// Returns a message for the user when `yaml` is not valid YAML.
@@ -156,8 +166,28 @@ pub(super) fn save(
     fs::create_dir_all(Path::new(&state_root).join("workspace"))
         .map_err(failed_to("create workspace directory"))?;
 
-    let mut config =
-        Config::load_allow_missing_api_key(Some(config_path)).unwrap_or_else(|_| blank_config());
+    let mut config = if !config_path.exists() {
+        blank_config()
+    } else {
+        match Config::load_allow_missing_api_key(Some(config_path)) {
+            Ok(config) => config,
+            Err(ConfigError::ConfigNotFound { .. }) => blank_config(),
+            Err(ConfigError::ConfigParseFailed { .. }) if existing.replace_unreadable => {
+                blank_config()
+            }
+            Err(ConfigError::ConfigReadFailed { source, .. })
+                if existing.replace_unreadable
+                    && source.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                blank_config()
+            }
+            Err(error) => {
+                return Err(SetupWizardError::Save(format!(
+                    "failed to load existing config: {error}"
+                )));
+            }
+        }
+    };
     config.state_root = state_root;
     apply_inputs(&mut config, inputs);
 
@@ -415,6 +445,7 @@ channels:
                 web_port: 8080,
                 discord_enabled: false,
                 telegram_enabled: true,
+                replace_unreadable: false,
             })
         );
     }
@@ -632,6 +663,122 @@ channels:
         assert_eq!(target(2, "new").as_deref(), Some("default"));
         assert_eq!(target(3, "new").as_deref(), Some("third"));
         assert_eq!(target(3, "b"), None);
+    }
+
+    #[test]
+    fn existing_invalid_config_is_not_silently_replaced() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("egopulse.config.yaml");
+        let invalid = "default_provider: [\n";
+        fs::write(&config_path, invalid).expect("write invalid config");
+        let existing = ExistingConfig {
+            state_root: Some(dir.path().join("state").to_string_lossy().into_owned()),
+            ..ExistingConfig::default()
+        };
+
+        // Act
+        let result = save(&inputs("Partner", "openai"), &existing, &config_path);
+
+        // Assert
+        assert!(
+            matches!(result, Err(SetupWizardError::Save(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&config_path).expect("read config"),
+            invalid
+        );
+        assert!(!dir.path().join(BACKUP_DIR).exists());
+    }
+
+    #[test]
+    fn existing_config_with_unresolved_secret_is_not_silently_replaced() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("egopulse.config.yaml");
+        let yaml = format!(
+            "state_root: {}/state\ndefault_provider: openai\nproviders:\n  openai:\n    base_url: https://api.openai.com/v1\n    default_model: gpt-4o\n    api_key:\n      source: env\n      id: EGOPULSE_TEST_SETUP_UNRESOLVED\nagents:\n  partner:\n    label: Partner\n",
+            dir.path().display()
+        );
+        fs::write(&config_path, &yaml).expect("write config");
+        let existing = ExistingConfig {
+            state_root: Some(dir.path().join("state").to_string_lossy().into_owned()),
+            ..ExistingConfig::default()
+        };
+
+        // Act
+        let result = save(&inputs("Partner", "openai"), &existing, &config_path);
+
+        // Assert
+        assert!(
+            matches!(result, Err(SetupWizardError::Save(_))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&config_path).expect("read config"), yaml);
+    }
+
+    #[test]
+    fn replacement_mode_backs_up_and_replaces_unparseable_config() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("egopulse.config.yaml");
+        let invalid = "default_provider: [\n";
+        fs::write(&config_path, invalid).expect("write invalid config");
+        let mut existing = ExistingConfig::for_replacement();
+        existing.state_root = Some(dir.path().join("state").to_string_lossy().into_owned());
+
+        // Act
+        let backup = save(&inputs("Partner", "openai"), &existing, &config_path).expect("save");
+
+        // Assert
+        let backup = backup.expect("backup");
+        assert_eq!(fs::read_to_string(backup).expect("read backup"), invalid);
+        assert!(Config::load(Some(&config_path)).is_ok());
+    }
+
+    #[test]
+    fn replacement_mode_backs_up_and_replaces_non_utf8_config() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("egopulse.config.yaml");
+        let invalid_bytes = [0xffu8, 0xfe, 0xfd];
+        fs::write(&config_path, invalid_bytes).expect("write invalid utf8 config");
+        let mut existing = ExistingConfig::for_replacement();
+        existing.state_root = Some(dir.path().join("state").to_string_lossy().into_owned());
+
+        // Act
+        let backup = save(&inputs("Partner", "openai"), &existing, &config_path).expect("save");
+
+        // Assert
+        let backup = backup.expect("backup");
+        assert_eq!(fs::read(backup).expect("read backup"), invalid_bytes);
+        assert!(Config::load(Some(&config_path)).is_ok());
+    }
+
+    #[test]
+    fn replacement_mode_still_rejects_unresolved_secret() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("egopulse.config.yaml");
+        let yaml = format!(
+            "state_root: {}/state\ndefault_provider: openai\nproviders:\n  openai:\n    base_url: https://api.openai.com/v1\n    default_model: gpt-4o\n    api_key:\n      source: env\n      id: EGOPULSE_TEST_SETUP_REPLACEMENT_UNRESOLVED\nagents:\n  partner:\n    label: Partner\n",
+            dir.path().display()
+        );
+        fs::write(&config_path, &yaml).expect("write config");
+        let mut existing = ExistingConfig::for_replacement();
+        existing.state_root = Some(dir.path().join("state").to_string_lossy().into_owned());
+
+        // Act
+        let result = save(&inputs("Partner", "openai"), &existing, &config_path);
+
+        // Assert
+        assert!(
+            matches!(result, Err(SetupWizardError::Save(_))),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&config_path).expect("read config"), yaml);
+        assert!(!dir.path().join(BACKUP_DIR).exists());
     }
 
     #[test]

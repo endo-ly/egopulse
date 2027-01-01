@@ -5,6 +5,7 @@ use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveTime, TimeZone, Ut
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
+use egopulse_core::config::SafePathId;
 use egopulse_core::error::PulseParseError;
 
 /// Explicit delivery destination for pulse notifications.
@@ -397,17 +398,8 @@ fn document_raw(definition: &PulseDefinition) -> PulseDocumentRaw {
 }
 
 /// Path of an agent's `PULSE.yaml`.
-fn pulse_file_path(state_root: &Path, agent_id: &str) -> PathBuf {
+fn pulse_file_path(state_root: &Path, agent_id: &SafePathId) -> PathBuf {
     state_root.join("agents").join(agent_id).join("PULSE.yaml")
-}
-
-fn is_safe_agent_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.trim().is_empty()
-        && !id.contains("..")
-        && !id.contains('/')
-        && !id.contains('\\')
-        && !id.contains(':')
 }
 
 /// Format a [`TemporalSchedule`] as a human-readable English string.
@@ -480,13 +472,11 @@ pub fn load_pulse_definition(
     state_root: &Path,
     agent_id: &str,
 ) -> Result<PulseDefinition, PulseParseError> {
-    if !is_safe_agent_id(agent_id) {
-        return Err(PulseParseError::UnsafeAgentId {
-            agent_id: agent_id.to_string(),
-        });
-    }
+    let safe_id = SafePathId::parse(agent_id).ok_or_else(|| PulseParseError::UnsafeAgentId {
+        agent_id: agent_id.to_string(),
+    })?;
 
-    let path = pulse_file_path(state_root, agent_id);
+    let path = pulse_file_path(state_root, &safe_id);
 
     if !path.exists() {
         return Ok(PulseDefinition {
@@ -512,11 +502,9 @@ pub fn save_pulse_definition(
     agent_id: &str,
     definition: &PulseDefinition,
 ) -> Result<(), PulseParseError> {
-    if !is_safe_agent_id(agent_id) {
-        return Err(PulseParseError::UnsafeAgentId {
-            agent_id: agent_id.to_string(),
-        });
-    }
+    let safe_id = SafePathId::parse(agent_id).ok_or_else(|| PulseParseError::UnsafeAgentId {
+        agent_id: agent_id.to_string(),
+    })?;
 
     let yaml = yaml_serde::to_string(&document_raw(definition)).map_err(|e| {
         PulseParseError::SaveFailed {
@@ -528,7 +516,7 @@ pub fn save_pulse_definition(
     // Validation round-trip: a file we write must parse back cleanly.
     parse_pulse_definition_inner(&yaml, agent_id)?;
 
-    let path = pulse_file_path(state_root, agent_id);
+    let path = pulse_file_path(state_root, &safe_id);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| PulseParseError::SaveFailed {
             agent_id: agent_id.to_string(),
@@ -1451,6 +1439,14 @@ intentions:
             matches!(err, PulseParseError::UnsafeAgentId { .. }),
             "expected UnsafeAgentId for colon, got: {err}"
         );
+
+        for agent_id in [".", " padded", "trailing ", "foo\nbar", "foo\0bar"] {
+            let err = load_pulse_definition(dir.path(), agent_id).unwrap_err();
+            assert!(
+                matches!(err, PulseParseError::UnsafeAgentId { .. }),
+                "expected UnsafeAgentId for {agent_id:?}, got: {err}"
+            );
+        }
     }
 
     // --- save / load roundtrip tests ---

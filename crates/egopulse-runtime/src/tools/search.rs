@@ -22,6 +22,9 @@ use super::{
     schema_object,
 };
 
+/// Upper bound for the number of results `find` schedules and returns.
+const MAX_FIND_LIMIT: usize = 10_000;
+
 /// 相対パスを working_dir 基準に解決し、絶対パスはそのまま通す。
 ///
 /// 機密パスと隔離境界の検査は `RuntimePathPolicy::check` で別途行う。
@@ -481,10 +484,9 @@ impl Tool for FindTool {
             return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
         }
 
-        let limit = params
-            .limit
-            .map(|value| value.max(1) as usize)
-            .unwrap_or(DEFAULT_FIND_LIMIT);
+        let limit = params.limit.map_or(DEFAULT_FIND_LIMIT, |value| {
+            value.clamp(1, MAX_FIND_LIMIT as u64) as usize
+        });
         let search_dir = if resolved.is_dir() {
             resolved.clone()
         } else {
@@ -502,7 +504,7 @@ impl Tool for FindTool {
             .arg("--type")
             .arg("f")
             .arg("--max-results")
-            .arg((limit + 1).to_string());
+            .arg(limit.saturating_add(1).to_string());
         let ignore_files = tokio::task::spawn_blocking({
             let search_dir = search_dir.clone();
             let policy = self.policy.clone();
@@ -1301,6 +1303,26 @@ mod tests {
                 "9-after2",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn find_clamps_extreme_limit_without_overflow() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let (policy, workspace) = test_policy(root);
+        std::fs::write(workspace.join("a.txt"), "a").expect("file");
+        let context = crate::test_support::test_tool_context();
+        let find = FindTool::new(workspace, policy, unsandboxed());
+
+        // Act
+        let result = find
+            .execute(json!({"pattern": "*.txt", "limit": u64::MAX}), &context)
+            .await;
+
+        // Assert
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("a.txt"), "{}", result.content);
     }
 
     #[test]

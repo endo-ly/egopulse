@@ -6,6 +6,7 @@ use super::{
     ProviderConfig, ProviderId, PulseConfig, ResolvedAgentSpeech, ResolvedLlmConfig,
     WebhookReceiverConfig, WebhookReceiverId,
 };
+use crate::conversation::ConversationScope;
 use crate::error::{ConfigError, SpeechError};
 use crate::ports::speech::ResolvedVoice;
 
@@ -261,6 +262,72 @@ impl Config {
             .get(&needle)
             .and_then(|c| c.enabled)
             .unwrap_or(false)
+    }
+
+    /// Returns `true` when `agent_id` is configured.
+    ///
+    /// The loader ensures `default_agent` is present in `agents`, so this also
+    /// covers the default agent.
+    pub fn is_known_agent(&self, agent_id: &AgentId) -> bool {
+        self.agents.contains_key(agent_id)
+    }
+
+    /// Returns the configured scope for a channel thread, or `None` when the
+    /// channel is unknown or the thread is not configured.
+    ///
+    /// Discord and Telegram threads are parsed as channel identifiers and looked
+    /// up in their configured channel maps. `web` always resolves to
+    /// [`ConversationScope::Normal`].
+    pub fn configured_channel_scope(
+        &self,
+        channel: &str,
+        thread: &str,
+    ) -> Option<ConversationScope> {
+        let scope = |secret: bool| {
+            if secret {
+                ConversationScope::Secret
+            } else {
+                ConversationScope::Normal
+            }
+        };
+        match channel {
+            "discord" => thread
+                .parse::<u64>()
+                .ok()
+                .and_then(|id| {
+                    self.channels
+                        .get("discord")
+                        .and_then(|ch| ch.discord_channels.as_ref())
+                        .and_then(|channels| channels.get(&id))
+                        .map(|c| c.secret)
+                })
+                .map(scope),
+            "telegram" => thread
+                .parse::<i64>()
+                .ok()
+                .and_then(|id| {
+                    self.channels
+                        .get("telegram")
+                        .and_then(|ch| ch.telegram_channels.as_ref())
+                        .and_then(|channels| channels.get(&id))
+                        .map(|c| c.secret)
+                })
+                .map(scope),
+            "web" => Some(ConversationScope::Normal),
+            _ => None,
+        }
+    }
+
+    /// Returns the configured scope for a channel thread, defaulting to
+    /// [`ConversationScope::Normal`] when unconfigured.
+    pub fn channel_scope(&self, channel: &str, thread: &str) -> ConversationScope {
+        self.configured_channel_scope(channel, thread)
+            .unwrap_or(ConversationScope::Normal)
+    }
+
+    /// Returns `true` when the channel thread is configured as secret scope.
+    pub fn is_secret_channel(&self, channel: &str, thread: &str) -> bool {
+        self.configured_channel_scope(channel, thread) == Some(ConversationScope::Secret)
     }
 
     /// Locate the default config file, or fail when absent.
@@ -635,5 +702,154 @@ fn model_instructions_io_err(
         model: model.to_string(),
         path: path.to_string_lossy().into_owned(),
         detail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ChannelConfig, DiscordChannelConfig, TelegramChatConfig};
+
+    fn config_with_channel_scopes() -> Config {
+        let mut config = crate::test_support::test_config("/tmp/egopulse-config-resolve-test");
+        config.channels.insert(
+            ChannelName::new("discord"),
+            ChannelConfig {
+                discord_channels: Some(HashMap::from([
+                    (
+                        123u64,
+                        DiscordChannelConfig {
+                            secret: true,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        456u64,
+                        DiscordChannelConfig {
+                            secret: false,
+                            ..Default::default()
+                        },
+                    ),
+                ])),
+                ..Default::default()
+            },
+        );
+        config.channels.insert(
+            ChannelName::new("telegram"),
+            ChannelConfig {
+                telegram_channels: Some(HashMap::from([
+                    (
+                        -100i64,
+                        TelegramChatConfig {
+                            secret: true,
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        -200i64,
+                        TelegramChatConfig {
+                            secret: false,
+                            ..Default::default()
+                        },
+                    ),
+                ])),
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    #[test]
+    fn is_known_agent_recognizes_configured_and_case_insensitive_ids() {
+        // Arrange
+        let mut config = crate::test_support::test_config("/tmp/egopulse-config-resolve-test");
+        config
+            .agents
+            .insert(AgentId::new("lyre"), crate::config::AgentConfig::default());
+
+        // Act / Assert
+        assert!(config.is_known_agent(&AgentId::new("default")));
+        assert!(config.is_known_agent(&AgentId::new("lyre")));
+        assert!(config.is_known_agent(&AgentId::new("LYRE")));
+        assert!(!config.is_known_agent(&AgentId::new("missing")));
+    }
+
+    #[test]
+    fn configured_channel_scope_resolves_secret_and_normal_channels() {
+        // Arrange
+        let config = config_with_channel_scopes();
+
+        // Act / Assert
+        assert_eq!(
+            config.configured_channel_scope("discord", "123"),
+            Some(ConversationScope::Secret)
+        );
+        assert_eq!(
+            config.configured_channel_scope("discord", "456"),
+            Some(ConversationScope::Normal)
+        );
+        assert_eq!(
+            config.configured_channel_scope("telegram", "-100"),
+            Some(ConversationScope::Secret)
+        );
+        assert_eq!(
+            config.configured_channel_scope("telegram", "-200"),
+            Some(ConversationScope::Normal)
+        );
+        assert_eq!(
+            config.configured_channel_scope("web", "any"),
+            Some(ConversationScope::Normal)
+        );
+    }
+
+    #[test]
+    fn configured_channel_scope_returns_none_for_invalid_or_unconfigured_targets() {
+        // Arrange
+        let config = config_with_channel_scopes();
+
+        // Act / Assert
+        assert_eq!(
+            config.configured_channel_scope("discord", "not-a-number"),
+            None
+        );
+        assert_eq!(config.configured_channel_scope("discord", "999"), None);
+        assert_eq!(
+            config.configured_channel_scope("telegram", "not-a-number"),
+            None
+        );
+        assert_eq!(config.configured_channel_scope("telegram", "-999"), None);
+        assert_eq!(config.configured_channel_scope("unknown", "123"), None);
+    }
+
+    #[test]
+    fn channel_scope_defaults_to_normal_and_secret_check_matches_only_secret() {
+        // Arrange
+        let config = config_with_channel_scopes();
+
+        // Act / Assert
+        assert_eq!(
+            config.channel_scope("discord", "123"),
+            ConversationScope::Secret
+        );
+        assert_eq!(
+            config.channel_scope("discord", "456"),
+            ConversationScope::Normal
+        );
+        assert_eq!(
+            config.channel_scope("discord", "999"),
+            ConversationScope::Normal
+        );
+        assert_eq!(
+            config.channel_scope("unknown", "123"),
+            ConversationScope::Normal
+        );
+
+        assert!(config.is_secret_channel("discord", "123"));
+        assert!(!config.is_secret_channel("discord", "456"));
+        assert!(!config.is_secret_channel("discord", "999"));
+        assert!(config.is_secret_channel("telegram", "-100"));
+        assert!(!config.is_secret_channel("telegram", "-200"));
+        assert!(!config.is_secret_channel("web", "any"));
+        assert!(!config.is_secret_channel("unknown", "123"));
     }
 }

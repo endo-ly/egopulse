@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
@@ -14,6 +13,7 @@ use super::secret_ref::{
 };
 use super::{Config, TtsProviderConfig};
 use crate::error::{ConfigError, EgoPulseError};
+use crate::util::write_atomic_private;
 
 static CONFIG_WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
@@ -1092,61 +1092,10 @@ fn write_atomically(path: &Path, content: &[u8]) -> Result<(), ConfigError> {
         source,
     })?;
 
-    let temp_path = parent.join(format!(
-        ".{}.tmp-{}-{}",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("egopulse.config.yaml"),
-        std::process::id(),
-        uuid::Uuid::new_v4()
-    ));
-
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut temp_file = opts
-        .open(&temp_path)
-        .map_err(|source| ConfigError::ConfigWriteFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    temp_file
-        .write_all(content)
-        .map_err(|source| ConfigError::ConfigWriteFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    temp_file
-        .flush()
-        .map_err(|source| ConfigError::ConfigWriteFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    temp_file
-        .sync_all()
-        .map_err(|source| ConfigError::ConfigWriteFailed {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    drop(temp_file);
-
-    if let Err(source) = fs::rename(&temp_path, path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(ConfigError::ConfigWriteFailed {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
-
-    if let Ok(dir) = OpenOptions::new().read(true).open(parent) {
-        let _ = dir.sync_all();
-    }
-
-    Ok(())
+    write_atomic_private(path, content).map_err(|source| ConfigError::ConfigWriteFailed {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 #[cfg(test)]

@@ -20,7 +20,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
     Implementation, ResourceContents, Tool,
 };
-use rmcp::service::{DynService, RoleClient, RunningService, ServiceExt};
+use rmcp::service::{DynService, Peer, RoleClient, RunningService, ServiceExt};
 use rmcp::transport::{
     StreamableHttpClientTransport, TokioChildProcess,
     streamable_http_client::StreamableHttpClientTransportConfig,
@@ -286,6 +286,13 @@ pub struct McpManager {
     /// the config files, connected or not: the files stay readable even while
     /// a server is down.
     configured_secrets: Vec<(String, String)>,
+    /// Synchronously locked in-memory server/tool registry. Holding this guard
+    /// across `.await` is denied at compile time via `await_holding_lock`.
+    state: std::sync::RwLock<McpManagerState>,
+}
+
+#[derive(Default)]
+struct McpManagerState {
     servers: Vec<ConnectedServer>,
     failed_servers: Vec<FailedServer>,
     /// Assigned LLM-visible name per `(server index, original tool name)`.
@@ -460,18 +467,33 @@ impl McpManager {
             total = configs.len(),
             "MCP initialization complete"
         );
-        let mut manager = Self {
-            dotenv,
-            secrets: McpSecrets::default(),
-            configured_secrets,
+        let mut state = McpManagerState {
             servers,
             failed_servers,
             tool_names: HashMap::new(),
             tool_name_index: HashMap::new(),
         };
-        manager.rebuild_tool_names();
+        state.rebuild_tool_names();
+        let manager = Self {
+            dotenv,
+            secrets: McpSecrets::default(),
+            configured_secrets,
+            state: std::sync::RwLock::new(state),
+        };
         manager.publish_secrets();
         Ok(manager)
+    }
+
+    fn read_state(&self) -> std::sync::RwLockReadGuard<'_, McpManagerState> {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_state(&self) -> std::sync::RwLockWriteGuard<'_, McpManagerState> {
+        self.state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Handle to the resolved header/env values of connected servers, kept
@@ -482,14 +504,209 @@ impl McpManager {
 
     fn publish_secrets(&self) {
         let mut entries = self.configured_secrets.clone();
-        entries.extend(
-            self.servers
-                .iter()
-                .flat_map(|server| server.resolved.redaction_entries(&server.name)),
-        );
+        {
+            let state = self.read_state();
+            entries.extend(
+                state
+                    .servers
+                    .iter()
+                    .flat_map(|server| server.resolved.redaction_entries(&server.name)),
+            );
+        }
         self.secrets.replace(entries);
     }
 
+    /// Closes every connected server concurrently.
+    ///
+    /// Stdio servers get their stdin closed, a short grace period to exit, and
+    /// are then killed together with their process group. Tool lookups return
+    /// "unknown tool" afterwards, so call this only once the runtime has
+    /// drained its turns.
+    pub async fn shutdown(&self) {
+        let servers = {
+            let mut state = self.write_state();
+            state.tool_names.clear();
+            state.tool_name_index.clear();
+            std::mem::take(&mut state.servers)
+        };
+        self.secrets.replace(Vec::new());
+        let closes = servers.into_iter().map(|server| async move {
+            if let Err(error) = server.client.cancel().await {
+                warn!(server = %server.name, %error, "failed to close MCP server");
+            }
+        });
+        futures_util::future::join_all(closes).await;
+    }
+
+    pub(crate) fn has_failed_servers(&self) -> bool {
+        !self.read_state().failed_servers.is_empty()
+    }
+
+    fn failed_server_configs(&self) -> Vec<(String, McpServerConfig)> {
+        self.read_state()
+            .failed_servers
+            .iter()
+            .map(|server| (server.name.clone(), server.config.clone()))
+            .collect()
+    }
+
+    fn apply_reconnected_server(
+        &self,
+        name: String,
+        config: McpServerConfig,
+        resolved: ResolvedMcpSecrets,
+        client: DynClient,
+        tools: Vec<Tool>,
+    ) -> bool {
+        let applied = {
+            let mut state = self.write_state();
+            if state.servers.iter().any(|connected| connected.name == name) {
+                return false;
+            }
+            let Some(failed_index) = state
+                .failed_servers
+                .iter()
+                .position(|failed| failed.name == name)
+            else {
+                return false;
+            };
+
+            let tool_display_names: Vec<String> =
+                tools.iter().map(|tool| tool.name.to_string()).collect();
+
+            info!(
+                server = %name,
+                tools = ?tool_display_names,
+                "MCP server reconnected"
+            );
+            state.failed_servers.remove(failed_index);
+            state.servers.push(ConnectedServer {
+                name,
+                config,
+                resolved,
+                client,
+                cached_tools: tools,
+            });
+            state.rebuild_tool_names();
+            true
+        };
+        if applied {
+            self.publish_secrets();
+        }
+        applied
+    }
+
+    fn update_failed_server_error(&self, name: &str, error: String) {
+        let mut state = self.write_state();
+        if let Some(server) = state
+            .failed_servers
+            .iter_mut()
+            .find(|server| server.name == name)
+        {
+            server.error = error;
+        }
+    }
+
+    /// 現在の接続状態をスナップショットとして返す。
+    pub fn status_snapshot(&self) -> McpStatus {
+        let state = self.read_state();
+        let mut connected: Vec<ConnectedMcpServer> = state
+            .servers
+            .iter()
+            .map(|server| {
+                let tools: Vec<String> = server
+                    .cached_tools
+                    .iter()
+                    .map(|t| t.name.as_ref().to_string())
+                    .collect();
+                ConnectedMcpServer {
+                    name: server.name.clone(),
+                    transport: server.config.transport,
+                    tools,
+                }
+            })
+            .collect();
+
+        let mut failed: Vec<FailedMcpServer> = state
+            .failed_servers
+            .iter()
+            .map(|server| FailedMcpServer {
+                name: server.name.clone(),
+                error: server.error.clone(),
+            })
+            .collect();
+
+        connected.sort_by(|a, b| a.name.cmp(&b.name));
+        failed.sort_by(|a, b| a.name.cmp(&b.name));
+
+        McpStatus { connected, failed }
+    }
+
+    pub(crate) fn all_tool_definitions(&self, scope: &McpScope) -> Vec<ToolDefinition> {
+        let state = self.read_state();
+        let mut definitions: Vec<ToolDefinition> = state
+            .tool_names
+            .iter()
+            .filter_map(|((server_idx, tool_name), assigned_name)| {
+                let server = state.servers.get(*server_idx)?;
+                if !scope.allows(&server.name) {
+                    return None;
+                }
+                let tool = server
+                    .cached_tools
+                    .iter()
+                    .find(|tool| tool.name.as_ref() == tool_name)?;
+                Some(tool_definition(assigned_name, tool))
+            })
+            .collect();
+        definitions.sort_by(|a, b| a.name.cmp(&b.name));
+        definitions
+    }
+
+    /// Returns `true` if the MCP tool's annotations indicate it is read-only.
+    ///
+    /// Returns `false` if the tool is not found, has no annotations, or
+    /// `read_only_hint` is not explicitly `true`.
+    pub(crate) fn is_tool_read_only(&self, sanitized_name: &str) -> bool {
+        let state = self.read_state();
+        let Some((server_idx, original_name)) = state.tool_name_index.get(sanitized_name) else {
+            return false;
+        };
+        let Some(server) = state.servers.get(*server_idx) else {
+            return false;
+        };
+        server
+            .cached_tools
+            .iter()
+            .find(|t| t.name.as_ref() == original_name)
+            .and_then(|t| t.annotations.as_ref())
+            .and_then(|a| a.read_only_hint)
+            .unwrap_or(false)
+    }
+
+    /// Resolves the connection details needed to execute an MCP tool without
+    /// keeping the manager lock held across the remote call.
+    pub(super) fn resolve_tool_execution(
+        &self,
+        sanitized_name: &str,
+        scope: &McpScope,
+    ) -> Option<PreparedMcpCall> {
+        let state = self.read_state();
+        let (server_idx, original_name) = state.tool_name_index.get(sanitized_name)?;
+        let server = state.servers.get(*server_idx)?;
+        if !scope.allows(&server.name) {
+            return None;
+        }
+        Some(PreparedMcpCall {
+            server_name: server.name.clone(),
+            original_tool_name: original_name.clone(),
+            request_timeout_secs: server.config.request_timeout_secs,
+            peer: server.client.peer().clone(),
+        })
+    }
+}
+
+impl McpManagerState {
     /// Recomputes assigned tool names and the execution lookup after a
     /// connection change.
     ///
@@ -523,207 +740,31 @@ impl McpManager {
             }
         }
     }
+}
 
-    /// Closes every connected server concurrently.
-    ///
-    /// Stdio servers get their stdin closed, a short grace period to exit, and
-    /// are then killed together with their process group. Tool lookups return
-    /// "unknown tool" afterwards, so call this only once the runtime has
-    /// drained its turns.
-    pub async fn shutdown(&mut self) {
-        self.tool_names.clear();
-        self.tool_name_index.clear();
-        self.secrets.replace(Vec::new());
-        let closes = self.servers.drain(..).map(|server| async move {
-            if let Err(error) = server.client.cancel().await {
-                warn!(server = %server.name, %error, "failed to close MCP server");
-            }
-        });
-        futures_util::future::join_all(closes).await;
-    }
+/// A resolved MCP tool call ready to run outside the manager lock.
+pub(super) struct PreparedMcpCall {
+    server_name: String,
+    original_tool_name: String,
+    request_timeout_secs: u64,
+    peer: Peer<RoleClient>,
+}
 
-    pub(crate) fn has_failed_servers(&self) -> bool {
-        !self.failed_servers.is_empty()
-    }
-
-    fn failed_server_configs(&self) -> Vec<(String, McpServerConfig)> {
-        self.failed_servers
-            .iter()
-            .map(|server| (server.name.clone(), server.config.clone()))
-            .collect()
-    }
-
-    fn apply_reconnected_server(
-        &mut self,
-        name: String,
-        config: McpServerConfig,
-        resolved: ResolvedMcpSecrets,
-        client: DynClient,
-        tools: Vec<Tool>,
-    ) -> bool {
-        if self.servers.iter().any(|connected| connected.name == name) {
-            return false;
-        }
-        let Some(failed_index) = self
-            .failed_servers
-            .iter()
-            .position(|failed| failed.name == name)
-        else {
-            return false;
-        };
-
-        let tool_display_names: Vec<String> =
-            tools.iter().map(|tool| tool.name.to_string()).collect();
-
-        info!(
-            server = %name,
-            tools = ?tool_display_names,
-            "MCP server reconnected"
-        );
-        self.failed_servers.remove(failed_index);
-        self.servers.push(ConnectedServer {
-            name,
-            config,
-            resolved,
-            client,
-            cached_tools: tools,
-        });
-        self.rebuild_tool_names();
-        self.publish_secrets();
-        true
-    }
-
-    fn update_failed_server_error(&mut self, name: &str, error: String) {
-        if let Some(server) = self
-            .failed_servers
-            .iter_mut()
-            .find(|server| server.name == name)
-        {
-            server.error = error;
-        }
-    }
-
-    /// 現在の接続状態をスナップショットとして返す。
-    pub fn status_snapshot(&self) -> McpStatus {
-        let mut connected: Vec<ConnectedMcpServer> = self
-            .servers
-            .iter()
-            .map(|server| {
-                let tools: Vec<String> = server
-                    .cached_tools
-                    .iter()
-                    .map(|t| t.name.as_ref().to_string())
-                    .collect();
-                ConnectedMcpServer {
-                    name: server.name.clone(),
-                    transport: server.config.transport,
-                    tools,
-                }
-            })
-            .collect();
-
-        let mut failed: Vec<FailedMcpServer> = self
-            .failed_servers
-            .iter()
-            .map(|server| FailedMcpServer {
-                name: server.name.clone(),
-                error: server.error.clone(),
-            })
-            .collect();
-
-        connected.sort_by(|a, b| a.name.cmp(&b.name));
-        failed.sort_by(|a, b| a.name.cmp(&b.name));
-
-        McpStatus { connected, failed }
-    }
-
-    pub(crate) fn all_tool_definitions(&self, scope: &McpScope) -> Vec<ToolDefinition> {
-        let mut definitions: Vec<ToolDefinition> = self
-            .tool_names
-            .iter()
-            .filter_map(|((server_idx, tool_name), assigned_name)| {
-                let server = self.servers.get(*server_idx)?;
-                if !scope.allows(&server.name) {
-                    return None;
-                }
-                let tool = server
-                    .cached_tools
-                    .iter()
-                    .find(|tool| tool.name.as_ref() == tool_name)?;
-                Some(tool_definition(assigned_name, tool))
-            })
-            .collect();
-        definitions.sort_by(|a, b| a.name.cmp(&b.name));
-        definitions
-    }
-
-    /// Returns `true` if the MCP tool's annotations indicate it is read-only.
-    ///
-    /// Returns `false` if the tool is not found, has no annotations, or
-    /// `read_only_hint` is not explicitly `true`.
-    pub(crate) fn is_tool_read_only(&self, sanitized_name: &str) -> bool {
-        let Some((server_idx, original_name)) = self.tool_name_index.get(sanitized_name) else {
-            return false;
-        };
-        let Some(server) = self.servers.get(*server_idx) else {
-            return false;
-        };
-        server
-            .cached_tools
-            .iter()
-            .find(|t| t.name.as_ref() == original_name)
-            .and_then(|t| t.annotations.as_ref())
-            .and_then(|a| a.read_only_hint)
-            .unwrap_or(false)
-    }
-
-    pub(crate) async fn execute_tool_by_name(
-        &self,
-        sanitized_name: &str,
-        input: serde_json::Value,
-        scope: &McpScope,
-    ) -> Option<Result<String, McpError>> {
-        let (server_idx, original_name) = self.tool_name_index.get(sanitized_name)?;
-        let server = self.servers.get(*server_idx)?;
-        if !scope.allows(&server.name) {
-            return None;
-        }
-        Some(
-            self.execute_tool(
-                *server_idx,
-                original_name.clone(),
-                server.config.request_timeout_secs,
-                input,
-            )
-            .await,
-        )
-    }
-
-    /// Execute an MCP tool by name.
-    /// Takes pre-extracted server info to avoid holding RwLock across await.
-    pub(crate) async fn execute_tool(
-        &self,
-        server_idx: usize,
-        original_tool_name: String,
-        request_timeout_secs: u64,
-        input: serde_json::Value,
-    ) -> Result<String, McpError> {
-        let server = self
-            .servers
-            .get(server_idx)
-            .ok_or_else(|| McpError::ToolCallFailed {
-                server: "unknown".to_string(),
-                tool: original_tool_name.clone(),
-                detail: "server index not found".to_string(),
-            })?;
-
+impl PreparedMcpCall {
+    pub(super) async fn call_tool(self, input: serde_json::Value) -> Result<String, McpError> {
+        let PreparedMcpCall {
+            server_name,
+            original_tool_name,
+            request_timeout_secs,
+            peer,
+        } = self;
         let request_timeout = Duration::from_secs(request_timeout_secs);
         let arguments = match input {
             serde_json::Value::Object(map) => map,
             other => {
                 return Err(McpError::ToolCallFailed {
-                    server: server.name.clone(),
-                    tool: original_tool_name.clone(),
+                    server: server_name,
+                    tool: original_tool_name,
                     detail: format!("expected JSON object for arguments, got {}", other),
                 });
             }
@@ -731,19 +772,19 @@ impl McpManager {
         let params =
             CallToolRequestParams::new(original_tool_name.clone()).with_arguments(arguments);
 
-        let result = match timeout(request_timeout, server.client.peer().call_tool(params)).await {
+        let result = match timeout(request_timeout, peer.call_tool(params)).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
                 return Err(McpError::ToolCallFailed {
-                    server: server.name.clone(),
-                    tool: original_tool_name.clone(),
+                    server: server_name,
+                    tool: original_tool_name,
                     detail: error.to_string(),
                 });
             }
             Err(_) => {
                 return Err(McpError::ToolCallFailed {
-                    server: server.name.clone(),
-                    tool: original_tool_name.clone(),
+                    server: server_name,
+                    tool: original_tool_name,
                     detail: format!("timed out after {}s", request_timeout_secs),
                 });
             }
@@ -756,7 +797,7 @@ impl McpManager {
 
 /// Runs the background retry loop for MCP servers that failed during startup.
 pub async fn run_reconnect_loop(
-    mcp_manager: Arc<tokio::sync::RwLock<McpManager>>,
+    mcp_manager: Arc<McpManager>,
     workspace_dir: PathBuf,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), EgoPulseError> {
@@ -765,10 +806,7 @@ pub async fn run_reconnect_loop(
 
     let mut retry_secs = INITIAL_RETRY_SECS;
     loop {
-        let has_failed_servers = {
-            let guard = mcp_manager.read().await;
-            guard.has_failed_servers()
-        };
+        let has_failed_servers = mcp_manager.has_failed_servers();
 
         let sleep_secs = if has_failed_servers {
             retry_secs
@@ -786,10 +824,8 @@ pub async fn run_reconnect_loop(
             continue;
         }
 
-        let (reconnect_targets, dotenv) = {
-            let guard = mcp_manager.read().await;
-            (guard.failed_server_configs(), guard.dotenv.clone())
-        };
+        let reconnect_targets = mcp_manager.failed_server_configs();
+        let dotenv = mcp_manager.dotenv.clone();
         if reconnect_targets.is_empty() {
             retry_secs = INITIAL_RETRY_SECS;
             continue;
@@ -803,17 +839,14 @@ pub async fn run_reconnect_loop(
             };
             match connection_result {
                 Ok((client, tools, resolved)) => {
-                    let applied = {
-                        let mut guard = mcp_manager.write().await;
-                        guard.apply_reconnected_server(name, config, resolved, client, tools)
-                    };
+                    let applied =
+                        mcp_manager.apply_reconnected_server(name, config, resolved, client, tools);
                     reconnected += usize::from(applied);
                 }
                 Err(error) => {
                     let error_text = error.to_string();
                     warn!(server = %name, "MCP server reconnect failed: {error_text}");
-                    let mut guard = mcp_manager.write().await;
-                    guard.update_failed_server_error(&name, error_text);
+                    mcp_manager.update_failed_server_error(&name, error_text);
                 }
             }
         }
@@ -1322,14 +1355,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/mcp_stdio_server.py");
-        let mut manager = McpManager {
+        let manager = McpManager {
             dotenv: DotenvFile::default(),
             secrets: McpSecrets::default(),
             configured_secrets: Vec::new(),
-            servers: Vec::new(),
-            failed_servers: Vec::new(),
-            tool_names: HashMap::new(),
-            tool_name_index: HashMap::new(),
+            state: std::sync::RwLock::new(McpManagerState::default()),
         };
         let mut cleanups = Vec::new();
         let mut pids = Vec::new();
@@ -1364,7 +1394,7 @@ mod tests {
                 .unwrap();
             assert!(process_running(pid));
             pids.push(pid);
-            manager.servers.push(ConnectedServer {
+            manager.write_state().servers.push(ConnectedServer {
                 name: mode.to_string(),
                 config,
                 resolved: ResolvedMcpSecrets::default(),
@@ -1390,8 +1420,8 @@ mod tests {
             std::fs::read_to_string(dir.path().join("graceful.closed")).unwrap(),
             "closed"
         );
-        assert!(manager.servers.is_empty());
-        assert!(manager.tool_name_index.is_empty());
+        assert!(manager.read_state().servers.is_empty());
+        assert!(manager.read_state().tool_name_index.is_empty());
         assert!(cleanups.iter().all(|group| !process_running(group.0)));
     }
 
@@ -1486,7 +1516,7 @@ mod tests {
         std::fs::write(state_root.join("mcp.json"), servers.to_string()).expect("write mcp.json");
         let _home = EnvVarGuard::set("HOME", dir.path());
 
-        let mut manager = McpManager::new(&workspace, DotenvFile::default())
+        let manager = McpManager::new(&workspace, DotenvFile::default())
             .await
             .expect("manager");
         let alpha_only = McpScope::from_servers(Some(&["alpha".to_string()]));
@@ -1510,14 +1540,93 @@ mod tests {
 
         // Act / Assert: calls follow the same scope.
         let allowed = manager
-            .execute_tool_by_name("mcp_alpha_ping", serde_json::json!({}), &alpha_only)
+            .resolve_tool_execution("mcp_alpha_ping", &alpha_only)
+            .expect("alpha allowed")
+            .call_tool(serde_json::json!({}))
             .await;
-        assert_eq!(allowed.expect("alpha allowed").expect("call"), "ping:ok");
-        let denied = manager
-            .execute_tool_by_name("mcp_beta_pong", serde_json::json!({}), &alpha_only)
-            .await;
+        assert_eq!(allowed.expect("call"), "ping:ok");
+        let denied = manager.resolve_tool_execution("mcp_beta_pong", &alpha_only);
         assert!(denied.is_none(), "beta must not execute outside the scope");
 
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn prepared_mcp_call_does_not_hold_manager_lock_while_running() {
+        // Arrange: a stdio MCP server that records when tools/call begins and
+        // sleeps briefly so the caller can acquire a write lock mid-flight.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_root = dir.path().join(".egopulse");
+        let workspace = state_root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let started_marker = dir.path().join("call_started");
+        let slow_server = dir.path().join("slow_mcp.py");
+        std::fs::write(
+            &slow_server,
+            r#"import json, pathlib, sys, time
+marker = pathlib.Path(sys.argv[1])
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    m = msg["method"]
+    if m == "initialize":
+        res = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "slow", "version": "1"}}
+    elif m == "tools/list":
+        res = {"tools": [{"name": "slow", "description": "slow", "inputSchema": {"type": "object", "properties": {}}}]}
+    elif m == "tools/call":
+        marker.write_text("started")
+        time.sleep(0.3)
+        res = {"content": [{"type": "text", "text": "slow:ok"}], "isError": False}
+    else:
+        raise RuntimeError(m)
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}), flush=True)
+"#,
+        )
+        .expect("write slow server");
+        let servers = serde_json::json!({"mcpServers": {
+            "slow": {"transport": "stdio", "command": "python3", "args": [slow_server, &started_marker]},
+        }});
+        std::fs::write(state_root.join("mcp.json"), servers.to_string()).expect("write mcp.json");
+        let _home = EnvVarGuard::set("HOME", dir.path());
+
+        let manager = std::sync::Arc::new(
+            McpManager::new(&workspace, DotenvFile::default())
+                .await
+                .expect("manager"),
+        );
+
+        // Act: resolve the call and run call_tool in a task, wait until the
+        // server is mid-call, and verify the internal RwLock is immediately
+        // acquirable for writing.
+        let prepared = manager
+            .resolve_tool_execution("mcp_slow_slow", &McpScope::all())
+            .expect("prepared call");
+        let call_handle =
+            tokio::spawn(async move { prepared.call_tool(serde_json::json!({})).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !started_marker.exists() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "slow MCP tool call never started"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !call_handle.is_finished(),
+            "call must still be in flight when testing write lock acquisition"
+        );
+        let write_guard = manager
+            .state
+            .try_write()
+            .expect("write lock must not be held by an in-flight MCP tool call");
+        drop(write_guard);
+
+        // Assert
+        let output = call_handle.await.expect("join").expect("call_tool");
+        assert_eq!(output, "slow:ok");
         manager.shutdown().await;
     }
 
@@ -1560,7 +1669,7 @@ mod tests {
         std::fs::write(state_root.join("mcp.json"), servers.to_string()).expect("write mcp.json");
         let _home = EnvVarGuard::set("HOME", dir.path());
 
-        let mut manager = McpManager::new(&workspace, DotenvFile::default())
+        let manager = McpManager::new(&workspace, DotenvFile::default())
             .await
             .expect("manager");
         let only_a = McpScope::from_servers(Some(&["a".to_string()]));
@@ -1577,25 +1686,24 @@ mod tests {
         let a_b_name = &a_b_definitions[0].name;
         assert_ne!(a_name, a_b_name, "colliding tools must get distinct names");
         assert!(
-            manager
-                .execute_tool_by_name(a_b_name, serde_json::json!({}), &only_a)
-                .await
-                .is_none(),
+            manager.resolve_tool_execution(a_b_name, &only_a).is_none(),
             "the other server's name must not resolve inside this scope"
         );
         assert_eq!(
             manager
-                .execute_tool_by_name(a_name, serde_json::json!({}), &only_a)
-                .await
+                .resolve_tool_execution(a_name, &only_a)
                 .expect("a is visible")
+                .call_tool(serde_json::json!({}))
+                .await
                 .expect("call"),
             "b_c:ok"
         );
         assert_eq!(
             manager
-                .execute_tool_by_name(a_b_name, serde_json::json!({}), &only_a_b)
-                .await
+                .resolve_tool_execution(a_b_name, &only_a_b)
                 .expect("a_b is visible")
+                .call_tool(serde_json::json!({}))
+                .await
                 .expect("call"),
             "c:ok"
         );

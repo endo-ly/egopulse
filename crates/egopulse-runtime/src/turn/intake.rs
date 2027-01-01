@@ -49,15 +49,6 @@ pub struct HumanChannelLogMessage {
     pub recipient_agent_id: Option<String>,
 }
 
-/// Returns the storage scope represented by a channel's `secret` flag.
-pub fn channel_scope_from_secret(secret: bool) -> ConversationScope {
-    if secret {
-        ConversationScope::Secret
-    } else {
-        ConversationScope::Normal
-    }
-}
-
 /// Builds a surface context from channel-normalized input metadata.
 pub fn build_channel_context(
     channel: &str,
@@ -359,12 +350,6 @@ mod tests {
     fn build_test_state(dir: &tempfile::TempDir) -> TurnContext {
         let config = egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
         build_sleep_state(config, Some(dir.path().join("egopulse.config.yaml")))
-    }
-
-    #[test]
-    fn channel_scope_from_secret_maps_channel_flag() {
-        assert_eq!(channel_scope_from_secret(true), ConversationScope::Secret);
-        assert_eq!(channel_scope_from_secret(false), ConversationScope::Normal);
     }
 
     #[test]

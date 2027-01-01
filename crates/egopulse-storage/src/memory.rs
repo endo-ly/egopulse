@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use tracing::warn;
 
+use egopulse_core::config::SafePathId;
 use egopulse_core::observability::metrics;
 
 /// The two long-term memory files published atomically as one bundle.
@@ -141,10 +142,10 @@ impl MemoryLoader {
         }
     }
 
-    fn lock_for(&self, agent_id: &str) -> Arc<MemoryLock> {
+    fn lock_for(&self, agent_id: &SafePathId) -> Arc<MemoryLock> {
         let mut locks = self.locks.lock().expect("memory locks map lock");
         locks
-            .entry(agent_id.to_string())
+            .entry(agent_id.as_str().to_string())
             .or_insert_with(|| {
                 Arc::new(MemoryLock {
                     io_lock: RwLock::new(()),
@@ -176,10 +177,9 @@ impl MemoryLoader {
     /// "file not found", and [`MemoryError::UnsafeAgentId`] for path-traversal
     /// agent ids.
     pub fn load_bundle(&self, agent_id: &str) -> Result<Arc<MemoryBundle>, MemoryError> {
-        if !safe_agent_id(agent_id) {
-            return Err(MemoryError::UnsafeAgentId(agent_id.to_string()));
-        }
-        let lock = self.lock_for(agent_id);
+        let safe_id = SafePathId::parse(agent_id)
+            .ok_or_else(|| MemoryError::UnsafeAgentId(agent_id.to_string()))?;
+        let lock = self.lock_for(&safe_id);
         let _guard = lock.io_lock.read().expect("memory read lock");
         // Fast path: serve the cached published bundle without touching disk.
         if let Some(bundle) = lock.cache.read().expect("memory cache read lock").as_ref() {
@@ -187,7 +187,7 @@ impl MemoryLoader {
         }
         // Cache miss (first load after startup): read once from disk and warm
         // the cache so subsequent loads stay off the Turn hot path.
-        let bundle = Arc::new(read_bundle(&self.memory_dir(agent_id))?);
+        let bundle = Arc::new(read_bundle(&self.memory_dir(&safe_id))?);
         *lock.cache.write().expect("memory cache write lock") = Some(Arc::clone(&bundle));
         Ok(bundle)
     }
@@ -212,14 +212,13 @@ impl MemoryLoader {
         base: &MemoryBundle,
         candidate: &MemoryBundle,
     ) -> Result<(), MemoryError> {
-        if !safe_agent_id(agent_id) {
-            return Err(MemoryError::UnsafeAgentId(agent_id.to_string()));
-        }
-        let lock = self.lock_for(agent_id);
+        let safe_id = SafePathId::parse(agent_id)
+            .ok_or_else(|| MemoryError::UnsafeAgentId(agent_id.to_string()))?;
+        let lock = self.lock_for(&safe_id);
         let _guard = lock.io_lock.write().expect("memory write lock");
         metrics::inc_memory_publication("started");
 
-        let memory_dir = self.memory_dir(agent_id);
+        let memory_dir = self.memory_dir(&safe_id);
         let current = read_bundle(&memory_dir)?;
 
         for file in MemoryFile::ALL {
@@ -269,13 +268,12 @@ impl MemoryLoader {
         before: &MemoryBundle,
         after: &MemoryBundle,
     ) -> Result<(), MemoryError> {
-        if !safe_agent_id(agent_id) {
-            return Err(MemoryError::UnsafeAgentId(agent_id.to_string()));
-        }
-        let lock = self.lock_for(agent_id);
+        let safe_id = SafePathId::parse(agent_id)
+            .ok_or_else(|| MemoryError::UnsafeAgentId(agent_id.to_string()))?;
+        let lock = self.lock_for(&safe_id);
         let _guard = lock.io_lock.write().expect("memory write lock");
 
-        let memory_dir = self.memory_dir(agent_id);
+        let memory_dir = self.memory_dir(&safe_id);
         let current = read_bundle(&memory_dir)?;
 
         for file in MemoryFile::ALL {
@@ -298,7 +296,7 @@ impl MemoryLoader {
         Ok(())
     }
 
-    fn memory_dir(&self, agent_id: &str) -> PathBuf {
+    fn memory_dir(&self, agent_id: &SafePathId) -> PathBuf {
         self.agents_dir.join(agent_id).join("memory")
     }
 }
@@ -431,15 +429,6 @@ fn read_file_or_empty(path: &Path) -> Result<String, MemoryError> {
     }
 }
 
-fn safe_agent_id(id: &str) -> bool {
-    let id = id.trim();
-    !id.is_empty()
-        && !id.contains("..")
-        && !id.contains('/')
-        && !id.contains('\\')
-        && !id.contains(':')
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,6 +496,21 @@ mod tests {
         let loader = make_loader(dir.path());
         let err = loader.load_bundle("../etc").expect_err("should reject");
         assert!(matches!(err, MemoryError::UnsafeAgentId(_)));
+    }
+
+    #[test]
+    fn load_bundle_rejects_unsafe_identifier_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let loader = make_loader(dir.path());
+        for agent_id in ["", ".", " padded", "trailing ", "a\nb", "a\0b"] {
+            let err = loader
+                .load_bundle(agent_id)
+                .expect_err("unsafe id must be rejected");
+            assert!(
+                matches!(err, MemoryError::UnsafeAgentId(_)),
+                "accepted {agent_id:?}"
+            );
+        }
     }
 
     // --- publish_bundle ---

@@ -402,9 +402,6 @@ export function useChatTransport({
 
       if (parsed.type === "event" && parsed.event === "chat" && parsed.payload) {
         const event = parsed.payload as ChatEventPayload;
-        if (!belongsToCurrentSession(event, sessionKeyRef.current, runsRef.current)) {
-          return;
-        }
         // Replayed frames at or below the last applied seq are already in the
         // transcript; applying them again would duplicate streamed text.
         const tracking = runsRef.current.get(event.runId);
@@ -414,12 +411,22 @@ export function useChatTransport({
           }
           tracking.lastSeq = event.seq;
         }
-        // Stamp the transcript with the agent of the send, not the one
-        // currently selected: an agent switch mid-run must not re-attribute
-        // the messages that are still streaming in.
-        setState((prev) =>
-          reduceChatEvent(prev, event, tracking?.agentId ?? agentIdRef.current),
+        const visible = belongsToCurrentSession(
+          event,
+          sessionKeyRef.current,
+          runsRef.current,
         );
+        if (!visible && !tracking) {
+          return;
+        }
+        if (visible) {
+          // Stamp the transcript with the agent of the send, not the one
+          // currently selected: an agent switch mid-run must not re-attribute
+          // the messages that are still streaming in.
+          setState((prev) =>
+            reduceChatEvent(prev, event, tracking?.agentId ?? agentIdRef.current),
+          );
+        }
         if (event.state === "done") {
           // The ack normally reports the canonical session already. This is
           // the fallback when the ack did not carry it; the name is still
@@ -439,6 +446,7 @@ export function useChatTransport({
             // Switch only when the run still belongs to the session the user
             // is looking at (i.e. this transport sent it and they never left).
             if (
+              visible &&
               event.sessionKey !== sessionKeyRef.current &&
               tracking.sessionKey === sessionKeyRef.current &&
               !tracking.sessionResolved &&

@@ -916,6 +916,7 @@ mod tests {
                 ]),
                 last_usage: None,
             },
+            ConversationScope::Normal,
         )
         .await
         .expect("initial snapshot");
@@ -987,6 +988,7 @@ mod tests {
                 ]),
                 last_usage: None,
             },
+            ConversationScope::Normal,
         )
         .await
         .expect("recovery snapshot");

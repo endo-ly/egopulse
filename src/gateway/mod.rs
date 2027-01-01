@@ -96,7 +96,7 @@ fn install(service: &UserService) -> Result<(), GatewayError> {
         &exe,
         parent_dir(&config_path, "config file")?,
         &service_env(home_dir()?, std::env::var_os("PATH").as_deref()),
-    );
+    )?;
 
     let unit_path = unit_path()?;
     let unit_dir = parent_dir(&unit_path, "unit file")?;
@@ -371,11 +371,31 @@ fn trimmed(output: &[u8]) -> String {
 // Unit file
 // ---------------------------------------------------------------------------
 
-fn render_unit(exe: &Path, working_dir: &Path, env: &BTreeMap<&str, String>) -> String {
-    let env: String = env
-        .iter()
-        .map(|(key, value)| format!("Environment={key}={}\n", quote_env_value(value)))
-        .collect();
+fn render_unit(
+    exe: &Path,
+    working_dir: &Path,
+    env: &BTreeMap<&str, String>,
+) -> Result<String, GatewayError> {
+    let mut parsed_env = Vec::with_capacity(env.len());
+    for (key, value) in env {
+        parsed_env.push((SystemdEnvKey::parse(key)?, SystemdEnvValue::parse(value)?));
+    }
+
+    let working_dir = SystemdWorkingDir::parse(&working_dir.to_string_lossy())?;
+    let exe = SystemdExecPath::parse(&exe.to_string_lossy())?;
+
+    Ok(format_unit(&exe, &working_dir, &parsed_env))
+}
+
+fn format_unit(
+    exe: &SystemdExecPath,
+    working_dir: &SystemdWorkingDir,
+    env: &[(SystemdEnvKey, SystemdEnvValue)],
+) -> String {
+    let mut rendered_env = String::new();
+    for (key, value) in env {
+        rendered_env.push_str(&format!("Environment={key}={value}\n"));
+    }
 
     format!(
         "\
@@ -388,16 +408,14 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory={working_dir}
 ExecStart={exe} run
-{env}\
+{rendered_env}\
 Restart=always
 RestartSec=10
 KillMode=process
 
 [Install]
 WantedBy=default.target
-",
-        working_dir = working_dir.display(),
-        exe = exe.display(),
+"
     )
 }
 
@@ -419,20 +437,104 @@ fn service_env(home: PathBuf, path: Option<&OsStr>) -> BTreeMap<&'static str, St
     ])
 }
 
-/// # Panics
+/// Validated `Environment=` variable name.
+#[derive(Debug)]
+struct SystemdEnvKey(String);
+
+impl SystemdEnvKey {
+    fn parse(key: &str) -> Result<Self, GatewayError> {
+        let mut chars = key.chars();
+        let valid_start = chars
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
+        let valid_rest = chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if valid_start && valid_rest {
+            Ok(Self(key.to_string()))
+        } else {
+            Err(GatewayError::InvalidUnitValue {
+                field: "environment key",
+            })
+        }
+    }
+}
+
+impl std::fmt::Display for SystemdEnvKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated and systemd-escaped `Environment=` value.
+#[derive(Debug)]
+struct SystemdEnvValue(String);
+
+impl SystemdEnvValue {
+    fn parse(value: &str) -> Result<Self, GatewayError> {
+        quote_systemd_value(value, "environment value").map(Self)
+    }
+}
+
+impl std::fmt::Display for SystemdEnvValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated and systemd-escaped `ExecStart=` binary path.
+#[derive(Debug)]
+struct SystemdExecPath(String);
+
+impl SystemdExecPath {
+    fn parse(value: &str) -> Result<Self, GatewayError> {
+        quote_systemd_value(value, "executable path").map(Self)
+    }
+}
+
+impl std::fmt::Display for SystemdExecPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated and systemd-escaped `WorkingDirectory=` value.
 ///
-/// Panics on a newline, which would let the value add directives to the unit.
-fn quote_env_value(value: &str) -> String {
-    assert!(
-        !value.contains('\n'),
-        "environment variable must not contain newlines"
-    );
+/// systemd treats `WorkingDirectory=` as a literal unquoted path after `%`
+/// specifier expansion, so surrounding quotes make the unit fail validation.
+#[derive(Debug)]
+struct SystemdWorkingDir(String);
+
+impl SystemdWorkingDir {
+    fn parse(value: &str) -> Result<Self, GatewayError> {
+        if value.is_empty()
+            || value != value.trim()
+            || value.chars().any(char::is_control)
+            || value.ends_with('\\')
+        {
+            return Err(GatewayError::InvalidUnitValue {
+                field: "working directory",
+            });
+        }
+        Ok(Self(value.replace('%', "%%")))
+    }
+}
+
+impl std::fmt::Display for SystemdWorkingDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn quote_systemd_value(value: &str, field: &'static str) -> Result<String, GatewayError> {
+    if value.chars().any(char::is_control) {
+        return Err(GatewayError::InvalidUnitValue { field });
+    }
+    let percent_escaped = value.replace('%', "%%");
     let is_special = |c: char| c.is_whitespace() || matches!(c, '"' | '\\' | '\'');
-    if value.is_empty() || value.contains(is_special) {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{escaped}\"")
+    if percent_escaped.is_empty() || value.contains(is_special) {
+        let escaped = percent_escaped.replace('\\', "\\\\").replace('"', "\\\"");
+        Ok(format!("\"{escaped}\""))
     } else {
-        value.to_string()
+        Ok(percent_escaped)
     }
 }
 
@@ -800,6 +902,10 @@ pub(crate) enum GatewayError {
     DownloadFailed { source: reqwest::Error },
     #[error("gateway_download_http_failed: download error: {source}")]
     DownloadHttpFailed { source: reqwest::Error },
+    #[error(
+        "gateway_download_too_large: download exceeds {max_bytes} bytes (received at least {size})"
+    )]
+    DownloadTooLarge { size: u64, max_bytes: u64 },
     #[error("gateway_temp_dir_failed: failed to create temp dir: {source}")]
     TempDirFailed { source: io::Error },
     #[error("gateway_archive_read_failed: failed to read archive: {source}")]
@@ -832,10 +938,12 @@ pub(crate) enum GatewayError {
         expected: String,
         actual: String,
     },
+    #[cfg(not(unix))]
     #[error(
         "gateway_binary_install_rolled_back: failed to install new binary (rolled back): {source}"
     )]
     BinaryInstallRolledBack { source: io::Error },
+    #[cfg(not(unix))]
     #[error(
         "gateway_binary_install_rollback_failed: failed to install new binary and rollback failed: install error: {install}; rollback error: {rollback}"
     )]
@@ -843,6 +951,8 @@ pub(crate) enum GatewayError {
         install: io::Error,
         rollback: io::Error,
     },
+    #[error("gateway_invalid_unit_value: {field} cannot be represented safely in a systemd unit")]
+    InvalidUnitValue { field: &'static str },
 }
 
 fn format_service_start_logs(logs: &Option<String>) -> String {
@@ -881,6 +991,7 @@ impl ClassifiedError for GatewayError {
             Self::ReleaseFieldMissing { .. } => "gateway_release_field_missing",
             Self::DownloadFailed { .. } => "gateway_download_failed",
             Self::DownloadHttpFailed { .. } => "gateway_download_http_failed",
+            Self::DownloadTooLarge { .. } => "gateway_download_too_large",
             Self::TempDirFailed { .. } => "gateway_temp_dir_failed",
             Self::ArchiveReadFailed { .. } => "gateway_archive_read_failed",
             Self::ArchiveEntryPathFailed { .. } => "gateway_archive_entry_path_failed",
@@ -892,8 +1003,11 @@ impl ClassifiedError for GatewayError {
             Self::ArchiveNameMissing { .. } => "gateway_archive_name_missing",
             Self::ChecksumEntryMissing { .. } => "gateway_checksum_entry_missing",
             Self::ChecksumMismatch { .. } => "gateway_checksum_mismatch",
+            #[cfg(not(unix))]
             Self::BinaryInstallRolledBack { .. } => "gateway_binary_install_rolled_back",
+            #[cfg(not(unix))]
             Self::BinaryInstallRollbackFailed { .. } => "gateway_binary_install_rollback_failed",
+            Self::InvalidUnitValue { .. } => "gateway_invalid_unit_value",
         }
     }
 }
@@ -942,7 +1056,8 @@ mod tests {
             Path::new("/home/user/.local/bin/egopulse"),
             Path::new("/home/user/.egopulse"),
             &env,
-        );
+        )
+        .expect("render unit");
 
         assert_eq!(
             unit,
@@ -974,15 +1089,87 @@ WantedBy=default.target
             ("", r#""""#),
             ("with space", r#""with space""#),
             (r#"a"b\c"#, r#""a\"b\\c""#),
+            ("100%", "100%%"),
+            ("50% off", r#""50%% off""#),
         ] {
-            assert_eq!(quote_env_value(value), expected);
+            assert_eq!(
+                SystemdEnvValue::parse(value).expect("quote").to_string(),
+                expected
+            );
         }
     }
 
     #[test]
-    #[should_panic(expected = "must not contain newlines")]
-    fn env_value_cannot_add_unit_directives() {
-        quote_env_value("line1\nline2");
+    fn unit_values_reject_control_characters() {
+        for value in ["line1\nline2", "line1\rline2", "nul\0byte", "tab\tvalue"] {
+            let error = SystemdEnvValue::parse(value).expect_err("control character must fail");
+            assert_eq!(error.error_code(), "gateway_invalid_unit_value");
+        }
+    }
+
+    #[test]
+    fn unit_paths_are_quoted_and_percent_escaped() {
+        // Arrange
+        let env = BTreeMap::from([("PATH", "/usr/bin".to_string())]);
+
+        // Act
+        let unit = render_unit(
+            Path::new("/home/my user/100%/egopulse"),
+            Path::new("/home/my user/100%/work"),
+            &env,
+        )
+        .expect("render");
+
+        // Assert
+        assert!(unit.contains("WorkingDirectory=/home/my user/100%%/work\n"));
+        assert!(unit.contains(r#"ExecStart="/home/my user/100%%/egopulse" run"#));
+    }
+
+    #[test]
+    fn render_unit_rejects_bad_paths_and_env_entries() {
+        let good_env = BTreeMap::new();
+        let path_error = render_unit(
+            Path::new("/tmp/bad\nexe"),
+            Path::new("/tmp/work"),
+            &good_env,
+        )
+        .expect_err("newline in exe must fail");
+        assert_eq!(path_error.error_code(), "gateway_invalid_unit_value");
+
+        let dir_error = render_unit(Path::new("/tmp/exe"), Path::new("/tmp/bad\rdir"), &good_env)
+            .expect_err("carriage return in working dir must fail");
+        assert_eq!(dir_error.error_code(), "gateway_invalid_unit_value");
+
+        let trailing_backslash_dir = render_unit(
+            Path::new("/tmp/exe"),
+            Path::new(r"/tmp/trailing\"),
+            &good_env,
+        )
+        .expect_err("trailing backslash in working dir must fail");
+        assert_eq!(
+            trailing_backslash_dir.error_code(),
+            "gateway_invalid_unit_value"
+        );
+
+        let value_env = BTreeMap::from([("PATH", "/usr/bin\0bad".to_string())]);
+        let value_error = render_unit(Path::new("/tmp/exe"), Path::new("/tmp/work"), &value_env)
+            .expect_err("NUL in environment value must fail");
+        assert_eq!(value_error.error_code(), "gateway_invalid_unit_value");
+
+        let key_env = BTreeMap::from([("BAD\nKEY", "value".to_string())]);
+        let key_error = render_unit(Path::new("/tmp/exe"), Path::new("/tmp/work"), &key_env)
+            .expect_err("newline in environment key must fail");
+        assert_eq!(key_error.error_code(), "gateway_invalid_unit_value");
+    }
+
+    #[test]
+    fn working_directory_rejects_leading_and_trailing_whitespace() {
+        let env = BTreeMap::new();
+        for path in [" /tmp/work", "/tmp/work "] {
+            let error = render_unit(Path::new("/tmp/exe"), Path::new(path), &env)
+                .expect_err("surrounding whitespace must fail");
+            assert_eq!(error.error_code(), "gateway_invalid_unit_value");
+        }
     }
 
     #[test]

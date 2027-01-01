@@ -28,6 +28,23 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("failed to build reqwest client")
 });
 
+static VALIDATED_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(format!("egopulse/{}", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(url_validation::ValidatedDnsResolver))
+        .build()
+        .expect("failed to build validated reqwest client")
+});
+
+fn http_client(allow_private_ips: bool) -> &'static reqwest::Client {
+    if allow_private_ips {
+        &HTTP_CLIENT
+    } else {
+        &VALIDATED_HTTP_CLIENT
+    }
+}
+
 /// Maximum time allowed for HTML processing (readability extraction +
 /// htmd Markdown conversion).  Covers parsing, extraction, and conversion
 /// of the fetched body.  When exceeded the tool returns a timeout error
@@ -117,10 +134,7 @@ impl Tool for WebFetchTool {
         };
 
         // 3. DNS resolution + SSRF check on initial URL
-        if !config.allow_private_ips
-            && let Some(host) = current_url.host_str()
-            && let Err(e) = url_validation::resolve_dns_and_validate(host, config).await
-        {
+        if let Err(e) = url_validation::resolve_dns_and_validate(&current_url, config).await {
             return ToolResult::error_with_kind(ToolErrorKind::from(&e), e.to_string());
         }
 
@@ -130,9 +144,10 @@ impl Tool for WebFetchTool {
             .map(|v| v.min(config.timeout_secs))
             .unwrap_or(config.timeout_secs);
 
+        let client = http_client(config.allow_private_ips);
         let mut redirect_count: u8 = 0;
         let mut response = loop {
-            let request = HTTP_CLIENT
+            let request = client
                 .get(current_url.as_str())
                 .timeout(std::time::Duration::from_secs(timeout));
 
@@ -183,10 +198,7 @@ impl Tool for WebFetchTool {
                         }
                     };
 
-                if !config.allow_private_ips
-                    && let Some(host) = new_url.host_str()
-                    && let Err(e) = url_validation::resolve_dns_and_validate(host, config).await
-                {
+                if let Err(e) = url_validation::resolve_dns_and_validate(&new_url, config).await {
                     return ToolResult::error_with_kind(ToolErrorKind::from(&e), e.to_string());
                 }
 
@@ -458,6 +470,51 @@ mod tests {
     fn is_read_only() {
         let tool = make_tool(test_web_fetch_config());
         assert!(tool.is_read_only());
+    }
+
+    #[tokio::test]
+    async fn http_clients_enforce_and_allow_private_ip_connections() {
+        // Arrange
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let url = format!("http://localhost:{}/", server.address().port());
+
+        // Act
+        let blocked = http_client(false).get(&url).send().await;
+        let blocked_requests = server.received_requests().await.expect("requests");
+        let allowed = http_client(true).get(&url).send().await;
+        let allowed_requests = server.received_requests().await.expect("requests");
+
+        // Assert
+        let error =
+            blocked.expect_err("validated client must reject loopback host before connecting");
+        let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+        let mut saw_private_ip_block = false;
+        while let Some(source) = cursor {
+            if matches!(
+                source.downcast_ref::<url_validation::UrlValidationError>(),
+                Some(url_validation::UrlValidationError::PrivateIpBlocked(_))
+            ) {
+                saw_private_ip_block = true;
+                break;
+            }
+            cursor = source.source();
+        }
+        assert!(
+            saw_private_ip_block,
+            "expected ValidatedDnsResolver PrivateIpBlocked rejection, got: {error:?}"
+        );
+        assert!(
+            blocked_requests.is_empty(),
+            "blocked request must not reach the server"
+        );
+        let allowed = allowed.expect("private-ip client must connect to localhost");
+        assert_eq!(allowed.status(), reqwest::StatusCode::OK);
+        assert_eq!(allowed_requests.len(), 1);
     }
 
     #[tokio::test]

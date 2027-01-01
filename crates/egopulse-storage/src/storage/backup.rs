@@ -4,7 +4,6 @@
 //! `VACUUM INTO`, generation-based pruning, and the next-run schedule
 //! calculator used by the periodic backup scheduler.
 
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, NaiveTime, Utc};
@@ -158,11 +157,14 @@ pub fn run_startup_backup(
 /// accepts an existing empty file as the `VACUUM INTO` target. On failure the
 /// partial file is removed.
 fn vacuum_into(conn: &Connection, dest_path: &Path) -> Result<(), StorageError> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(dest_path)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(dest_path)?;
 
     let escaped = dest_path.to_string_lossy().replace('\'', "''");
     if let Err(error) = conn.execute_batch(&format!("VACUUM INTO '{escaped}'")) {
@@ -190,6 +192,7 @@ fn finalize_backup(
             path = %outcome.path.display(),
             "backup integrity check failed; removed file"
         );
+        return Ok(outcome);
     }
 
     prune_old_backups(dest_dir, max_generations, prefix)?;
@@ -430,6 +433,7 @@ mod tests {
         assert!(outcome.integrity_ok);
     }
 
+    #[cfg(unix)]
     #[test]
     fn run_backup_creates_file_with_owner_only_permissions() {
         use std::os::unix::fs::PermissionsExt;
@@ -514,6 +518,34 @@ mod tests {
             !outcome.path.exists(),
             "corrupted backup should be removed from disk"
         );
+    }
+
+    #[test]
+    fn failed_integrity_check_skips_generation_pruning() {
+        // Arrange
+        let (db, _src_dir) = test_db();
+        let dest = tempfile::tempdir().expect("dest");
+        touch(dest.path(), "egopulse-20260601-030000.db");
+        touch(dest.path(), "egopulse-20260602-030000.db");
+        let now: DateTime<Utc> = "2026-06-20T03:00:00Z".parse().unwrap();
+
+        // Act
+        let outcome = run_backup_with_integrity_checker(
+            &db,
+            dest.path(),
+            "UTC",
+            now,
+            1,
+            "egopulse",
+            fail_integrity,
+        )
+        .expect("backup");
+
+        // Assert
+        assert!(!outcome.integrity_ok);
+        assert!(!outcome.path.exists());
+        assert!(dest.path().join("egopulse-20260601-030000.db").exists());
+        assert!(dest.path().join("egopulse-20260602-030000.db").exists());
     }
 
     fn touch(dir: &Path, name: &str) {
@@ -778,6 +810,7 @@ mod tests {
         assert!(expected.exists(), "startup backup file should exist");
     }
 
+    #[cfg(unix)]
     #[test]
     fn run_startup_backup_creates_file_with_owner_only_permissions() {
         use std::os::unix::fs::PermissionsExt;

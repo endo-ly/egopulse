@@ -216,7 +216,9 @@ impl OpenAiProvider {
         let status = response.status();
         if !status.is_success() {
             let retry_after = parse_retry_after(response.headers());
-            let body = response.text().await.unwrap_or_default();
+            let body =
+                egopulse_core::util::http::read_response_text_lossy_prefix(response, 64 * 1024)
+                    .await;
             return Err(Self::api_error(status, &body, retry_after));
         }
 
@@ -253,7 +255,9 @@ impl OpenAiProvider {
         let status = response.status();
         if !status.is_success() {
             let retry_after = parse_retry_after(response.headers());
-            let text = response.text().await.unwrap_or_default();
+            let text =
+                egopulse_core::util::http::read_response_text_lossy_prefix(response, 64 * 1024)
+                    .await;
             return Err(Self::api_error(status, &text, retry_after));
         }
 
@@ -312,7 +316,9 @@ impl OpenAiProvider {
         let status = response.status();
         if !status.is_success() {
             let retry_after = parse_retry_after(response.headers());
-            let body = response.text().await.unwrap_or_default();
+            let body =
+                egopulse_core::util::http::read_response_text_lossy_prefix(response, 64 * 1024)
+                    .await;
             return Err(Self::api_error(status, &body, retry_after));
         }
 
@@ -649,11 +655,19 @@ impl ChatCompletionAccumulator {
         };
         let slot = self.tool_calls.entry(index as usize).or_default();
         slot.observed_keys.extend(tool_call_delta_keys(entry));
-        if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
+        if let Some(id) = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+        {
             slot.id = Some(id.to_string());
         }
         if let Some(function) = entry.get("function") {
-            if let Some(name) = function.get("name").and_then(|v| v.as_str()) {
+            if let Some(name) = function
+                .get("name")
+                .and_then(|v| v.as_str())
+                .filter(|name| !name.is_empty())
+            {
                 slot.name = Some(name.to_string());
             }
             if let Some(arguments) = function.get("arguments").and_then(|v| v.as_str()) {
@@ -1236,6 +1250,48 @@ mod tests {
         );
         assert!(response.content.is_empty());
         assert!(recorded.lock().expect("lock poisoned").is_empty());
+    }
+
+    #[tokio::test]
+    async fn streaming_tool_call_ignores_empty_id_and_name_chunks() {
+        // Arrange
+        let server = MockServer::start().await;
+        let sse_body = concat!(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read","arguments":"{\"path\":"}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","function":{"name":"","arguments":"\"README.md\"}"}}]}}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let provider = OpenAiProvider::new(&config(
+            "gpt-4o-mini",
+            format!("{}/v1", server.uri()),
+            Some("sk-test"),
+        ))
+        .expect("provider");
+        let on_delta = |_delta: String| {};
+
+        // Act
+        let response = provider
+            .send_message_streaming("", message("use tools"), None, &on_delta)
+            .await
+            .expect("response");
+
+        // Assert
+        assert_eq!(
+            response.tool_calls,
+            vec![ToolCall {
+                id: "call_a".to_string(),
+                name: "read".to_string(),
+                arguments: serde_json::json!({"path": "README.md"}),
+                invalid_arguments: None,
+            }]
+        );
     }
 
     #[tokio::test]

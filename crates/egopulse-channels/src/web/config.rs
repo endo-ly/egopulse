@@ -545,10 +545,22 @@ fn format_duration(seconds: u64) -> String {
 /// # Errors
 ///
 /// Returns `500` when the file cannot be read or parsed.
+/// Upper bound for reading the config YAML into the Web UI endpoint (4 MiB).
+const MAX_CONFIG_YAML_BYTES: u64 = 4 * 1024 * 1024;
+
 pub(super) async fn api_get_config_yaml(State(state): State<WebState>) -> ApiResult {
     let path = config_path(&state)?;
     let snapshot = state.turn.config_manager.current_blocking();
-    let raw = tokio::fs::read_to_string(&path).await.map_err(|error| {
+    let read_path = path.clone();
+    let raw = tokio::task::spawn_blocking(move || {
+        egopulse_core::util::fs::read_to_string_bounded(&read_path, MAX_CONFIG_YAML_BYTES)
+    })
+    .await
+    .map_err(|error| {
+        tracing::warn!(%error, "config file read task failed");
+        internal_error()
+    })?
+    .map_err(|error| {
         tracing::warn!(%error, "failed to read config file");
         internal_error()
     })?;

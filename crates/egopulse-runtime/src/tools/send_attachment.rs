@@ -10,33 +10,30 @@ use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
 
+use egopulse_core::attachment::{MAX_ATTACHMENT_BYTES, format_attachment_size_limit_error};
 use egopulse_core::conversation::ConversationScope;
 use egopulse_core::messages::ToolDefinition;
 use egopulse_core::ports::channel::{ChannelDirectory, PreparedAttachment};
 use egopulse_storage::storage::Database;
 
-use super::path_guard;
+use super::path_guard::{PathAccessMode, RuntimePathPolicy};
 use super::search::resolve_workspace_path;
 use super::{
     Tool, ToolErrorKind, ToolExecutionContext, ToolResult, db_for_scope, resolve_channel_adapter,
     schema_object,
 };
 
-/// Upper bound for reading one attachment into memory.
-///
-/// The bytes are shared by every channel adapter, so this is the global safety
-/// valve; the Web adapter applies its own delivery policy on top.
-const MAX_PREPARED_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
-
 async fn prepare_attachment(
     workspace_dir: &Path,
+    policy: &RuntimePathPolicy,
+    context: &ToolExecutionContext,
     requested_path: &str,
 ) -> Result<PreparedAttachment, String> {
     let workspace_root = tokio::fs::canonicalize(workspace_dir)
         .await
         .map_err(|e| format!("Failed to resolve workspace: {e}"))?;
     let candidate = resolve_workspace_path(workspace_dir, requested_path)?;
-    let checked = path_guard::check_path(&candidate)?;
+    let checked = policy.check(&candidate, context, PathAccessMode::Read)?;
     let resolved = checked.as_path().to_path_buf();
     if !resolved.starts_with(&workspace_root) {
         return Err(format!(
@@ -61,25 +58,19 @@ async fn prepare_attachment(
     if !metadata.is_file() {
         return Err(format!("File not found: {requested_path}"));
     }
-    if metadata.len() > MAX_PREPARED_ATTACHMENT_BYTES {
-        return Err(format!(
-            "Attachment exceeds the {} MiB limit",
-            MAX_PREPARED_ATTACHMENT_BYTES / (1024 * 1024)
-        ));
+    if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+        return Err(format_attachment_size_limit_error(MAX_ATTACHMENT_BYTES));
     }
 
     // Bound the read even if the file grows after the metadata check.
     let mut bytes = Vec::new();
     (&mut file)
-        .take(MAX_PREPARED_ATTACHMENT_BYTES + 1)
+        .take(MAX_ATTACHMENT_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .await
         .map_err(|e| format!("Failed to read attachment: {e}"))?;
-    if bytes.len() as u64 > MAX_PREPARED_ATTACHMENT_BYTES {
-        return Err(format!(
-            "Attachment exceeds the {} MiB limit",
-            MAX_PREPARED_ATTACHMENT_BYTES / (1024 * 1024)
-        ));
+    if bytes.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format_attachment_size_limit_error(MAX_ATTACHMENT_BYTES));
     }
 
     Ok(PreparedAttachment::new(resolved, bytes))
@@ -91,26 +82,29 @@ async fn prepare_attachment(
 /// cases that require explicit file attachment delivery.
 pub struct SendAttachmentTool {
     workspace_dir: PathBuf,
+    policy: RuntimePathPolicy,
     channels: Arc<dyn ChannelDirectory>,
     db: Arc<Database>,
     secret_db: Option<Arc<Database>>,
 }
 
 impl SendAttachmentTool {
-    /// Creates an attachment tool bound to the workspace, channel registry,
-    /// and normal and secret-scope databases.
+    /// Creates an attachment tool bound to the workspace, runtime path policy,
+    /// channel registry, and normal and secret-scope databases.
     ///
-    /// Relative attachment paths are resolved from `workspace_dir`, files are
-    /// delivered through `channels`, and `secret_db` is used for secret-scope
-    /// conversations when available.
+    /// Relative attachment paths are resolved from `workspace_dir` and checked
+    /// against `policy`, files are delivered through `channels`, and `secret_db`
+    /// is used for secret-scope conversations when available.
     pub fn new(
         workspace_dir: PathBuf,
+        policy: RuntimePathPolicy,
         channels: Arc<dyn ChannelDirectory>,
         db: Arc<Database>,
         secret_db: Option<Arc<Database>>,
     ) -> Self {
         Self {
             workspace_dir,
+            policy,
             channels,
             db,
             secret_db,
@@ -188,10 +182,11 @@ impl Tool for SendAttachmentTool {
             Err(error) => return error,
         };
 
-        let attachment = match prepare_attachment(&self.workspace_dir, &path_str).await {
-            Ok(attachment) => attachment,
-            Err(error) => return ToolResult::error(error),
-        };
+        let attachment =
+            match prepare_attachment(&self.workspace_dir, &self.policy, context, &path_str).await {
+                Ok(attachment) => attachment,
+                Err(error) => return ToolResult::error(error),
+            };
 
         match adapter
             .send_attachment(&chat_info.external_chat_id, text.as_deref(), &attachment)
@@ -254,10 +249,19 @@ mod tests {
         }
     }
 
+    fn test_policy(workspace: &std::path::Path) -> RuntimePathPolicy {
+        RuntimePathPolicy::new(
+            workspace.join("runtime"),
+            workspace.join("agents"),
+            workspace.to_path_buf(),
+        )
+    }
+
     fn test_tool(state_root: &std::path::Path) -> SendAttachmentTool {
         let db_path = state_root.join("egopulse.db");
         SendAttachmentTool::new(
             state_root.to_path_buf(),
+            test_policy(state_root),
             Arc::new(TestChannelRegistry::new()),
             Arc::new(egopulse_storage::test_support::open_database(&db_path).expect("database")),
             None,
@@ -338,6 +342,7 @@ mod tests {
             .expect("chat id");
         let tool = SendAttachmentTool::new(
             dir.path().to_path_buf(),
+            test_policy(dir.path()),
             Arc::new(channels),
             Arc::clone(&db),
             None,
@@ -394,6 +399,7 @@ mod tests {
             .expect("chat id");
         let tool = SendAttachmentTool::new(
             dir.path().to_path_buf(),
+            test_policy(dir.path()),
             Arc::new(channels),
             Arc::clone(&db),
             None,
@@ -412,16 +418,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepare_attachment_rejects_runtime_paths_via_policy() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let runtime_file = dir.path().join("runtime/secret.txt");
+        std::fs::create_dir_all(runtime_file.parent().expect("parent")).expect("runtime dir");
+        std::fs::write(&runtime_file, "runtime-secret").expect("runtime file");
+        let policy = test_policy(dir.path());
+        let context = crate::test_support::test_tool_context();
+
+        // Act
+        let result = prepare_attachment(dir.path(), &policy, &context, "runtime/secret.txt").await;
+
+        // Assert
+        let error = match result {
+            Ok(_) => panic!("runtime path must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.contains("runtime directory"), "{error}");
+    }
+
+    #[tokio::test]
     async fn prepare_attachment_rejects_oversized_files_before_reading() {
         // Arrange: a sparse file larger than the read cap.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("huge.wav");
         let file = std::fs::File::create(&path).expect("create");
-        file.set_len(MAX_PREPARED_ATTACHMENT_BYTES + 1)
+        file.set_len(MAX_ATTACHMENT_BYTES as u64 + 1)
             .expect("set length");
 
         // Act
-        let result = prepare_attachment(dir.path(), "huge.wav").await;
+        let policy = test_policy(dir.path());
+        let context = crate::test_support::test_tool_context();
+        let result = prepare_attachment(dir.path(), &policy, &context, "huge.wav").await;
 
         // Assert
         let error = match result {
@@ -438,8 +467,15 @@ mod tests {
         let outside_path = outside_dir.path().join("outside.txt");
         std::fs::write(&outside_path, "outside").expect("outside attachment");
 
-        let result =
-            prepare_attachment(dir.path(), outside_path.to_str().expect("utf8 path")).await;
+        let policy = test_policy(dir.path());
+        let context = crate::test_support::test_tool_context();
+        let result = prepare_attachment(
+            dir.path(),
+            &policy,
+            &context,
+            outside_path.to_str().expect("utf8 path"),
+        )
+        .await;
 
         let error = match result {
             Ok(_) => panic!("workspace escape must be rejected"),

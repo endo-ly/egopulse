@@ -431,7 +431,7 @@ pub(crate) async fn persist_compacted_context(
     context: SessionContext,
     session_revision: Option<i64>,
 ) -> Result<Option<i64>, EgoPulseError> {
-    let session_json = serialize_snapshot(Arc::clone(&state.assets), context).await?;
+    let session_json = serialize_snapshot(Arc::clone(&state.assets), context, scope).await?;
     let revision = call_blocking(state.db_for(scope), move |db| {
         db.replace_session_snapshot(chat_id, &session_json, session_revision)
     })
@@ -447,9 +447,10 @@ pub(crate) async fn persist_compacted_context(
 pub(crate) async fn serialize_snapshot(
     assets: Arc<AssetStore>,
     context: SessionContext,
+    scope: ConversationScope,
 ) -> Result<String, EgoPulseError> {
     tokio::task::spawn_blocking(move || {
-        let snapshot = context_to_snapshot(&assets, &context)?;
+        let snapshot = context_to_snapshot(&assets, &context, scope)?;
         serde_json::to_string(&snapshot).map_err(StorageError::SessionSerialize)
     })
     .await
@@ -470,7 +471,8 @@ pub(crate) fn save_test_session(
         messages: Arc::new(messages),
         last_usage: None,
     };
-    let snapshot = context_to_snapshot(assets, &context).expect("snapshot");
+    let snapshot =
+        context_to_snapshot(assets, &context, ConversationScope::Normal).expect("snapshot");
     db.replace_session_snapshot(
         chat_id,
         &serde_json::to_string(&snapshot).expect("json"),
@@ -497,7 +499,7 @@ async fn store_phase_snapshot(
     context: SessionContext,
     session_revision: Option<i64>,
 ) -> Result<PersistedTurn, StorageError> {
-    let session_json = serialize_snapshot(Arc::clone(&state.assets), context.clone())
+    let session_json = serialize_snapshot(Arc::clone(&state.assets), context.clone(), scope)
         .await
         .map_err(|error| match error {
             EgoPulseError::Storage(storage) => storage,
@@ -523,7 +525,7 @@ async fn store_phase_snapshot_with_turn_input(
     turn_id: &str,
     config_snapshot: &egopulse_core::config::manager::ConfigSnapshot,
 ) -> Result<PersistedTurn, StorageError> {
-    let session_json = serialize_snapshot(Arc::clone(&state.assets), context.clone())
+    let session_json = serialize_snapshot(Arc::clone(&state.assets), context.clone(), scope)
         .await
         .map_err(|error| match error {
             EgoPulseError::Storage(storage) => storage,

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use egopulse_core::assets::AssetStore;
+use egopulse_core::conversation::ConversationScope;
 use egopulse_core::error::StorageError;
 use egopulse_core::messages::{Message, MessageContent, MessageContentPart, MessageRole, ToolCall};
 
@@ -188,8 +189,9 @@ pub(crate) enum SnapshotContentPart {
 
 /// Converts hydrated LLM messages into persisted session snapshot messages.
 ///
-/// Image data URLs are stored in the asset store and replaced with
-/// `SnapshotContentPart::ImageRef`.
+/// In normal scope, image data URLs are stored in the asset store and replaced
+/// with `SnapshotContentPart::ImageRef`. In secret scope, images stay inline as
+/// `SnapshotContentPart::Image` so the isolated database remains the only copy.
 ///
 /// # Errors
 ///
@@ -198,10 +200,11 @@ pub(crate) enum SnapshotContentPart {
 pub(crate) fn messages_to_snapshot(
     assets: &AssetStore,
     messages: &[Message],
+    scope: ConversationScope,
 ) -> Result<Vec<SnapshotMessage>, StorageError> {
     messages
         .iter()
-        .map(|message| message_to_snapshot(assets, message))
+        .map(|message| message_to_snapshot(assets, message, scope))
         .collect()
 }
 
@@ -213,11 +216,12 @@ pub(crate) fn messages_to_snapshot(
 pub(crate) fn context_to_snapshot(
     assets: &AssetStore,
     context: &SessionContext,
+    scope: ConversationScope,
 ) -> Result<ContextSnapshot, StorageError> {
     Ok(ContextSnapshot {
         version: SESSION_SNAPSHOT_VERSION,
         checkpoint: context.checkpoint.clone(),
-        messages: messages_to_snapshot(assets, &context.messages)?,
+        messages: messages_to_snapshot(assets, &context.messages, scope)?,
         last_usage: context.last_usage.clone(),
     })
 }
@@ -275,10 +279,11 @@ pub(crate) fn messages_from_snapshot(
 fn message_to_snapshot(
     assets: &AssetStore,
     message: &Message,
+    scope: ConversationScope,
 ) -> Result<SnapshotMessage, StorageError> {
     Ok(SnapshotMessage {
         role: message.role,
-        content: content_to_snapshot(assets, &message.content)?,
+        content: content_to_snapshot(assets, &message.content, scope)?,
         reasoning_content: message.reasoning_content.clone(),
         tool_calls: message.tool_calls.clone(),
         tool_call_id: message.tool_call_id.clone(),
@@ -289,13 +294,14 @@ fn message_to_snapshot(
 fn content_to_snapshot(
     assets: &AssetStore,
     content: &MessageContent,
+    scope: ConversationScope,
 ) -> Result<SnapshotContent, StorageError> {
     match content {
         MessageContent::Text(text) => Ok(SnapshotContent::Text(text.clone())),
         MessageContent::Parts(parts) => Ok(SnapshotContent::Parts(
             parts
                 .iter()
-                .map(|part| part_to_snapshot(assets, part))
+                .map(|part| part_to_snapshot(assets, part, scope))
                 .collect::<Result<Vec<_>, _>>()?,
         )),
     }
@@ -304,17 +310,24 @@ fn content_to_snapshot(
 fn part_to_snapshot(
     assets: &AssetStore,
     part: &MessageContentPart,
+    scope: ConversationScope,
 ) -> Result<SnapshotContentPart, StorageError> {
     match part {
         MessageContentPart::Text { text } => Ok(SnapshotContentPart::Text { text: text.clone() }),
-        MessageContentPart::Image { image_url, detail } => {
-            let stored = assets.persist_image_data_url(image_url)?;
-            Ok(SnapshotContentPart::ImageRef {
-                image_ref: stored.image_ref,
-                mime_type: stored.mime_type,
+        MessageContentPart::Image { image_url, detail } => match scope {
+            ConversationScope::Normal => {
+                let stored = assets.persist_image_data_url(image_url)?;
+                Ok(SnapshotContentPart::ImageRef {
+                    image_ref: stored.image_ref,
+                    mime_type: stored.mime_type,
+                    detail: detail.clone(),
+                })
+            }
+            ConversationScope::Secret => Ok(SnapshotContentPart::Image {
+                image_url: image_url.clone(),
                 detail: detail.clone(),
-            })
-        }
+            }),
+        },
     }
 }
 
@@ -384,7 +397,10 @@ fn missing_image_text_part(image_ref: &str, error: StorageError) -> MessageConte
 mod tests {
     use super::{SnapshotContent, SnapshotContentPart, SnapshotMessage, messages_from_snapshot};
 
+    use std::sync::Arc;
+
     use egopulse_core::assets::AssetStore;
+    use egopulse_core::conversation::ConversationScope;
     use egopulse_core::messages::{MessageContent, MessageContentPart, MessageRole};
 
     #[test]
@@ -559,6 +575,51 @@ mod tests {
                 ));
             }
             other => panic!("expected restored parts, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn secret_scope_snapshot_keeps_images_inline_without_touching_assets() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let assets = AssetStore::new(dir.path()).expect("store");
+        let data_url = "data:image/png;base64,AAAA";
+        let context = super::SessionContext {
+            checkpoint: None,
+            messages: Arc::new(vec![egopulse_core::messages::Message {
+                role: MessageRole::User,
+                content: MessageContent::parts(vec![MessageContentPart::Image {
+                    image_url: data_url.to_string(),
+                    detail: Some("auto".to_string()),
+                }]),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                finish_reason: None,
+            }]),
+            last_usage: None,
+        };
+
+        // Act
+        let snapshot = super::context_to_snapshot(&assets, &context, ConversationScope::Secret)
+            .expect("snapshot");
+        let json = serde_json::to_string(&snapshot).expect("json");
+        let restored = super::context_from_snapshot(&assets, snapshot).expect("restore");
+
+        // Assert
+        assert!(json.contains("input_image"), "{json}");
+        assert!(!json.contains("input_image_ref"), "{json}");
+        let stored_files = std::fs::read_dir(dir.path().join("images"))
+            .expect("images dir")
+            .count();
+        assert_eq!(stored_files, 0, "secret scope must not persist assets");
+        match &restored.messages[0].content {
+            MessageContent::Parts(parts) => assert!(matches!(
+                &parts[0],
+                MessageContentPart::Image { image_url, detail }
+                if image_url == data_url && detail.as_deref() == Some("auto")
+            )),
+            other => panic!("expected parts, got {other:?}"),
         }
     }
 

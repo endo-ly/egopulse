@@ -43,7 +43,7 @@ impl egopulse_core::error::ClassifiedError for MediaError {
 /// 受信ファイルを `workspace/media/inbound/` に保存する。
 ///
 /// `workspace_dir` 直下に `media/inbound/` ディレクトリを作成し、
-/// タイムスタンプ付きファイル名でバイト列を書き出す。
+/// タイムスタンプと短縮 UUID 付きのファイル名でバイト列を書き出す。
 ///
 /// # Errors
 ///
@@ -59,13 +59,18 @@ pub(crate) fn save_inbound_file(
 ) -> Result<PathBuf, MediaError> {
     let sanitized = sanitize_filename(filename)?;
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let generated_name = format!("{timestamp}-{sanitized}");
+    let short_uuid = uuid::Uuid::new_v4().simple().to_string();
+    let generated_name = format!("{timestamp}-{}-{sanitized}", &short_uuid[..8]);
 
     let inbound_dir = workspace_dir.join("media").join("inbound");
     std::fs::create_dir_all(&inbound_dir)?;
 
     let dest = inbound_dir.join(&generated_name);
-    std::fs::write(&dest, data)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&dest)?;
+    std::io::Write::write_all(&mut file, data)?;
 
     tracing::debug!(
         path = %dest.display(),
@@ -201,6 +206,31 @@ mod tests {
         );
         let saved = fs::read(&path).expect("should read saved file");
         assert_eq!(saved, content);
+    }
+
+    #[test]
+    fn save_inbound_file_uses_unique_short_uuid_names() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("failed to create temp dir");
+        let workspace = dir.path();
+
+        // Act
+        let first = save_inbound_file(workspace, "photo.png", b"first").expect("save first");
+        let second = save_inbound_file(workspace, "photo.png", b"second").expect("save second");
+
+        // Assert
+        assert_ne!(first, second);
+        assert!(first.exists());
+        assert!(second.exists());
+        let name = first.file_name().unwrap().to_str().unwrap();
+        let parts: Vec<&str> = name.split('-').collect();
+        assert!(parts.len() >= 4, "unexpected name: {name}");
+        assert_eq!(parts[2].len(), 8, "unexpected name: {name}");
+        assert!(
+            parts[2].chars().all(|c| c.is_ascii_hexdigit()),
+            "unexpected name: {name}"
+        );
+        assert!(name.ends_with("-photo.png"));
     }
 
     #[test]

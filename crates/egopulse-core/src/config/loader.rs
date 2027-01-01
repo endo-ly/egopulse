@@ -676,23 +676,74 @@ fn normalize_channels(
     Ok(normalized)
 }
 
-fn validate_agent_id(id: &AgentId) -> Result<(), ConfigError> {
-    let s = id.as_str();
-    if s.is_empty() || s.trim().is_empty() {
-        return Err(ConfigError::InvalidAgentId { id: id.to_string() });
+/// Returns whether `id` can be used as a single filesystem path component.
+///
+/// Rejects empty identifiers, leading or trailing whitespace, `.` and `..`
+/// segments, path separators, drive separators, NUL, and other control
+/// characters.
+///
+/// # Examples
+///
+/// ```
+/// use egopulse_core::config::is_safe_path_identifier;
+///
+/// assert!(is_safe_path_identifier("researcher"));
+/// assert!(!is_safe_path_identifier("../researcher"));
+/// ```
+pub fn is_safe_path_identifier(id: &str) -> bool {
+    !id.is_empty()
+        && id == id.trim()
+        && id != "."
+        && !id.contains("..")
+        && !id.contains(['/', '\\', ':', '\0'])
+        && !id.chars().any(char::is_control)
+}
+
+/// A validated single-segment path identifier guaranteed to satisfy
+/// [`is_safe_path_identifier`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SafePathId(String);
+
+impl SafePathId {
+    /// Parses `raw` into a [`SafePathId`] when it is safe as a single path
+    /// segment.
+    pub fn parse(raw: &str) -> Option<Self> {
+        is_safe_path_identifier(raw).then(|| Self(raw.to_string()))
     }
-    if s.contains("..") || s.contains('/') || s.contains('\\') || s.contains(':') {
+
+    /// Returns the validated identifier string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SafePathId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for SafePathId {
+    fn as_ref(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+impl std::fmt::Display for SafePathId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn validate_agent_id(id: &AgentId) -> Result<(), ConfigError> {
+    if SafePathId::parse(id.as_str()).is_none() {
         return Err(ConfigError::InvalidAgentId { id: id.to_string() });
     }
     Ok(())
 }
 
 fn validate_bot_id(id: &BotId) -> Result<(), ConfigError> {
-    let s = id.as_str();
-    if s.is_empty() || s.trim().is_empty() {
-        return Err(ConfigError::InvalidBotId { id: id.to_string() });
-    }
-    if s.contains("..") || s.contains('/') || s.contains('\\') || s.contains(':') {
+    if SafePathId::parse(id.as_str()).is_none() {
         return Err(ConfigError::InvalidBotId { id: id.to_string() });
     }
     Ok(())
@@ -1859,12 +1910,7 @@ fn validate_tts_command(
 }
 
 fn validate_voice_file(agent_id: &AgentId, file: &str) -> Result<(), ConfigError> {
-    if file.is_empty()
-        || file.starts_with('.')
-        || file.contains('/')
-        || file.contains('\\')
-        || file.contains("..")
-    {
+    if SafePathId::parse(file).is_none() || file.starts_with('.') {
         return Err(invalid_speech(&format!(
             "agents.{agent_id}.voice.file must be a plain file name"
         )));
@@ -1874,4 +1920,60 @@ fn validate_voice_file(agent_id: &AgentId, file: &str) -> Result<(), ConfigError
 
 fn invalid_speech(detail: &str) -> ConfigError {
     ConfigError::InvalidSpeechConfig(detail.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_path_identifier_accepts_plain_identifiers() {
+        for id in ["default", "researcher-1", "agent_2", "名前"] {
+            assert!(is_safe_path_identifier(id), "rejected {id:?}");
+        }
+    }
+
+    #[test]
+    fn safe_path_identifier_rejects_unsafe_identifiers() {
+        let unsafe_ids = [
+            "",
+            " ",
+            " leading",
+            "trailing ",
+            ".",
+            "..",
+            "..hidden",
+            "a..b",
+            "a/b",
+            "a\\b",
+            "a:b",
+            "a\0b",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+        ];
+        for id in unsafe_ids {
+            assert!(!is_safe_path_identifier(id), "accepted {id:?}");
+        }
+    }
+
+    #[test]
+    fn agent_and_bot_validation_share_the_path_identifier_rules() {
+        for raw in ["../etc", "/etc", "", "foo\nbar", "."] {
+            assert!(
+                matches!(
+                    validate_agent_id(&AgentId::new(raw)),
+                    Err(ConfigError::InvalidAgentId { .. })
+                ),
+                "agent accepted {raw:?}"
+            );
+            assert!(
+                matches!(
+                    validate_bot_id(&BotId::new(raw)),
+                    Err(ConfigError::InvalidBotId { .. })
+                ),
+                "bot accepted {raw:?}"
+            );
+        }
+    }
 }

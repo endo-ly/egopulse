@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use egopulse_core::config::SafePathId;
+
 use super::MAX_PROMPT_FILE_BYTES;
 
 const DEFAULT_SOUL_MD: &str = include_str!("../../default_soul.md");
@@ -113,10 +115,12 @@ impl SoulAgentsLoader {
     }
 
     fn read_agent_file(&self, agent_id: &str, file_name: &str) -> Option<String> {
-        if !safe_agent_id(agent_id) {
-            return None;
-        }
-        read_trimmed(&self.agents_dir.join(agent_id).join(file_name))
+        let safe_id = SafePathId::parse(agent_id)?;
+        read_trimmed(&self.agent_dir(&safe_id).join(file_name))
+    }
+
+    fn agent_dir(&self, agent_id: &SafePathId) -> PathBuf {
+        self.agents_dir.join(agent_id)
     }
 
     fn cached_read_trimmed(path: &Path, cache: &Mutex<Option<CachedContent>>) -> Option<String> {
@@ -182,10 +186,8 @@ impl SoulAgentsLoader {
         agent_id: &str,
         kind: PromptFileKind,
     ) -> Option<Vec<PromptFileLayer>> {
-        if !safe_agent_id(agent_id) {
-            return None;
-        }
-        let agent_dir = self.agents_dir.join(agent_id);
+        let safe_id = SafePathId::parse(agent_id)?;
+        let agent_dir = self.agent_dir(&safe_id);
         let layer = |scope, path: PathBuf| {
             let content = read_trimmed(&path);
             PromptFileLayer {
@@ -236,13 +238,11 @@ impl SoulAgentsLoader {
         content: &str,
         expected_hash: &str,
     ) -> Result<Vec<PromptFileLayer>, PromptFileWriteError> {
-        if !safe_agent_id(agent_id) {
-            return Err(PromptFileWriteError::UnsafeAgentId);
-        }
+        let safe_id = SafePathId::parse(agent_id).ok_or(PromptFileWriteError::UnsafeAgentId)?;
         let _guard = self.write_lock.lock().expect("prompt file write lock");
 
         let layers = self
-            .prompt_file_layers(agent_id, kind)
+            .prompt_file_layers(safe_id.as_str(), kind)
             .ok_or(PromptFileWriteError::UnsafeAgentId)?;
         let target = layers
             .iter()
@@ -327,14 +327,6 @@ impl SoulAgentsLoader {
     }
 }
 
-fn safe_agent_id(id: &str) -> bool {
-    !id.is_empty()
-        && !id.contains("..")
-        && !id.contains('/')
-        && !id.contains('\\')
-        && !id.contains(':')
-}
-
 fn read_trimmed(path: &Path) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
     let trimmed = content.trim();
@@ -351,14 +343,11 @@ fn read_trimmed(path: &Path) -> Option<String> {
 /// an unreadable file as empty would let a save overwrite content that could
 /// not be read.
 fn read_trimmed_strict(path: &Path) -> io::Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(content) => {
-            let trimmed = content.trim();
-            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+    let Some(content) = egopulse_core::util::fs::read_optional_to_string(path)? else {
+        return Ok(None);
+    };
+    let trimmed = content.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }
 
 /// Hash of the canonical (trimmed) content. `None` and an empty file share the

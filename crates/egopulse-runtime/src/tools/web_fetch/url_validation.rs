@@ -3,7 +3,9 @@
 //! Provides scheme, host, denylist/allowlist, and private-IP checks
 //! to prevent server-side request forgery when fetching remote content.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 use thiserror::Error;
 use url::Url;
@@ -96,6 +98,24 @@ fn host_matches_any(host: &str, list: &[String]) -> bool {
     })
 }
 
+/// A URL that has passed scheme, host, denylist/allowlist, and literal IP
+/// validation.
+#[derive(Debug, Clone)]
+pub(crate) struct ValidatedUrl {
+    url: Url,
+    host: String,
+}
+
+impl ValidatedUrl {
+    pub(crate) fn as_str(&self) -> &str {
+        self.url.as_str()
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+}
+
 /// Validates a URL against the given [`WebFetchConfig`].
 ///
 /// Checks (in order):
@@ -110,7 +130,10 @@ fn host_matches_any(host: &str, list: &[String]) -> bool {
 /// # Errors
 ///
 /// Returns [`UrlValidationError`] when any check fails.
-pub(crate) fn validate_url(url: &str, config: &WebFetchConfig) -> Result<Url, UrlValidationError> {
+pub(crate) fn validate_url(
+    url: &str,
+    config: &WebFetchConfig,
+) -> Result<ValidatedUrl, UrlValidationError> {
     let parsed = Url::parse(url).map_err(|e| UrlValidationError::InvalidUrl(e.to_string()))?;
 
     let scheme = parsed.scheme().to_ascii_lowercase();
@@ -125,27 +148,85 @@ pub(crate) fn validate_url(url: &str, config: &WebFetchConfig) -> Result<Url, Ur
     let host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| UrlValidationError::InvalidUrl("missing host".to_string()))?;
+        .ok_or_else(|| UrlValidationError::InvalidUrl("missing host".to_string()))?
+        .to_string();
 
-    if host_matches_any(host, &config.denylist) {
-        return Err(UrlValidationError::HostBlocked(host.to_string()));
+    if host_matches_any(&host, &config.denylist) {
+        return Err(UrlValidationError::HostBlocked(host));
     }
 
-    if !config.allowlist.is_empty() && !host_matches_any(host, &config.allowlist) {
-        return Err(UrlValidationError::HostNotInAllowlist(host.to_string()));
+    if !config.allowlist.is_empty() && !host_matches_any(&host, &config.allowlist) {
+        return Err(UrlValidationError::HostNotInAllowlist(host));
     }
 
     if !config.allow_private_ips
-        && let Ok(ip) = host.parse::<IpAddr>()
+        && let Some(ip) = parse_ip_host(&host)
         && is_blocked_ip(ip)
     {
         return Err(UrlValidationError::PrivateIpBlocked(ip.to_string()));
     }
 
-    Ok(parsed)
+    Ok(ValidatedUrl { url: parsed, host })
 }
 
-/// Resolves `host` via DNS and checks every resulting IP against
+/// Parses an IPv4 or (optionally bracketed) IPv6 host literal into [`IpAddr`].
+fn parse_ip_host(host: &str) -> Option<IpAddr> {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().ok()
+}
+
+/// A `reqwest` DNS resolver that rejects resolution to blocked IPs before a
+/// connection is attempted, closing the DNS rebinding window between the
+/// preflight check and the actual connect.
+#[derive(Debug, Default)]
+pub(crate) struct ValidatedDnsResolver;
+
+impl Resolve for ValidatedDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs = lookup_host_addrs(&host).await.map_err(DnsBoxError::from)?;
+            ensure_all_addrs_allowed(&host, &addrs).map_err(DnsBoxError::from)?;
+            let addrs: Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+type DnsBoxError = Box<dyn std::error::Error + Send + Sync>;
+
+async fn lookup_host_addrs(host: &str) -> Result<Vec<SocketAddr>, UrlValidationError> {
+    if let Some(ip) = parse_ip_host(host) {
+        return Ok(vec![SocketAddr::new(ip, 0)]);
+    }
+    // `lookup_host` requires a port; we use 0 as a placeholder.
+    let lookup_target = format!("{host}:0");
+    let addrs = tokio::net::lookup_host(&lookup_target)
+        .await
+        .map_err(|_| UrlValidationError::DnsResolutionFailed(host.to_string()))?;
+    let addrs = addrs.collect::<Vec<_>>();
+    if addrs.is_empty() {
+        return Err(UrlValidationError::DnsResolutionFailed(host.to_string()));
+    }
+    Ok(addrs)
+}
+
+fn ensure_all_addrs_allowed(host: &str, addrs: &[SocketAddr]) -> Result<(), UrlValidationError> {
+    if addrs.is_empty() {
+        return Err(UrlValidationError::DnsResolutionFailed(host.to_string()));
+    }
+    for addr in addrs {
+        if is_blocked_ip(addr.ip()) {
+            return Err(UrlValidationError::PrivateIpBlocked(addr.ip().to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `validated.host()` via DNS and checks every resulting IP against
 /// [`is_blocked_ip`] when `config.allow_private_ips` is `false`.
 ///
 /// # Errors
@@ -153,43 +234,33 @@ pub(crate) fn validate_url(url: &str, config: &WebFetchConfig) -> Result<Url, Ur
 /// Returns [`UrlValidationError::DnsResolutionFailed`] when resolution fails,
 /// or [`UrlValidationError::PrivateIpBlocked`] when a resolved IP is blocked.
 pub(crate) async fn resolve_dns_and_validate(
-    host: &str,
+    validated: &ValidatedUrl,
     config: &WebFetchConfig,
 ) -> Result<(), UrlValidationError> {
-    // `lookup_host` requires a port; we use 0 as a placeholder.
-    let lookup_target = format!("{host}:0");
-    let addrs = tokio::net::lookup_host(&lookup_target)
-        .await
-        .map_err(|_| UrlValidationError::DnsResolutionFailed(host.to_string()))?;
-
     if config.allow_private_ips {
         return Ok(());
     }
 
-    for addr in addrs {
-        if is_blocked_ip(addr.ip()) {
-            return Err(UrlValidationError::PrivateIpBlocked(addr.ip().to_string()));
-        }
-    }
-
-    Ok(())
+    let addrs = lookup_host_addrs(validated.host()).await?;
+    ensure_all_addrs_allowed(validated.host(), &addrs)
 }
 
 /// Maximum number of HTTP redirects the tool will follow.
 const MAX_REDIRECTS: u8 = 5;
 
 /// Validates a redirect `location` header value against the current URL and
-/// configuration. Returns the resolved [`Url`] on success.
+/// configuration. Returns the resolved [`ValidatedUrl`] on success.
 ///
 /// # Errors
 ///
 /// Returns [`UrlValidationError`] when the redirect target fails validation.
 pub(crate) fn validate_redirect(
-    current_url: &Url,
+    current_url: &ValidatedUrl,
     location: &str,
     config: &WebFetchConfig,
-) -> Result<Url, UrlValidationError> {
+) -> Result<ValidatedUrl, UrlValidationError> {
     let resolved = current_url
+        .url
         .join(location)
         .map_err(|e| UrlValidationError::InvalidUrl(e.to_string()))?;
 
@@ -207,6 +278,7 @@ mod tests {
     use super::*;
     use egopulse_core::config::web_fetch::WebFetchContentValidationConfig;
     use std::str::FromStr;
+    use std::sync::Arc;
 
     fn default_config() -> WebFetchConfig {
         WebFetchConfig::default()
@@ -490,10 +562,47 @@ mod tests {
             allow_private_ips: true,
             ..default_config()
         };
+        let url = validate_url("https://example.com/", &config).unwrap();
 
-        let result = resolve_dns_and_validate("example.com", &config).await;
+        let result = resolve_dns_and_validate(&url, &config).await;
 
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn validated_dns_resolver_rejects_loopback_resolution() {
+        // Arrange
+        let resolver = Arc::new(ValidatedDnsResolver);
+        let name: Name = "localhost".parse().expect("dns name");
+
+        // Act
+        let result = resolver.resolve(name).await;
+
+        // Assert
+        let error = result
+            .err()
+            .expect("localhost resolution must be blocked")
+            .to_string();
+        assert!(
+            error.contains("private/loopback"),
+            "unexpected resolver error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_dns_and_validate_blocks_loopback_host() {
+        // Arrange
+        let config = default_config();
+        let url = validate_url("https://localhost/", &config).unwrap();
+
+        // Act
+        let result = resolve_dns_and_validate(&url, &config).await;
+
+        // Assert
+        assert!(matches!(
+            result,
+            Err(UrlValidationError::PrivateIpBlocked(_))
+        ));
     }
 
     #[test]
@@ -506,7 +615,7 @@ mod tests {
     #[test]
     fn redirect_blocks_denylisted_target() {
         let config = config_with_denylist(&["evil.com"]);
-        let current = Url::parse("https://example.com/page").unwrap();
+        let current = validate_url("https://example.com/page", &config).unwrap();
 
         let result = validate_redirect(&current, "https://evil.com/stolen", &config);
 
@@ -520,7 +629,7 @@ mod tests {
     #[test]
     fn redirect_allows_relative() {
         let config = default_config();
-        let current = Url::parse("https://example.com/page").unwrap();
+        let current = validate_url("https://example.com/page", &config).unwrap();
 
         let result = validate_redirect(&current, "/next", &config);
 
@@ -531,7 +640,7 @@ mod tests {
     #[test]
     fn redirect_blocks_to_private_ip() {
         let config = default_config();
-        let current = Url::parse("https://example.com/page").unwrap();
+        let current = validate_url("https://example.com/page", &config).unwrap();
 
         let result = validate_redirect(&current, "http://127.0.0.1/", &config);
 
@@ -599,6 +708,39 @@ mod tests {
     fn blocks_ipv4_mapped_private() {
         assert!(is_blocked_ip(
             IpAddr::from_str("::ffff:192.168.1.1").unwrap()
+        ));
+    }
+
+    #[test]
+    fn validate_url_blocks_bracketed_ipv6_loopback_immediately() {
+        // Arrange
+        let config = default_config();
+
+        // Act
+        let result = validate_url("https://[::1]/secret", &config);
+
+        // Assert
+        assert!(matches!(
+            result,
+            Err(UrlValidationError::PrivateIpBlocked(ref ip)) if ip == "::1"
+        ));
+    }
+
+    #[test]
+    fn ensure_all_addrs_allowed_rejects_mixed_public_and_private_ips() {
+        // Arrange
+        let addrs = [
+            SocketAddr::new(IpAddr::from_str("93.184.216.34").unwrap(), 443),
+            SocketAddr::new(IpAddr::from_str("127.0.0.1").unwrap(), 443),
+        ];
+
+        // Act
+        let result = ensure_all_addrs_allowed("dual.example", &addrs);
+
+        // Assert
+        assert!(matches!(
+            result,
+            Err(UrlValidationError::PrivateIpBlocked(ref ip)) if ip == "127.0.0.1"
         ));
     }
 }

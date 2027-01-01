@@ -3,6 +3,8 @@
 //! AI エージェントによる環境変数ダンプやシークレット窃取を防止するため、
 //! 実行前にコマンド文字列を検証し、危険なパターンをブロックする。
 
+use super::path_guard::is_blocked_proc_segment;
+
 /// ブロック対象のコマンド名（単語境界で照合）。
 const BLOCKED_COMMANDS: &[&str] = &["env", "printenv"];
 
@@ -18,13 +20,9 @@ fn check_blocked_patterns(command: &str) -> Result<(), String> {
     while let Some(offset) = command[start..].find(PROC_PREFIX) {
         let abs_offset = start + offset;
         let after = &command[abs_offset + PROC_PREFIX.len()..];
-        // "/proc/" の後に "self/" または "<digits>/" が続けばブロック
-        let is_self = after.starts_with("self/");
-        let is_pid = after
-            .split('/')
-            .next()
-            .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty());
-        if is_self || is_pid {
+        // "/proc/" の後に "self"・"thread-self"・"<digits>" が続けばブロック
+        let segment = after.split('/').next().unwrap_or("");
+        if is_blocked_proc_segment(segment) {
             return Err(format!(
                 "Access denied: command references /proc/*/..., which exposes process internals.{}",
                 super::GUARD_POLICY_NOTE
@@ -38,176 +36,431 @@ fn check_blocked_patterns(command: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// シェル経由でブロック対象コマンドを実行するパターンを検出する。
-const SHELL_EXEC_PREFIXES: &[&str] = &["bash -c", "sh -c", "dash -c", "zsh -c", "ksh -c", "eval "];
+/// シェル経由でブロック対象コマンドを検出する対象のシェル。
+const SHELL_COMMANDS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh"];
+
+/// シェル経由の入れ子を解析する最大深度。
+const MAX_SHELL_DEPTH: u8 = 8;
 
 /// `env`・`printenv` の実行をブロックする。
 ///
-/// 直接実行に加え、`bash -c 'env'` や `eval 'printenv'` 等
-/// シェル経由のバイパスも検出する。
+/// 直接実行に加え、パス指定・代入・ラッパーコマンド・シェル経由のバイパスも検出する。
 fn check_blocked_commands(command: &str) -> Result<(), String> {
-    for segment in split_command_segments(command) {
-        let trimmed = segment.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some(first_word) = trimmed.split_whitespace().next() else {
+    check_blocked_commands_in_script(command, 0)
+}
+
+fn check_blocked_commands_in_script(script: &str, depth: u8) -> Result<(), String> {
+    if depth > MAX_SHELL_DEPTH {
+        return Err(format!(
+            "Access denied: nested shell execution depth exceeded maximum allowed limit.{}",
+            super::GUARD_POLICY_NOTE
+        ));
+    }
+    let (segments, substitutions) = shell_segments(script);
+    for words in segments {
+        let Some((command_name, command_index)) = resolve_command(&words) else {
             continue;
         };
-        for blocked in BLOCKED_COMMANDS {
-            if first_word == *blocked {
-                return Err(format!(
-                    "Access denied: '{blocked}' is blocked to prevent environment variable leakage.{}",
-                    super::GUARD_POLICY_NOTE
-                ));
+        check_blocked_command_name(&command_name, depth)?;
+        check_bare_set(&command_name, &words, command_index)?;
+        if command_name == "eval" {
+            let nested = words[command_index + 1..].join(" ");
+            if !nested.trim().is_empty() {
+                check_blocked_commands_in_script(&nested, depth + 1)?;
             }
+            continue;
         }
-        if SHELL_EXEC_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
-            for blocked in BLOCKED_COMMANDS {
-                if contains_blocked_command_token(trimmed, blocked) {
-                    return Err(format!(
-                        "Access denied: '{blocked}' detected in shell execution context.{}",
-                        super::GUARD_POLICY_NOTE
-                    ));
-                }
-            }
+        if SHELL_COMMANDS.contains(&command_name.as_str())
+            && let Some(nested) = shell_command_script(&words, command_index)
+            && !nested.trim().is_empty()
+        {
+            check_blocked_commands_in_script(&nested, depth + 1)?;
+        }
+    }
+    for sub in substitutions {
+        if !sub.trim().is_empty() {
+            check_blocked_commands_in_script(&sub, depth + 1)?;
         }
     }
     Ok(())
+}
+
+fn check_bare_set(
+    command_name: &str,
+    words: &[String],
+    command_index: usize,
+) -> Result<(), String> {
+    if command_name != "set" {
+        return Ok(());
+    }
+    let next_is_option = words
+        .get(command_index + 1)
+        .is_some_and(|w| w.starts_with('-') || w.starts_with('+'));
+    if !next_is_option {
+        return Err(format!(
+            "Access denied: bare 'set' is blocked to prevent shell variable leakage. \
+             Use 'set -e', 'set -o pipefail', etc. for option configuration.{}",
+            super::GUARD_POLICY_NOTE
+        ));
+    }
+    Ok(())
+}
+
+fn check_blocked_command_name(command_name: &str, depth: u8) -> Result<(), String> {
+    for blocked in BLOCKED_COMMANDS {
+        if command_name == *blocked {
+            let message = if depth == 0 {
+                format!(
+                    "Access denied: '{blocked}' is blocked to prevent environment variable leakage.{}",
+                    super::GUARD_POLICY_NOTE
+                )
+            } else {
+                format!(
+                    "Access denied: '{blocked}' detected in shell execution context.{}",
+                    super::GUARD_POLICY_NOTE
+                )
+            };
+            return Err(message);
+        }
+    }
+    Ok(())
+}
+
+/// 先頭の代入・ラッパーコマンドを剥がして実行コマンド名と位置を返す。
+fn resolve_command(words: &[String]) -> Option<(String, usize)> {
+    let mut index = 0usize;
+    while index < words.len() {
+        let word = words[index].as_str();
+        if is_env_assignment(word) {
+            index += 1;
+            continue;
+        }
+        let base = command_basename(word);
+        if matches!(base.as_str(), "command" | "exec" | "builtin") {
+            index = skip_wrapper_options(words, index + 1, &base)?;
+            continue;
+        }
+        return Some((base, index));
+    }
+    None
+}
+
+/// ラッパーコマンドのオプションを読み飛ばす。`command` が実行を伴わない
+/// パス・種別の問い合わせ（`-v` / `-V`）だけを行う場合は `None` を返す。
+fn skip_wrapper_options(words: &[String], mut index: usize, wrapper: &str) -> Option<usize> {
+    while index < words.len() {
+        let option = words[index].as_str();
+        if !option.starts_with('-') || option == "-" {
+            break;
+        }
+        if option == "--" {
+            index += 1;
+            break;
+        }
+        if wrapper == "command"
+            && !option.starts_with("--")
+            && option[1..].chars().any(|ch| matches!(ch, 'v' | 'V'))
+        {
+            return None;
+        }
+        index += 1;
+        if wrapper == "exec" && !option.starts_with("--") && option[1..].ends_with('a') {
+            index = (index + 1).min(words.len());
+        }
+    }
+    Some(index)
+}
+
+fn command_basename(word: &str) -> String {
+    let trimmed = word.trim_start_matches('\\');
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let name = name.strip_suffix('+').unwrap_or(name);
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// シェルの `-c`（および `-lc` / `-ce` 等の合成オプション）に渡された
+/// スクリプト文字列を返す。
+fn shell_command_script(words: &[String], command_index: usize) -> Option<String> {
+    let mut index = command_index + 1;
+    let mut command_mode = false;
+    while index < words.len() {
+        let word = words[index].as_str();
+        if word == "--" {
+            index += 1;
+            break;
+        }
+        if matches!(word, "--rcfile" | "--init-file") {
+            index = (index + 2).min(words.len());
+            continue;
+        }
+        if word.starts_with("--") {
+            index += 1;
+            continue;
+        }
+        let Some(flags) = word.strip_prefix('-').or_else(|| word.strip_prefix('+')) else {
+            break;
+        };
+        if flags.is_empty() {
+            break;
+        }
+        if word.starts_with('-') && flags.contains('c') {
+            command_mode = true;
+        }
+        if flags.ends_with(['o', 'O']) {
+            index = (index + 2).min(words.len());
+            continue;
+        }
+        index += 1;
+    }
+    command_mode.then(|| words.get(index).cloned()).flatten()
+}
+
+/// シェル文字列をコマンドセグメントごとの単語列とダブルクォート内コマンド置換へ簡易分割する。
+///
+/// クォート・バックスラッシュを解釈し、パイプ・論理演算子・改行・
+/// コマンド置換の境界でセグメントを区切る。
+fn shell_segments(input: &str) -> (Vec<Vec<String>>, Vec<String>) {
+    let chars: Vec<char> = input.chars().collect();
+    let mut segments = Vec::new();
+    let mut substitutions = Vec::new();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut has_current = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut index = 0usize;
+
+    let flush_word = |current: &mut String, has_current: &mut bool, words: &mut Vec<String>| {
+        if *has_current {
+            words.push(std::mem::take(current));
+            *has_current = false;
+        }
+    };
+
+    while index < chars.len() {
+        let ch = chars[index];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+                has_current = true;
+            }
+            index += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' && index + 1 < chars.len() {
+                let next = chars[index + 1];
+                if matches!(next, '"' | '\\' | '$' | '`') {
+                    index += 1;
+                    current.push(next);
+                    has_current = true;
+                } else {
+                    current.push(ch);
+                    has_current = true;
+                }
+            } else if ch == '$' && index + 1 < chars.len() && chars[index + 1] == '(' {
+                let (sub, next_index) = extract_dollar_substitution(&chars, index + 2);
+                substitutions.push(sub);
+                has_current = true;
+                index = next_index;
+                continue;
+            } else if ch == '`' {
+                let (sub, next_index) = extract_backtick_substitution(&chars, index + 1);
+                substitutions.push(sub);
+                has_current = true;
+                index = next_index;
+                continue;
+            } else {
+                current.push(ch);
+                has_current = true;
+            }
+            index += 1;
+            continue;
+        }
+
+        match ch {
+            '\'' => {
+                in_single = true;
+                has_current = true;
+            }
+            '"' => {
+                in_double = true;
+                has_current = true;
+            }
+            '\\' => {
+                if index + 1 < chars.len() {
+                    index += 1;
+                    current.push(chars[index]);
+                    has_current = true;
+                }
+            }
+            '$' if index + 1 < chars.len() && chars[index + 1] == '(' => {
+                flush_word(&mut current, &mut has_current, &mut words);
+                if !words.is_empty() {
+                    segments.push(std::mem::take(&mut words));
+                }
+                index += 1;
+            }
+            ';' | '\n' | '|' | '&' | '(' | ')' | '`' | '<' | '>' => {
+                flush_word(&mut current, &mut has_current, &mut words);
+                if !words.is_empty() {
+                    segments.push(std::mem::take(&mut words));
+                }
+            }
+            ch if ch.is_whitespace() => {
+                flush_word(&mut current, &mut has_current, &mut words);
+            }
+            ch => {
+                current.push(ch);
+                has_current = true;
+            }
+        }
+        index += 1;
+    }
+
+    flush_word(&mut current, &mut has_current, &mut words);
+    if !words.is_empty() {
+        segments.push(words);
+    }
+    (segments, substitutions)
+}
+
+fn extract_dollar_substitution(chars: &[char], start: usize) -> (String, usize) {
+    let mut sub = String::new();
+    let mut depth = 1usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = start;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            sub.push(ch);
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' && i + 1 < chars.len() {
+                sub.push(ch);
+                sub.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if ch == '"' {
+                in_double = false;
+            }
+            sub.push(ch);
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\\' if i + 1 < chars.len() => {
+                sub.push(ch);
+                sub.push(chars[i + 1]);
+                i += 2;
+            }
+            '\'' => {
+                in_single = true;
+                sub.push(ch);
+                i += 1;
+            }
+            '"' => {
+                in_double = true;
+                sub.push(ch);
+                i += 1;
+            }
+            '(' => {
+                depth += 1;
+                sub.push(ch);
+                i += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (sub, i + 1);
+                }
+                sub.push(ch);
+                i += 1;
+            }
+            _ => {
+                sub.push(ch);
+                i += 1;
+            }
+        }
+    }
+    (sub, i)
+}
+
+fn extract_backtick_substitution(chars: &[char], start: usize) -> (String, usize) {
+    let mut sub = String::new();
+    let mut i = start;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if matches!(next, '$' | '`' | '\\' | '"') {
+                sub.push(next);
+            } else {
+                sub.push(ch);
+                sub.push(next);
+            }
+            i += 2;
+            continue;
+        }
+        if ch == '`' {
+            return (sub, i + 1);
+        }
+        sub.push(ch);
+        i += 1;
+    }
+    (sub, i)
 }
 
 /// コマンドがセキュリティポリシーに違反するか検査する。
 pub(crate) fn check_command(command: &str) -> Result<(), String> {
     check_blocked_commands(command)?;
     check_blocked_patterns(command)?;
-    check_set_without_options(command)?;
     Ok(())
-}
-
-/// 引数なしの `set`（シェル変数・関数の全ダンプ）をブロックする。
-///
-/// `set -e` や `set -o pipefail` のようなオプション付きは許可する。
-fn check_set_without_options(command: &str) -> Result<(), String> {
-    for segment in split_command_segments(command) {
-        let trimmed = segment.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let words: Vec<&str> = trimmed.split_whitespace().collect();
-        if words.first() != Some(&"set") {
-            continue;
-        }
-        let next_is_option = words
-            .get(1)
-            .is_some_and(|w| w.starts_with('-') || w.starts_with('+'));
-        if !next_is_option {
-            return Err(format!(
-                "Access denied: bare 'set' is blocked to prevent shell variable leakage. \
-                 Use 'set -e', 'set -o pipefail', etc. for option configuration.{}",
-                super::GUARD_POLICY_NOTE
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// コマンド文字列を簡易トークン化する。
-///
-/// シェルの完全なパーサーではなく、一般的なケースで十分な精度を確保する。
-/// パイプ `|`、セミコロン `;`、`&&`、`||` で区切られた各セグメントの
-/// 最初の単語をコマンド名として抽出する。
-#[cfg(test)]
-fn tokenize(command: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-
-    for segment in split_command_segments(command) {
-        let trimmed = segment.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        for word in trimmed.split_whitespace() {
-            let w = word.to_string();
-            if !w.is_empty() {
-                tokens.push(w);
-            }
-        }
-    }
-
-    tokens
-}
-
-/// コマンド文字列をパイプ・セミコロン・論理演算子で分割する。
-fn split_command_segments(command: &str) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let mut start = 0usize;
-    let chars: Vec<(usize, char)> = command.char_indices().collect();
-    let mut in_single_quote = false;
-    let mut in_double_quote = false;
-    let mut i = 0usize;
-
-    while i < chars.len() {
-        let (byte_pos, ch) = chars[i];
-        if ch == '\'' && !in_double_quote {
-            in_single_quote = !in_single_quote;
-        } else if ch == '"' && !in_single_quote {
-            in_double_quote = !in_double_quote;
-        } else if !in_single_quote && !in_double_quote {
-            if ch == ';' || ch == '\n' {
-                if byte_pos > start {
-                    segments.push(&command[start..byte_pos]);
-                }
-                start = byte_pos + 1;
-            } else if ch == '|' {
-                if byte_pos > start {
-                    segments.push(&command[start..byte_pos]);
-                }
-                start = byte_pos + 1;
-                if i + 1 < chars.len() && chars[i + 1].1 == '|' {
-                    i += 1;
-                    start = chars[i].0 + 1;
-                }
-            } else if ch == '&' && i + 1 < chars.len() && chars[i + 1].1 == '&' {
-                if byte_pos > start {
-                    segments.push(&command[start..byte_pos]);
-                }
-                i += 1;
-                start = chars[i].0 + 1;
-            }
-        }
-        i += 1;
-    }
-
-    if start < command.len() {
-        segments.push(&command[start..]);
-    }
-
-    segments
-}
-
-fn contains_blocked_command_token(segment: &str, blocked: &str) -> bool {
-    segment
-        .split(|ch: char| {
-            ch.is_whitespace()
-                || matches!(
-                    ch,
-                    ';' | '|' | '&' | '(' | ')' | '\'' | '"' | '`' | '<' | '>'
-                )
-        })
-        .filter(|token| !token.is_empty())
-        .any(|token| {
-            let normalized =
-                token.trim_matches(|ch: char| matches!(ch, '\'' | '"' | '`' | ',' | ';'));
-            if normalized.is_empty() {
-                return false;
-            }
-            let base = normalized.rsplit('/').next().unwrap_or(normalized);
-            base == blocked
-        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_guard_fails_closed_when_shell_nesting_exceeds_depth_limit() {
+        // Arrange: build a nested eval chain deeper than MAX_SHELL_DEPTH.
+        let command = format!("{}true", "eval ".repeat(MAX_SHELL_DEPTH as usize + 1));
+
+        // Act
+        let result = check_command(&command);
+
+        // Assert
+        let error = result.expect_err("deeply nested shell command must be rejected");
+        assert!(error.contains("depth exceeded"), "{error}");
+    }
 
     #[test]
     fn command_guard_preserves_allowed_and_blocked_security_cases() {
@@ -229,6 +482,8 @@ mod tests {
             "cat /proc/self/maps",
             "cat /proc/self/fd/3",
             "cat /proc/self/cmdline",
+            "cat /proc/thread-self/environ",
+            "strings /proc/thread-self/environ | grep KEY",
             "cat /proc/42/mem",
             "cat /proc/123/maps",
             "set",
@@ -238,6 +493,48 @@ mod tests {
             "bash -c 'env'",
             "bash -c '/usr/bin/env | sort'",
             "eval \"printenv\"",
+            "/usr/bin/env",
+            "/usr/bin/env | sort",
+            "\\env",
+            "command env",
+            "command -p env",
+            "exec env",
+            "FOO=bar env",
+            "FOO=bar printenv",
+            "bash -lc 'env'",
+            "bash -ic '/usr/bin/env'",
+            "bash -ce 'env'",
+            "sh -cex 'printenv'",
+            "bash -lcx 'set'",
+            "bash -eo pipefail -c 'env'",
+            "bash -c -e 'env'",
+            "bash +e -c 'env'",
+            "bash -co pipefail 'env'",
+            "bash --rcfile /dev/null -c 'env'",
+            "bash --init-file /dev/null -c 'env'",
+            "bash -O extglob -c 'env'",
+            "bash +O extglob -c 'env'",
+            "bash -c -O extglob 'env'",
+            "builtin set",
+            "builtin -- set",
+            "builtin eval 'env'",
+            "exec -ca fake env",
+            "exec -la fake printenv",
+            "sh -c 'FOO=bar env'",
+            "dash -c 'echo ok; env'",
+            "zsh -c 'env'",
+            "ksh -c 'printenv'",
+            "eval 'env'",
+            "eval '/usr/bin/env'",
+            "bash -c 'echo $(env)'",
+            "echo \"$(env)\"",
+            "echo \"prefix $(printenv) suffix\"",
+            "echo \"`env`\"",
+            "\\set",
+            "command set",
+            "FOO=bar set",
+            "bash -c 'set'",
+            "eval 'set'",
             "env | grep -E '(MODEL|MODEL_NAME|LLM|OPENAI|API)' | sort",
         ];
         for command in blocked_commands {
@@ -257,6 +554,16 @@ mod tests {
             "echo \"the env variable\"",
             "bash -c 'echo event'",
             "bash -c 'echo printenvy'",
+            "bash -c 'echo env'",
+            "bash -c 'echo ok;' env",
+            "echo \"\\$(env)\"",
+            "echo \"\\`env\\`\"",
+            "command -v env",
+            "command -V env",
+            "command -pv env",
+            "builtin echo hello",
+            "echo env",
+            "cat /proc/cpuinfo",
             "echo $HOME",
             "echo $OPENAI_API_KEY",
             "printf '%s' \"$API_KEY\"",
@@ -283,26 +590,5 @@ mod tests {
             !error.contains("echo $VAR"),
             "message must not suggest reading values: {error}"
         );
-    }
-
-    #[test]
-    fn tokenizer_splits_shell_operators() {
-        let cases = [
-            (
-                "echo hello | grep world",
-                vec!["echo", "hello", "grep", "world"],
-            ),
-            (
-                "echo a ; echo b ; echo c",
-                vec!["echo", "a", "echo", "b", "echo", "c"],
-            ),
-            (
-                "echo a && echo b || echo c",
-                vec!["echo", "a", "echo", "b", "echo", "c"],
-            ),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(tokenize(input), expected);
-        }
     }
 }

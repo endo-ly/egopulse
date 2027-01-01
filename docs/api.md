@@ -157,6 +157,7 @@ POST /api/send_stream
 | 同一 session の入力 | FIFO で直列化。Tool 実行中の入力は既存 Turn の follow-up としてステージング |
 | 同一 `messageId` + 同一本文の再送 | 同じ `run_id` を返す（重複生成しない）。完了済み Turn なら保存済み結果を replay |
 | `messageId` を別本文で再利用 | `409 Conflict` |
+| `secret: true` の Discord / Telegram 会話への送信 | `403 Forbidden` |
 | slash command | 通常入力と排他で実行。未完了 Turn がある場合は `429` |
 
 #### SSE イベント受信
@@ -769,6 +770,7 @@ Content-Type: application/json
 | `unauthorized` | `401` | 認証トークンが無効または未設定 |
 | `web_auth_not_configured` | `500` | サーバーに `auth_token` が未設定 |
 | `invalid_params` | `400` | リクエストパラメータが不正 |
+| `invalid_agent_id` | `400` | Voice API で未設定の `agent_id` が指定された |
 | `surface_not_allowed` | `403` | Voice surface が allowlist 外 |
 | `turn_failed` | `500` | Voice turn の処理失敗 |
 | `config_conflict` | `409` | `expected_fingerprint` 不一致 |

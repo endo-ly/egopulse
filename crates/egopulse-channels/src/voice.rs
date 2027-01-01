@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
+use egopulse_core::config::AgentId;
 use egopulse_core::conversation::SurfaceContext;
 use egopulse_core::ports::channel::ChannelAdapter;
 use egopulse_runtime::turn::TurnContext;
@@ -191,12 +192,21 @@ async fn process_request(
     }
     let user_id = normalized_component(request.user_id.as_deref(), "voice-user", "user_id")
         .map_err(validation_error_response)?;
-    let agent_id = normalized_component(
+    let raw_agent_id = normalized_component(
         request.agent_id.as_deref(),
         config.default_agent.as_str(),
         "agent_id",
     )
     .map_err(validation_error_response)?;
+    let agent_id = AgentId::new(&raw_agent_id);
+    if !config.is_known_agent(&agent_id) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_agent_id",
+            "agent_id is not configured",
+        ));
+    }
+    let agent_id = agent_id.to_string();
     let source = request.source.as_deref().unwrap_or("unknown").trim();
     let surface_thread = format!("{surface}:{session_key}");
     let trace_id = Uuid::new_v4().to_string();
@@ -268,6 +278,8 @@ fn error(status: StatusCode, code: &str, message: &str) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -277,5 +289,113 @@ mod tests {
             normalized_component(Some(" stackchan "), "voice", "surface").unwrap(),
             "stackchan"
         );
+    }
+
+    struct StubLlm;
+
+    #[async_trait::async_trait]
+    impl egopulse_runtime::llm::LlmProvider for StubLlm {
+        fn provider_name(&self) -> &str {
+            "stub"
+        }
+
+        fn model_name(&self) -> &str {
+            "stub-model"
+        }
+
+        async fn send_message(
+            &self,
+            _system: &str,
+            _messages: Arc<Vec<egopulse_core::messages::Message>>,
+            _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
+        ) -> Result<egopulse_runtime::llm::MessagesResponse, egopulse_core::error::LlmError>
+        {
+            Ok(egopulse_runtime::llm::MessagesResponse {
+                content: "voice reply".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: None,
+            })
+        }
+
+        async fn send_message_streaming(
+            &self,
+            system: &str,
+            messages: Arc<Vec<egopulse_core::messages::Message>>,
+            tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
+            on_delta: &(dyn Fn(String) + Send + Sync),
+        ) -> Result<egopulse_runtime::llm::MessagesResponse, egopulse_core::error::LlmError>
+        {
+            let _ = on_delta;
+            self.send_message(system, messages, tools).await
+        }
+    }
+
+    #[tokio::test]
+    async fn voice_turn_normalizes_and_accepts_configured_agent_id() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8 state root"));
+        config.agents.insert(
+            AgentId::new("lyre"),
+            egopulse_core::config::AgentConfig::default(),
+        );
+        let state = egopulse_runtime::test_support::build_state_with_config(
+            config,
+            Some(Arc::new(StubLlm)),
+            None,
+            None,
+            None,
+        );
+        let request = VoiceTurnRequest {
+            text: "hello".to_string(),
+            surface: None,
+            session_key: None,
+            user_id: None,
+            source: None,
+            agent_id: Some("LYRE".to_string()),
+        };
+
+        // Act
+        let response = process_request(&state, request)
+            .await
+            .expect("configured agent must be accepted");
+
+        // Assert
+        assert!(response.ok);
+        assert_eq!(response.agent_id, "lyre");
+        assert_eq!(response.response, "voice reply");
+    }
+
+    #[tokio::test]
+    async fn voice_turn_rejects_unknown_agent_id() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config =
+            egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8 state root"));
+        let state =
+            egopulse_runtime::test_support::build_state_with_config(config, None, None, None, None);
+        let request = VoiceTurnRequest {
+            text: "hello".to_string(),
+            surface: None,
+            session_key: None,
+            user_id: None,
+            source: None,
+            agent_id: Some("missing".to_string()),
+        };
+
+        // Act
+        let response = process_request(&state, request)
+            .await
+            .expect_err("unknown agent must be rejected");
+
+        // Assert
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(payload["error"], "invalid_agent_id");
     }
 }

@@ -11,6 +11,7 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 
 use crate::error::ConfigError;
+use crate::util::write_atomic_private;
 
 /// OpenAI トークンリフレッシュエンドポイント。
 const REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
@@ -316,27 +317,11 @@ pub async fn force_refresh_codex_token(http: &reqwest::Client) {
         }
     };
 
-    write_atomic(&auth_path, &updated);
+    if let Err(error) = write_atomic_private(&auth_path, updated.as_bytes()) {
+        tracing::warn!(path = %auth_path.display(), %error, "failed to write codex auth");
+    }
 
     AUTH_CACHE.lock().unwrap_or_else(|e| e.into_inner()).take();
-}
-
-/// 一時ファイルに書き込み後にリネームして原子的に更新する。
-fn write_atomic(path: &Path, content: &str) {
-    let temp_path = path.with_extension("tmp");
-    if let Err(error) = std::fs::write(&temp_path, content) {
-        tracing::warn!(path = %temp_path.display(), %error, "failed to write temp codex auth");
-        return;
-    }
-    if let Err(error) = std::fs::rename(&temp_path, path) {
-        tracing::warn!(
-            from = %temp_path.display(),
-            to = %path.display(),
-            %error,
-            "failed to rename temp codex auth"
-        );
-        let _ = std::fs::remove_file(&temp_path);
-    }
 }
 
 fn extract_jwt_payload(token: &str) -> Option<serde_json::Value> {
