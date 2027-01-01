@@ -30,8 +30,8 @@ use egopulse_runtime::llm::{PROVIDER_CACHE_CAP, ProviderCache};
 use egopulse_runtime::speech::SpeechService;
 use egopulse_runtime::tools::mcp::{self, McpManager};
 use egopulse_runtime::tools::{
-    AgentSendTool, BashSandbox, MemoryRecallTool, ProtectedPaths, PulseTool, SendAttachmentTool,
-    SpeakTool, ToolRegistry,
+    AgentSendTool, BashSandbox, MemoryRecallTool, ProtectedPaths, PulseTool, RuntimePathPolicy,
+    SendAttachmentTool, SpeakTool, ToolRegistry,
 };
 use egopulse_runtime::turn::{
     ActiveTurnTracker, TurnContext, TurnObserverRegistry, TurnScheduler, TurnTracker, dispatch,
@@ -250,8 +250,14 @@ impl Foundation {
         channels: Arc<dyn ChannelDirectory>,
         turn: Weak<TurnContext>,
     ) {
+        let path_policy = RuntimePathPolicy::new(
+            self.config.runtime_dir(),
+            self.config.agents_dir(),
+            workspace_dir.to_path_buf(),
+        );
         tools.register_tool(Box::new(SendAttachmentTool::new(
             workspace_dir.to_path_buf(),
+            path_policy,
             Arc::clone(&channels),
             Arc::clone(&self.db),
             self.secret_db.clone(),

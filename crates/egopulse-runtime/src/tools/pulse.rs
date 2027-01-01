@@ -646,13 +646,19 @@ fn parse_schedule_input(input: &serde_json::Value) -> Result<TemporalSchedule, T
             day: get_str("day").unwrap_or_default().to_ascii_lowercase(),
             at,
         }),
-        "interval" => Ok(TemporalSchedule::Interval {
-            interval_days: schedule
+        "interval" => {
+            let raw_interval_days = schedule
                 .get("interval_days")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32,
-            at,
-        }),
+                .unwrap_or(0);
+            let interval_days = u32::try_from(raw_interval_days).map_err(|_| {
+                ToolResult::error_with_kind(
+                    ToolErrorKind::InvalidInput,
+                    format!("pulse: interval_days must be between 0 and {}", u32::MAX),
+                )
+            })?;
+            Ok(TemporalSchedule::Interval { interval_days, at })
+        }
         "once" => Ok(TemporalSchedule::Once {
             date: get_str("date").unwrap_or_default(),
             at,
@@ -1608,6 +1614,26 @@ mod tests {
             .await
             .expect("next due");
         assert_eq!(text, "no upcoming due");
+    }
+
+    #[test]
+    fn interval_schedule_rejects_interval_days_overflow() {
+        // Arrange
+        let input = json!({
+            "schedule": {
+                "kind": "interval",
+                "interval_days": u64::from(u32::MAX) + 1,
+                "at": "09:00"
+            }
+        });
+
+        // Act
+        let result = parse_schedule_input(&input);
+
+        // Assert
+        let error = result.expect_err("interval_days overflow must fail");
+        assert_eq!(error.error_kind, Some(ToolErrorKind::InvalidInput));
+        assert!(error.content.contains("interval_days"), "{}", error.content);
     }
 
     #[test]

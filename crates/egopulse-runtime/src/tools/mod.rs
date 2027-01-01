@@ -28,6 +28,7 @@ pub mod web_fetch;
 
 pub(crate) use files::*;
 pub use memory_recall::MemoryRecallTool;
+pub use path_guard::RuntimePathPolicy;
 pub use pulse::PulseTool;
 pub(crate) use sanitizer::*;
 pub(crate) use search::*;
@@ -544,12 +545,13 @@ impl ToolRegistry {
         if let Some(mcp_manager) = &self.mcp_manager
             && name.starts_with("mcp_")
         {
-            let result = {
-                let scope = self.mcp_scope(context);
+            let scope = self.mcp_scope(context);
+            let prepared = {
                 let guard = mcp_manager.read().await;
-                guard.execute_tool_by_name(name, input, &scope).await
+                guard.resolve_tool_execution(name, &scope)
             };
-            if let Some(result) = result {
+            if let Some(prepared) = prepared {
+                let result = prepared.call_tool(input).await;
                 return sanitize_tool_result(
                     match result {
                         Ok(output) => ToolResult::success(output),
@@ -1485,7 +1487,6 @@ mod tests {
         assert!(registry.is_read_only("grep").await);
         assert!(registry.is_read_only("find").await);
         assert!(registry.is_read_only("ls").await);
-        assert!(registry.is_read_only("activate_skill").await);
     }
 
     #[tokio::test]
@@ -1499,6 +1500,7 @@ mod tests {
         assert!(!registry.is_read_only("bash").await);
         assert!(!registry.is_read_only("write").await);
         assert!(!registry.is_read_only("edit").await);
+        assert!(!registry.is_read_only("activate_skill").await);
     }
 
     #[tokio::test]

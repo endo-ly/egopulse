@@ -27,6 +27,11 @@ use super::{
 // ユーティリティ
 // ---------------------------------------------------------------------------
 
+/// Upper bound for reading a file into the `read` tool.
+const MAX_READ_BYTES: u64 = 10 * 1024 * 1024;
+/// Upper bound for reading a file into the `edit` tool.
+const MAX_EDIT_BYTES: u64 = 10 * 1024 * 1024;
+
 pub(crate) fn detect_supported_image_mime_type(bytes: &[u8], path: &Path) -> Option<&'static str> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Some("image/png");
@@ -55,10 +60,21 @@ pub(crate) fn detect_supported_image_mime_type(bytes: &[u8], path: &Path) -> Opt
     }
 }
 
-async fn read_bytes(path: CheckedPath) -> io::Result<Vec<u8>> {
+async fn read_bytes(path: CheckedPath, max_bytes: u64) -> io::Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         let mut bytes = Vec::new();
-        path.open()?.read_to_end(&mut bytes)?;
+        path.open()?
+            .take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "file exceeds the maximum read size of {}",
+                    format_size(max_bytes as usize)
+                ),
+            ));
+        }
         Ok(bytes)
     })
     .await
@@ -148,12 +164,18 @@ impl Tool for ReadTool {
             Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
         };
 
-        let bytes = match read_bytes(checked).await {
+        let bytes = match read_bytes(checked, MAX_READ_BYTES).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return ToolResult::error_with_kind(
                     ToolErrorKind::NotFound,
                     format!("File not found: {path}"),
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                return ToolResult::error_with_kind(
+                    ToolErrorKind::InvalidInput,
+                    format!("Failed to read file: {error}"),
                 );
             }
             Err(error) => return ToolResult::error(format!("Failed to read file: {error}")),
@@ -192,7 +214,7 @@ impl Tool for ReadTool {
 
         let user_limit = params.limit.map(|value| value as usize);
         let selected_content = if let Some(limit) = user_limit {
-            let end = min(start_line + limit, all_lines.len());
+            let end = min(start_line.saturating_add(limit), all_lines.len());
             all_lines[start_line..end].join("\n")
         } else {
             all_lines[start_line..].join("\n")
@@ -355,19 +377,29 @@ impl Tool for EditTool {
             Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
         };
 
-        let raw_content = match read_bytes(checked.clone()).await.and_then(|bytes| {
-            String::from_utf8(bytes)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
-        }) {
-            Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return ToolResult::error_with_kind(
-                    ToolErrorKind::NotFound,
-                    format!("File not found: {path}"),
-                );
-            }
-            Err(error) => return ToolResult::error(format!("Failed to read file: {error}")),
-        };
+        let raw_content =
+            match read_bytes(checked.clone(), MAX_EDIT_BYTES)
+                .await
+                .and_then(|bytes| {
+                    String::from_utf8(bytes).map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidData, error.utf8_error())
+                    })
+                }) {
+                Ok(content) => content,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return ToolResult::error_with_kind(
+                        ToolErrorKind::NotFound,
+                        format!("File not found: {path}"),
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                    return ToolResult::error_with_kind(
+                        ToolErrorKind::InvalidInput,
+                        format!("Failed to read file: {error}"),
+                    );
+                }
+                Err(error) => return ToolResult::error(format!("Failed to read file: {error}")),
+            };
 
         let (bom, content_without_bom) = strip_bom(&raw_content);
         let original_ending = detect_line_ending(content_without_bom);
@@ -457,7 +489,7 @@ fn build_text_read_result(
     selected_content: &str,
 ) -> ToolResult {
     let truncation = truncate_head(selected_content, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
-    let start_display = start_line + 1;
+    let start_display = start_line.saturating_add(1);
     let total_lines = all_lines.len();
     let mut output = if truncation.first_line_exceeds_limit {
         let first_line_size = format_size(
@@ -486,9 +518,10 @@ fn build_text_read_result(
         );
     }
 
-    if let Some(limit) = user_limit.filter(|limit| start_line + limit < all_lines.len()) {
-        let remaining = all_lines.len() - (start_line + limit);
-        let next_offset = start_line + limit + 1;
+    let requested_end = user_limit.map(|limit| start_line.saturating_add(limit));
+    if let Some(requested_end) = requested_end.filter(|end| *end < all_lines.len()) {
+        let remaining = all_lines.len().saturating_sub(requested_end);
+        let next_offset = requested_end.saturating_add(1);
         output.push_str(&format!(
             "\n\n[{remaining} more lines in file. Use offset={next_offset} to continue.]"
         ));
@@ -503,8 +536,8 @@ fn append_truncation_notice(
     start_display: usize,
     total_lines: usize,
 ) {
-    let end_display = start_display + truncation.output_lines.saturating_sub(1);
-    let next_offset = end_display + 1;
+    let end_display = start_display.saturating_add(truncation.output_lines.saturating_sub(1));
+    let next_offset = end_display.saturating_add(1);
     if truncation.truncated_by == Some("lines") {
         output.push_str(&format!(
             "\n\n[Showing lines {start_display}-{end_display} of {total_lines}. Use offset={next_offset} to continue.]"
@@ -836,6 +869,83 @@ mod tests {
             );
         }
         assert!(!workspace.join("nope").exists());
+    }
+
+    #[tokio::test]
+    async fn read_handles_large_limit_without_overflow() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (policy, workspace) = test_policy(dir.path());
+        std::fs::write(workspace.join("notes.txt"), "line1\nline2\n").expect("write");
+        let read = ReadTool::new(workspace, policy);
+        let context = crate::test_support::test_tool_context();
+
+        // Act
+        let result = read
+            .execute(
+                json!({"path": "notes.txt", "offset": 1, "limit": u64::MAX}),
+                &context,
+            )
+            .await;
+
+        // Assert
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("line1"));
+        assert!(result.content.contains("line2"));
+    }
+
+    #[tokio::test]
+    async fn read_rejects_files_over_size_limit_as_invalid_input() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (policy, workspace) = test_policy(dir.path());
+        let path = workspace.join("huge.txt");
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(MAX_READ_BYTES + 1).expect("set length");
+        let read = ReadTool::new(workspace, policy);
+        let context = crate::test_support::test_tool_context();
+
+        // Act
+        let result = read.execute(json!({"path": "huge.txt"}), &context).await;
+
+        // Assert
+        assert_eq!(result.error_kind, Some(ToolErrorKind::InvalidInput));
+        assert!(
+            result.content.contains("maximum read size"),
+            "{}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_rejects_files_over_size_limit_as_invalid_input() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (policy, workspace) = test_policy(dir.path());
+        let path = workspace.join("huge.txt");
+        let file = std::fs::File::create(&path).expect("create");
+        file.set_len(MAX_EDIT_BYTES + 1).expect("set length");
+        let edit = EditTool::new(workspace, policy);
+        let context = crate::test_support::test_tool_context();
+
+        // Act
+        let result = edit
+            .execute(
+                json!({
+                    "path": "huge.txt",
+                    "edits": [{"oldText": "a", "newText": "b"}]
+                }),
+                &context,
+            )
+            .await;
+
+        // Assert
+        assert_eq!(result.error_kind, Some(ToolErrorKind::InvalidInput));
+        assert!(
+            result.content.contains("maximum read size"),
+            "{}",
+            result.content
+        );
     }
 
     #[tokio::test]

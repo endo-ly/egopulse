@@ -2149,8 +2149,12 @@ fn truncate_session_json(
         messages: std::sync::Arc::new(retained[start..].to_vec()),
         last_usage: None,
     };
-    let snapshot = crate::agent_loop::session_snapshot::context_to_snapshot(assets, &truncated)
-        .map_err(SleepBatchError::Storage)?;
+    let snapshot = crate::agent_loop::session_snapshot::context_to_snapshot(
+        assets,
+        &truncated,
+        egopulse_core::conversation::ConversationScope::Normal,
+    )
+    .map_err(SleepBatchError::Storage)?;
     serde_json::to_string(&snapshot).map_err(|error| {
         SleepBatchError::Storage(egopulse_core::error::StorageError::SessionSerialize(error))
     })

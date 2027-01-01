@@ -35,7 +35,8 @@ impl Tool for ActivateSkillTool {
     }
 
     fn is_read_only(&self) -> bool {
-        true
+        // Mutates the turn-scoped skill environment, so it must not run in parallel.
+        false
     }
 
     fn definition(&self) -> ToolDefinition {

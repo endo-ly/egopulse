@@ -20,7 +20,7 @@ use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
     Implementation, ResourceContents, Tool,
 };
-use rmcp::service::{DynService, RoleClient, RunningService, ServiceExt};
+use rmcp::service::{DynService, Peer, RoleClient, RunningService, ServiceExt};
 use rmcp::transport::{
     StreamableHttpClientTransport, TokioChildProcess,
     streamable_http_client::StreamableHttpClientTransportConfig,
@@ -677,53 +677,50 @@ impl McpManager {
             .unwrap_or(false)
     }
 
-    pub(crate) async fn execute_tool_by_name(
+    /// Resolves the connection details needed to execute an MCP tool without
+    /// keeping the manager lock held across the remote call.
+    pub(super) fn resolve_tool_execution(
         &self,
         sanitized_name: &str,
-        input: serde_json::Value,
         scope: &McpScope,
-    ) -> Option<Result<String, McpError>> {
+    ) -> Option<PreparedMcpCall> {
         let (server_idx, original_name) = self.tool_name_index.get(sanitized_name)?;
         let server = self.servers.get(*server_idx)?;
         if !scope.allows(&server.name) {
             return None;
         }
-        Some(
-            self.execute_tool(
-                *server_idx,
-                original_name.clone(),
-                server.config.request_timeout_secs,
-                input,
-            )
-            .await,
-        )
+        Some(PreparedMcpCall {
+            server_name: server.name.clone(),
+            original_tool_name: original_name.clone(),
+            request_timeout_secs: server.config.request_timeout_secs,
+            peer: server.client.peer().clone(),
+        })
     }
+}
 
-    /// Execute an MCP tool by name.
-    /// Takes pre-extracted server info to avoid holding RwLock across await.
-    pub(crate) async fn execute_tool(
-        &self,
-        server_idx: usize,
-        original_tool_name: String,
-        request_timeout_secs: u64,
-        input: serde_json::Value,
-    ) -> Result<String, McpError> {
-        let server = self
-            .servers
-            .get(server_idx)
-            .ok_or_else(|| McpError::ToolCallFailed {
-                server: "unknown".to_string(),
-                tool: original_tool_name.clone(),
-                detail: "server index not found".to_string(),
-            })?;
+/// A resolved MCP tool call ready to run outside the manager lock.
+pub(super) struct PreparedMcpCall {
+    server_name: String,
+    original_tool_name: String,
+    request_timeout_secs: u64,
+    peer: Peer<RoleClient>,
+}
 
+impl PreparedMcpCall {
+    pub(super) async fn call_tool(self, input: serde_json::Value) -> Result<String, McpError> {
+        let PreparedMcpCall {
+            server_name,
+            original_tool_name,
+            request_timeout_secs,
+            peer,
+        } = self;
         let request_timeout = Duration::from_secs(request_timeout_secs);
         let arguments = match input {
             serde_json::Value::Object(map) => map,
             other => {
                 return Err(McpError::ToolCallFailed {
-                    server: server.name.clone(),
-                    tool: original_tool_name.clone(),
+                    server: server_name,
+                    tool: original_tool_name,
                     detail: format!("expected JSON object for arguments, got {}", other),
                 });
             }
@@ -731,19 +728,19 @@ impl McpManager {
         let params =
             CallToolRequestParams::new(original_tool_name.clone()).with_arguments(arguments);
 
-        let result = match timeout(request_timeout, server.client.peer().call_tool(params)).await {
+        let result = match timeout(request_timeout, peer.call_tool(params)).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
                 return Err(McpError::ToolCallFailed {
-                    server: server.name.clone(),
-                    tool: original_tool_name.clone(),
+                    server: server_name,
+                    tool: original_tool_name,
                     detail: error.to_string(),
                 });
             }
             Err(_) => {
                 return Err(McpError::ToolCallFailed {
-                    server: server.name.clone(),
-                    tool: original_tool_name.clone(),
+                    server: server_name,
+                    tool: original_tool_name,
                     detail: format!("timed out after {}s", request_timeout_secs),
                 });
             }
@@ -1510,12 +1507,12 @@ mod tests {
 
         // Act / Assert: calls follow the same scope.
         let allowed = manager
-            .execute_tool_by_name("mcp_alpha_ping", serde_json::json!({}), &alpha_only)
+            .resolve_tool_execution("mcp_alpha_ping", &alpha_only)
+            .expect("alpha allowed")
+            .call_tool(serde_json::json!({}))
             .await;
-        assert_eq!(allowed.expect("alpha allowed").expect("call"), "ping:ok");
-        let denied = manager
-            .execute_tool_by_name("mcp_beta_pong", serde_json::json!({}), &alpha_only)
-            .await;
+        assert_eq!(allowed.expect("call"), "ping:ok");
+        let denied = manager.resolve_tool_execution("mcp_beta_pong", &alpha_only);
         assert!(denied.is_none(), "beta must not execute outside the scope");
 
         manager.shutdown().await;
@@ -1577,25 +1574,24 @@ mod tests {
         let a_b_name = &a_b_definitions[0].name;
         assert_ne!(a_name, a_b_name, "colliding tools must get distinct names");
         assert!(
-            manager
-                .execute_tool_by_name(a_b_name, serde_json::json!({}), &only_a)
-                .await
-                .is_none(),
+            manager.resolve_tool_execution(a_b_name, &only_a).is_none(),
             "the other server's name must not resolve inside this scope"
         );
         assert_eq!(
             manager
-                .execute_tool_by_name(a_name, serde_json::json!({}), &only_a)
-                .await
+                .resolve_tool_execution(a_name, &only_a)
                 .expect("a is visible")
+                .call_tool(serde_json::json!({}))
+                .await
                 .expect("call"),
             "b_c:ok"
         );
         assert_eq!(
             manager
-                .execute_tool_by_name(a_b_name, serde_json::json!({}), &only_a_b)
-                .await
+                .resolve_tool_execution(a_b_name, &only_a_b)
                 .expect("a_b is visible")
+                .call_tool(serde_json::json!({}))
+                .await
                 .expect("call"),
             "c:ok"
         );

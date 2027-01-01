@@ -86,11 +86,21 @@ where
                 }
             }
         }
-        if let Ok(line) = std::str::from_utf8(&buffer)
-            && let Some(item) = classify_line(line.trim())
-            && let SseItem::Data(payload) = item
-        {
-            yield Ok(SseItem::Data(payload));
+        if !buffer.is_empty() {
+            match std::str::from_utf8(&buffer) {
+                Ok(line) => {
+                    if let Some(item) = classify_line(line.trim())
+                        && let SseItem::Data(payload) = item
+                    {
+                        yield Ok(SseItem::Data(payload));
+                    }
+                }
+                Err(_) => {
+                    yield Err(LlmError::InvalidResponse(
+                        "non-UTF-8 line in SSE stream".to_string(),
+                    ));
+                }
+            }
         }
     };
     produced.boxed()
@@ -169,6 +179,24 @@ mod tests {
     async fn flushes_trailing_line_without_newline() {
         let mut lines = data_lines(stream::iter([chunk(b"data: tail")]));
         assert_data(lines.next().await, "tail");
+        assert!(lines.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn fails_on_non_utf8_trailing_buffer_at_eof() {
+        // Arrange: an unterminated trailing line with an invalid UTF-8 byte.
+        let mut lines = data_lines(stream::iter([chunk(b"data: \xff")]));
+
+        // Act
+        let error = lines
+            .next()
+            .await
+            .expect("error event")
+            .expect_err("non-UTF-8 trailing buffer");
+
+        // Assert
+        assert!(!error.is_retryable());
+        assert!(error.to_string().contains("non-UTF-8"), "{error}");
         assert!(lines.next().await.is_none());
     }
 

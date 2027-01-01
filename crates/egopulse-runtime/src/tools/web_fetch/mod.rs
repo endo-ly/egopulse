@@ -28,6 +28,23 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .expect("failed to build reqwest client")
 });
 
+static VALIDATED_HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .user_agent(format!("egopulse/{}", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(url_validation::ValidatedDnsResolver))
+        .build()
+        .expect("failed to build validated reqwest client")
+});
+
+fn http_client(allow_private_ips: bool) -> &'static reqwest::Client {
+    if allow_private_ips {
+        &HTTP_CLIENT
+    } else {
+        &VALIDATED_HTTP_CLIENT
+    }
+}
+
 /// Maximum time allowed for HTML processing (readability extraction +
 /// htmd Markdown conversion).  Covers parsing, extraction, and conversion
 /// of the fetched body.  When exceeded the tool returns a timeout error
@@ -130,9 +147,10 @@ impl Tool for WebFetchTool {
             .map(|v| v.min(config.timeout_secs))
             .unwrap_or(config.timeout_secs);
 
+        let client = http_client(config.allow_private_ips);
         let mut redirect_count: u8 = 0;
         let mut response = loop {
-            let request = HTTP_CLIENT
+            let request = client
                 .get(current_url.as_str())
                 .timeout(std::time::Duration::from_secs(timeout));
 

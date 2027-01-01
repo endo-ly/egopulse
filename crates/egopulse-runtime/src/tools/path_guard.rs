@@ -101,7 +101,7 @@ pub(crate) fn blocked_fd_exclude_patterns() -> Vec<String> {
 
 /// ランタイムの隔離境界。構築時にパスを正規化して保持する。
 #[derive(Debug, Clone)]
-pub(crate) struct RuntimePathPolicy {
+pub struct RuntimePathPolicy {
     runtime_dir: PathBuf,
     agents_dir: PathBuf,
     workspace_dir: PathBuf,
@@ -114,7 +114,8 @@ pub(crate) enum PathAccessMode {
 }
 
 impl RuntimePathPolicy {
-    pub(crate) fn new(runtime_dir: PathBuf, agents_dir: PathBuf, workspace_dir: PathBuf) -> Self {
+    /// Creates a policy for the runtime, agents, and workspace directories.
+    pub fn new(runtime_dir: PathBuf, agents_dir: PathBuf, workspace_dir: PathBuf) -> Self {
         Self {
             runtime_dir: canonicalize_with_nonexistent_tail(&runtime_dir),
             agents_dir: canonicalize_with_nonexistent_tail(&agents_dir),
@@ -207,11 +208,6 @@ impl RuntimePathPolicy {
     pub(crate) fn is_protected_search_dir(&self, path: &Path) -> bool {
         path == self.runtime_dir || path == self.agents_dir
     }
-}
-
-/// パスがセキュリティポリシーでブロックされるか検査する。
-pub(crate) fn check_path(path: &Path) -> Result<CheckedPath, String> {
-    check_static_path(path, None).map(CheckedPath::new)
 }
 
 fn access_denied(path: &Path, detail: &str) -> String {
@@ -406,7 +402,8 @@ fn check_proc_access(lower: &str) -> Result<(), String> {
         let abs = start + offset;
         let after = &lower[abs + "/proc/".len()..];
         let segment = after.split('/').next().unwrap_or("");
-        if segment == "self" || (!segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()))
+        if matches!(segment, "self" | "thread-self")
+            || (!segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()))
         {
             return Err(format!(
                 "Access denied: command references /proc/*/..., which exposes process internals.{GUARD_POLICY_NOTE}"
@@ -422,26 +419,72 @@ fn check_proc_access(lower: &str) -> Result<(), String> {
 
 fn normalize_command_path_like(command: &str) -> String {
     let mut normalized = String::with_capacity(command.len());
-    let mut prev_slash = false;
+    let mut token = String::new();
+
+    let flush = |token: &mut String, normalized: &mut String| {
+        if token.is_empty() {
+            return;
+        }
+        normalized.push_str(&normalize_path_token(token));
+        token.clear();
+    };
 
     for ch in command.chars() {
         let mapped = match ch {
             '\\' => '/',
             _ => ch.to_ascii_lowercase(),
         };
-
-        if mapped == '/' {
-            if prev_slash {
-                continue;
-            }
-            prev_slash = true;
+        if is_command_path_delimiter(mapped) {
+            flush(&mut token, &mut normalized);
+            normalized.push(mapped);
         } else {
-            prev_slash = false;
+            token.push(mapped);
         }
-
-        normalized.push(mapped);
     }
+    flush(&mut token, &mut normalized);
+    normalized
+}
 
+fn is_command_path_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            ';' | '|' | '&' | '(' | ')' | '\'' | '"' | '`' | ',' | '=' | ':'
+        )
+}
+
+/// `/` 区切りトークンの `.` と `..` を字句的に解決する。
+fn normalize_path_token(token: &str) -> String {
+    if !token.contains('/') {
+        return token.to_string();
+    }
+    let absolute = token.starts_with('/');
+    let trailing_slash = token.len() > 1 && token.ends_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in token.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|last| *last != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let mut normalized = String::new();
+    if absolute {
+        normalized.push('/');
+    }
+    normalized.push_str(&parts.join("/"));
+    if trailing_slash && !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+    if normalized.is_empty() {
+        normalized.push('.');
+    }
     normalized
 }
 
@@ -517,7 +560,8 @@ fn is_blocked(path: &Path, resolved: &Path) -> bool {
 fn is_proc_path(path: &str) -> bool {
     if let Some(after) = path.strip_prefix("/proc/") {
         let segment = after.split('/').next().unwrap_or("");
-        segment == "self" || (!segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()))
+        matches!(segment, "self" | "thread-self")
+            || (!segment.is_empty() && segment.chars().all(|c| c.is_ascii_digit()))
     } else {
         false
     }
@@ -630,6 +674,8 @@ mod tests {
             "/proc/self/maps",
             "/proc/self/cmdline",
             "/proc/self/fd/3",
+            "/proc/thread-self/environ",
+            "/proc/thread-self/mem",
             "/proc/1/environ",
             "/proc/123/mem",
             "/tmp/../etc/shadow",
@@ -658,8 +704,8 @@ mod tests {
     }
 
     #[test]
-    fn check_path_returns_error_for_blocked() {
-        let result = check_path(Path::new("/home/user/.ssh/id_rsa"));
+    fn check_static_path_returns_error_for_blocked() {
+        let result = check_static_path(Path::new("/home/user/.ssh/id_rsa"), None);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("Access denied"));
     }
@@ -676,6 +722,12 @@ mod tests {
             ("cat .envrc", false),
             ("cat /etc//shadow", false),
             ("cat /proc//self/environ", false),
+            ("cat /proc/thread-self/environ", false),
+            ("cat /proc/../proc/self/environ", false),
+            ("cat /etc/../proc/thread-self/mem", false),
+            ("cat /proc/self/../thread-self/environ", false),
+            ("cat /home/user/.ssh/../.ssh/id_rsa", false),
+            ("cat ~/.config/gcloud/../gcloud/credentials.db", false),
             ("cat /proc/", true),
             ("cat /etc/shadow.bak", true),
             ("echo credentials-json", true),

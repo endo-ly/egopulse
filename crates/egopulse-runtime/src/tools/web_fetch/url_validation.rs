@@ -3,7 +3,9 @@
 //! Provides scheme, host, denylist/allowlist, and private-IP checks
 //! to prevent server-side request forgery when fetching remote content.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
 use thiserror::Error;
 use url::Url;
@@ -145,6 +147,60 @@ pub(crate) fn validate_url(url: &str, config: &WebFetchConfig) -> Result<Url, Ur
     Ok(parsed)
 }
 
+/// A `reqwest` DNS resolver that rejects resolution to blocked IPs before a
+/// connection is attempted, closing the DNS rebinding window between the
+/// preflight check and the actual connect.
+#[derive(Debug, Default)]
+pub(crate) struct ValidatedDnsResolver;
+
+impl Resolve for ValidatedDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = lookup_host_addrs(&host).await?.into_iter().collect();
+            ensure_all_addrs_allowed(&host, &addrs)?;
+            let addrs: Addrs = Box::new(addrs.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+type DnsBoxError = Box<dyn std::error::Error + Send + Sync>;
+
+async fn lookup_host_addrs(host: &str) -> Result<Vec<SocketAddr>, DnsBoxError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, 0)]);
+    }
+    // `lookup_host` requires a port; we use 0 as a placeholder.
+    let lookup_target = format!("{host}:0");
+    let addrs = tokio::net::lookup_host(&lookup_target).await.map_err(|_| {
+        DnsBoxError::from(UrlValidationError::DnsResolutionFailed(host.to_string()))
+    })?;
+    let addrs = addrs.collect::<Vec<_>>();
+    if addrs.is_empty() {
+        return Err(DnsBoxError::from(UrlValidationError::DnsResolutionFailed(
+            host.to_string(),
+        )));
+    }
+    Ok(addrs)
+}
+
+fn ensure_all_addrs_allowed(host: &str, addrs: &[SocketAddr]) -> Result<(), DnsBoxError> {
+    if addrs.is_empty() {
+        return Err(DnsBoxError::from(UrlValidationError::DnsResolutionFailed(
+            host.to_string(),
+        )));
+    }
+    for addr in addrs {
+        if is_blocked_ip(addr.ip()) {
+            return Err(DnsBoxError::from(UrlValidationError::PrivateIpBlocked(
+                addr.ip().to_string(),
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Resolves `host` via DNS and checks every resulting IP against
 /// [`is_blocked_ip`] when `config.allow_private_ips` is `false`.
 ///
@@ -156,16 +212,13 @@ pub(crate) async fn resolve_dns_and_validate(
     host: &str,
     config: &WebFetchConfig,
 ) -> Result<(), UrlValidationError> {
-    // `lookup_host` requires a port; we use 0 as a placeholder.
-    let lookup_target = format!("{host}:0");
-    let addrs = tokio::net::lookup_host(&lookup_target)
-        .await
-        .map_err(|_| UrlValidationError::DnsResolutionFailed(host.to_string()))?;
-
     if config.allow_private_ips {
         return Ok(());
     }
 
+    let addrs = lookup_host_addrs(host)
+        .await
+        .map_err(|_| UrlValidationError::DnsResolutionFailed(host.to_string()))?;
     for addr in addrs {
         if is_blocked_ip(addr.ip()) {
             return Err(UrlValidationError::PrivateIpBlocked(addr.ip().to_string()));
@@ -207,6 +260,7 @@ mod tests {
     use super::*;
     use egopulse_core::config::web_fetch::WebFetchContentValidationConfig;
     use std::str::FromStr;
+    use std::sync::Arc;
 
     fn default_config() -> WebFetchConfig {
         WebFetchConfig::default()
@@ -494,6 +548,41 @@ mod tests {
         let result = resolve_dns_and_validate("example.com", &config).await;
 
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn validated_dns_resolver_rejects_loopback_resolution() {
+        // Arrange
+        let resolver = Arc::new(ValidatedDnsResolver);
+        let name: Name = "localhost".parse().expect("dns name");
+
+        // Act
+        let result = resolver.resolve(name).await;
+
+        // Assert
+        let error = result
+            .err()
+            .expect("localhost resolution must be blocked")
+            .to_string();
+        assert!(
+            error.contains("private/loopback"),
+            "unexpected resolver error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_dns_and_validate_blocks_loopback_host() {
+        // Arrange
+        let config = default_config();
+
+        // Act
+        let result = resolve_dns_and_validate("localhost", &config).await;
+
+        // Assert
+        assert!(matches!(
+            result,
+            Err(UrlValidationError::PrivateIpBlocked(_))
+        ));
     }
 
     #[test]

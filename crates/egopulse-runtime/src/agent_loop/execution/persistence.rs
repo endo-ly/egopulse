@@ -341,13 +341,16 @@ impl<'a> TurnPersistence<'a> {
                 messages: Arc::new(candidate.clone()),
                 last_usage: context.last_usage.clone(),
             };
-            let session_json =
-                serialize_snapshot(Arc::clone(&self.runtime.assets), candidate_context.clone())
-                    .await
-                    .map_err(|error| match error {
-                        EgoPulseError::Storage(storage) => storage,
-                        other => StorageError::TaskJoin(other.to_string()),
-                    })?;
+            let session_json = serialize_snapshot(
+                Arc::clone(&self.runtime.assets),
+                candidate_context.clone(),
+                self.context.scope,
+            )
+            .await
+            .map_err(|error| match error {
+                EgoPulseError::Storage(storage) => storage,
+                other => StorageError::TaskJoin(other.to_string()),
+            })?;
             let turn_id = self.turn_id.clone();
             let committed = egopulse_storage::storage::call_blocking(
                 self.runtime.db_for(self.context.scope),

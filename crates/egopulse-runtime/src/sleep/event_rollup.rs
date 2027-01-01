@@ -4,7 +4,7 @@
 //! This module is intentionally free of DB/LLM dependencies so that every
 //! detection rule can be unit-tested with plain data.
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Offset};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, LocalResult, NaiveDate, Offset, TimeZone};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -12,6 +12,24 @@ use tracing::warn;
 
 fn to_fixed(dt: DateTime<chrono_tz::Tz>) -> DateTime<FixedOffset> {
     dt.with_timezone(&dt.offset().fix())
+}
+
+/// Resolves local midnight for `date` in `tz`.
+///
+/// A DST transition can make midnight nonexistent (spring-forward) or
+/// ambiguous (fall-back). Ambiguous midnights use the earliest instant and
+/// nonexistent midnights advance to the first valid local time of that day.
+fn resolve_local_midnight(date: NaiveDate, tz: chrono_tz::Tz) -> DateTime<chrono_tz::Tz> {
+    let naive = date.and_hms_opt(0, 0, 0).expect("midnight is valid");
+    let mut candidate = naive;
+    for _ in 0..=24 * 60 {
+        match candidate.and_local_timezone(tz) {
+            LocalResult::Single(dt) => return dt,
+            LocalResult::Ambiguous(earliest, _) => return earliest,
+            LocalResult::None => candidate += Duration::minutes(1),
+        }
+    }
+    tz.from_utc_datetime(&naive)
 }
 
 use egopulse_storage::storage::RollupGranularity;
@@ -123,17 +141,9 @@ pub(crate) fn complete_months_recent(
 }
 
 fn week_for_date_inner(monday: NaiveDate, tz: chrono_tz::Tz) -> WeekPeriod {
-    let ps: DateTime<chrono_tz::Tz> = monday
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is valid")
-        .and_local_timezone(tz)
-        .unwrap();
+    let ps = resolve_local_midnight(monday, tz);
     let next_monday = monday + Duration::days(7);
-    let pe: DateTime<chrono_tz::Tz> = next_monday
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is valid")
-        .and_local_timezone(tz)
-        .unwrap();
+    let pe = resolve_local_midnight(next_monday, tz);
     WeekPeriod {
         week_key: format!(
             "{}-W{:02}",
@@ -148,22 +158,14 @@ fn week_for_date_inner(monday: NaiveDate, tz: chrono_tz::Tz) -> WeekPeriod {
 fn month_for_ym(year: i32, month: u32, tz: chrono_tz::Tz) -> MonthPeriod {
     let month_key = format!("{year}-{month:02}");
     let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid year/month");
-    let ps: DateTime<chrono_tz::Tz> = first
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is valid")
-        .and_local_timezone(tz)
-        .unwrap();
+    let ps = resolve_local_midnight(first, tz);
     let (ny, nm) = if month == 12 {
         (year + 1, 1)
     } else {
         (year, month + 1)
     };
     let next_first = NaiveDate::from_ymd_opt(ny, nm, 1).expect("valid year/month");
-    let pe: DateTime<chrono_tz::Tz> = next_first
-        .and_hms_opt(0, 0, 0)
-        .expect("midnight is valid")
-        .and_local_timezone(tz)
-        .unwrap();
+    let pe = resolve_local_midnight(next_first, tz);
     MonthPeriod {
         month_key,
         period_start: to_fixed(ps),
@@ -586,13 +588,7 @@ pub(crate) fn week_in_month(week_key: &str, month_key: &str, tz: chrono_tz::Tz) 
     let Some(monday) = NaiveDate::from_isoywd_opt(year, week_num, chrono::Weekday::Mon) else {
         return false;
     };
-    let week_start: DateTime<FixedOffset> = to_fixed(
-        monday
-            .and_hms_opt(0, 0, 0)
-            .expect("midnight is valid")
-            .and_local_timezone(tz)
-            .unwrap(),
-    );
+    let week_start: DateTime<FixedOffset> = to_fixed(resolve_local_midnight(monday, tz));
     week_start >= mp.period_start && week_start < mp.period_end_exclusive
 }
 
@@ -1067,12 +1063,68 @@ mod tests {
             .unwrap()
             .and_hms_opt(hh, mm, 0)
             .unwrap();
-        let tz_dt: DateTime<chrono_tz::Tz> = naive.and_local_timezone(jst()).unwrap();
+        let tz_dt: DateTime<chrono_tz::Tz> = match naive.and_local_timezone(jst()) {
+            LocalResult::Single(dt) => dt,
+            LocalResult::Ambiguous(earliest, _) => earliest,
+            LocalResult::None => panic!("test local time does not exist"),
+        };
         to_fixed(tz_dt)
     }
 
     // -----------------------------------------------------------------------
     // -----------------------------------------------------------------------
+    #[test]
+    fn resolve_local_midnight_advances_through_dst_gap() {
+        use chrono::Timelike;
+
+        // Arrange: dates whose local midnight is skipped by a DST jump.
+        let cases = [
+            (
+                NaiveDate::from_ymd_opt(2018, 11, 4).expect("date"),
+                chrono_tz::America::Sao_Paulo,
+                "America/Sao_Paulo",
+            ),
+            (
+                NaiveDate::from_ymd_opt(2024, 3, 10).expect("date"),
+                chrono_tz::America::Havana,
+                "America/Havana",
+            ),
+            (
+                NaiveDate::from_ymd_opt(2024, 3, 31).expect("date"),
+                chrono_tz::Asia::Beirut,
+                "Asia/Beirut",
+            ),
+        ];
+
+        // Act / Assert
+        for (date, tz, label) in cases {
+            let resolved = resolve_local_midnight(date, tz);
+            assert_eq!(resolved.date_naive(), date, "{label}");
+            assert_eq!(resolved.hour(), 1, "{label} must advance to 01:00");
+            assert_eq!(resolved.minute(), 0, "{label}");
+        }
+    }
+
+    #[test]
+    fn week_and_month_rollups_resolve_dst_midnight_zones() {
+        // Arrange
+        let monday = NaiveDate::from_ymd_opt(2024, 3, 4).expect("date");
+        let zones = [
+            chrono_tz::America::Sao_Paulo,
+            chrono_tz::America::Havana,
+            chrono_tz::Asia::Beirut,
+        ];
+
+        // Act / Assert
+        for tz in zones {
+            let week = week_for_date_inner(monday, tz);
+            let month = month_for_ym(2024, 3, tz);
+            assert!(week.period_start < week.period_end_exclusive);
+            assert!(month.period_start < month.period_end_exclusive);
+            assert!(week_in_month(&week.week_key, &month.month_key, tz));
+        }
+    }
+
     #[test]
     fn test_current_week_monday_start() {
         // Wednesday 2026-05-27 10:00 JST
