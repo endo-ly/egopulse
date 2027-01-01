@@ -17,7 +17,7 @@ use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Router, body::Body};
-use tokio::sync::{Mutex, RwLock, broadcast};
+use tokio::sync::{Mutex, broadcast};
 
 use egopulse_core::attachment::AttachmentInfo;
 use egopulse_core::error::EgoPulseError;
@@ -163,7 +163,7 @@ impl ChannelAdapter for WebAdapter {
 /// Holds shared state for the web server and its live transports.
 pub(crate) struct WebState {
     pub(crate) turn: Arc<TurnContext>,
-    pub(crate) mcp_manager: Option<Arc<RwLock<egopulse_runtime::tools::mcp::McpManager>>>,
+    pub(crate) mcp_manager: Option<Arc<egopulse_runtime::tools::mcp::McpManager>>,
     pub(crate) instance_lock_held: bool,
     pub(crate) config_path: Option<PathBuf>,
     pub(crate) run_hub: RunHub,
@@ -492,7 +492,7 @@ fn static_asset_exists(path: &str) -> bool {
 /// Starts the web server and mounts HTTP, SSE, and WebSocket routes.
 pub async fn run_server(
     turn: Arc<TurnContext>,
-    mcp_manager: Option<Arc<RwLock<egopulse_runtime::tools::mcp::McpManager>>>,
+    mcp_manager: Option<Arc<egopulse_runtime::tools::mcp::McpManager>>,
     instance_lock_held: bool,
     host: &str,
     port: u16,

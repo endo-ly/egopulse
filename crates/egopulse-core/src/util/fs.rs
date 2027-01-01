@@ -1,8 +1,68 @@
 //! ファイルシステムの原子的書き込みユーティリティ。
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
+
+/// Reads a UTF-8 file if it exists, returning `Ok(None)` only on `NotFound`.
+///
+/// Other I/O failures (such as invalid UTF-8 or permission errors) are
+/// propagated instead of being collapsed into absence.
+///
+/// # Errors
+///
+/// Returns any underlying I/O error other than [`io::ErrorKind::NotFound`].
+pub fn read_optional_to_string(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Reads all bytes from `reader`, failing with [`io::ErrorKind::InvalidInput`]
+/// if the stream produces more than `max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidInput`] when the stream exceeds `max_bytes`,
+/// or any underlying I/O read error.
+pub fn read_bounded<R: Read>(reader: R, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("input exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Reads a file into memory with an explicit `max_bytes` upper bound.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidInput`] when the file exceeds `max_bytes`,
+/// or any underlying filesystem open/read error.
+pub fn read_file_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    read_bounded(file, max_bytes)
+}
+
+/// Reads a UTF-8 file into memory with an explicit `max_bytes` upper bound.
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::InvalidInput`] when the file exceeds `max_bytes`,
+/// [`io::ErrorKind::InvalidData`] when the bytes are not valid UTF-8, or any
+/// underlying filesystem open/read error.
+pub fn read_to_string_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let bytes = read_file_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
 
 /// Prefix of temporary files staged while publishing an atomic write.
 pub(crate) const ATOMIC_TEMP_PREFIX: &str = ".tmp-";
@@ -107,5 +167,38 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn read_optional_to_string_distinguishes_missing_from_invalid_utf8() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("missing.txt");
+        let invalid = dir.path().join("invalid.txt");
+        let valid = dir.path().join("valid.txt");
+        fs::write(&invalid, [0xff, 0xfe]).expect("write invalid");
+        fs::write(&valid, "hello").expect("write valid");
+
+        // Act / Assert
+        assert_eq!(read_optional_to_string(&missing).expect("missing"), None);
+        assert_eq!(
+            read_optional_to_string(&valid).expect("valid").as_deref(),
+            Some("hello")
+        );
+        let err = read_optional_to_string(&invalid).expect_err("invalid utf8 must error");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn read_file_bounded_enforces_exact_and_overflow_limits() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("payload.bin");
+        fs::write(&path, b"abcd").expect("write");
+
+        // Act / Assert
+        assert_eq!(read_file_bounded(&path, 4).expect("exact"), b"abcd");
+        let err = read_file_bounded(&path, 3).expect_err("overflow must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

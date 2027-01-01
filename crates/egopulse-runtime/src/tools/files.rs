@@ -1,7 +1,7 @@
 //! ファイル操作ツール群 — read / write / edit。
 
 use std::cmp::min;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -60,20 +60,20 @@ pub(crate) fn detect_supported_image_mime_type(bytes: &[u8], path: &Path) -> Opt
 
 async fn read_bytes(path: CheckedPath, max_bytes: u64) -> io::Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
-        let mut bytes = Vec::new();
-        path.open()?
-            .take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "file exceeds the maximum read size of {}",
-                    format_size(max_bytes as usize)
-                ),
-            ));
-        }
-        Ok(bytes)
+        let file = path.open()?;
+        egopulse_core::util::fs::read_bounded(file, max_bytes).map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidInput {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "file exceeds the maximum read size of {}",
+                        format_size(max_bytes as usize)
+                    ),
+                )
+            } else {
+                error
+            }
+        })
     })
     .await
     .map_err(io::Error::other)?

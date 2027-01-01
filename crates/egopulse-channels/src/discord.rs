@@ -444,7 +444,7 @@ where
             continue;
         }
 
-        let body = resp.text().await.unwrap_or_default();
+        let body = egopulse_core::util::http::read_response_text_lossy_prefix(resp, 8 * 1024).await;
         return Err(format!(
             "Discord API error: HTTP {status} {}",
             body.chars().take(300).collect::<String>()
@@ -1294,29 +1294,17 @@ fn split_interaction_response(response_text: &str) -> Vec<String> {
 }
 
 /// 添付ファイルのレスポンスボディを上限付きで読み取る。
-async fn read_limited_body(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>, String> {
-    if resp
-        .content_length()
-        .is_some_and(|len| usize::try_from(len).map_or(true, |size| size > max_bytes))
-    {
-        return Err(format_attachment_size_limit_error(max_bytes));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
+async fn read_limited_body(resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+    egopulse_core::util::http::read_response_bounded(resp, max_bytes as u64)
         .await
-        .map_err(|e| format!("failed to read attachment body: {e}"))?
-    {
-        let next_len = bytes.len().saturating_add(chunk.len());
-        if next_len > max_bytes {
-            return Err(format_attachment_size_limit_error(max_bytes));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+        .map_err(|error| match error {
+            egopulse_core::util::http::BoundedReadError::TooLarge { .. } => {
+                format_attachment_size_limit_error(max_bytes)
+            }
+            egopulse_core::util::http::BoundedReadError::Transport(e) => {
+                format!("failed to read attachment body: {e}")
+            }
+        })
 }
 
 /// Discord Interaction のコマンド名と引数を handle_slash_command が

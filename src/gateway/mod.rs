@@ -376,17 +376,28 @@ fn render_unit(
     working_dir: &Path,
     env: &BTreeMap<&str, String>,
 ) -> Result<String, GatewayError> {
-    let mut rendered_env = String::new();
+    let mut parsed_env = Vec::with_capacity(env.len());
     for (key, value) in env {
-        validate_env_key(key)?;
-        let quoted = quote_env_value(value)?;
-        rendered_env.push_str(&format!("Environment={key}={quoted}\n"));
+        parsed_env.push((SystemdEnvKey::parse(key)?, SystemdEnvValue::parse(value)?));
     }
 
-    let working_dir = escape_systemd_working_dir(&working_dir.to_string_lossy())?;
-    let exe = quote_systemd_value(&exe.to_string_lossy(), "executable path")?;
+    let working_dir = SystemdWorkingDir::parse(&working_dir.to_string_lossy())?;
+    let exe = SystemdExecPath::parse(&exe.to_string_lossy())?;
 
-    Ok(format!(
+    Ok(format_unit(&exe, &working_dir, &parsed_env))
+}
+
+fn format_unit(
+    exe: &SystemdExecPath,
+    working_dir: &SystemdWorkingDir,
+    env: &[(SystemdEnvKey, SystemdEnvValue)],
+) -> String {
+    let mut rendered_env = String::new();
+    for (key, value) in env {
+        rendered_env.push_str(&format!("Environment={key}={value}\n"));
+    }
+
+    format!(
         "\
 [Unit]
 Description=EgoPulse Agent Runtime
@@ -405,7 +416,7 @@ KillMode=process
 [Install]
 WantedBy=default.target
 "
-    ))
+    )
 }
 
 /// Environment the service gets in place of the login shell's: tools on the
@@ -426,40 +437,91 @@ fn service_env(home: PathBuf, path: Option<&OsStr>) -> BTreeMap<&'static str, St
     ])
 }
 
-fn validate_env_key(key: &str) -> Result<(), GatewayError> {
-    let mut chars = key.chars();
-    let valid_start = chars
-        .next()
-        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
-    let valid_rest = chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-    if valid_start && valid_rest {
-        Ok(())
-    } else {
-        Err(GatewayError::InvalidUnitValue {
-            field: "environment key",
-        })
+/// Validated `Environment=` variable name.
+#[derive(Debug)]
+struct SystemdEnvKey(String);
+
+impl SystemdEnvKey {
+    fn parse(key: &str) -> Result<Self, GatewayError> {
+        let mut chars = key.chars();
+        let valid_start = chars
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
+        let valid_rest = chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if valid_start && valid_rest {
+            Ok(Self(key.to_string()))
+        } else {
+            Err(GatewayError::InvalidUnitValue {
+                field: "environment key",
+            })
+        }
     }
 }
 
-fn quote_env_value(value: &str) -> Result<String, GatewayError> {
-    quote_systemd_value(value, "environment value")
+impl std::fmt::Display for SystemdEnvKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
-/// Escapes a `WorkingDirectory=` value for systemd without wrapping it in quotes.
+/// Validated and systemd-escaped `Environment=` value.
+#[derive(Debug)]
+struct SystemdEnvValue(String);
+
+impl SystemdEnvValue {
+    fn parse(value: &str) -> Result<Self, GatewayError> {
+        quote_systemd_value(value, "environment value").map(Self)
+    }
+}
+
+impl std::fmt::Display for SystemdEnvValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated and systemd-escaped `ExecStart=` binary path.
+#[derive(Debug)]
+struct SystemdExecPath(String);
+
+impl SystemdExecPath {
+    fn parse(value: &str) -> Result<Self, GatewayError> {
+        quote_systemd_value(value, "executable path").map(Self)
+    }
+}
+
+impl std::fmt::Display for SystemdExecPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Validated and systemd-escaped `WorkingDirectory=` value.
 ///
 /// systemd treats `WorkingDirectory=` as a literal unquoted path after `%`
 /// specifier expansion, so surrounding quotes make the unit fail validation.
-fn escape_systemd_working_dir(value: &str) -> Result<String, GatewayError> {
-    if value.is_empty()
-        || value != value.trim()
-        || value.chars().any(char::is_control)
-        || value.ends_with('\\')
-    {
-        return Err(GatewayError::InvalidUnitValue {
-            field: "working directory",
-        });
+#[derive(Debug)]
+struct SystemdWorkingDir(String);
+
+impl SystemdWorkingDir {
+    fn parse(value: &str) -> Result<Self, GatewayError> {
+        if value.is_empty()
+            || value != value.trim()
+            || value.chars().any(char::is_control)
+            || value.ends_with('\\')
+        {
+            return Err(GatewayError::InvalidUnitValue {
+                field: "working directory",
+            });
+        }
+        Ok(Self(value.replace('%', "%%")))
     }
-    Ok(value.replace('%', "%%"))
+}
+
+impl std::fmt::Display for SystemdWorkingDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 fn quote_systemd_value(value: &str, field: &'static str) -> Result<String, GatewayError> {
@@ -1030,14 +1092,17 @@ WantedBy=default.target
             ("100%", "100%%"),
             ("50% off", r#""50%% off""#),
         ] {
-            assert_eq!(quote_env_value(value).expect("quote"), expected);
+            assert_eq!(
+                SystemdEnvValue::parse(value).expect("quote").to_string(),
+                expected
+            );
         }
     }
 
     #[test]
     fn unit_values_reject_control_characters() {
         for value in ["line1\nline2", "line1\rline2", "nul\0byte", "tab\tvalue"] {
-            let error = quote_env_value(value).expect_err("control character must fail");
+            let error = SystemdEnvValue::parse(value).expect_err("control character must fail");
             assert_eq!(error.error_code(), "gateway_invalid_unit_value");
         }
     }

@@ -180,7 +180,7 @@ async fn download_with_progress_limit(
     const PERCENT_STEP: u64 = 5;
 
     let failed = |source| GatewayError::DownloadFailed { source };
-    let mut response = client
+    let response = client
         .get(url)
         .send()
         .await
@@ -188,45 +188,33 @@ async fn download_with_progress_limit(
         .error_for_status()
         .map_err(|source| GatewayError::DownloadHttpFailed { source })?;
 
-    let total = response.content_length().filter(|total| *total > 0);
-    if let Some(total) = total
-        && total > max_bytes
-    {
-        return Err(GatewayError::DownloadTooLarge {
-            size: total,
-            max_bytes,
-        });
-    }
-    let mut bytes = Vec::new();
     let mut reported = 0;
-    while let Some(chunk) = response.chunk().await.map_err(failed)? {
-        let downloaded = (bytes.len() as u64).checked_add(chunk.len() as u64).ok_or(
-            GatewayError::DownloadTooLarge {
-                size: u64::MAX,
-                max_bytes,
-            },
-        )?;
-        if downloaded > max_bytes {
-            return Err(GatewayError::DownloadTooLarge {
-                size: downloaded,
-                max_bytes,
-            });
-        }
-        bytes.extend_from_slice(&chunk);
-        match total {
-            Some(total) => {
-                let percent = downloaded * 100 / total;
-                if percent < reported + PERCENT_STEP && percent < 100 {
-                    continue;
+    let bytes = egopulse_core::util::http::read_response_bounded_with_progress(
+        response,
+        max_bytes,
+        |downloaded, total| {
+            match total {
+                Some(total) => {
+                    let percent = downloaded * 100 / total;
+                    if percent < reported + PERCENT_STEP && percent < 100 {
+                        return;
+                    }
+                    reported = percent;
+                    let (downloaded, total) = (format_bytes(downloaded), format_bytes(total));
+                    eprint!("\r  {downloaded} / {total} ({percent}%)  ");
                 }
-                reported = percent;
-                let (downloaded, total) = (format_bytes(downloaded), format_bytes(total));
-                eprint!("\r  {downloaded} / {total} ({percent}%)  ");
+                None => eprint!("\r  {} downloaded  ", format_bytes(downloaded)),
             }
-            None => eprint!("\r  {} downloaded  ", format_bytes(downloaded)),
+            let _ = io::stderr().flush();
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        egopulse_core::util::http::BoundedReadError::TooLarge { size, max_bytes } => {
+            GatewayError::DownloadTooLarge { size, max_bytes }
         }
-        let _ = io::stderr().flush();
-    }
+        egopulse_core::util::http::BoundedReadError::Transport(source) => failed(source),
+    })?;
     eprintln!();
     Ok(bytes)
 }
@@ -243,7 +231,7 @@ async fn fetch_checksum_manifest_limit(
     url: &str,
     max_bytes: u64,
 ) -> Result<String, GatewayError> {
-    let mut response = client
+    let response = client
         .get(url)
         .send()
         .await
@@ -251,36 +239,16 @@ async fn fetch_checksum_manifest_limit(
         .error_for_status()
         .map_err(|source| GatewayError::ChecksumHttpFailed { source })?;
 
-    if let Some(total) = response.content_length().filter(|total| *total > 0)
-        && total > max_bytes
-    {
-        return Err(GatewayError::DownloadTooLarge {
-            size: total,
-            max_bytes,
-        });
-    }
-
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
+    egopulse_core::util::http::read_response_text_bounded(response, max_bytes)
         .await
-        .map_err(|source| GatewayError::ChecksumReadFailed { source })?
-    {
-        let downloaded = (bytes.len() as u64).checked_add(chunk.len() as u64).ok_or(
-            GatewayError::DownloadTooLarge {
-                size: u64::MAX,
-                max_bytes,
-            },
-        )?;
-        if downloaded > max_bytes {
-            return Err(GatewayError::DownloadTooLarge {
-                size: downloaded,
-                max_bytes,
-            });
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+        .map_err(|error| match error {
+            egopulse_core::util::http::BoundedReadError::TooLarge { size, max_bytes } => {
+                GatewayError::DownloadTooLarge { size, max_bytes }
+            }
+            egopulse_core::util::http::BoundedReadError::Transport(source) => {
+                GatewayError::ChecksumReadFailed { source }
+            }
+        })
 }
 
 fn verify_checksum(archive: &[u8], name: &str, manifest: &str) -> Result<(), GatewayError> {

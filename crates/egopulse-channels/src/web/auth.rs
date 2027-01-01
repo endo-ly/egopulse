@@ -56,7 +56,7 @@ pub(super) fn is_ws_origin_allowed(headers: &HeaderMap, config: &Config) -> bool
     else {
         return false;
     };
-    let Some(origin_parts) = OriginParts::parse_origin(origin) else {
+    let Some(validated_origin) = ValidatedOrigin::parse(origin) else {
         return false;
     };
 
@@ -64,8 +64,8 @@ pub(super) fn is_ws_origin_allowed(headers: &HeaderMap, config: &Config) -> bool
     if !allowed_origins.is_empty() {
         return allowed_origins
             .iter()
-            .filter_map(|allowed| OriginParts::parse_origin(allowed))
-            .any(|allowed| allowed == origin_parts);
+            .filter_map(|allowed| ValidatedOrigin::parse(allowed))
+            .any(|allowed| allowed == validated_origin);
     }
 
     let Some(host) = headers
@@ -75,14 +75,7 @@ pub(super) fn is_ws_origin_allowed(headers: &HeaderMap, config: &Config) -> bool
         return false;
     };
 
-    OriginParts::parse_host(host).is_some_and(|expected| {
-        let expected_port = expected.port.or(match origin_parts.scheme.as_deref() {
-            Some("http") => Some(80),
-            Some("https") => Some(443),
-            _ => None,
-        });
-        expected.host == origin_parts.host && expected_port == origin_parts.port
-    })
+    HostHeader::parse(host).is_some_and(|expected| validated_origin.matches_host(&expected))
 }
 
 /// Validates a WebSocket auth token with constant-time comparison.
@@ -123,33 +116,71 @@ pub(crate) fn constant_time_eq(left: &str, right: &str) -> bool {
     diff == 0
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OriginParts {
-    scheme: Option<String>,
-    host: String,
-    port: Option<u16>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OriginScheme {
+    Http,
+    Https,
 }
 
-impl OriginParts {
-    fn parse_origin(origin: &str) -> Option<Self> {
-        let parsed = Url::parse(origin).ok()?;
-        let scheme = parsed.scheme();
-        if scheme != "http" && scheme != "https" {
-            return None;
+impl OriginScheme {
+    fn parse(scheme: &str) -> Option<Self> {
+        if scheme.eq_ignore_ascii_case("http") {
+            Some(Self::Http)
+        } else if scheme.eq_ignore_ascii_case("https") {
+            Some(Self::Https)
+        } else {
+            None
         }
+    }
+
+    fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
+/// A validated `Origin` header with normalized scheme, bare host, and resolved port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedOrigin {
+    scheme: OriginScheme,
+    host: String,
+    port: u16,
+}
+
+impl ValidatedOrigin {
+    fn parse(origin: &str) -> Option<Self> {
+        let parsed = Url::parse(origin).ok()?;
+        let scheme = OriginScheme::parse(parsed.scheme())?;
         let host = parsed.host_str()?;
         let host = host
             .strip_prefix('[')
             .and_then(|inner| inner.strip_suffix(']'))
             .unwrap_or(host);
+        let port = parsed.port().unwrap_or_else(|| scheme.default_port());
         Some(Self {
-            scheme: Some(scheme.to_ascii_lowercase()),
+            scheme,
             host: host.to_ascii_lowercase(),
-            port: parsed.port_or_known_default(),
+            port,
         })
     }
 
-    fn parse_host(host: &str) -> Option<Self> {
+    fn matches_host(&self, expected: &HostHeader) -> bool {
+        let expected_port = expected.port.unwrap_or_else(|| self.scheme.default_port());
+        expected.host == self.host && expected_port == self.port
+    }
+}
+
+/// A validated `Host` header with IPv6 brackets stripped and strict numeric port parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostHeader {
+    host: String,
+    port: Option<u16>,
+}
+
+impl HostHeader {
+    fn parse(host: &str) -> Option<Self> {
         let trimmed = host.trim();
         if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
             return None;
@@ -161,7 +192,6 @@ impl OriginParts {
                     return None;
                 }
                 return Some(Self {
-                    scheme: None,
                     host: host_part.to_ascii_lowercase(),
                     port: Some(Self::parse_port(port_part)?),
                 });
@@ -171,7 +201,6 @@ impl OriginParts {
                 return None;
             }
             return Some(Self {
-                scheme: None,
                 host: host_part.to_ascii_lowercase(),
                 port: None,
             });
@@ -187,14 +216,12 @@ impl OriginParts {
             }
             let port = Self::parse_port(port_part)?;
             return Some(Self {
-                scheme: None,
                 host: host_part.to_ascii_lowercase(),
                 port: Some(port),
             });
         }
 
         Some(Self {
-            scheme: None,
             host: trimmed.to_ascii_lowercase(),
             port: None,
         })
@@ -215,8 +242,7 @@ mod tests {
     use egopulse_core::config::{ChannelConfig, ChannelName, Config, ProviderConfig, ProviderId};
 
     use super::{
-        OriginParts, constant_time_eq, is_authorized_bearer, is_valid_ws_token,
-        is_ws_origin_allowed,
+        HostHeader, constant_time_eq, is_authorized_bearer, is_valid_ws_token, is_ws_origin_allowed,
     };
 
     fn config_with_web(auth_token: Option<&str>, allowed_origins: Option<Vec<String>>) -> Config {
@@ -359,38 +385,34 @@ mod tests {
     #[test]
     fn parses_host_header() {
         assert_eq!(
-            OriginParts::parse_host("127.0.0.1:10961"),
-            Some(OriginParts {
-                scheme: None,
+            HostHeader::parse("127.0.0.1:10961"),
+            Some(HostHeader {
                 host: "127.0.0.1".to_string(),
                 port: Some(10961),
             })
         );
         assert_eq!(
-            OriginParts::parse_host("example.com"),
-            Some(OriginParts {
-                scheme: None,
+            HostHeader::parse("example.com"),
+            Some(HostHeader {
                 host: "example.com".to_string(),
                 port: None,
             })
         );
         assert_eq!(
-            OriginParts::parse_host("[::1]"),
-            Some(OriginParts {
-                scheme: None,
+            HostHeader::parse("[::1]"),
+            Some(HostHeader {
                 host: "::1".to_string(),
                 port: None,
             })
         );
         assert_eq!(
-            OriginParts::parse_host("[::1]:10961"),
-            Some(OriginParts {
-                scheme: None,
+            HostHeader::parse("[::1]:10961"),
+            Some(HostHeader {
                 host: "::1".to_string(),
                 port: Some(10961),
             })
         );
-        assert_eq!(OriginParts::parse_host(""), None);
+        assert_eq!(HostHeader::parse(""), None);
         for invalid in [
             "example.com:99999",
             "example.com:abc",
@@ -406,7 +428,7 @@ mod tests {
             "example.com foo",
         ] {
             assert_eq!(
-                OriginParts::parse_host(invalid),
+                HostHeader::parse(invalid),
                 None,
                 "invalid host must be rejected: {invalid}"
             );

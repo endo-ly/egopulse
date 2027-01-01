@@ -1,0 +1,6 @@
+disallowed-methods = [
+    { path = "reqwest::Response::bytes", reason = "use egopulse_core::util::http::read_response_bounded with an explicit max_bytes limit" },
+    { path = "reqwest::Response::text", reason = "use egopulse_core::util::http::read_response_text_bounded or read_response_text_lossy_prefix with an explicit max_bytes limit" },
+    { path = "tokio::fs::read", reason = "use egopulse_core::util::fs::read_file_bounded via spawn_blocking with an explicit max_bytes limit" },
+    { path = "tokio::fs::read_to_string", reason = "use egopulse_core::util::fs::read_to_string_bounded via spawn_blocking with an explicit max_bytes limit" },
+]

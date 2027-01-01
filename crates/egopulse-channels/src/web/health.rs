@@ -241,7 +241,7 @@ async fn build_mcp_status(state: &WebState) -> McpStatus {
         return McpStatus::default();
     };
 
-    mcp_mgr.read().await.status_snapshot()
+    mcp_mgr.status_snapshot()
 }
 
 #[cfg(test)]

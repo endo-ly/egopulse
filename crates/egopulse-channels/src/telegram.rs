@@ -626,7 +626,8 @@ async fn telegram_request_with_retry(
             continue;
         }
 
-        let response_body = resp.text().await.unwrap_or_default();
+        let response_body =
+            egopulse_core::util::http::read_response_text_lossy_prefix(resp, 8 * 1024).await;
         return Err(format!(
             "Telegram API error: HTTP {status} {}",
             response_body.chars().take(300).collect::<String>()
@@ -792,7 +793,8 @@ async fn send_telegram_multipart(
             continue;
         }
 
-        let response_body = resp.text().await.unwrap_or_default();
+        let response_body =
+            egopulse_core::util::http::read_response_text_lossy_prefix(resp, 8 * 1024).await;
         return Err(format!(
             "Telegram API error: HTTP {status} {}",
             response_body.chars().take(300).collect::<String>()

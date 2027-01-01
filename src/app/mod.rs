@@ -39,14 +39,13 @@ use egopulse_runtime::turn::{
 use egopulse_runtime::{backup_scheduler, local_api, pulse, sleep};
 use egopulse_storage::memory::MemoryLoader;
 use egopulse_storage::storage::{BackupSettings, Database, call_blocking};
-use tokio::sync::RwLock;
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use self::supervisor::{InstanceGuard, RuntimeSupervisor, TaskKind};
 
-type SharedMcpManager = Arc<RwLock<McpManager>>;
+type SharedMcpManager = Arc<McpManager>;
 
 /// Everything a running EgoPulse process owns.
 pub(crate) struct AppState {
@@ -83,7 +82,7 @@ impl AppState {
         let workspace_dir = foundation.config.workspace_dir()?;
         let mcp = McpManager::new(&workspace_dir, foundation.config_manager.dotenv()).await?;
         let mcp_secrets = mcp.secrets();
-        let mcp_manager = Arc::new(RwLock::new(mcp));
+        let mcp_manager = Arc::new(mcp);
         warn_unknown_agent_mcp_servers(&foundation.config, &workspace_dir);
 
         let channels: Arc<dyn ChannelDirectory> =
@@ -455,7 +454,7 @@ impl AppState {
         self.supervisor.shutdown().await;
         self.turn.speech.shutdown().await;
         if let Some(mcp_manager) = &self.mcp_manager {
-            mcp_manager.write().await.shutdown().await;
+            mcp_manager.shutdown().await;
         }
     }
 }
@@ -960,7 +959,7 @@ mod tests {
                 AppState::build_for_sleep(test_config(root.to_str().unwrap()), None).unwrap();
             let mcp = McpManager::new(&root, Default::default()).await.unwrap();
             assert_eq!(mcp.status_snapshot().connected.len(), SERVER_MODES.len());
-            state.mcp_manager = Some(Arc::new(RwLock::new(mcp)));
+            state.mcp_manager = Some(Arc::new(mcp));
 
             let shutdown = state.supervisor.shutdown_token();
             state

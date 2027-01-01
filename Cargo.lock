@@ -1375,6 +1375,7 @@ dependencies = [
  "dirs",
  "fs2",
  "include_dir",
+ "libc",
  "metrics",
  "metrics-exporter-prometheus",
  "reqwest 0.13.5",

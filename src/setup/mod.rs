@@ -3,7 +3,6 @@
 mod config_file;
 mod providers;
 
-use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -78,11 +77,9 @@ fn load_existing(
     terminal: &dyn Terminal,
     config_path: &Path,
 ) -> Result<ExistingConfig, SetupWizardError> {
-    let yaml = match fs::read_to_string(config_path) {
-        Ok(yaml) => yaml,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ExistingConfig::default());
-        }
+    let yaml = match egopulse_core::util::fs::read_optional_to_string(config_path) {
+        Ok(Some(yaml)) => yaml,
+        Ok(None) => return Ok(ExistingConfig::default()),
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             terminal.print(&format!(
                 "WARNING: Failed to read existing config as UTF-8: {error}"
@@ -738,6 +735,8 @@ mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use egopulse_core::config::Config;
     use egopulse_core::test_support::EnvVarGuard;
     use tempfile::TempDir;

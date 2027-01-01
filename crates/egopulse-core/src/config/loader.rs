@@ -699,15 +699,51 @@ pub fn is_safe_path_identifier(id: &str) -> bool {
         && !id.chars().any(char::is_control)
 }
 
+/// A validated single-segment path identifier guaranteed to satisfy
+/// [`is_safe_path_identifier`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SafePathId(String);
+
+impl SafePathId {
+    /// Parses `raw` into a [`SafePathId`] when it is safe as a single path
+    /// segment.
+    pub fn parse(raw: &str) -> Option<Self> {
+        is_safe_path_identifier(raw).then(|| Self(raw.to_string()))
+    }
+
+    /// Returns the validated identifier string slice.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SafePathId {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for SafePathId {
+    fn as_ref(&self) -> &Path {
+        Path::new(&self.0)
+    }
+}
+
+impl std::fmt::Display for SafePathId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 fn validate_agent_id(id: &AgentId) -> Result<(), ConfigError> {
-    if !is_safe_path_identifier(id.as_str()) {
+    if SafePathId::parse(id.as_str()).is_none() {
         return Err(ConfigError::InvalidAgentId { id: id.to_string() });
     }
     Ok(())
 }
 
 fn validate_bot_id(id: &BotId) -> Result<(), ConfigError> {
-    if !is_safe_path_identifier(id.as_str()) {
+    if SafePathId::parse(id.as_str()).is_none() {
         return Err(ConfigError::InvalidBotId { id: id.to_string() });
     }
     Ok(())
@@ -1874,7 +1910,7 @@ fn validate_tts_command(
 }
 
 fn validate_voice_file(agent_id: &AgentId, file: &str) -> Result<(), ConfigError> {
-    if !is_safe_path_identifier(file) || file.starts_with('.') {
+    if SafePathId::parse(file).is_none() || file.starts_with('.') {
         return Err(invalid_speech(&format!(
             "agents.{agent_id}.voice.file must be a plain file name"
         )));

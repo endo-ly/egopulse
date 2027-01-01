@@ -9,6 +9,9 @@ version = "2026.12.26"
 unreachable_pub = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+
 [package]
 name = "egopulse"
 version.workspace = true

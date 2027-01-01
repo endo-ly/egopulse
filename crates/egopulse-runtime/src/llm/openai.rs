@@ -216,7 +216,9 @@ impl OpenAiProvider {
         let status = response.status();
         if !status.is_success() {
             let retry_after = parse_retry_after(response.headers());
-            let body = response.text().await.unwrap_or_default();
+            let body =
+                egopulse_core::util::http::read_response_text_lossy_prefix(response, 64 * 1024)
+                    .await;
             return Err(Self::api_error(status, &body, retry_after));
         }
 
@@ -253,7 +255,9 @@ impl OpenAiProvider {
         let status = response.status();
         if !status.is_success() {
             let retry_after = parse_retry_after(response.headers());
-            let text = response.text().await.unwrap_or_default();
+            let text =
+                egopulse_core::util::http::read_response_text_lossy_prefix(response, 64 * 1024)
+                    .await;
             return Err(Self::api_error(status, &text, retry_after));
         }
 
@@ -312,7 +316,9 @@ impl OpenAiProvider {
         let status = response.status();
         if !status.is_success() {
             let retry_after = parse_retry_after(response.headers());
-            let body = response.text().await.unwrap_or_default();
+            let body =
+                egopulse_core::util::http::read_response_text_lossy_prefix(response, 64 * 1024)
+                    .await;
             return Err(Self::api_error(status, &body, retry_after));
         }
 

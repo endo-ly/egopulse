@@ -98,6 +98,24 @@ fn host_matches_any(host: &str, list: &[String]) -> bool {
     })
 }
 
+/// A URL that has passed scheme, host, denylist/allowlist, and literal IP
+/// validation.
+#[derive(Debug, Clone)]
+pub(crate) struct ValidatedUrl {
+    url: Url,
+    host: String,
+}
+
+impl ValidatedUrl {
+    pub(crate) fn as_str(&self) -> &str {
+        self.url.as_str()
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
+}
+
 /// Validates a URL against the given [`WebFetchConfig`].
 ///
 /// Checks (in order):
@@ -112,7 +130,10 @@ fn host_matches_any(host: &str, list: &[String]) -> bool {
 /// # Errors
 ///
 /// Returns [`UrlValidationError`] when any check fails.
-pub(crate) fn validate_url(url: &str, config: &WebFetchConfig) -> Result<Url, UrlValidationError> {
+pub(crate) fn validate_url(
+    url: &str,
+    config: &WebFetchConfig,
+) -> Result<ValidatedUrl, UrlValidationError> {
     let parsed = Url::parse(url).map_err(|e| UrlValidationError::InvalidUrl(e.to_string()))?;
 
     let scheme = parsed.scheme().to_ascii_lowercase();
@@ -127,24 +148,25 @@ pub(crate) fn validate_url(url: &str, config: &WebFetchConfig) -> Result<Url, Ur
     let host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
-        .ok_or_else(|| UrlValidationError::InvalidUrl("missing host".to_string()))?;
+        .ok_or_else(|| UrlValidationError::InvalidUrl("missing host".to_string()))?
+        .to_string();
 
-    if host_matches_any(host, &config.denylist) {
-        return Err(UrlValidationError::HostBlocked(host.to_string()));
+    if host_matches_any(&host, &config.denylist) {
+        return Err(UrlValidationError::HostBlocked(host));
     }
 
-    if !config.allowlist.is_empty() && !host_matches_any(host, &config.allowlist) {
-        return Err(UrlValidationError::HostNotInAllowlist(host.to_string()));
+    if !config.allowlist.is_empty() && !host_matches_any(&host, &config.allowlist) {
+        return Err(UrlValidationError::HostNotInAllowlist(host));
     }
 
     if !config.allow_private_ips
-        && let Some(ip) = parse_ip_host(host)
+        && let Some(ip) = parse_ip_host(&host)
         && is_blocked_ip(ip)
     {
         return Err(UrlValidationError::PrivateIpBlocked(ip.to_string()));
     }
 
-    Ok(parsed)
+    Ok(ValidatedUrl { url: parsed, host })
 }
 
 /// Parses an IPv4 or (optionally bracketed) IPv6 host literal into [`IpAddr`].
@@ -204,7 +226,7 @@ fn ensure_all_addrs_allowed(host: &str, addrs: &[SocketAddr]) -> Result<(), UrlV
     Ok(())
 }
 
-/// Resolves `host` via DNS and checks every resulting IP against
+/// Resolves `validated.host()` via DNS and checks every resulting IP against
 /// [`is_blocked_ip`] when `config.allow_private_ips` is `false`.
 ///
 /// # Errors
@@ -212,32 +234,33 @@ fn ensure_all_addrs_allowed(host: &str, addrs: &[SocketAddr]) -> Result<(), UrlV
 /// Returns [`UrlValidationError::DnsResolutionFailed`] when resolution fails,
 /// or [`UrlValidationError::PrivateIpBlocked`] when a resolved IP is blocked.
 pub(crate) async fn resolve_dns_and_validate(
-    host: &str,
+    validated: &ValidatedUrl,
     config: &WebFetchConfig,
 ) -> Result<(), UrlValidationError> {
     if config.allow_private_ips {
         return Ok(());
     }
 
-    let addrs = lookup_host_addrs(host).await?;
-    ensure_all_addrs_allowed(host, &addrs)
+    let addrs = lookup_host_addrs(validated.host()).await?;
+    ensure_all_addrs_allowed(validated.host(), &addrs)
 }
 
 /// Maximum number of HTTP redirects the tool will follow.
 const MAX_REDIRECTS: u8 = 5;
 
 /// Validates a redirect `location` header value against the current URL and
-/// configuration. Returns the resolved [`Url`] on success.
+/// configuration. Returns the resolved [`ValidatedUrl`] on success.
 ///
 /// # Errors
 ///
 /// Returns [`UrlValidationError`] when the redirect target fails validation.
 pub(crate) fn validate_redirect(
-    current_url: &Url,
+    current_url: &ValidatedUrl,
     location: &str,
     config: &WebFetchConfig,
-) -> Result<Url, UrlValidationError> {
+) -> Result<ValidatedUrl, UrlValidationError> {
     let resolved = current_url
+        .url
         .join(location)
         .map_err(|e| UrlValidationError::InvalidUrl(e.to_string()))?;
 
@@ -539,8 +562,9 @@ mod tests {
             allow_private_ips: true,
             ..default_config()
         };
+        let url = validate_url("https://example.com/", &config).unwrap();
 
-        let result = resolve_dns_and_validate("example.com", &config).await;
+        let result = resolve_dns_and_validate(&url, &config).await;
 
         assert!(result.is_ok());
     }
@@ -569,9 +593,10 @@ mod tests {
     async fn resolve_dns_and_validate_blocks_loopback_host() {
         // Arrange
         let config = default_config();
+        let url = validate_url("https://localhost/", &config).unwrap();
 
         // Act
-        let result = resolve_dns_and_validate("localhost", &config).await;
+        let result = resolve_dns_and_validate(&url, &config).await;
 
         // Assert
         assert!(matches!(
@@ -590,7 +615,7 @@ mod tests {
     #[test]
     fn redirect_blocks_denylisted_target() {
         let config = config_with_denylist(&["evil.com"]);
-        let current = Url::parse("https://example.com/page").unwrap();
+        let current = validate_url("https://example.com/page", &config).unwrap();
 
         let result = validate_redirect(&current, "https://evil.com/stolen", &config);
 
@@ -604,7 +629,7 @@ mod tests {
     #[test]
     fn redirect_allows_relative() {
         let config = default_config();
-        let current = Url::parse("https://example.com/page").unwrap();
+        let current = validate_url("https://example.com/page", &config).unwrap();
 
         let result = validate_redirect(&current, "/next", &config);
 
@@ -615,7 +640,7 @@ mod tests {
     #[test]
     fn redirect_blocks_to_private_ip() {
         let config = default_config();
-        let current = Url::parse("https://example.com/page").unwrap();
+        let current = validate_url("https://example.com/page", &config).unwrap();
 
         let result = validate_redirect(&current, "http://127.0.0.1/", &config);
 

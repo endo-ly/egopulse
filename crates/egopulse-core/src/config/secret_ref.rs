@@ -326,25 +326,45 @@ fn run_exec_command(command: &str) -> Result<ResolvedValue, ConfigError> {
     run_exec_command_with_timeout(command, Duration::from_secs(EXEC_TIMEOUT_SECS))
 }
 
+#[cfg(unix)]
+fn kill_process_group_by_pid(pid: u32) {
+    if let Ok(pgid) = libc::pid_t::try_from(pid) {
+        let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group_by_pid(_pid: u32) {}
+
+fn kill_child_process_group(child: &mut std::process::Child, pid: u32) {
+    kill_process_group_by_pid(pid);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_exec_command_with_timeout(
     command: &str,
     timeout: Duration,
 ) -> Result<ResolvedValue, ConfigError> {
-    let mut child = Command::new("sh")
-        .arg("-c")
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| ConfigError::SecretRefExecFailed {
-            command: command.to_string(),
-            detail: e.to_string(),
-        })?;
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| ConfigError::SecretRefExecFailed {
+        command: command.to_string(),
+        detail: e.to_string(),
+    })?;
+    let child_pid = child.id();
     let deadline = Instant::now() + timeout;
 
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
+        kill_child_process_group(&mut child, child_pid);
         return Err(ConfigError::SecretRefExecFailed {
             command: command.to_string(),
             detail: "failed to capture command output pipes".to_string(),
@@ -358,8 +378,26 @@ fn run_exec_command_with_timeout(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stdout = collect_output_reader(&stdout_receiver, command, deadline, timeout)?;
-                let stderr = collect_output_reader(&stderr_receiver, command, deadline, timeout)?;
+                let stdout =
+                    match collect_output_reader(&stdout_receiver, command, deadline, timeout) {
+                        Ok(output) => output,
+                        Err(error) => {
+                            kill_process_group_by_pid(child_pid);
+                            drop(stdout_reader);
+                            drop(stderr_reader);
+                            return Err(error);
+                        }
+                    };
+                let stderr =
+                    match collect_output_reader(&stderr_receiver, command, deadline, timeout) {
+                        Ok(output) => output,
+                        Err(error) => {
+                            kill_process_group_by_pid(child_pid);
+                            drop(stdout_reader);
+                            drop(stderr_reader);
+                            return Err(error);
+                        }
+                    };
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
 
@@ -403,17 +441,13 @@ fn run_exec_command_with_timeout(
                 thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                // Do not block on join if a grandchild inherited the pipe file
-                // descriptors; detached reader threads exit once the pipe reaches EOF.
+                kill_child_process_group(&mut child, child_pid);
                 drop(stdout_reader);
                 drop(stderr_reader);
                 return Err(timeout_error(command, timeout));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_process_group(&mut child, child_pid);
                 drop(stdout_reader);
                 drop(stderr_reader);
                 return Err(ConfigError::SecretRefExecFailed {
@@ -426,15 +460,14 @@ fn run_exec_command_with_timeout(
 }
 
 fn read_dotenv_checked(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
-    let contents = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(source) => {
-            return Err(ConfigError::ConfigReadFailed {
-                path: path.to_path_buf(),
-                source,
-            });
+    let Some(contents) = crate::util::fs::read_optional_to_string(path).map_err(|source| {
+        ConfigError::ConfigReadFailed {
+            path: path.to_path_buf(),
+            source,
         }
+    })?
+    else {
+        return Ok(HashMap::new());
     };
 
     Ok(parse_dotenv_contents(&contents))
@@ -701,17 +734,20 @@ mod tests {
     #[test]
     #[serial]
     fn secret_ref_exec_times_out_when_grandchild_holds_output_pipes() {
-        // Arrange: the shell exits immediately but its background sleep keeps
-        // the inherited stdout/stderr pipes open.
+        // Arrange: the shell exits immediately while a background grandchild
+        // writes its PID and holds the inherited stdout/stderr pipes open.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("grandchild.pid");
+        let command = format!("sleep 30 & echo $! > {}", pid_file.display());
         let timeout = Duration::from_millis(150);
 
         // Act
         let started = Instant::now();
-        let result = run_exec_command_with_timeout("sleep 5 &", timeout);
+        let result = run_exec_command_with_timeout(&command, timeout);
         let elapsed = started.elapsed();
 
-        // Assert: the shell exited immediately and timeout occurred while
-        // draining output pipes held open by the background grandchild.
+        // Assert: the shell exited immediately, output collection timed out,
+        // and the process group kill terminated the lingering grandchild.
         let err = result.expect_err("must time out instead of waiting for pipe EOF");
         assert!(
             matches!(
@@ -725,6 +761,19 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "timeout took too long: {elapsed:?}"
         );
+        let grandchild_pid: libc::pid_t = fs::read_to_string(&pid_file)
+            .expect("grandchild pid file")
+            .trim()
+            .parse()
+            .expect("grandchild pid");
+        let check_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < check_deadline {
+            if unsafe { libc::kill(grandchild_pid, 0) } != 0 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("grandchild process {grandchild_pid} survived timeout cleanup");
     }
 
     #[test]

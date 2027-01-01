@@ -333,7 +333,7 @@ pub struct ToolRegistry {
     dotenv_secrets: DotenvSecrets,
     bash_sandbox_status: BashSandboxStatus,
     config_manager: Option<Arc<egopulse_core::config::ConfigManager>>,
-    mcp_manager: Option<Arc<tokio::sync::RwLock<crate::tools::mcp::McpManager>>>,
+    mcp_manager: Option<Arc<crate::tools::mcp::McpManager>>,
     mcp_secrets: Option<crate::tools::mcp::McpSecrets>,
 }
 
@@ -447,7 +447,7 @@ impl ToolRegistry {
     /// values the manager publishes for output redaction.
     pub fn set_mcp_manager(
         &mut self,
-        mcp_manager: Arc<tokio::sync::RwLock<crate::tools::mcp::McpManager>>,
+        mcp_manager: Arc<crate::tools::mcp::McpManager>,
         mcp_secrets: crate::tools::mcp::McpSecrets,
     ) {
         self.mcp_manager = Some(mcp_manager);
@@ -479,8 +479,7 @@ impl ToolRegistry {
             .collect();
 
         if let Some(mcp_manager) = &self.mcp_manager {
-            let guard = mcp_manager.read().await;
-            definitions.extend(guard.all_tool_definitions(scope));
+            definitions.extend(mcp_manager.all_tool_definitions(scope));
         }
 
         Arc::new(definitions)
@@ -546,11 +545,7 @@ impl ToolRegistry {
             && name.starts_with("mcp_")
         {
             let scope = self.mcp_scope(context);
-            let prepared = {
-                let guard = mcp_manager.read().await;
-                guard.resolve_tool_execution(name, &scope)
-            };
-            if let Some(prepared) = prepared {
+            if let Some(prepared) = mcp_manager.resolve_tool_execution(name, &scope) {
                 let result = prepared.call_tool(input).await;
                 return sanitize_tool_result(
                     match result {
@@ -625,8 +620,7 @@ impl ToolRegistry {
         if name.starts_with("mcp_")
             && let Some(mcp_manager) = &self.mcp_manager
         {
-            let guard = mcp_manager.read().await;
-            return guard.is_tool_read_only(name);
+            return mcp_manager.is_tool_read_only(name);
         }
         false
     }
@@ -644,8 +638,7 @@ impl ToolRegistry {
         if name.starts_with("mcp_")
             && let Some(mcp_manager) = &self.mcp_manager
         {
-            let guard = mcp_manager.read().await;
-            return if guard.is_tool_read_only(name) {
+            return if mcp_manager.is_tool_read_only(name) {
                 egopulse_storage::storage::IdempotencyClass::ReadOnly
             } else {
                 egopulse_storage::storage::IdempotencyClass::NonIdempotent
@@ -1986,10 +1979,7 @@ mod tests {
         .await
         .expect("manager");
         let mut registry = test_registry(&config);
-        registry.set_mcp_manager(
-            Arc::new(tokio::sync::RwLock::new(manager)),
-            crate::tools::mcp::McpSecrets::default(),
-        );
+        registry.set_mcp_manager(Arc::new(manager), crate::tools::mcp::McpSecrets::default());
 
         // Act
         let all = registry

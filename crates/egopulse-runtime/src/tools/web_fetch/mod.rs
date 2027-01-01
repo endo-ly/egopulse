@@ -134,10 +134,7 @@ impl Tool for WebFetchTool {
         };
 
         // 3. DNS resolution + SSRF check on initial URL
-        if !config.allow_private_ips
-            && let Some(host) = current_url.host_str()
-            && let Err(e) = url_validation::resolve_dns_and_validate(host, config).await
-        {
+        if let Err(e) = url_validation::resolve_dns_and_validate(&current_url, config).await {
             return ToolResult::error_with_kind(ToolErrorKind::from(&e), e.to_string());
         }
 
@@ -201,10 +198,7 @@ impl Tool for WebFetchTool {
                         }
                     };
 
-                if !config.allow_private_ips
-                    && let Some(host) = new_url.host_str()
-                    && let Err(e) = url_validation::resolve_dns_and_validate(host, config).await
-                {
+                if let Err(e) = url_validation::resolve_dns_and_validate(&new_url, config).await {
                     return ToolResult::error_with_kind(ToolErrorKind::from(&e), e.to_string());
                 }
 
