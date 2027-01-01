@@ -305,7 +305,7 @@ fn extract_binary(archive: &[u8], dir: &Path) -> Result<PathBuf, GatewayError> {
 /// Swaps `installed` for `new_binary`, keeping the old one as `.egopulse.old`.
 fn replace_binary(new_binary: &Path, installed: &Path) -> Result<(), GatewayError> {
     let dir = parent_dir(installed, "current binary")?;
-    let suffix = uuid_suffix();
+    let suffix = unique_suffix();
     // Staged next to the target: a rename is only atomic within one filesystem.
     let staged = dir.join(format!(".egopulse.new-{suffix}"));
     let backup = dir.join(".egopulse.old");
@@ -348,22 +348,8 @@ fn replace_binary(new_binary: &Path, installed: &Path) -> Result<(), GatewayErro
 }
 
 /// Random suffix that makes sibling staging files unique.
-fn uuid_suffix() -> String {
-    let mut bytes = rand::random::<[u8; 16]>();
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex = bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    )
+fn unique_suffix() -> String {
+    format!("{:032x}", rand::random::<u128>())
 }
 
 fn stage_binary(new_binary: &Path, staged: &Path) -> Result<(), GatewayError> {
@@ -397,6 +383,8 @@ fn back_up_installed(
         io::copy(&mut source, &mut dest).map_err(io_error("back up current binary", backup_tmp))?;
         dest.sync_all()
             .map_err(io_error("back up current binary", backup_tmp))?;
+        drop(dest);
+        make_executable(backup_tmp).map_err(io_error("set backup permissions", backup_tmp))?;
     }
     fs::rename(backup_tmp, backup).map_err(io_error("replace binary backup", backup))
 }

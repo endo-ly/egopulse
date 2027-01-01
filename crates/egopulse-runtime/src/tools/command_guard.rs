@@ -164,7 +164,7 @@ fn skip_wrapper_options(words: &[String], mut index: usize, wrapper: &str) -> Op
             return None;
         }
         index += 1;
-        if wrapper == "exec" && option == "-a" {
+        if wrapper == "exec" && !option.starts_with("--") && option[1..].ends_with('a') {
             index = (index + 1).min(words.len());
         }
     }
@@ -204,6 +204,10 @@ fn shell_command_script(words: &[String], command_index: usize) -> Option<String
             index += 1;
             break;
         }
+        if matches!(word, "--rcfile" | "--init-file") {
+            index = (index + 2).min(words.len());
+            continue;
+        }
         if word.starts_with("--") {
             index += 1;
             continue;
@@ -214,7 +218,7 @@ fn shell_command_script(words: &[String], command_index: usize) -> Option<String
         if flags.is_empty() {
             break;
         }
-        if flags.contains('c') {
+        if word.starts_with('-') && flags.contains('c') {
             command_mode = true;
         }
         if flags.ends_with('o') {
@@ -506,6 +510,10 @@ mod tests {
             "bash -c -e 'env'",
             "bash +e -c 'env'",
             "bash -co pipefail 'env'",
+            "bash --rcfile /dev/null -c 'env'",
+            "bash --init-file /dev/null -c 'env'",
+            "exec -ca fake env",
+            "exec -la fake printenv",
             "sh -c 'FOO=bar env'",
             "dash -c 'echo ok; env'",
             "zsh -c 'env'",

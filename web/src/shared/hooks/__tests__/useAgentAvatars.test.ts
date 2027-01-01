@@ -89,8 +89,7 @@ describe("useAgentAvatars", () => {
 
     rerender({ authToken: "token-2" });
     await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(result.current["lyre"]).toBe("blob:1");

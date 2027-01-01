@@ -294,12 +294,24 @@ impl Config {
             "discord" => thread
                 .parse::<u64>()
                 .ok()
-                .and_then(|id| self.discord_channels().get(&id).map(|c| c.secret))
+                .and_then(|id| {
+                    self.channels
+                        .get("discord")
+                        .and_then(|ch| ch.discord_channels.as_ref())
+                        .and_then(|channels| channels.get(&id))
+                        .map(|c| c.secret)
+                })
                 .map(scope),
             "telegram" => thread
                 .parse::<i64>()
                 .ok()
-                .and_then(|id| self.telegram_channels().get(&id).map(|c| c.secret))
+                .and_then(|id| {
+                    self.channels
+                        .get("telegram")
+                        .and_then(|ch| ch.telegram_channels.as_ref())
+                        .and_then(|channels| channels.get(&id))
+                        .map(|c| c.secret)
+                })
                 .map(scope),
             "web" => Some(ConversationScope::Normal),
             _ => None,

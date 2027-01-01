@@ -501,9 +501,23 @@ mod tests {
         let allowed_requests = server.received_requests().await.expect("requests");
 
         // Assert
+        let error =
+            blocked.expect_err("validated client must reject loopback host before connecting");
+        let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+        let mut saw_private_ip_block = false;
+        while let Some(source) = cursor {
+            if matches!(
+                source.downcast_ref::<url_validation::UrlValidationError>(),
+                Some(url_validation::UrlValidationError::PrivateIpBlocked(_))
+            ) {
+                saw_private_ip_block = true;
+                break;
+            }
+            cursor = source.source();
+        }
         assert!(
-            blocked.is_err(),
-            "validated client must reject loopback host before connecting"
+            saw_private_ip_block,
+            "expected ValidatedDnsResolver PrivateIpBlocked rejection, got: {error:?}"
         );
         assert!(
             blocked_requests.is_empty(),

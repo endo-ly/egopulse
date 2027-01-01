@@ -713,7 +713,7 @@ mod tests {
 
         // Act
         let started = Instant::now();
-        let result = run_exec_command_with_timeout("sleep 1 &", timeout);
+        let result = run_exec_command_with_timeout("sleep 5 &", timeout);
         let elapsed = started.elapsed();
 
         // Assert
@@ -723,7 +723,7 @@ mod tests {
             "expected timeout error, got {err:?}"
         );
         assert!(
-            elapsed < Duration::from_secs(1),
+            elapsed < Duration::from_secs(2),
             "timeout took too long: {elapsed:?}"
         );
     }

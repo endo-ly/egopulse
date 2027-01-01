@@ -221,11 +221,11 @@ workspace 内のファイルを現在の会話チャネルへ添付送信する�
 | チャネル | `text` と配信の契約 |
 |---|---|
 | Discord | `content` として最大 `2000` Unicode スカラー値（超過は切り詰めずエラー） |
-| Telegram | `caption` として最大 `1024` UTF-8 バイト（超過は UTF-8 文字境界で切り詰め、エラーにしない） |
+| Telegram | `caption` として最大 `1024` UTF-16 コード単位（超過は文字境界で切り詰め、エラーにしない） |
 | Web | `state_root/runtime/attachments/{uuid}.{ext}` へ独立スナップショットを保存（workspace 外かつ bash 隔離対象のためエージェントが改変不可。無期限保持・DB バックアップ対象外・上限 50 MiB）。`text` は添付カードキャプション。ツール結果に `attachments` メタデータ（`id`, `filename`, `content_type`, `size_bytes`）を付与 |
 
 - 成功時: `"Attachment sent successfully"`
-- 主な失敗: `"Missing required parameter: attachment_path"` / `"Attachment path must stay within workspace: <path>"` / `"Failed to read attachment: <reason>"` / `"File not found: <path>"` / `"Attachment exceeds the 50 MiB limit"` / `"no chat found for chat_id <id>"` / `"no adapter for channel '<name>'"` / `"Failed to send attachment: <reason>"`（例: `"Failed to send attachment: attachment exceeds the 50 MiB Web limit"`）
+- 主な失敗: `"Missing required parameter: attachment_path"` / `"Attachment path must stay within workspace: <path>"` / `"Failed to read attachment: <reason>"` / `"File not found: <path>"` / `"attachment exceeds the 50 MiB limit"` / `"no chat found for chat_id <id>"` / `"no adapter for channel '<name>'"` / `"Failed to send attachment: <reason>"`（例: `"Failed to send attachment: attachment exceeds the 50 MiB limit"`）
 
 ---
 
