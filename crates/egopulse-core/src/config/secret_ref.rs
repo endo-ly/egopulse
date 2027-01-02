@@ -460,12 +460,12 @@ fn run_exec_command_with_timeout(
 }
 
 fn read_dotenv_checked(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
-    let Some(contents) = crate::util::fs::read_optional_to_string(path).map_err(|source| {
-        ConfigError::ConfigReadFailed {
-            path: path.to_path_buf(),
-            source,
-        }
-    })?
+    let Some(contents) =
+        crate::util::fs::read_optional_to_string_bounded(path, super::MAX_CONFIG_FILE_BYTES)
+            .map_err(|source| ConfigError::ConfigReadFailed {
+                path: path.to_path_buf(),
+                source,
+            })?
     else {
         return Ok(HashMap::new());
     };
@@ -474,7 +474,10 @@ fn read_dotenv_checked(path: &Path) -> Result<HashMap<String, String>, ConfigErr
 }
 
 fn read_dotenv(path: &Path) -> HashMap<String, String> {
-    read_dotenv_checked(path).unwrap_or_default()
+    read_dotenv_checked(path).unwrap_or_else(|error| {
+        tracing::warn!("ignoring unreadable .env: {error}");
+        HashMap::new()
+    })
 }
 
 fn parse_dotenv_contents(contents: &str) -> HashMap<String, String> {

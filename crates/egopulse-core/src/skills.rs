@@ -1,10 +1,12 @@
 //! スキルの発見・読み込み・カタログ生成。
 //!
 //! ワークスペース配下の `SKILL.md` を再帰的に走査し、frontmatter から
-//! メタデータを抽出して利用可能スキルとして登録する。プロンプト予算に応じた
-//! コンパクトモードでのカタログ出力も行う。
+//! メタデータを抽出して利用可能スキルとして登録する。プロンプト予算に収まる
+//! カタログの出力も行う。
 
 use crate::error::ClassifiedError;
+use crate::util::fs::read_to_string_bounded;
+use crate::util::text::truncate_by_chars;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -78,9 +80,10 @@ pub struct SkillManager {
     builtin_skills_dir: PathBuf,
 }
 
-const MAX_SKILLS_CATALOG_ITEMS: usize = 40;
-const MAX_SKILL_DESCRIPTION_CHARS: usize = 120;
-const COMPACT_SKILLS_MODE_THRESHOLD: usize = 20;
+/// Character budget of the skills catalog. Skill names are always listed, so
+/// only descriptions are dropped to stay within it.
+const MAX_SKILLS_CATALOG_CHARS: usize = 12_000;
+const MAX_SKILL_DESCRIPTION_CHARS: usize = 240;
 
 impl SkillManager {
     /// Create a manager scanning both user and built-in skill directories.
@@ -99,8 +102,16 @@ impl SkillManager {
         let mut skills_by_name = BTreeMap::new();
         for candidate in self.discover_skill_dirs() {
             let skill_md = candidate.join("SKILL.md");
-            let Ok(content) = std::fs::read_to_string(&skill_md) else {
-                continue;
+            let content = match read_to_string_bounded(&skill_md, MAX_SKILL_FILE_BYTES) {
+                Ok(content) => content,
+                Err(error) => {
+                    tracing::warn!(
+                        path = %skill_md.display(),
+                        kind = ?error.kind(),
+                        "skipping unreadable skill"
+                    );
+                    continue;
+                }
             };
             let Some((meta, _body)) = parse_skill_md(&content, &candidate) else {
                 continue;
@@ -123,7 +134,7 @@ impl SkillManager {
                 continue;
             }
             let skill_md = meta.dir_path.join("SKILL.md");
-            let content = std::fs::read_to_string(&skill_md)
+            let content = read_to_string_bounded(&skill_md, MAX_SKILL_FILE_BYTES)
                 .map_err(|error| format!("failed to read skill '{name}': {error}"))?;
             let Some((_meta, body)) = parse_skill_md(&content, &meta.dir_path) else {
                 return Err(format!("skill '{name}' exists but could not be parsed"));
@@ -181,47 +192,58 @@ impl SkillManager {
     }
 
     /// Build an XML-formatted skills catalog for injection into the system prompt.
-    /// Switches to compact mode (name-only) when skill count exceeds threshold.
+    ///
+    /// Every skill name is listed. Descriptions are added in name order while
+    /// they fit in `MAX_SKILLS_CATALOG_CHARS`; a closing note reports how many
+    /// were left out.
     pub fn build_skills_catalog(&self) -> String {
+        const HEADER: &str = "<available_skills>\n";
+        const FOOTER: &str = "</available_skills>";
+
         let mut skills = self.discover_skills();
         if skills.is_empty() {
             return String::new();
         }
-
         skills.sort_by_key(|skill| skill.name.to_ascii_lowercase());
-        let total = skills.len();
-        let omitted = total.saturating_sub(MAX_SKILLS_CATALOG_ITEMS);
-        let visible = skills
-            .into_iter()
-            .take(MAX_SKILLS_CATALOG_ITEMS)
-            .collect::<Vec<_>>();
-        let compact_mode = total > COMPACT_SKILLS_MODE_THRESHOLD || omitted > 0;
 
-        let mut out = String::from("<available_skills>\n");
-        for skill in &visible {
-            if compact_mode {
-                out.push_str(&format!("- {}\n", skill.name));
-            } else {
-                out.push_str(&format!(
-                    "- {}: {}\n",
-                    skill.name,
-                    crate::util::text::truncate_by_chars(
-                        &skill.description,
-                        MAX_SKILL_DESCRIPTION_CHARS
-                    )
-                ));
+        let omission_note = |omitted: usize| {
+            format!(
+                "- ({omitted} descriptions omitted for prompt budget; use activate_skill to load full instructions)\n"
+            )
+        };
+        let required_chars = HEADER.len()
+            + FOOTER.len()
+            + omission_note(skills.len()).len()
+            + skills
+                .iter()
+                .map(|skill| skill.name.chars().count() + "- \n".len())
+                .sum::<usize>();
+        let mut remaining_chars = MAX_SKILLS_CATALOG_CHARS.saturating_sub(required_chars);
+
+        let mut omitted = 0usize;
+        let mut out = String::from(HEADER);
+        for skill in &skills {
+            out.push_str("- ");
+            out.push_str(&skill.name);
+            if !skill.description.is_empty() {
+                let description = format!(
+                    ": {}",
+                    truncate_by_chars(&skill.description, MAX_SKILL_DESCRIPTION_CHARS)
+                );
+                match remaining_chars.checked_sub(description.chars().count()) {
+                    Some(rest) => {
+                        remaining_chars = rest;
+                        out.push_str(&description);
+                    }
+                    None => omitted += 1,
+                }
             }
-        }
-        if compact_mode {
-            out.push_str("- (compact mode: use activate_skill to load full instructions)\n");
+            out.push('\n');
         }
         if omitted > 0 {
-            out.push_str(&format!(
-                "- ... ({} additional skills omitted for prompt budget)\n",
-                omitted
-            ));
+            out.push_str(&omission_note(omitted));
         }
-        out.push_str("</available_skills>");
+        out.push_str(FOOTER);
         out
     }
 
@@ -294,10 +316,12 @@ fn collect_skill_dirs_recursive(
     };
 
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        // `DirEntry::file_type` does not follow symlinks, so a linked directory
+        // is skipped and a link cycle cannot recurse forever.
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
             continue;
         }
+        let path = entry.path();
         if should_skip_directory(&path, prioritized_skills_dir) {
             continue;
         }
@@ -357,7 +381,7 @@ impl ClassifiedError for SkillFileError {
         match self {
             Self::NotFound => "skill_file_not_found",
             Self::TooLarge => "skill_file_too_large",
-            Self::NotText => "skill_file_not_utf8",
+            Self::NotText => "skill_file_not_text",
             Self::Io(_) => "skill_file_io_failed",
         }
     }
@@ -397,7 +421,15 @@ pub fn list_skill_files(dir: &Path) -> std::io::Result<Vec<SkillFile>> {
         }
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    files.truncate(MAX_SKILL_FILES);
+    if files.len() > MAX_SKILL_FILES {
+        tracing::warn!(
+            path = %dir.display(),
+            total = files.len(),
+            limit = MAX_SKILL_FILES,
+            "skill file listing truncated"
+        );
+        files.truncate(MAX_SKILL_FILES);
+    }
     Ok(files)
 }
 
@@ -446,10 +478,11 @@ pub fn read_skill_file(dir: &Path, relative: &str) -> Result<String, SkillFileEr
     if !is_served_relative_path(served) || !path.is_file() {
         return Err(SkillFileError::NotFound);
     }
-    if path.metadata()?.len() > MAX_SKILL_FILE_BYTES {
-        return Err(SkillFileError::TooLarge);
-    }
-    String::from_utf8(std::fs::read(&path)?).map_err(|_| SkillFileError::NotText)
+    read_to_string_bounded(&path, MAX_SKILL_FILE_BYTES).map_err(|error| match error.kind() {
+        std::io::ErrorKind::FileTooLarge => SkillFileError::TooLarge,
+        std::io::ErrorKind::InvalidData => SkillFileError::NotText,
+        _ => SkillFileError::Io(error),
+    })
 }
 
 fn parse_skill_md(content: &str, dir_path: &Path) -> Option<(SkillMetadata, String)> {
@@ -615,7 +648,7 @@ pub fn resolve_required_env(
 
 #[cfg(test)]
 mod tests {
-    use super::SkillManager;
+    use super::{MAX_SKILL_DESCRIPTION_CHARS, MAX_SKILLS_CATALOG_CHARS, SkillManager};
 
     fn create_skill(root: &std::path::Path, name: &str, body: &str) {
         let dir = root.join(name);
@@ -662,6 +695,113 @@ mod tests {
         let catalog = manager.build_skills_catalog();
         assert!(catalog.contains("<available_skills>"));
         assert!(catalog.contains("pdf: Description for pdf"));
+        assert!(!catalog.contains("omitted"));
+    }
+
+    #[test]
+    fn catalog_over_budget_keeps_every_name_and_omits_only_descriptions() {
+        // Arrange: the descriptions alone exceed the catalog budget.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skills_dir = dir.path().join("workspace").join("skills");
+        let description = "d".repeat(MAX_SKILL_DESCRIPTION_CHARS + 10);
+        let total = MAX_SKILLS_CATALOG_CHARS / MAX_SKILL_DESCRIPTION_CHARS + 10;
+        for index in 0..total {
+            write(
+                &skills_dir.join(format!("skill-{index:03}/SKILL.md")),
+                format!("---\nname: skill-{index:03}\ndescription: {description}\n---\nBody\n")
+                    .as_bytes(),
+            );
+        }
+        let manager = SkillManager::from_dirs(skills_dir.clone(), skills_dir);
+
+        // Act
+        let catalog = manager.build_skills_catalog();
+
+        // Assert
+        let name_only = (0..total)
+            .filter(|index| {
+                let name = format!("- skill-{index:03}");
+                let line = catalog
+                    .lines()
+                    .find(|line| line.starts_with(&name))
+                    .expect("every skill name is listed");
+                line == name
+            })
+            .count();
+        let described = catalog
+            .matches(&format!(
+                ": {}...\n",
+                "d".repeat(MAX_SKILL_DESCRIPTION_CHARS - 3)
+            ))
+            .count();
+        assert!(name_only > 0 && described > 20, "{name_only} / {described}");
+        assert_eq!(name_only + described, total);
+        assert!(catalog.contains(&format!("- ({name_only} descriptions omitted")));
+        assert!(catalog.chars().count() <= MAX_SKILLS_CATALOG_CHARS);
+    }
+
+    #[test]
+    fn catalog_lists_every_name_even_when_names_exceed_the_budget() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skills_dir = dir.path().join("workspace").join("skills");
+        let names: Vec<String> = (0..70)
+            .map(|index| format!("{index:02}-{}", "n".repeat(200)))
+            .collect();
+        for name in &names {
+            create_skill(&skills_dir, name, "Body.");
+        }
+        let manager = SkillManager::from_dirs(skills_dir.clone(), skills_dir);
+
+        // Act
+        let catalog = manager.build_skills_catalog();
+
+        // Assert
+        for name in &names {
+            assert!(catalog.contains(&format!("- {name}\n")), "missing {name}");
+        }
+        assert!(catalog.contains("- (70 descriptions omitted"));
+    }
+
+    #[test]
+    fn discover_skills_skips_oversized_skill_md() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skills_dir = dir.path().join("workspace").join("skills");
+        create_skill(&skills_dir, "small", "Body.");
+        create_skill(
+            &skills_dir,
+            "huge",
+            &"a".repeat(super::MAX_SKILL_FILE_BYTES as usize),
+        );
+        let manager = SkillManager::from_dirs(skills_dir.clone(), skills_dir);
+
+        // Act
+        let skills = manager.discover_skills();
+
+        // Assert
+        let names: Vec<_> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        assert_eq!(names, ["small"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recursive_scan_does_not_follow_symlinked_directories() {
+        // Arrange: a link cycle, and a link to a skill outside the workspace.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        create_skill(&workspace.join("notes"), "inside", "Body.");
+        create_skill(&dir.path().join("elsewhere"), "outside", "Body.");
+        std::os::unix::fs::symlink(&workspace, workspace.join("notes/cycle")).expect("cycle");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), workspace.join("linked"))
+            .expect("link");
+        let mut candidates = Vec::new();
+
+        // Act
+        super::collect_skill_dirs_recursive(&workspace, &workspace.join("skills"), &mut candidates);
+
+        // Assert
+        assert_eq!(candidates, vec![workspace.join("notes/inside")]);
     }
 
     #[test]

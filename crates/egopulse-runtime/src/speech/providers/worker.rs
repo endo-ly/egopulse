@@ -192,7 +192,9 @@ async fn read_worker_line(reader: &mut BufReader<ChildStdout>) -> Result<String,
         let take = newline.map_or(available.len(), |index| index + 1);
         line.extend_from_slice(&available[..take]);
         if line.len() > MAX_LINE_BYTES {
-            return Err(invalid_response("worker response line exceeds 64 KiB"));
+            return Err(invalid_response(&format!(
+                "worker response line exceeds {MAX_LINE_BYTES} bytes"
+            )));
         }
         reader.consume(take);
         if newline.is_some() {
@@ -295,9 +297,9 @@ impl SpeechSynthesizer for WorkerSynthesizer {
         }
         let request_line = format!("{}\n", request_value);
         if request_line.len() > MAX_LINE_BYTES {
-            return Err(SpeechError::ProviderFailed(
-                "speech worker request exceeds the 64 KiB line limit".to_string(),
-            ));
+            return Err(SpeechError::ProviderFailed(format!(
+                "speech worker request exceeds the line limit of {MAX_LINE_BYTES} bytes"
+            )));
         }
 
         self.ensure_watcher();

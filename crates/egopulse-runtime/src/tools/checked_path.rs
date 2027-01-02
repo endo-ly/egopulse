@@ -81,6 +81,8 @@ impl CheckedPath {
         Ok(entries)
     }
 
+    /// 通常ファイルだけを開く。FIFO の相手待ちで止まらないよう `NONBLOCK` で開き、
+    /// 種別は差し替えの影響を受けない fd に対して検査する。
     fn open_leaf(&self, flags: OFlags, missing: Missing) -> io::Result<File> {
         let (Some(parent), Some(name)) = (self.0.parent(), self.0.file_name()) else {
             return Err(Errno::ISDIR.into());
@@ -89,10 +91,17 @@ impl CheckedPath {
         let file = rustix::fs::openat(
             &parent,
             name,
-            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            flags | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
             Mode::from_raw_mode(0o666),
         )?;
-        Ok(File::from(file))
+        let file = File::from(file);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
     }
 }
 
@@ -214,6 +223,34 @@ mod tests {
             "secret"
         );
         assert!(!fixture.root.join("protected/new").exists());
+    }
+
+    #[test]
+    fn fifo_is_rejected_without_blocking() {
+        // Arrange: no process holds the other end, so a blocking open would hang.
+        let fixture = Fixture::new();
+        let fifo = fixture.checked("open/fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(fifo.as_path())
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        // Act
+        std::thread::spawn(move || {
+            let _ = sender.send((fifo.open().map(drop), fifo.create().map(drop)));
+        });
+        let (read, write) = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("opening a fifo must not block");
+
+        // Assert
+        assert_eq!(
+            read.expect_err("read side").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert!(write.is_err());
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! シェル実行ツール — bash。
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -15,7 +17,10 @@ use egopulse_core::messages::ToolDefinition;
 use egopulse_core::skills::{SkillManager, resolve_required_env};
 
 use super::bash_sandbox::BashSandbox;
-use super::text::{format_byte_limit, format_size, truncate_tail};
+use super::text::{
+    TruncationResult, format_byte_limit, format_size, truncate_string_to_bytes_from_end,
+    truncate_tail,
+};
 use super::{
     DEFAULT_BASH_TIMEOUT_SECS, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Tool, ToolExecutionContext,
     ToolResult, command_guard, kill_process_group, path_guard, redact_secret_patterns,
@@ -105,41 +110,56 @@ impl BashTool {
         }
         let temp_path = temp_dir.join(format!("egopulse-bash-{}.log", uuid::Uuid::new_v4()));
 
-        let mut child = match self.spawn_bash_command(command, &temp_path, skill_env) {
-            Ok(child) => child,
+        let (mut child, output_file) = match self.spawn_bash_command(command, &temp_path, skill_env)
+        {
+            Ok(spawned) => spawned,
             Err(error) => return ToolResult::error(error),
         };
 
         let status = match timeout(Duration::from_secs(timeout_secs), child.wait()).await {
-            Ok(Ok(status)) => Ok(status),
-            Ok(Err(error)) => Err(format!("Failed to execute bash command: {error}")),
+            Ok(Ok(status)) => Some(status),
+            Ok(Err(error)) => {
+                return ToolResult::error(format!("Failed to execute bash command: {error}"));
+            }
             Err(_) => {
                 kill_process_group(&mut child);
                 let _ = child.wait().await;
-                let output = read_temp_output(&temp_path);
-                return bash_error_result(output, &temp_path, Some(timeout_secs), None)
-                    .with_error_kind(super::ToolErrorKind::Timeout);
+                None
             }
         };
 
-        let status = match status {
-            Ok(status) => status,
-            Err(error) => return ToolResult::error(error),
+        let output = tokio::task::spawn_blocking(move || read_output_tail(&output_file))
+            .await
+            .map_err(io::Error::other)
+            .and_then(|output| output);
+        let (mut text, details) = match output {
+            Ok(output) => render_bash_output(&output, &temp_path),
+            Err(error) => {
+                return ToolResult::error(format!("Failed to read bash output: {error}"));
+            }
         };
 
-        let output = read_temp_output(&temp_path);
-        let output = redact_secret_patterns(&output);
-        let (mut text, details) = render_bash_output(&output, &temp_path);
-
-        if !status.success() {
-            if let Some(code) = status.code() {
-                text.push_str(&format!("\n\nCommand exited with code {code}"));
+        let failure = match status {
+            None => {
+                text.push_str(&format!(
+                    "\n\nCommand timed out after {timeout_secs} seconds"
+                ));
+                Some(super::ToolErrorKind::Timeout)
             }
-            if let Some(details) = details {
-                return ToolResult::error_with_details(text, details)
-                    .with_error_kind(super::ToolErrorKind::ExitNonZero);
+            Some(status) if !status.success() => {
+                if let Some(code) = status.code() {
+                    text.push_str(&format!("\n\nCommand exited with code {code}"));
+                }
+                Some(super::ToolErrorKind::ExitNonZero)
             }
-            return ToolResult::error_with_kind(super::ToolErrorKind::ExitNonZero, text);
+            Some(_) => None,
+        };
+        if let Some(kind) = failure {
+            return match details {
+                Some(details) => ToolResult::error_with_details(text, details),
+                None => ToolResult::error(text),
+            }
+            .with_error_kind(kind);
         }
 
         if let Some(details) = details {
@@ -158,30 +178,44 @@ impl BashTool {
     /// The command is passed verbatim instead of being wrapped in shell syntax,
     /// so trailing heredoc delimiters and comments keep their meaning and
     /// bash's own parse errors are captured in the output file.
+    ///
+    /// The returned handle refers to the output file itself, so a command that
+    /// replaces `output_path` cannot redirect what is read back.
     fn spawn_bash_command(
         &self,
         command: &str,
         output_path: &Path,
         skill_env: &HashMap<String, String>,
-    ) -> Result<tokio::process::Child, String> {
-        let output = fs::File::create(output_path).map_err(|error| {
-            format!(
-                "Failed to create bash output file {}: {error}",
-                output_path.display()
-            )
-        })?;
-        let stderr = output
-            .try_clone()
-            .map_err(|error| format!("Failed to prepare bash output file: {error}"))?;
+    ) -> Result<(tokio::process::Child, File), String> {
+        let output = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(output_path)
+            .map_err(|error| {
+                format!(
+                    "Failed to create bash output file {}: {error}",
+                    output_path.display()
+                )
+            })?;
+        let clone_output = || {
+            output
+                .try_clone()
+                .map_err(|error| format!("Failed to prepare bash output file: {error}"))
+        };
+        let stdout = clone_output()?;
+        let stderr = clone_output()?;
         let mut cmd = self.sandbox.bash_command(command, &self.workspace_dir);
-        cmd.stdout(Stdio::from(output))
+        cmd.stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .process_group(0)
             .kill_on_drop(true)
             .env_clear()
             .envs(bash_child_env(std::env::vars(), skill_env));
-        cmd.spawn()
-            .map_err(|error| format!("Failed to execute bash command: {error}"))
+        let child = cmd
+            .spawn()
+            .map_err(|error| format!("Failed to execute bash command: {error}"))?;
+        Ok((child, output))
     }
 }
 
@@ -264,51 +298,86 @@ impl Tool for BashTool {
     }
 }
 
-pub(crate) fn bash_error_result(
-    output: String,
-    temp_path: &Path,
-    timeout_secs: Option<u64>,
-    aborted: Option<bool>,
-) -> ToolResult {
-    let truncation = truncate_tail(&output, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
-    let details = json!({
-        "truncation": if truncation.truncated { Some(super::truncation_json(&truncation)) } else { None::<serde_json::Value> },
-        "fullOutputPath": if truncation.truncated { Some(temp_path.to_string_lossy().to_string()) } else { None::<String> }
-    });
-    let mut text = if truncation.content.is_empty() {
-        "(no output)".to_string()
-    } else {
-        truncation.content.clone()
+/// 秘密の伏せ字化に必要な文脈として、返却上限より手前に余分に読むバイト数。
+const REDACTION_CONTEXT_BYTES: usize = 64 * 1024;
+/// 出力ログのうちメモリに保持する末尾のバイト数。
+const OUTPUT_WINDOW_BYTES: usize = DEFAULT_MAX_BYTES + REDACTION_CONTEXT_BYTES;
+
+/// 伏せ字化と末尾切り詰めを済ませた bash の出力。
+struct BashOutput {
+    truncation: TruncationResult,
+    last_line_bytes: usize,
+}
+
+/// 出力ログの末尾を有界メモリで読み取る。
+///
+/// 子プロセスと fd のオフセットを共有しているため、残存プロセスの書き込み位置を
+/// 動かさないよう位置指定で読む。走査範囲は呼び出し時点の長さに固定する。
+fn read_output_tail(file: &File) -> io::Result<BashOutput> {
+    let total_bytes = file.metadata()?.len();
+    let window_start = total_bytes.saturating_sub(OUTPUT_WINDOW_BYTES as u64);
+    let mut window = Vec::new();
+    let mut newlines = 0usize;
+    let mut last_line_bytes = 0usize;
+    let mut offset = 0u64;
+    let mut buffer = vec![0u8; 64 * 1024];
+    while offset < total_bytes {
+        let wanted = (total_bytes - offset).min(buffer.len() as u64) as usize;
+        let read = match file.read_at(&mut buffer[..wanted], offset) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let chunk = &buffer[..read];
+        newlines += chunk.iter().filter(|byte| **byte == b'\n').count();
+        last_line_bytes = match chunk.iter().rposition(|byte| *byte == b'\n') {
+            Some(index) => read - index - 1,
+            None => last_line_bytes + read,
+        };
+        let skipped = window_start.saturating_sub(offset).min(read as u64) as usize;
+        window.extend_from_slice(&chunk[skipped..]);
+        offset += read as u64;
+    }
+
+    let text = String::from_utf8_lossy(&window).replace("\r\n", "\n");
+    let redacted = redact_secret_patterns(&text);
+    if window_start == 0 {
+        return Ok(BashOutput {
+            last_line_bytes: redacted.rsplit('\n').next().unwrap_or_default().len(),
+            truncation: truncate_tail(&redacted, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES),
+        });
+    }
+
+    // 窓の先頭では `KEY=` などの文脈が切れて秘密が伏せ字にならないことがあるため、
+    // 文脈用に読んだ分は返さない。
+    let tail = truncate_string_to_bytes_from_end(
+        &redacted,
+        redacted.len().saturating_sub(REDACTION_CONTEXT_BYTES),
+    );
+    let (tail, starts_mid_line) = match tail.split_once('\n') {
+        Some((_, complete_lines)) => (complete_lines, false),
+        None => (tail.as_str(), true),
     };
-    if let Some(true) = aborted {
-        text.push_str("\n\nCommand aborted");
-    } else if let Some(timeout_secs) = timeout_secs {
-        text.push_str(&format!(
-            "\n\nCommand timed out after {timeout_secs} seconds"
-        ));
-    }
-    if truncation.truncated {
-        ToolResult::error_with_details(text, details)
-    } else {
-        let _ = fs::remove_file(temp_path);
-        ToolResult::error(text)
-    }
+    let truncation = truncate_tail(tail, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+    Ok(BashOutput {
+        truncation: TruncationResult {
+            truncated: true,
+            truncated_by: truncation.truncated_by.or(Some("bytes")),
+            total_lines: newlines + 1,
+            total_bytes: offset as usize,
+            last_line_partial: truncation.last_line_partial || starts_mid_line,
+            ..truncation
+        },
+        last_line_bytes,
+    })
 }
 
-pub(crate) fn read_temp_output(path: &Path) -> String {
-    fs::read(path)
-        .map(|bytes| String::from_utf8_lossy(&bytes).replace("\r\n", "\n"))
-        .unwrap_or_default()
-}
-
-fn render_bash_output(output: &str, temp_path: &Path) -> (String, Option<serde_json::Value>) {
-    let truncation = truncate_tail(output, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
-    let details = truncation.truncated.then(|| {
-        json!({
-            "truncation": super::truncation_json(&truncation),
-            "fullOutputPath": temp_path.to_string_lossy()
-        })
-    });
+fn render_bash_output(
+    output: &BashOutput,
+    temp_path: &Path,
+) -> (String, Option<serde_json::Value>) {
+    let truncation = &output.truncation;
     let mut text = if truncation.content.is_empty() {
         "(no output)".to_string()
     } else {
@@ -317,29 +386,29 @@ fn render_bash_output(output: &str, temp_path: &Path) -> (String, Option<serde_j
 
     if !truncation.truncated {
         let _ = fs::remove_file(temp_path);
-        return (text, details);
+        return (text, None);
     }
 
-    append_truncation_summary(&mut text, &truncation, output, temp_path);
-    (text, details)
+    append_truncation_summary(&mut text, output, temp_path);
+    let details = json!({
+        "truncation": super::truncation_json(truncation),
+        "fullOutputPath": temp_path.to_string_lossy()
+    });
+    (text, Some(details))
 }
 
-fn append_truncation_summary(
-    text: &mut String,
-    truncation: &super::text::TruncationResult,
-    output: &str,
-    temp_path: &Path,
-) {
+fn append_truncation_summary(text: &mut String, output: &BashOutput, temp_path: &Path) {
+    let truncation = &output.truncation;
     let start_line = truncation
         .total_lines
         .saturating_sub(truncation.output_lines)
         + 1;
     let end_line = truncation.total_lines;
     if truncation.last_line_partial {
-        let last_line_size = format_size(output.split('\n').next_back().unwrap_or_default().len());
         text.push_str(&format!(
-            "\n\n[Showing last {} of line {end_line} (line is {last_line_size}). Full output: {}]",
+            "\n\n[Showing last {} of line {end_line} (line is {}). Full output: {}]",
             format_size(truncation.output_bytes),
+            format_size(output.last_line_bytes),
             temp_path.to_string_lossy()
         ));
         return;
@@ -577,7 +646,7 @@ mod tests {
         );
 
         // Act
-        let mut child = tool
+        let (mut child, _output_file) = tool
             .spawn_bash_command(command, &output_path, &skill_env)
             .expect("spawn bash");
         let status = child.wait().await.expect("wait for bash");
@@ -642,5 +711,151 @@ mod tests {
             !marker.exists(),
             "a background process in the timed-out group must not continue"
         );
+    }
+
+    fn unisolated_tool(root: &Path) -> BashTool {
+        let workspace = root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let skills = Arc::new(egopulse_core::skills::SkillManager::from_dirs(
+            root.join("skills"),
+            root.join("builtin-skills"),
+        ));
+        BashTool::new(
+            workspace,
+            skills,
+            DotenvFile::default(),
+            Arc::new(crate::test_support::unisolated_bash()),
+        )
+    }
+
+    fn output_of(content: &[u8]) -> BashOutput {
+        let file = tempfile::tempfile().expect("output file");
+        file.write_all_at(content, 0).expect("write output");
+        read_output_tail(&file).expect("read output")
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bash_output_ignores_a_log_path_swapped_for_a_symlink() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = unisolated_tool(dir.path());
+        let protected = dir.path().join("protected.txt");
+        std::fs::write(&protected, "protected-content").expect("protected file");
+        let command = format!(
+            "printf before-swap; log=$(echo .tmp/bash/*.log); rm \"$log\" && ln -s '{}' \"$log\" && test -L \"$log\" && printf ' after-swap'",
+            protected.display()
+        );
+
+        // Act
+        let result = tool
+            .execute(
+                serde_json::json!({"command": command}),
+                &crate::test_support::test_tool_context(),
+            )
+            .await;
+
+        // Assert
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(result.content, "before-swap after-swap");
+        assert_eq!(
+            std::fs::read_to_string(&protected).expect("protected file"),
+            "protected-content"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bash_timeout_output_redacts_secrets() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = unisolated_tool(dir.path());
+
+        // Act
+        let result = tool
+            .execute(
+                serde_json::json!({
+                    "command": "printf 'SERVICE_API_KEY=%s PORT=8080' Zk3pQ9vLm2XrT8wYb4NcHd6Fs1Jg; sleep 30",
+                    "timeout": 1
+                }),
+                &crate::test_support::test_tool_context(),
+            )
+            .await;
+
+        // Assert
+        assert_eq!(
+            result.error_kind,
+            Some(super::super::ToolErrorKind::Timeout)
+        );
+        assert_eq!(
+            result.content,
+            "SERVICE_API_KEY=[REDACTED:secret] PORT=8080\n\nCommand timed out after 1 seconds"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn bash_output_far_over_the_limit_keeps_the_tail_and_counts_every_line() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tool = unisolated_tool(dir.path());
+
+        // Act: about 6.9 MB of output.
+        let result = tool
+            .execute(
+                serde_json::json!({"command": "seq 1 1000000; printf end"}),
+                &crate::test_support::test_tool_context(),
+            )
+            .await;
+
+        // Assert
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("\n1000000\nend\n\n[Showing lines "));
+        assert!(result.content.len() < DEFAULT_MAX_BYTES + 1024);
+        let details = result.details.expect("truncation details");
+        assert_eq!(details["truncation"]["totalLines"], 1_000_001);
+        assert_eq!(details["truncation"]["totalBytes"], 6_888_899);
+        assert_eq!(details["truncation"]["outputLines"], DEFAULT_MAX_LINES);
+    }
+
+    #[test]
+    fn output_tail_reports_the_full_size_of_a_single_huge_line() {
+        // Arrange
+        let size = OUTPUT_WINDOW_BYTES * 3;
+
+        // Act
+        let output = output_of(&vec![b'x'; size]);
+
+        // Assert
+        assert!(output.truncation.last_line_partial);
+        assert_eq!(output.truncation.total_lines, 1);
+        assert_eq!(output.truncation.output_bytes, DEFAULT_MAX_BYTES);
+        assert_eq!(output.last_line_bytes, size);
+    }
+
+    #[test]
+    fn output_tail_never_returns_a_secret_whose_key_was_cut_off() {
+        // Arrange: the window starts right after `API_KEY=`. Redacting the long
+        // values behind it leaves less than the output limit, so the limit alone
+        // would not drop the start of the window.
+        let token = "Zk3pQ9vLm2XrT8wYb4NcHd6Fs1Jg";
+        let mut window = format!("{token}\n");
+        for _ in 0..8 {
+            window.push_str(&format!("API_KEY={}\n", token.repeat(300)));
+        }
+        while window.len() < OUTPUT_WINDOW_BYTES {
+            window.push_str("plain\n");
+        }
+        window.truncate(OUTPUT_WINDOW_BYTES);
+        let content = format!("API_KEY={window}");
+        assert!(redact_secret_patterns(&window).len() < DEFAULT_MAX_BYTES);
+
+        // Act
+        let output = output_of(content.as_bytes());
+
+        // Assert
+        assert!(output.truncation.truncated);
+        assert!(output.truncation.content.contains("plain\nplain\n"));
+        assert!(!output.truncation.content.contains(token));
     }
 }

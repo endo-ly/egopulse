@@ -8,12 +8,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::json;
-use tokio::io::AsyncReadExt;
 
 use egopulse_core::attachment::{MAX_ATTACHMENT_BYTES, format_attachment_size_limit_error};
 use egopulse_core::conversation::ConversationScope;
 use egopulse_core::messages::ToolDefinition;
 use egopulse_core::ports::channel::{ChannelDirectory, PreparedAttachment};
+use egopulse_core::util::fs::read_bounded;
 use egopulse_storage::storage::Database;
 
 use super::path_guard::{PathAccessMode, RuntimePathPolicy};
@@ -41,37 +41,18 @@ async fn prepare_attachment(
         ));
     }
 
-    let opened = tokio::task::spawn_blocking(move || checked.open())
-        .await
-        .map_err(|error| format!("Failed to read attachment: {error}"))?;
-    let mut file = match opened {
-        Ok(file) => tokio::fs::File::from_std(file),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("File not found: {requested_path}"));
+    let bytes = tokio::task::spawn_blocking(move || {
+        read_bounded(checked.open()?, MAX_ATTACHMENT_BYTES as u64)
+    })
+    .await
+    .map_err(|error| format!("Failed to read attachment: {error}"))?
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => format!("File not found: {requested_path}"),
+        std::io::ErrorKind::FileTooLarge => {
+            format_attachment_size_limit_error(MAX_ATTACHMENT_BYTES)
         }
-        Err(error) => return Err(format!("Failed to read attachment: {error}")),
-    };
-    let metadata = file
-        .metadata()
-        .await
-        .map_err(|e| format!("Failed to read attachment: {e}"))?;
-    if !metadata.is_file() {
-        return Err(format!("File not found: {requested_path}"));
-    }
-    if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
-        return Err(format_attachment_size_limit_error(MAX_ATTACHMENT_BYTES));
-    }
-
-    // Bound the read even if the file grows after the metadata check.
-    let mut bytes = Vec::new();
-    (&mut file)
-        .take(MAX_ATTACHMENT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|e| format!("Failed to read attachment: {e}"))?;
-    if bytes.len() > MAX_ATTACHMENT_BYTES {
-        return Err(format_attachment_size_limit_error(MAX_ATTACHMENT_BYTES));
-    }
+        _ => format!("Failed to read attachment: {error}"),
+    })?;
 
     Ok(PreparedAttachment::new(resolved, bytes))
 }
@@ -439,7 +420,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_attachment_rejects_oversized_files_before_reading() {
+    async fn prepare_attachment_rejects_oversized_files() {
         // Arrange: a sparse file larger than the read cap.
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("huge.wav");

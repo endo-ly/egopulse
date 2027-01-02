@@ -6,6 +6,7 @@ use std::sync::{LazyLock, Mutex};
 use fs2::FileExt;
 use serde::Serialize;
 
+use super::MAX_CONFIG_FILE_BYTES;
 use super::ModelConfig;
 use super::ProviderHeaderValue;
 use super::secret_ref::{
@@ -13,6 +14,7 @@ use super::secret_ref::{
 };
 use super::{Config, TtsProviderConfig};
 use crate::error::{ConfigError, EgoPulseError};
+use crate::util::fs::read_to_string_bounded;
 use crate::util::write_atomic_private;
 
 static CONFIG_WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -876,7 +878,7 @@ fn save_config_sources_locked(
 }
 
 fn read_source_generation(path: &Path, allow_missing: bool) -> Result<Option<String>, ConfigError> {
-    let contents = match fs::read_to_string(path) {
+    let contents = match read_to_string_bounded(path, MAX_CONFIG_FILE_BYTES) {
         Ok(contents) => contents,
         Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(None);

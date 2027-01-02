@@ -77,7 +77,10 @@ fn load_existing(
     terminal: &dyn Terminal,
     config_path: &Path,
 ) -> Result<ExistingConfig, SetupWizardError> {
-    let yaml = match egopulse_core::util::fs::read_optional_to_string(config_path) {
+    let yaml = match egopulse_core::util::fs::read_optional_to_string_bounded(
+        config_path,
+        egopulse_core::config::MAX_CONFIG_FILE_BYTES,
+    ) {
         Ok(Some(yaml)) => yaml,
         Ok(None) => return Ok(ExistingConfig::default()),
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {

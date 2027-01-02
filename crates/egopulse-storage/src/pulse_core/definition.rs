@@ -5,8 +5,9 @@ use chrono::{DateTime, Datelike, LocalResult, NaiveDate, NaiveTime, TimeZone, Ut
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 
-use egopulse_core::config::SafePathId;
+use egopulse_core::config::{MAX_CONFIG_FILE_BYTES, SafePathId};
 use egopulse_core::error::PulseParseError;
+use egopulse_core::util::fs::read_to_string_bounded;
 
 /// Explicit delivery destination for pulse notifications.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -486,9 +487,11 @@ pub fn load_pulse_definition(
         });
     }
 
-    let content = std::fs::read_to_string(&path).map_err(|e| PulseParseError::ParseFailed {
-        agent_id: agent_id.to_string(),
-        detail: format!("failed to read PULSE.yaml: {e}"),
+    let content = read_to_string_bounded(&path, MAX_CONFIG_FILE_BYTES).map_err(|e| {
+        PulseParseError::ParseFailed {
+            agent_id: agent_id.to_string(),
+            detail: format!("failed to read PULSE.yaml: {e}"),
+        }
     })?;
 
     parse_pulse_definition_inner(&content, agent_id)
