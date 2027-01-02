@@ -32,10 +32,6 @@ where
         self.entries.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     /// Returns the value and marks it as the most recently used.
     pub(crate) fn get<Q>(&mut self, key: &Q) -> Option<&V>
     where
