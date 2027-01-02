@@ -311,6 +311,12 @@ pub(super) fn render_event_context(data: &EventContext, timezone: &str) -> Recal
             format_local_time(&data.event.experienced_at, timezone)
         )));
     }
+    if data.omitted_source_refs > 0 {
+        blocks.push(OutputBlock::other(format!(
+            "[source_refs truncated (+{} more); use op='get' to list all of them]",
+            data.omitted_source_refs
+        )));
+    }
     append_context_messages(&mut blocks, &data.messages, &data.focus, timezone);
     fit_blocks(&blocks)
 }

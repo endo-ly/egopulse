@@ -19,6 +19,7 @@ use crate::storage::{
 use egopulse_core::error::StorageError;
 
 use query::ValidatedSearch;
+pub use query::{DEFAULT_LIMIT, MAX_LIMIT, MAX_RIPPLE, MIN_RIPPLE};
 
 const MAX_SOURCE_REFS: usize = 3;
 const APPROXIMATE_CONTEXT_MINUTES: i64 = 30;
@@ -72,7 +73,7 @@ pub struct RecallSearchRequest {
     pub certainties: Vec<EpisodeEventCertainty>,
     /// Defaults to relevance when query tokens exist, recent otherwise.
     pub sort: Option<RecallSort>,
-    /// Defaults to 10 and is capped at 30.
+    /// Defaults to [`DEFAULT_LIMIT`]; values above [`MAX_LIMIT`] are rejected.
     pub limit: Option<usize>,
 }
 
@@ -173,6 +174,8 @@ pub struct EventContext {
     /// Positions in `messages` that the context is centered on.
     pub focus: Vec<usize>,
     pub mode: EventContextMode,
+    /// Recorded source references left out because of the per-event cap.
+    pub omitted_source_refs: usize,
 }
 
 /// Searches episodic memory and conversation history for a single agent.
@@ -329,7 +332,9 @@ impl RecallEngine {
     ) -> Result<EventContext, RecallError> {
         let event = self.get_event(agent_id, event_id)?;
 
-        let source_refs = parse_source_refs(&event);
+        let mut source_refs = parse_source_refs(&event);
+        let omitted_source_refs = source_refs.len().saturating_sub(MAX_SOURCE_REFS);
+        source_refs.truncate(MAX_SOURCE_REFS);
         let windows = self.source_ref_windows(agent_id, &source_refs, before, after)?;
         if !windows.is_empty() {
             let messages = merge_windows(windows);
@@ -348,6 +353,7 @@ impl RecallEngine {
                 messages,
                 focus,
                 mode: EventContextMode::SourceRefs,
+                omitted_source_refs,
             });
         }
 
@@ -380,6 +386,7 @@ impl RecallEngine {
             messages,
             focus: vec![nearest],
             mode: EventContextMode::Approximate,
+            omitted_source_refs,
         })
     }
 
@@ -673,17 +680,14 @@ fn parse_source_refs(event: &EpisodeEvent) -> Vec<EpisodeSourceRef> {
     let Some(raw) = event.source_refs_json.as_deref() else {
         return Vec::new();
     };
-    let mut source_refs: Vec<EpisodeSourceRef> =
-        serde_json::from_str(raw).unwrap_or_else(|error| {
-            tracing::warn!(
-                event_id = %event.id,
-                error = %error,
-                "ignoring malformed episode source_refs_json"
-            );
-            Vec::new()
-        });
-    source_refs.truncate(MAX_SOURCE_REFS);
-    source_refs
+    serde_json::from_str(raw).unwrap_or_else(|error| {
+        tracing::warn!(
+            event_id = %event.id,
+            error = %error,
+            "ignoring malformed episode source_refs_json"
+        );
+        Vec::new()
+    })
 }
 
 fn merge_windows(windows: Vec<Vec<StoredMessage>>) -> Vec<StoredMessage> {
@@ -1575,7 +1579,9 @@ mod tests {
         assert_eq!(mixed.mode, EventContextMode::SourceRefs);
         let ids: Vec<&str> = mixed.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["m-valid"]);
+        assert_eq!(mixed.omitted_source_refs, 0);
         assert_eq!(fourth.mode, EventContextMode::Approximate);
+        assert_eq!(fourth.omitted_source_refs, 1);
     }
 
     #[test]

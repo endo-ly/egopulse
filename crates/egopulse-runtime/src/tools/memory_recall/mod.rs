@@ -15,7 +15,8 @@ use egopulse_core::conversation::ConversationScope;
 use egopulse_core::error::StorageError;
 use egopulse_core::messages::ToolDefinition;
 use egopulse_storage::recall::{
-    EventContextMode, RecallEngine, RecallError, RecallSearchRequest, RecallSort, RecallSource,
+    DEFAULT_LIMIT, EventContextMode, MAX_LIMIT, MAX_RIPPLE, MIN_RIPPLE, RecallEngine, RecallError,
+    RecallSearchRequest, RecallSort, RecallSource,
 };
 use egopulse_storage::storage::{Database, EpisodeEventCertainty, EpisodeEventKind};
 
@@ -310,7 +311,7 @@ impl Tool for MemoryRecallTool {
                     },
                     "query": {
                         "type": "string",
-                        "description": "Keywords to search for (space-separated AND). Optional when filtering by date/kind/ripple."
+                        "description": "Keywords to search for (space-separated AND). For Japanese, separate short words with spaces (e.g. `京都 旅行`); a phrase without spaces only matches as an exact substring. Optional when filtering by date/kind/ripple."
                     },
                     "sources": {
                         "type": "array",
@@ -334,8 +335,8 @@ impl Tool for MemoryRecallTool {
                     },
                     "min_ripple": {
                         "type": "integer",
-                        "minimum": 1,
-                        "maximum": 5
+                        "minimum": MIN_RIPPLE,
+                        "maximum": MAX_RIPPLE
                     },
                     "certainty": {
                         "type": "array",
@@ -348,8 +349,8 @@ impl Tool for MemoryRecallTool {
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 30,
-                        "description": "Maximum results to return (default 10, max 30)."
+                        "maximum": MAX_LIMIT,
+                        "description": format!("Maximum results to return (default {DEFAULT_LIMIT}, max {MAX_LIMIT}).")
                     },
                     "event_id": {
                         "type": "string",
@@ -371,14 +372,14 @@ impl Tool for MemoryRecallTool {
                     "before": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 20,
-                        "description": "Messages to include before the target message (default 5)."
+                        "maximum": MAX_CONTEXT_WINDOW,
+                        "description": format!("Messages to include before the target message (default {DEFAULT_CONTEXT_WINDOW}, max {MAX_CONTEXT_WINDOW}).")
                     },
                     "after": {
                         "type": "integer",
                         "minimum": 0,
-                        "maximum": 20,
-                        "description": "Messages to include after the target message (default 5)."
+                        "maximum": MAX_CONTEXT_WINDOW,
+                        "description": format!("Messages to include after the target message (default {DEFAULT_CONTEXT_WINDOW}, max {MAX_CONTEXT_WINDOW}).")
                     }
                 }),
                 &[],
@@ -611,6 +612,76 @@ mod tests {
             definition.parameters["properties"]["sources"]["items"]["enum"],
             json!(["events", "rollups", "messages"])
         );
+    }
+
+    #[tokio::test]
+    async fn schema_bounds_match_the_constants_and_the_accepted_range() {
+        // Arrange
+        let fixture = Fixture::new();
+        insert_chat(&fixture.normal_db, 1, "agent-a", "private");
+        insert_message(
+            &fixture.normal_db,
+            MessageRow {
+                seq: Some(1),
+                ..MessageRow::default()
+            },
+        );
+        let tool = fixture.tool();
+        let context = fixture.context("agent-a");
+        let chat = json!({"op": "context", "chat_id": 1, "seq": 1});
+        let search = json!({"op": "search"});
+        let cases = [
+            (
+                "limit",
+                &search,
+                1,
+                MAX_LIMIT as i64,
+                Some(DEFAULT_LIMIT as i64),
+            ),
+            ("min_ripple", &search, MIN_RIPPLE, MAX_RIPPLE, None),
+            (
+                "before",
+                &chat,
+                0,
+                MAX_CONTEXT_WINDOW,
+                Some(DEFAULT_CONTEXT_WINDOW),
+            ),
+            (
+                "after",
+                &chat,
+                0,
+                MAX_CONTEXT_WINDOW,
+                Some(DEFAULT_CONTEXT_WINDOW),
+            ),
+        ];
+
+        // Act
+        let properties = tool.definition().parameters["properties"].clone();
+
+        // Assert
+        for (name, base, minimum, maximum, default) in cases {
+            let schema = &properties[name];
+            assert_eq!(schema["minimum"], minimum, "{name}");
+            assert_eq!(schema["maximum"], maximum, "{name}");
+            if let Some(default) = default {
+                let description = schema["description"].as_str().expect("description");
+                assert!(
+                    description.contains(&format!("(default {default}, max {maximum})")),
+                    "{name}: {description}"
+                );
+            }
+            for (value, accepted) in [
+                (minimum - 1, false),
+                (minimum, true),
+                (maximum, true),
+                (maximum + 1, false),
+            ] {
+                let mut input = base.clone();
+                input[name] = json!(value);
+                let result = run(&tool, &context, input).await;
+                assert_eq!(!result.is_error, accepted, "{name}={value}: {result:?}");
+            }
+        }
     }
 
     #[tokio::test]
@@ -1264,6 +1335,62 @@ mod tests {
         assert_eq!(details(&approximate)["mode"], "approximate");
         assert_eq!(recall_state(&fixture.normal_db, "evt-refs").0, 1);
         assert_eq!(recall_state(&fixture.normal_db, "evt-near").0, 1);
+    }
+
+    #[tokio::test]
+    async fn context_event_reports_how_many_source_refs_were_omitted() {
+        // Arrange
+        let fixture = Fixture::new();
+        insert_chat(&fixture.normal_db, 1, "agent-a", "private");
+        for index in 1..=5 {
+            insert_message(
+                &fixture.normal_db,
+                MessageRow {
+                    timestamp: format!("2026-01-01T00:00:0{index}Z"),
+                    id: format!("m{index}"),
+                    chat_id: 1,
+                    seq: Some(index),
+                    content: format!("message-{index}"),
+                    ..MessageRow::default()
+                },
+            );
+        }
+        for (id, ref_count) in [("evt-five", 5), ("evt-three", 3)] {
+            let refs: Vec<_> = (1..=ref_count)
+                .map(|index| json!({"chat_id": 1, "message_id": format!("m{index}")}))
+                .collect();
+            insert_event(
+                &fixture.normal_db,
+                EventRow {
+                    id: id.to_string(),
+                    source_refs_json: Some(json!(refs).to_string()),
+                    ..EventRow::default()
+                },
+            );
+        }
+        let tool = fixture.tool();
+        let context = fixture.context("agent-a");
+
+        // Act
+        let omitted = run(
+            &tool,
+            &context,
+            json!({"op": "context", "event_id": "evt-five", "before": 0, "after": 0}),
+        )
+        .await;
+        let complete = run(
+            &tool,
+            &context,
+            json!({"op": "context", "event_id": "evt-three", "before": 0, "after": 0}),
+        )
+        .await;
+
+        // Assert
+        assert!(omitted.content.contains("(+2 more)"), "{omitted:?}");
+        assert!(omitted.content.contains("message-3"));
+        assert!(!omitted.content.contains("message-4"));
+        assert!(!complete.is_error, "{complete:?}");
+        assert!(!complete.content.contains("more)"), "{complete:?}");
     }
 
     #[tokio::test]

@@ -817,21 +817,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn too_many_redirects() {
+    async fn follows_five_redirects_and_rejects_the_sixth() {
+        // Arrange
         let server = MockServer::start().await;
+        for remaining in 1..=6 {
+            Mock::given(method("GET"))
+                .and(path(format!("/hop/{remaining}")))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("location", format!("/hop/{}", remaining - 1)),
+                )
+                .mount(&server)
+                .await;
+        }
         Mock::given(method("GET"))
+            .and(path("/hop/0"))
             .respond_with(
-                ResponseTemplate::new(302).insert_header("location", server.uri().as_str()),
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain")
+                    .set_body_string("final content"),
             )
             .mount(&server)
             .await;
-
         let tool = make_tool(test_web_fetch_config());
 
-        let result = execute(&tool, json!({"url": server.uri()})).await;
+        // Act
+        let five = execute(&tool, json!({"url": format!("{}/hop/5", server.uri())})).await;
+        let six = execute(&tool, json!({"url": format!("{}/hop/6", server.uri())})).await;
 
-        assert!(result.is_error);
-        assert!(result.content.contains("too many redirects"));
+        // Assert
+        assert!(!five.is_error, "error: {}", five.content);
+        assert!(five.content.contains("final content"));
+        assert!(six.is_error);
+        assert!(six.content.contains("too many redirects"));
     }
 
     #[tokio::test]

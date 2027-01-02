@@ -2,6 +2,8 @@ use chrono::{DateTime, Utc};
 
 use crate::storage::SearchTokens;
 
+use super::query::{MAX_RIPPLE, MIN_RIPPLE};
+
 const SNIPPET_MAX_CHARS: usize = 400;
 const SNIPPET_LEAD_CHARS: usize = 80;
 
@@ -18,8 +20,6 @@ const MESSAGE_RECENCY_WEIGHT: f64 = 0.15;
 
 const RECENCY_DECAY_DAYS: f64 = 90.0;
 const SECONDS_PER_DAY: f64 = 86_400.0;
-const RIPPLE_MIN: f64 = 1.0;
-const RIPPLE_SPAN: f64 = 4.0;
 const LIKE_LEXICAL_SCORE: f64 = 0.5;
 
 pub(super) fn lexical_score(bm25: Option<f64>, tokens: &SearchTokens) -> f64 {
@@ -35,7 +35,7 @@ pub(super) fn lexical_score(bm25: Option<f64>, tokens: &SearchTokens) -> f64 {
 }
 
 fn ripple_norm(strength: i64) -> f64 {
-    (strength as f64 - RIPPLE_MIN) / RIPPLE_SPAN
+    (strength - MIN_RIPPLE) as f64 / (MAX_RIPPLE - MIN_RIPPLE) as f64
 }
 
 fn recency_norm(time: DateTime<Utc>, now: DateTime<Utc>) -> f64 {
@@ -166,6 +166,53 @@ mod tests {
         assert!(snippet.starts_with("漢字と絵文字😀"));
         assert!(snippet.ends_with('…'));
         assert_eq!(snippet.chars().count(), 400);
+    }
+
+    #[test]
+    fn score_weights_of_each_source_sum_to_one() {
+        // Arrange
+        let weights_by_source = [
+            (
+                "events",
+                vec![
+                    EVENT_LEXICAL_WEIGHT,
+                    EVENT_RIPPLE_WEIGHT,
+                    EVENT_RECENCY_WEIGHT,
+                ],
+            ),
+            (
+                "rollups",
+                vec![
+                    ROLLUP_LEXICAL_WEIGHT,
+                    ROLLUP_RIPPLE_WEIGHT,
+                    ROLLUP_RECENCY_WEIGHT,
+                ],
+            ),
+            (
+                "messages",
+                vec![MESSAGE_LEXICAL_WEIGHT, MESSAGE_RECENCY_WEIGHT],
+            ),
+        ];
+
+        for (source, weights) in weights_by_source {
+            // Act
+            let total: f64 = weights.iter().sum();
+
+            // Assert
+            assert!((total - 1.0).abs() <= 1e-12, "{source}: {total}");
+        }
+    }
+
+    #[test]
+    fn ripple_norm_maps_the_ripple_range_to_the_unit_interval() {
+        // Arrange
+        let (weakest, strongest) = (MIN_RIPPLE, MAX_RIPPLE);
+
+        // Act
+        let normalized = (ripple_norm(weakest), ripple_norm(strongest));
+
+        // Assert
+        assert_eq!(normalized, (0.0, 1.0));
     }
 
     #[test]

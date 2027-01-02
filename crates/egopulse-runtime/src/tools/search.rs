@@ -1,7 +1,7 @@
 //! 検索ツール群 — grep / find / ls。
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use std::{fs, io};
@@ -9,6 +9,7 @@ use std::{fs, io};
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
+use tokio::process::{Child, ChildStdout};
 use tokio::time::timeout;
 
 use egopulse_core::messages::ToolDefinition;
@@ -22,8 +23,17 @@ use super::{
     schema_object,
 };
 
-/// Upper bound for the number of results `find` schedules and returns.
-const MAX_FIND_LIMIT: usize = 10_000;
+/// Upper bound of the `limit` parameter shared by `grep`, `find` and `ls`.
+const MAX_RESULT_LIMIT: usize = 10_000;
+/// Lines read beyond `limit`, so that records hidden by the path policy do not
+/// crowd out visible ones.
+const GREP_FILTER_MARGIN_LINES: usize = 50;
+/// Upper bound of ripgrep stdout held in memory. Wider than the output limit
+/// because long lines are shortened after reading.
+const GREP_READ_MAX_BYTES: usize = DEFAULT_MAX_BYTES * 2;
+const RG_EXIT_NO_MATCH: i32 = 1;
+/// ripgrep exit code for an error, which may follow matches from other files.
+const RG_EXIT_ERROR: i32 = 2;
 
 /// 相対パスを working_dir 基準に解決し、絶対パスはそのまま通す。
 ///
@@ -41,57 +51,97 @@ pub(crate) fn resolve_workspace_path(
     Ok(resolved)
 }
 
-/// grep パターンの長さおよび括弧のネスト深さを検証する。
-///
-/// ReDoS（Regular Expression Denial of Service）攻撃を防止するため、
-/// パターン長は 1024 文字まで、開き括弧の連続ネスト深さは 10 までに制限する。
-fn validate_grep_pattern(pattern: &str, literal: bool) -> Result<(), String> {
-    const MAX_PATTERN_LEN: usize = 1024;
-    const MAX_NESTING_DEPTH: usize = 10;
-
-    let char_count = pattern.chars().count();
-    if char_count > MAX_PATTERN_LEN {
-        return Err(format!(
-            "Pattern too long: {char_count} chars (max {MAX_PATTERN_LEN}). Use a shorter pattern or enable literal mode."
-        ));
-    }
-
-    if !literal {
-        let mut depth = 0usize;
-        let mut in_char_class = false;
-        let mut escaped = false;
-        for ch in pattern.chars() {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match ch {
-                '\\' => escaped = true,
-                '[' if !in_char_class => in_char_class = true,
-                ']' if in_char_class => in_char_class = false,
-                '(' if !in_char_class => {
-                    depth += 1;
-                    if depth > MAX_NESTING_DEPTH {
-                        return Err(format!(
-                            "Pattern nesting too deep: exceeds {MAX_NESTING_DEPTH} levels. Simplify the pattern or enable literal mode."
-                        ));
-                    }
-                }
-                ')' if !in_char_class => {
-                    depth = depth.saturating_sub(1);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    Ok(())
+/// Clamps a requested result limit to `1..=MAX_RESULT_LIMIT`.
+fn resolve_limit(value: Option<u64>, default: usize) -> usize {
+    value
+        .map_or(default, |value| {
+            usize::try_from(value).unwrap_or(MAX_RESULT_LIMIT)
+        })
+        .clamp(1, MAX_RESULT_LIMIT)
 }
 
-/// タイムアウト時にプロセスグループへ SIGKILL を送信し、終了を待機する。
-async fn kill_on_timeout(child: &mut tokio::process::Child) {
-    super::kill_process_group(child);
-    let _ = child.wait().await;
+fn limit_schema(description: String) -> serde_json::Value {
+    json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_RESULT_LIMIT,
+        "description": description
+    })
+}
+
+/// Explains a reached limit, suggesting a larger one only while it is allowed.
+fn limit_reached_notice(limit: usize, unit: &str, refinement: &str) -> String {
+    if limit >= MAX_RESULT_LIMIT {
+        return format!("{limit} {unit} limit reached (maximum). To see the rest, {refinement}");
+    }
+    let next_limit = limit.saturating_mul(2).min(MAX_RESULT_LIMIT);
+    format!("{limit} {unit} limit reached. Use limit={next_limit} for more, or {refinement}")
+}
+
+struct GrepStdout {
+    /// Newline-terminated records only.
+    bytes: Vec<u8>,
+    /// Reading stopped at a cap before ripgrep finished its output.
+    exceeded: bool,
+}
+
+/// Reads ripgrep stdout until EOF, or until it holds more than `max_lines`
+/// lines or [`GREP_READ_MAX_BYTES`]. An unterminated final record is dropped.
+async fn read_grep_stdout(mut stdout: ChildStdout, max_lines: usize) -> io::Result<GrepStdout> {
+    let mut bytes = Vec::new();
+    let mut line_count = 0usize;
+    let mut exceeded = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = stdout.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+        line_count += chunk[..read].iter().filter(|&&byte| byte == b'\n').count();
+        if line_count > max_lines || bytes.len() > GREP_READ_MAX_BYTES {
+            exceeded = true;
+            break;
+        }
+    }
+    let complete_len = bytes
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |index| index + 1);
+    bytes.truncate(complete_len);
+    Ok(GrepStdout { bytes, exceeded })
+}
+
+struct GrepRun {
+    status: ExitStatus,
+    stdout: GrepStdout,
+    stderr: String,
+}
+
+/// Collects ripgrep output and reaps the process, killing its group as soon as
+/// a read cap is hit.
+async fn collect_grep_output(child: &mut Child, max_lines: usize) -> io::Result<GrepRun> {
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+        return Err(io::Error::other("ripgrep output is not piped"));
+    };
+    let read_and_reap = async {
+        let stdout = read_grep_stdout(stdout, max_lines).await?;
+        if stdout.exceeded {
+            super::kill_process_group(child);
+        }
+        let status = child.wait().await?;
+        Ok::<_, io::Error>((stdout, status))
+    };
+    let (outcome, stderr) = tokio::join!(
+        read_and_reap,
+        crate::speech::read_stderr_tail(stderr, crate::speech::STDERR_TAIL_BYTES)
+    );
+    let (stdout, status) = outcome?;
+    Ok(GrepRun {
+        status,
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
+    })
 }
 
 /// Searches file contents via ripgrep with regex/literal and context line support.
@@ -129,7 +179,7 @@ impl Tool for GrepTool {
         ToolDefinition {
             name: "grep".to_string(),
             description: format!(
-                "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to {DEFAULT_GREP_LIMIT} matches or {} (whichever is hit first). Long lines are truncated to {GREP_MAX_LINE_LENGTH} chars.",
+                "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to {DEFAULT_GREP_LIMIT} lines (matches plus context) or {} (whichever is hit first). Long lines are truncated to {GREP_MAX_LINE_LENGTH} chars.",
                 format_byte_limit(DEFAULT_MAX_BYTES)
             ),
             parameters: schema_object(
@@ -158,10 +208,9 @@ impl Tool for GrepTool {
                         "type": "integer",
                         "description": "Number of lines to show before and after each match (default: 0)"
                     },
-                    "limit": {
-                        "type": "integer",
-                        "description": format!("Maximum number of matches to return (default: {DEFAULT_GREP_LIMIT})")
-                    }
+                    "limit": limit_schema(format!(
+                        "Maximum number of output lines to return, counting matching lines and context lines together (default: {DEFAULT_GREP_LIMIT}, max: {MAX_RESULT_LIMIT})"
+                    ))
                 }),
                 &["pattern"],
             ),
@@ -196,9 +245,6 @@ impl Tool for GrepTool {
         };
         let pattern = &params.pattern;
         let literal = params.literal.unwrap_or(false);
-        if let Err(error) = validate_grep_pattern(pattern, literal) {
-            return ToolResult::error_with_kind(ToolErrorKind::InvalidInput, error);
-        }
         let requested_path = params.path.as_deref().unwrap_or(".");
         let resolved = match resolve_workspace_path(&self.workspace_dir, requested_path) {
             Ok(path) => path,
@@ -208,10 +254,7 @@ impl Tool for GrepTool {
             return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
         }
 
-        let limit = params
-            .limit
-            .map(|value| value.max(1) as usize)
-            .unwrap_or(DEFAULT_GREP_LIMIT);
+        let limit = resolve_limit(params.limit, DEFAULT_GREP_LIMIT);
         let ignore_case = params.ignore_case.unwrap_or(false);
         let context_lines = params.context.map(|value| value as usize).unwrap_or(0);
         let file_glob = params.glob.as_deref();
@@ -268,140 +311,114 @@ impl Tool for GrepTool {
             }
         };
 
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
-
-        let read_limit = limit;
-        let stdout_fut = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let mut line_count = 0usize;
-            let mut exceeded = false;
-            if let Some(ref mut stdout) = stdout_pipe {
-                let mut tmp = [0u8; 8192];
-                loop {
-                    match AsyncReadExt::read(stdout, &mut tmp).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&tmp[..n]);
-                            line_count += tmp[..n].iter().filter(|&&b| b == b'\n').count();
-                            if line_count > read_limit + 50 || buf.len() > DEFAULT_MAX_BYTES * 2 {
-                                exceeded = true;
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-            (buf, exceeded)
-        });
-        let stderr_fut = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(ref mut stderr) = stderr_pipe {
-                let _ = AsyncReadExt::read_to_end(stderr, &mut buf).await;
-            }
-            buf
-        });
-
-        let wait_result =
-            timeout(Duration::from_secs(DEFAULT_GREP_TIMEOUT_SECS), child.wait()).await;
-
-        match wait_result {
-            Ok(Ok(status)) => {
-                let (stdout_bytes, stdout_exceeded) = stdout_fut.await.unwrap_or_default();
-                let stderr_bytes = stderr_fut.await.unwrap_or_default();
-                if stdout_exceeded {
-                    let _ = child.start_kill();
-                }
-                let stdout = String::from_utf8_lossy(&stdout_bytes);
-                let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-
-                // rg reports "no match" as a silent exit code 1; a sandbox that
-                // fails to start rg exits with 1 and explains itself on stderr.
-                if status.code() == Some(1) && stderr.is_empty() {
-                    return ToolResult::success("No matches found".to_string());
-                }
-                if !status.success() {
-                    return ToolResult::error_with_kind(
-                        ToolErrorKind::ExitNonZero,
-                        if stderr.is_empty() {
-                            format!("ripgrep exited with code {}", status.code().unwrap_or(-1))
-                        } else {
-                            stderr
-                        },
-                    );
-                }
-
-                let mut lines_truncated = false;
-                let lines = parse_grep_records(&stdout, cwd, show_path)
-                    .into_iter()
-                    .filter(|record| {
-                        record.path.as_deref().is_none_or(|path| {
-                            self.policy
-                                .check(path, context, PathAccessMode::Read)
-                                .is_ok()
-                        })
-                    })
-                    .map(|record| {
-                        let (truncated, was_truncated) = truncate_grep_line(&record.display);
-                        lines_truncated |= was_truncated;
-                        truncated
-                    })
-                    .collect::<Vec<_>>();
-                let result_limit_reached = lines.len() > limit;
-                let limited = if result_limit_reached {
-                    lines[..limit].to_vec()
-                } else {
-                    lines
-                };
-                let mut notices = Vec::new();
-                if result_limit_reached {
-                    notices.push(format!(
-                        "{limit} matches limit reached. Use limit={} for more, or refine pattern",
-                        limit * 2
-                    ));
-                }
-                let raw_output = limited.join("\n");
-                let output_truncated =
-                    truncate_head(&raw_output, usize::MAX, DEFAULT_MAX_BYTES).truncated;
-                if output_truncated {
-                    notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
-                }
-                if lines_truncated {
-                    notices.push(format!(
-                        "Some lines truncated to {GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines"
-                    ));
-                }
-                finalize_listing_output(
-                    raw_output,
-                    notices,
-                    json!({
-                        "matchLimitReached": result_limit_reached.then_some(limit),
-                        "linesTruncated": lines_truncated
-                    }),
-                    Some("No matches found"),
-                )
-            }
+        let max_lines = limit.saturating_add(GREP_FILTER_MARGIN_LINES);
+        let outcome = timeout(
+            Duration::from_secs(DEFAULT_GREP_TIMEOUT_SECS),
+            collect_grep_output(&mut child, max_lines),
+        )
+        .await;
+        let GrepRun {
+            status,
+            stdout,
+            stderr,
+        } = match outcome {
+            Ok(Ok(run)) => run,
             Ok(Err(error)) => {
-                let _ = stdout_fut.await;
-                let _ = stderr_fut.await;
-                ToolResult::error_with_kind(
+                return ToolResult::error_with_kind(
                     ToolErrorKind::Upstream,
                     format!("Failed to run ripgrep: {error}"),
-                )
+                );
             }
             Err(_) => {
-                kill_on_timeout(&mut child).await;
-                let _ = stdout_fut.await;
-                let _ = stderr_fut.await;
-                ToolResult::error_with_kind(
+                super::kill_process_group(&mut child);
+                let _ = child.wait().await;
+                return ToolResult::error_with_kind(
                     ToolErrorKind::Timeout,
                     format!(
                         "Grep timed out after {DEFAULT_GREP_TIMEOUT_SECS}s. Try a simpler pattern or narrow the search path."
                     ),
-                )
+                );
             }
+        };
+
+        let mut lines_truncated = false;
+        let mut lines = parse_grep_records(&String::from_utf8_lossy(&stdout.bytes), cwd, show_path)
+            .into_iter()
+            .filter(|record| {
+                record.path.as_deref().is_none_or(|path| {
+                    self.policy
+                        .check(path, context, PathAccessMode::Read)
+                        .is_ok()
+                })
+            })
+            .map(|record| {
+                let (truncated, was_truncated) = truncate_grep_line(&record.display);
+                lines_truncated |= was_truncated;
+                truncated
+            })
+            .collect::<Vec<_>>();
+
+        // A search stopped at a read cap was killed, so its exit status says
+        // nothing about the matches collected before that.
+        let partially_failed =
+            status.code() == Some(RG_EXIT_ERROR) && (stdout.exceeded || !lines.is_empty());
+        if !stdout.exceeded && !status.success() && !partially_failed {
+            // rg reports "no match" as a silent exit code 1; a sandbox that
+            // fails to start rg exits with 1 and explains itself on stderr.
+            if status.code() == Some(RG_EXIT_NO_MATCH) && stderr.is_empty() {
+                return ToolResult::success("No matches found".to_string());
+            }
+            return ToolResult::error_with_kind(
+                ToolErrorKind::ExitNonZero,
+                if stderr.is_empty() {
+                    format!("ripgrep exited with code {}", status.code().unwrap_or(-1))
+                } else {
+                    stderr
+                },
+            );
         }
+
+        let result_limit_reached = lines.len() > limit;
+        lines.truncate(limit);
+        let raw_output = lines.join("\n");
+        let mut notices = Vec::new();
+        if result_limit_reached {
+            notices.push(limit_reached_notice(limit, "lines", "refine pattern"));
+        }
+        if truncate_head(&raw_output, usize::MAX, DEFAULT_MAX_BYTES).truncated {
+            notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
+        }
+        if stdout.exceeded {
+            notices.push(
+                "Search stopped early because of too much output; results are incomplete. Refine pattern or narrow path"
+                    .to_string(),
+            );
+        }
+        if lines_truncated {
+            notices.push(format!(
+                "Some lines truncated to {GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines"
+            ));
+        }
+        if partially_failed {
+            notices.push(if stderr.is_empty() {
+                "Warning: some paths could not be searched".to_string()
+            } else {
+                format!("Warning: some paths could not be searched: {stderr}")
+            });
+        }
+        finalize_listing_output(
+            raw_output,
+            notices,
+            json!({
+                "matchLimitReached": result_limit_reached.then_some(limit),
+                "linesTruncated": lines_truncated
+            }),
+            Some(if stdout.exceeded {
+                "No complete result line was collected"
+            } else {
+                "No matches found"
+            }),
+        )
     }
 }
 
@@ -453,10 +470,9 @@ impl Tool for FindTool {
                         "type": "string",
                         "description": "Directory to search in (default: current directory)"
                     },
-                    "limit": {
-                        "type": "integer",
-                        "description": format!("Maximum number of results (default: {DEFAULT_FIND_LIMIT})")
-                    }
+                    "limit": limit_schema(format!(
+                        "Maximum number of results (default: {DEFAULT_FIND_LIMIT}, max: {MAX_RESULT_LIMIT})"
+                    ))
                 }),
                 &["pattern"],
             ),
@@ -490,9 +506,7 @@ impl Tool for FindTool {
             return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason);
         }
 
-        let limit = params.limit.map_or(DEFAULT_FIND_LIMIT, |value| {
-            value.clamp(1, MAX_FIND_LIMIT as u64) as usize
-        });
+        let limit = resolve_limit(params.limit, DEFAULT_FIND_LIMIT);
         let search_dir = if resolved.is_dir() {
             resolved.clone()
         } else {
@@ -603,10 +617,7 @@ impl Tool for FindTool {
         }
         let mut notices = Vec::new();
         if result_limit_reached {
-            notices.push(format!(
-                "{limit} results limit reached. Use limit={} for more, or refine pattern",
-                limit * 2
-            ));
+            notices.push(limit_reached_notice(limit, "results", "refine pattern"));
         }
         let raw_output = results.join("\n");
         let output_truncated = truncate_head(&raw_output, usize::MAX, DEFAULT_MAX_BYTES).truncated;
@@ -698,10 +709,9 @@ impl Tool for LsTool {
                         "type": "string",
                         "description": "Directory to list (default: current directory)"
                     },
-                    "limit": {
-                        "type": "integer",
-                        "description": format!("Maximum number of entries to return (default: {DEFAULT_LS_LIMIT})")
-                    }
+                    "limit": limit_schema(format!(
+                        "Maximum number of entries to return (default: {DEFAULT_LS_LIMIT}, max: {MAX_RESULT_LIMIT})"
+                    ))
                 }),
                 &[],
             ),
@@ -734,10 +744,7 @@ impl Tool for LsTool {
             Ok(checked) => checked,
             Err(reason) => return ToolResult::error_with_kind(ToolErrorKind::GuardDenied, reason),
         };
-        let limit = params
-            .limit
-            .map(|value| value.max(1) as usize)
-            .unwrap_or(DEFAULT_LS_LIMIT);
+        let limit = resolve_limit(params.limit, DEFAULT_LS_LIMIT);
 
         let listed = tokio::task::spawn_blocking(move || checked.read_dir())
             .await
@@ -785,9 +792,10 @@ impl Tool for LsTool {
         let output_truncated = truncate_head(&raw_output, usize::MAX, DEFAULT_MAX_BYTES).truncated;
         let mut notices = Vec::new();
         if entry_limit_reached {
-            notices.push(format!(
-                "{limit} entries limit reached. Use limit={} for more",
-                limit * 2
+            notices.push(limit_reached_notice(
+                limit,
+                "entries",
+                "use find with a pattern",
             ));
         }
         if output_truncated {
@@ -1315,23 +1323,218 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn find_clamps_extreme_limit_without_overflow() {
+    async fn search_tools_clamp_extreme_limit_and_do_not_suggest_exceeding_it() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        let (policy, workspace) = test_policy(root);
-        std::fs::write(workspace.join("a.txt"), "a").expect("file");
+        let (policy, workspace) = test_policy(dir.path());
+        let many_files = workspace.join("many");
+        std::fs::create_dir_all(&many_files).expect("many dir");
+        for index in 0..=MAX_RESULT_LIMIT {
+            std::fs::write(many_files.join(index.to_string()), "").expect("file");
+        }
+        std::fs::write(
+            workspace.join("hits.txt"),
+            "x\n".repeat(MAX_RESULT_LIMIT + 1),
+        )
+        .expect("hits");
         let context = crate::test_support::test_tool_context();
-        let find = FindTool::new(workspace, policy, unsandboxed());
+        let grep = GrepTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let find = FindTool::new(workspace.clone(), policy.clone(), unsandboxed());
+        let ls = LsTool::new(workspace, policy);
 
         // Act
-        let result = find
-            .execute(json!({"pattern": "*.txt", "limit": u64::MAX}), &context)
+        let grep_result = grep
+            .execute(
+                json!({"pattern": "x", "path": "hits.txt", "limit": u64::MAX}),
+                &context,
+            )
+            .await;
+        let find_result = find
+            .execute(
+                json!({"pattern": "*", "path": "many", "limit": u64::MAX}),
+                &context,
+            )
+            .await;
+        let ls_result = ls
+            .execute(json!({"path": "many", "limit": u64::MAX}), &context)
+            .await;
+
+        // Assert
+        for (name, result) in [
+            ("grep", grep_result),
+            ("find", find_result),
+            ("ls", ls_result),
+        ] {
+            assert!(!result.is_error, "{name}: {}", result.content);
+            let (body, notice) = result.content.split_once("\n\n[").expect(name);
+            assert_eq!(body.lines().count(), MAX_RESULT_LIMIT, "{name}");
+            assert!(
+                notice.starts_with(&format!("{MAX_RESULT_LIMIT} ")),
+                "{name}: {notice}"
+            );
+            assert!(!notice.contains("limit="), "{name}: {notice}");
+        }
+    }
+
+    #[test]
+    fn limit_notice_caps_the_suggested_limit() {
+        // Arrange
+        let limit = MAX_RESULT_LIMIT - 1;
+
+        // Act
+        let notice = limit_reached_notice(limit, "results", "refine pattern");
+
+        // Assert
+        assert!(
+            notice.contains(&format!("Use limit={MAX_RESULT_LIMIT} for more")),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn search_tool_schemas_expose_the_limit_range() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (policy, workspace) = test_policy(dir.path());
+        let tools: [Box<dyn Tool>; 3] = [
+            Box::new(GrepTool::new(
+                workspace.clone(),
+                policy.clone(),
+                unsandboxed(),
+            )),
+            Box::new(FindTool::new(
+                workspace.clone(),
+                policy.clone(),
+                unsandboxed(),
+            )),
+            Box::new(LsTool::new(workspace, policy)),
+        ];
+
+        for tool in tools {
+            // Act
+            let definition = tool.definition();
+
+            // Assert
+            let limit = &definition.parameters["properties"]["limit"];
+            assert_eq!(limit["minimum"], 1, "{}", tool.name());
+            assert_eq!(limit["maximum"], MAX_RESULT_LIMIT, "{}", tool.name());
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_returns_collected_matches_when_one_file_exceeds_the_read_cap() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (policy, workspace) = test_policy(dir.path());
+        let line = format!("needle {}\n", "x".repeat(92));
+        std::fs::write(
+            workspace.join("big.txt"),
+            line.repeat(GREP_READ_MAX_BYTES * 5 / line.len()),
+        )
+        .expect("big file");
+        let context = crate::test_support::test_tool_context();
+        let grep = GrepTool::new(workspace, policy, unsandboxed());
+
+        // Act
+        let result = grep
+            .execute(
+                json!({"pattern": "needle", "path": "big.txt", "limit": MAX_RESULT_LIMIT}),
+                &context,
+            )
             .await;
 
         // Assert
         assert!(!result.is_error, "{}", result.content);
-        assert!(result.content.contains("a.txt"), "{}", result.content);
+        assert!(result.content.starts_with("1:needle x"));
+        assert!(!result.content.contains("No matches found"));
+        assert!(result.content.contains("Search stopped early"));
+    }
+
+    #[tokio::test]
+    async fn grep_reports_early_stop_when_shortened_lines_fit_the_output_limits() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (policy, workspace) = test_policy(dir.path());
+        let line = format!("needle {}\n", "x".repeat(3_000));
+        std::fs::write(
+            workspace.join("wide.txt"),
+            line.repeat(GREP_READ_MAX_BYTES * 2 / line.len()),
+        )
+        .expect("wide file");
+        let context = crate::test_support::test_tool_context();
+        let grep = GrepTool::new(workspace, policy, unsandboxed());
+
+        // Act
+        let result = grep
+            .execute(
+                json!({"pattern": "needle", "path": "wide.txt", "limit": 1_000}),
+                &context,
+            )
+            .await;
+
+        // Assert
+        assert!(!result.is_error, "{}", result.content);
+        let (body, notice) = result.content.split_once("\n\n[").expect("notice");
+        assert!(notice.contains("Search stopped early"), "{notice}");
+        assert!(!notice.contains("limit reached"), "{notice}");
+        assert!(
+            body.lines()
+                .all(|line| line.contains(":needle x") && line.ends_with("...")),
+            "incomplete record in output"
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_does_not_claim_no_matches_when_the_first_record_exceeds_the_read_cap() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (policy, workspace) = test_policy(dir.path());
+        std::fs::write(
+            workspace.join("minified.js"),
+            format!("needle{}", "x".repeat(GREP_READ_MAX_BYTES * 2)),
+        )
+        .expect("minified file");
+        let context = crate::test_support::test_tool_context();
+        let grep = GrepTool::new(workspace, policy, unsandboxed());
+
+        // Act
+        let result = grep.execute(json!({"pattern": "needle"}), &context).await;
+
+        // Assert
+        assert!(!result.is_error, "{}", result.content);
+        assert!(!result.content.contains("No matches found"));
+        assert!(result.content.contains("Search stopped early"));
+    }
+
+    #[tokio::test]
+    async fn grep_keeps_matches_and_warns_when_another_file_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (policy, workspace) = test_policy(dir.path());
+        std::fs::write(workspace.join("open.txt"), "needle-open\n").expect("open file");
+        let locked = workspace.join("locked.txt");
+        std::fs::write(&locked, "needle-locked\n").expect("locked file");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("permissions");
+        let context = crate::test_support::test_tool_context();
+        let grep = GrepTool::new(workspace, policy, unsandboxed());
+
+        // Act
+        let partial = grep.execute(json!({"pattern": "needle"}), &context).await;
+        let failed = grep.execute(json!({"pattern": "absent"}), &context).await;
+
+        // Assert
+        assert!(!partial.is_error, "{}", partial.content);
+        assert!(partial.content.contains("open.txt:1:needle-open"));
+        assert!(
+            partial.content.contains("some paths could not be searched")
+                && partial.content.contains("locked.txt"),
+            "{}",
+            partial.content
+        );
+        assert_eq!(failed.error_kind, Some(ToolErrorKind::ExitNonZero));
     }
 
     #[test]
