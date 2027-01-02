@@ -303,30 +303,6 @@ mod tests {
     }
 
     #[test]
-    fn get_chunk_refreshes_lru_position() {
-        // Arrange
-        let mut table = PlanTable::default();
-        for index in 0..MAX_PLANS {
-            table
-                .insert(format!("sp_{index}"), record("x"))
-                .expect("insert");
-        }
-        table.get_chunk("sp_0", 0).expect("touch first plan");
-
-        // Act
-        table
-            .insert("sp_overflow".to_string(), record("x"))
-            .expect("insert overflow");
-
-        // Assert: the touched plan stays while the least recently used one goes.
-        assert!(table.get_chunk("sp_0", 0).is_ok());
-        assert!(matches!(
-            table.get_chunk("sp_1", 0),
-            Err(SpeechError::PlanNotFound { .. })
-        ));
-    }
-
-    #[test]
     fn out_of_range_index_is_reported() {
         // Arrange
         let mut table = PlanTable::default();

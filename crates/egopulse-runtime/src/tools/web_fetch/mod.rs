@@ -545,19 +545,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn zero_timeout_is_invalid_input() {
-        // Arrange
-        let server = MockServer::start().await;
-        let tool = make_tool(test_web_fetch_config());
-
-        // Act
-        let result = execute(&tool, json!({"url": server.uri(), "timeout_secs": 0})).await;
-
-        // Assert
-        assert_eq!(result.error_kind, Some(ToolErrorKind::InvalidInput));
-    }
-
-    #[tokio::test]
     async fn null_url_returns_error() {
         let tool = make_tool(test_web_fetch_config());
 

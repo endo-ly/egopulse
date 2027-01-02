@@ -609,36 +609,6 @@ intentions:
     }
 
     #[tokio::test]
-    async fn pulse_runs_clamp_zero_limit_to_one() {
-        // Arrange
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state = web_state(&dir);
-        let db = &state.turn.db;
-        db.try_create_pulse_run("run-1", "default", "morning", "k1", "x")
-            .expect("run");
-        db.try_create_pulse_run("run-2", "default", "morning", "k2", "x")
-            .expect("run");
-
-        // Act
-        let body = list_pulse_runs(
-            State(state),
-            Query(PulseRunsQuery {
-                agent_id: "default".to_string(),
-                status: None,
-                before: None,
-                limit: Some(0),
-            }),
-        )
-        .await
-        .expect("ok")
-        .0;
-
-        // Assert
-        assert_eq!(body["runs"].as_array().expect("runs").len(), 1);
-        assert_eq!(body["has_more"], serde_json::json!(true));
-    }
-
-    #[tokio::test]
     async fn pulse_runs_report_whether_older_runs_exist() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");

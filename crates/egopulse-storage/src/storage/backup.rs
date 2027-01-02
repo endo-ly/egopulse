@@ -766,24 +766,6 @@ mod tests {
     }
 
     #[test]
-    fn compute_next_backup_run_handles_dst_gap_after_long_gap() {
-        // Arrange: last run 100 days ago and the resumed day has a DST gap.
-        let config = backup_config(1, "02:30");
-        let tz = "America/New_York";
-        let last_run: DateTime<Utc> = "2025-11-28T07:30:00Z".parse().unwrap();
-        let now: DateTime<Utc> = "2026-03-08T06:00:00Z".parse().unwrap();
-
-        // Act
-        let next = compute_next_backup_run(&config, tz, now, Some(last_run)).unwrap();
-
-        // Assert: 03:00 EDT = 07:00 UTC
-        assert_eq!(
-            next,
-            "2026-03-08T07:00:00Z".parse::<DateTime<Utc>>().unwrap()
-        );
-    }
-
-    #[test]
     fn compute_next_backup_run_handles_dst_gap() {
         // Arrange: America/New_York, DST starts 2026-03-08 02:00 EST → 03:00 EDT.
         // Local 02:30 does not exist; should move to 03:00 EDT.

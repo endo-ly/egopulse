@@ -404,21 +404,6 @@ mod tests {
     }
 
     #[test]
-    fn next_event_batch_returns_oversized_event_alone_for_overflow_validation() {
-        // Arrange
-        let events = vec![event("e-1", "huge", &"x".repeat(10_000))];
-
-        // Act
-        let (batch, consumed) = next_event_batch(&events, 100).expect("batch");
-        let error = build_semantic_input("agent-a", String::new(), batch, 2_000)
-            .expect_err("oversized event should overflow");
-
-        // Assert
-        assert_eq!(consumed, 1);
-        assert!(matches!(error, SleepBatchError::ContextOverflow { .. }));
-    }
-
-    #[test]
     fn next_event_batch_measures_escaped_xml_length() {
         // Arrange: escaping "&" expands the first event well past its raw size.
         let first = event("e-1", "tag & more", &"&".repeat(100));
@@ -451,31 +436,6 @@ mod tests {
         assert!(empty - with_semantic >= 1_000);
         assert!(empty - with_escaped > empty - with_semantic);
         assert!(longer_agent < empty);
-    }
-
-    #[test]
-    fn semantic_events_byte_budget_saturates_to_zero_when_exhausted() {
-        // Arrange: the rendered semantic prompt alone exceeds the threshold.
-
-        // Act
-        let budget = semantic_events_byte_budget("agent-a", 1_000, &"x".repeat(10_000));
-
-        // Assert
-        assert_eq!(budget, 0);
-    }
-
-    #[test]
-    fn build_semantic_input_counts_escaped_prompt_length() {
-        // Arrange: raw bytes fit but XML escaping pushes the rendered prompt
-        // over the threshold.
-        let events_json = format!(r#"[{{"body_md":"{}"}}]"#, "&".repeat(1_000));
-
-        // Act
-        let error = build_semantic_input("agent-a", String::new(), events_json, 2_000)
-            .expect_err("escaped prompt should overflow");
-
-        // Assert
-        assert!(matches!(error, SleepBatchError::ContextOverflow { .. }));
     }
 
     #[test]

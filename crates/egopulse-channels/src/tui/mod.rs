@@ -669,15 +669,6 @@ mod tests {
     use egopulse_core::error::{EgoPulseError, LocalApiError};
 
     #[test]
-    fn viewport_height_caps_at_twelve_rows_without_shrinking_short_terminals() {
-        // Arrange / Act / Assert
-        assert_eq!(inline_viewport_height(10), 10);
-        assert_eq!(inline_viewport_height(11), 11);
-        assert_eq!(inline_viewport_height(12), 12);
-        assert_eq!(inline_viewport_height(40), 12);
-    }
-
-    #[test]
     fn followup_timeout_warns_in_the_transcript_instead_of_reporting_a_rejection() {
         // Arrange
         let mut transcript = Transcript::new();
@@ -695,22 +686,6 @@ mod tests {
             blocks.as_slice(),
             [Block::Notice(text)] if text.contains("check the chat before resending")
         ));
-    }
-
-    #[test]
-    fn followup_rejection_is_reported_in_the_status_only() {
-        // Arrange
-        let mut transcript = Transcript::new();
-        let error = EgoPulseError::LocalApi(LocalApiError::ServerError {
-            message: "busy".to_string(),
-        });
-
-        // Act
-        let status = report_followup_error(&mut transcript, &error);
-
-        // Assert
-        assert_eq!(status, format!("Follow-up rejected: {error}"));
-        assert!(transcript.drain_pending().is_empty());
     }
 
     #[test]

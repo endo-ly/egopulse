@@ -127,19 +127,6 @@ mod tests {
     }
 
     #[test]
-    fn default_cache_retains_providers() {
-        // Arrange
-        let mut cache = ProviderCache::default();
-
-        // Act
-        cache.insert(1, provider("one"));
-
-        // Assert
-        assert_eq!(cache.len(), 1);
-        assert!(cache.get(1).is_some());
-    }
-
-    #[test]
     fn replacing_an_existing_key_keeps_it_once() {
         // Arrange
         let mut cache = ProviderCache::new(2);

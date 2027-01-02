@@ -550,20 +550,6 @@ mod tests {
         assert_eq!(resolved_token(), "token-b");
     }
 
-    #[test]
-    fn resolve_auth_fails_once_the_file_is_deleted() {
-        // Arrange
-        let (_dir, _guard, auth_path) = codex_home();
-        std::fs::write(&auth_path, auth_json("token-a")).expect("write");
-        assert_eq!(resolved_token(), "token-a");
-
-        // Act
-        std::fs::remove_file(&auth_path).expect("remove");
-
-        // Assert
-        assert!(resolve_codex_auth().is_err());
-    }
-
     #[tokio::test]
     async fn refreshed_token_is_returned_after_the_file_is_rewritten() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

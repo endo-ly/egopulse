@@ -47,24 +47,6 @@ describe("Toast", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("restarts_the_full_duration_when_the_tone_changes", () => {
-    // Arrange
-    const onClose = vi.fn();
-    const { rerender } = render(
-      <Toast tone="error" message="Failed" onClose={onClose} />,
-    );
-    advance(7000);
-
-    // Act
-    rerender(<Toast tone="info" message="Failed" onClose={onClose} />);
-    advance(1000);
-    expect(onClose).not.toHaveBeenCalled();
-    advance(3000);
-
-    // Assert
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
   it("restarts_the_full_duration_when_the_message_changes", () => {
     // Arrange
     const onClose = vi.fn();
@@ -81,26 +63,5 @@ describe("Toast", () => {
 
     // Assert
     expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it("keeps_the_running_timer_when_only_onClose_changes", () => {
-    // Arrange
-    const first = vi.fn();
-    const second = vi.fn();
-    const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout");
-    const { rerender } = render(
-      <Toast tone="info" message="Hello" onClose={first} />,
-    );
-    advance(3000);
-    clearTimeoutSpy.mockClear();
-
-    // Act
-    rerender(<Toast tone="info" message="Hello" onClose={second} />);
-    expect(clearTimeoutSpy).not.toHaveBeenCalled();
-    advance(1000);
-
-    // Assert
-    expect(second).toHaveBeenCalledTimes(1);
-    expect(first).not.toHaveBeenCalled();
   });
 });

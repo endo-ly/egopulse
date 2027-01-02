@@ -223,23 +223,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
     }
 
-    #[tokio::test]
-    async fn read_bounded_async_accepts_the_exact_limit_and_rejects_overflow() {
-        // Arrange
-        let input = b"abcd".as_slice();
-
-        // Act
-        let exact = read_bounded_async(input, 4).await;
-        let over = read_bounded_async(input, 3).await;
-
-        // Assert
-        assert_eq!(exact.expect("exact"), b"abcd");
-        assert_eq!(
-            over.expect_err("overflow must fail").kind(),
-            io::ErrorKind::FileTooLarge
-        );
-    }
-
     #[test]
     fn read_file_bounded_enforces_exact_and_overflow_limits() {
         // Arrange

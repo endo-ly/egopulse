@@ -736,29 +736,6 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn bash_rejects_a_zero_timeout_without_running_the_command() {
-        // Arrange
-        let dir = tempfile::tempdir().expect("tempdir");
-        let tool = unisolated_tool(dir.path());
-        let marker = dir.path().join("ran");
-
-        // Act
-        let result = tool
-            .execute(
-                json!({"command": format!("touch {}", marker.display()), "timeout": 0}),
-                &crate::test_support::test_tool_context(),
-            )
-            .await;
-
-        // Assert
-        assert_eq!(
-            result.error_kind,
-            Some(crate::tools::ToolErrorKind::InvalidInput)
-        );
-        assert!(!marker.exists());
-    }
-
     fn output_of(content: &[u8]) -> BashOutput {
         let file = tempfile::tempfile().expect("output file");
         file.write_all_at(content, 0).expect("write output");

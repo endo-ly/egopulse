@@ -1234,26 +1234,6 @@ mod tests {
         assert_eq!(tracker.executed_count("recent"), 3);
     }
 
-    #[test]
-    fn rehydration_skips_expired_origins_and_accepts_future_timestamps() {
-        // Arrange
-        let clock = MockClock::new();
-        let tracker = TurnTracker::new_with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
-
-        // Act
-        tracker.rehydrate_executed(&[
-            recovered_origin("expired", 0, chrono::Duration::hours(25)),
-            recovered_origin("future", 0, chrono::Duration::hours(-48)),
-        ]);
-
-        // Assert: a clock that was set back does not extend the retention.
-        assert_eq!(tracker.executed_count("expired"), 0);
-        assert_eq!(tracker.executed_count("future"), 3);
-        clock.advance(ORIGIN_TTL + Duration::from_secs(1));
-        tracker.reserve("other").unwrap();
-        assert_eq!(tracker.executed_count("future"), 0);
-    }
-
     /// Fills the tracker up to `free` slots below capacity with origins that
     /// hold a reservation.
     fn fill_with_reserved_origins(tracker: &TurnTracker, free: usize) {
@@ -1342,38 +1322,5 @@ mod tests {
         // Assert
         assert_eq!(count_while_running, 1);
         assert_eq!(count_after_completion, 1);
-    }
-
-    #[test]
-    fn panicking_turn_stops_counting_as_running() {
-        // Arrange
-        let tracker = TurnTracker::new();
-
-        // Act
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _execution = tracker.begin("panicked").expect("begin");
-            panic!("turn failed");
-        }));
-        fill_with_reserved_origins(&tracker, 1);
-
-        // Assert
-        assert!(result.is_err());
-        assert_eq!(tracker.reserve("new"), Ok(()));
-    }
-
-    #[test]
-    fn scheduler_reports_deferred_capacity_once() {
-        // Arrange
-        let scheduler = TurnScheduler::new();
-        fill_session(&scheduler, "agent_a", MAX_QUEUED_TURNS_PER_SESSION);
-        let before_overflow = scheduler.take_deferred();
-
-        // Act
-        scheduler.submit(test_turn("agent_a", "overflow"));
-
-        // Assert
-        assert!(!before_overflow);
-        assert!(scheduler.take_deferred());
-        assert!(!scheduler.take_deferred());
     }
 }

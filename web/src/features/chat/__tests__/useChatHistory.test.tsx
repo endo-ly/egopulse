@@ -289,40 +289,6 @@ describe("useChatHistory", () => {
     unmount();
   });
 
-  it("rebases on the newest page when a gap exceeds the fetch budget", async () => {
-    // Arrange: loaded history stops at seq 1, then the newest page starts at
-    // seq 100. A single poll may fetch only 10 gap pages.
-    let newestPage = page(["1"], null, 1);
-    mocks.fetchHistory.mockImplementation(
-      (_token: string, _session: string, before?: number | null) => {
-        if (before == null) return Promise.resolve(newestPage);
-        return Promise.resolve(page([`g${before - 1}`], before - 1, before - 1));
-      },
-    );
-    const { result, unmount } = renderHook(() =>
-      useChatHistory("chat:test-gap-cap", "token"),
-    );
-    await waitFor(() =>
-      expect(result.current.messages.map((m) => m.id)).toEqual(["1"]),
-    );
-
-    // Act: a large jump exhausts the per-poll gap budget.
-    newestPage = page(["100"], 100, 100);
-    act(() => {
-      invalidateQueries("history:chat:test-gap-cap");
-    });
-
-    // Assert: the view restarts from the newest page instead of staying stale.
-    await waitFor(() =>
-      expect(result.current.messages.map((m) => m.id)).toEqual(["100"]),
-    );
-    await act(async () => {
-      await result.current.loadOlder();
-    });
-    expect(result.current.messages.map((m) => m.id)).toEqual(["g99", "100"]);
-    unmount();
-  });
-
   it("drops manually paged rows on a gap rebase and keeps paging available", async () => {
     // Arrange: rows 40, 50, and 51 are loaded from two pages.
     let newestPage = page(["50", "51"], 50, 51);

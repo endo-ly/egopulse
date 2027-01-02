@@ -779,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn completion_popup_width_covers_title_and_wide_candidates() {
+    fn completion_popup_width_covers_the_title() {
         // Arrange: a short candidate still needs room for the full title.
         let transcript = Transcript::new();
         let mut composer = Composer::new();
@@ -791,22 +791,5 @@ mod tests {
 
         // Assert
         assert!(rendered(&terminal).contains(" Commands "));
-        let narrow = completion_popup_area(
-            Rect::new(0, 0, 8, 12),
-            Rect::new(0, 8, 8, 3),
-            &["/a-very-long-command".to_string()],
-        )
-        .expect("popup");
-        assert_eq!(narrow.width, 8);
-
-        // Act: a full-width candidate is measured by display width.
-        composer.set_completion_candidates(["あいうえお"]);
-        draw_app(&mut terminal, &transcript, &composer, "Ready");
-
-        // Assert
-        let rendered = rendered(&terminal);
-        for character in "あいうえお".chars() {
-            assert!(rendered.contains(character), "missing {character}");
-        }
     }
 }

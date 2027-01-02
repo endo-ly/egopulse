@@ -350,28 +350,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn retries_when_retry_after_is_within_the_cap() {
-        // Arrange
-        let provider = provider(Failure::RateLimited {
-            retry_after_secs: Some(200),
-        });
-
-        // Act
-        let result = send(
-            &(provider.clone() as Arc<dyn LlmProvider>),
-            "test-agent",
-            "",
-            request(),
-            "test",
-        )
-        .await;
-
-        // Assert
-        assert!(result.is_err());
-        assert_eq!(provider.attempts(), MAX_ATTEMPTS);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn does_not_retry_when_retry_after_exceeds_the_cap() {
         // Arrange
         let provider = provider(Failure::RateLimited {

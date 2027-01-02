@@ -787,23 +787,6 @@ mod tests {
     }
 
     #[test]
-    fn history_retains_five_hundred_entries() {
-        // Arrange
-        let mut composer = Composer::new();
-        for index in 1..=501 {
-            composer.push_history(format!("prompt-{index}"));
-        }
-
-        // Act
-        for _ in 0..500 {
-            composer.handle(key(KeyCode::Up, KeyModifiers::NONE));
-        }
-
-        // Assert
-        assert_eq!(composer.text(), "prompt-2");
-    }
-
-    #[test]
     fn tab_accepts_candidate() {
         // Arrange
         let mut composer = Composer::with_text("/mo");

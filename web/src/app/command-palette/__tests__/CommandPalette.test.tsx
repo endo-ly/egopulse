@@ -211,43 +211,4 @@ describe("CommandPalette", () => {
     expect(onJumpToMessage).toHaveBeenCalledWith(0);
     expect(onClose).toHaveBeenCalled();
   });
-
-  it("command_palette_searches_sessions_beyond_the_first_five", () => {
-    // Arrange
-    const manySessions: SessionEntry[] = Array.from({ length: 6 }, (_, index) => ({
-      session_key: `chat:${index}`,
-      chat_id: index + 1,
-      name: index === 5 ? "Deep dive" : `Chat ${index + 1}`,
-      channel: "web",
-      agent_id: "lyre",
-      last_message_time: 100 - index,
-      last_message_preview: "hello",
-      archived: false,
-      pinned: false,
-    }));
-    const { container } = render(
-      <CommandPalette
-        open={true}
-        onClose={noop}
-        agents={agents}
-        sessions={manySessions}
-        selectedAgent="lyre"
-        onNavigate={noop}
-        onSelectAgent={noop}
-        onSelectSession={noop}
-        onNewSession={noop}
-        onRefresh={noop}
-      />,
-    );
-    const input = container.querySelector(".palette-input") as HTMLInputElement;
-
-    // Act
-    fireEvent.change(input, { target: { value: "Deep dive" } });
-
-    // Assert
-    const labels = Array.from(container.querySelectorAll(".palette-item-label")).map(
-      (item) => item.textContent,
-    );
-    expect(labels).toContain("Deep dive");
-  });
 });

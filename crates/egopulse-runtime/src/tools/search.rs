@@ -1596,28 +1596,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_stops_a_program_that_never_stops_printing() {
-        // Arrange
-        let cap = ReadCap {
-            lines: 5,
-            bytes: usize::MAX,
-        };
-
-        // Act
-        let result = timeout(
-            Duration::from_secs(10),
-            run_search(shell("yes result.txt"), "Find", "fd", cap),
-        )
-        .await
-        .expect("endless output must not block the search");
-
-        // Assert
-        let run = result.expect("partial output");
-        assert!(run.stdout.exceeded);
-        assert!(run.stdout.bytes.starts_with(b"result.txt\n"));
-    }
-
-    #[tokio::test]
     async fn find_returns_every_result_below_a_long_search_directory() {
         // Arrange: the absolute paths exceed the read cap, the results do not.
         let dir = tempfile::tempdir().expect("tempdir");

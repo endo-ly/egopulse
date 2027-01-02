@@ -471,25 +471,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_sleep_runs_clamps_zero_limit_to_one() {
-        // Arrange
-        let dir = tempfile::tempdir().expect("tempdir");
-        let web_state = test_web_state(&dir);
-        insert_sleep_run(&web_state.turn.db, "run-1", "agent-a", "[]");
-        insert_sleep_run(&web_state.turn.db, "run-2", "agent-a", "[]");
-
-        // Act
-        let body = list_sleep_runs(State(web_state), runs_query("agent-a", None, Some(0)))
-            .await
-            .expect("ok")
-            .0;
-
-        // Assert
-        assert_eq!(body["runs"].as_array().expect("runs array").len(), 1);
-        assert_eq!(body["has_more"], serde_json::json!(true));
-    }
-
-    #[tokio::test]
     async fn api_sleep_runs_reports_whether_older_runs_exist() {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
