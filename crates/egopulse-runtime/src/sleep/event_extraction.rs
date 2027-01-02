@@ -14,8 +14,8 @@ use crate::llm::LlmProvider;
 use egopulse_core::messages::Message;
 use egopulse_core::util::text::truncate_by_chars;
 use egopulse_storage::storage::{
-    EpisodeEvent, EpisodeEventCertainty, EpisodeEventKind, EpisodeSourceRef, MessageKind,
-    SenderKind, StoredMessage,
+    EpisodeEvent, EpisodeEventCertainty, EpisodeEventKind, EpisodeSourceRef, MAX_RIPPLE,
+    MIN_RIPPLE, MessageKind, SenderKind, StoredMessage,
 };
 
 use super::SleepBatchError;
@@ -131,9 +131,9 @@ pub(crate) fn parse_extract_events_response(
             .get("ripple_strength")
             .and_then(|v| v.as_i64())
             .unwrap_or(3);
-        if !(1..=5).contains(&ripple_strength) {
+        if !(MIN_RIPPLE..=MAX_RIPPLE).contains(&ripple_strength) {
             return Err(SleepBatchError::ParseFailed(format!(
-                "events[{i}]: ripple_strength must be 1-5, got {ripple_strength}"
+                "events[{i}]: ripple_strength must be {MIN_RIPPLE}-{MAX_RIPPLE}, got {ripple_strength}"
             )));
         }
 

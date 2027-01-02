@@ -1,22 +1,31 @@
 //! LLM response normalization, JSON extraction, and prompt sizing utilities.
 
+use crate::llm::tokens::tokens_to_utf8_bytes;
+
 /// Fraction of the context window a sleep LLM call may occupy.
-pub(super) const SLEEP_BATCH_OVERFLOW_RATIO: f64 = 0.80;
-const MAX_SLEEP_CHUNK_SESSION_TOKENS: usize = 12_000;
-const MIN_SLEEP_CHUNK_SESSION_TOKENS: usize = 4_000;
+const SLEEP_BATCH_OVERFLOW_RATIO: f64 = 0.80;
+
+/// Upper bound on the session tokens in one sleep prompt chunk.
+///
+/// It stays below the default 16K output limit while leaving enough session
+/// text for the model to extract events reliably.
+pub(super) const MAX_SLEEP_CHUNK_SESSION_TOKENS: usize = 12_000;
+
+/// Token ceiling for a sleep prompt from the model's context window.
+pub(super) fn sleep_context_threshold(context_window_tokens: usize) -> usize {
+    (context_window_tokens as f64 * SLEEP_BATCH_OVERFLOW_RATIO) as usize
+}
 
 /// Token budget for one sleep prompt chunk.
 fn chunk_token_budget(context_window_tokens: usize) -> usize {
-    let threshold = (context_window_tokens as f64 * SLEEP_BATCH_OVERFLOW_RATIO) as usize;
-    threshold.saturating_div(3).clamp(
-        MIN_SLEEP_CHUNK_SESSION_TOKENS,
-        MAX_SLEEP_CHUNK_SESSION_TOKENS,
-    )
+    sleep_context_threshold(context_window_tokens)
+        .saturating_div(3)
+        .min(MAX_SLEEP_CHUNK_SESSION_TOKENS)
 }
 
 /// UTF-8 byte budget for one sleep prompt chunk derived from the token budget.
 pub(super) fn chunk_byte_budget(context_window_tokens: usize) -> usize {
-    crate::llm::tokens::tokens_to_utf8_bytes(chunk_token_budget(context_window_tokens))
+    tokens_to_utf8_bytes(chunk_token_budget(context_window_tokens))
 }
 
 /// Normalizes a raw LLM response into a string that is more likely to parse as JSON.

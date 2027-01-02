@@ -89,7 +89,7 @@ Markdown、コードブロック、説明文、余計なキーは一切出力し
 
 summary_md は Markdown bullet のみ。各 bullet の先頭に `[kind]` タグを付ける。
 
-**summary_md は全体で 8,000 文字以内。**
+**summary_md は全体で {SUMMARY_MD_TARGET_CHARS} 文字以内。**
 
 ### 週要約
 

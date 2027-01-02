@@ -18,9 +18,9 @@ use egopulse_core::error::{EgoPulseError, StartupRecoveryError};
 use egopulse_core::messages::Message;
 use egopulse_storage::memory::{MemoryBundle, MemoryError};
 use egopulse_storage::storage::{
-    AgentSessionInfo, CheckpointSourceKind, Database, EpisodeEvent, MemoryFile, MemorySnapshot,
-    RollupGranularity, SleepRun, SleepRunStatus, SleepRunTrigger, SleepStepCheckpoint,
-    SleepStepName, SleepStepResult, SleepStepStatus, call_blocking,
+    AgentSessionInfo, CheckpointSourceKind, Database, EpisodeEvent, MAX_RIPPLE, MIN_RIPPLE,
+    MemoryFile, MemorySnapshot, RollupGranularity, SleepRun, SleepRunStatus, SleepRunTrigger,
+    SleepStepCheckpoint, SleepStepName, SleepStepResult, SleepStepStatus, call_blocking,
 };
 
 use super::SleepBatchError;
@@ -32,7 +32,10 @@ use super::semantic_update;
 
 /// Threshold (≤ 64) at which sleep is skipped due to too few new messages.
 pub const SKIP_THRESHOLD: i64 = 64;
-/// Maximum number of source sessions included in sleep input.
+/// Maximum number of source sessions processed in one sleep run.
+///
+/// Bounds the night's LLM and I/O work. Sessions beyond this limit stay
+/// pending and are picked up in later runs in FIFO order.
 const MAX_SOURCE_SESSIONS: usize = 20;
 /// Number of trailing messages kept in `sessions.messages_json` after a sleep
 /// batch clears the conversation buffer. The `messages` table retains
@@ -448,9 +451,13 @@ fn rollup_retry_guard(failures: &[event_rollup::RollupOutputFailure]) -> (String
         format!(
             "Your previous response contained rollups that failed validation:\n{details}\n\
              Rewrite the entire response as raw JSON only. For every rollup, summary_md must be \
-             at most {} characters. Use only requested period_key values. summary_md must not \
-             contain evt_ IDs. max_ripple must be 1-5. event_count must be >= 0.",
+             at most {} characters (target {} characters). Use only requested period_key values. \
+             summary_md must not contain evt_ IDs. max_ripple must be {}-{}. \
+             event_count must be >= 0.",
+            event_rollup::SUMMARY_MD_MAX_CHARS,
             event_rollup::SUMMARY_MD_TARGET_CHARS,
+            MIN_RIPPLE,
+            MAX_RIPPLE,
         ),
         !has_length_failure,
     )
@@ -1029,7 +1036,17 @@ async fn run_episodic_update_step(
     let tz_chrono: chrono_tz::Tz = tz_str.parse().unwrap_or(chrono_tz::UTC);
     let tz = resolve_fixed_offset(&tz_str);
     let now = chrono::Utc::now().with_timezone(&tz);
-    let cw = event_rollup::current_week(now, tz_chrono);
+    let Some(cw) = event_rollup::current_week(now, tz_chrono) else {
+        let error = SleepBatchError::Internal("could not resolve current week period".to_string());
+        finish_step_failed(
+            db,
+            &ctx.run_id,
+            SleepStepName::EpisodicUpdate,
+            error.to_string(),
+        )
+        .await;
+        return Ok(None);
+    };
     let cw_start = cw.period_start.to_rfc3339();
     let cw_end = cw.period_end_exclusive.to_rfc3339();
 
@@ -1493,16 +1510,36 @@ async fn run_semantic_update_step(
         return Ok(());
     }
 
-    let max_bytes = chunk_byte_budget(ctx.context_tokens);
-    let batches = semantic_update::build_event_batches(&events, max_bytes);
-    let total_batches = batches.len();
     let mut working = ctx.candidate_memory.semantic.clone();
+    let mut remaining = events.as_slice();
+    let mut batch_index = 1usize;
     let mut total_input: i64 = 0;
     let mut total_output: i64 = 0;
     let mut step_failed = false;
     let mut error_msg = None;
 
-    for (index, events_json) in batches.into_iter().enumerate() {
+    while !remaining.is_empty() {
+        let max_bytes =
+            semantic_update::semantic_events_byte_budget(agent_id, ctx.context_tokens, &working);
+        if max_bytes == 0 {
+            let error = SleepBatchError::ContextOverflow {
+                agent_id: agent_id.to_string(),
+            };
+            warn!(error = %error, "semantic update: no context budget left for events");
+            step_failed = true;
+            error_msg = Some(error.to_string());
+            break;
+        }
+        let Some((events_json, consumed)) = semantic_update::next_event_batch(remaining, max_bytes)
+        else {
+            let error = SleepBatchError::Internal(
+                "semantic update produced an empty event batch".to_string(),
+            );
+            warn!(error = %error, "semantic update failed");
+            step_failed = true;
+            error_msg = Some(error.to_string());
+            break;
+        };
         let input = match semantic_update::build_semantic_input(
             agent_id,
             working.clone(),
@@ -1522,8 +1559,7 @@ async fn run_semantic_update_step(
             &ctx.provider,
             agent_id,
             &system_prompt,
-            index + 1,
-            total_batches,
+            batch_index,
         )
         .await
         {
@@ -1531,6 +1567,8 @@ async fn run_semantic_update_step(
                 total_input = total_input.saturating_add(inp);
                 total_output = total_output.saturating_add(out);
                 working = semantic;
+                remaining = &remaining[consumed..];
+                batch_index += 1;
             }
             Err(error) => {
                 warn!(error = %error, "semantic update failed");
@@ -2290,6 +2328,16 @@ mod tests {
     }
 
     fn insert_episode_event(db: &Database, agent_id: &str, id: &str, encoded_at: &str) {
+        insert_episode_event_with_body(db, agent_id, id, "body", encoded_at);
+    }
+
+    fn insert_episode_event_with_body(
+        db: &Database,
+        agent_id: &str,
+        id: &str,
+        body_md: &str,
+        encoded_at: &str,
+    ) {
         let conn = egopulse_storage::test_support::connection(db).expect("pool");
         conn.execute(
             "INSERT INTO episode_events
@@ -2297,7 +2345,7 @@ mod tests {
                  ripple_strength, certainty, sleep_run_id, source_refs_json,
                  created_at, updated_at)
              VALUES (?1, ?2, ?3, ?3, 'insight', ?4, ?5, 3, 'stated', 'backfill', NULL, ?3, ?3)",
-            rusqlite::params![id, agent_id, encoded_at, format!("event {id}"), "body"],
+            rusqlite::params![id, agent_id, encoded_at, format!("event {id}"), body_md],
         )
         .expect("insert episode event");
     }
@@ -4072,6 +4120,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn semantic_update_recalculates_budget_after_memory_grows() {
+        // Arrange: a small context window and eight equal-sized events that
+        // require multiple batches. The first response grows semantic.md, so
+        // later batches must shrink to the remaining budget.
+        let (db, dir) = test_db();
+        for index in 0..8 {
+            insert_episode_event_with_body(
+                &db,
+                "test-agent",
+                &format!("backfill-{index}"),
+                &"x".repeat(350),
+                &format!("2026-01-01T00:00:{:02}Z", index + 1),
+            );
+        }
+        let grown = format!("# Semantic\n{}", "s".repeat(1_300));
+        let provider = Arc::new(ScenarioProvider::new(
+            r#"{"events":[]}"#.to_string(),
+            vec![semantic_response(&grown); 8],
+        ));
+        let mut config = egopulse_core::test_support::test_config(&dir.path().to_string_lossy());
+        config
+            .providers
+            .get_mut(&egopulse_core::config::ProviderId::new("openai"))
+            .expect("openai provider")
+            .models
+            .get_mut("gpt-4o-mini")
+            .expect("model")
+            .context_window_tokens = Some(2_000);
+        let state = crate::test_support::build_state_with_config(
+            config,
+            Some(provider.clone()),
+            None,
+            Some(Arc::new(db)),
+            None,
+        );
+
+        // Act
+        run_sleep_batch(&state, Some("test-agent"), SleepRunTrigger::Manual)
+            .await
+            .expect("batch");
+
+        // Assert
+        let runs = state
+            .db
+            .list_sleep_runs("test-agent", &[], None, 10)
+            .expect("list");
+        assert_eq!(runs[0].status, SleepRunStatus::Success);
+        let steps = state.db.list_sleep_run_steps(&runs[0].id).expect("steps");
+        let semantic = steps
+            .iter()
+            .find(|step| step.step_name == SleepStepName::SemanticUpdate)
+            .expect("semantic step");
+        assert_eq!(semantic.status, SleepStepStatus::Success);
+        let prompts = provider.semantic_prompts();
+        assert!(prompts.len() >= 2, "events must span multiple batches");
+        for index in 0..8 {
+            let title = format!("event backfill-{index}");
+            let occurrences: usize = prompts
+                .iter()
+                .map(|prompt| prompt.matches(&title).count())
+                .sum();
+            assert_eq!(occurrences, 1, "{title} must appear in exactly one batch");
+        }
+        let checkpoint = state
+            .db
+            .get_sleep_checkpoint(
+                "test-agent",
+                SleepStepName::SemanticUpdate,
+                CheckpointSourceKind::EpisodeEvents,
+                "test-agent",
+            )
+            .expect("checkpoint")
+            .expect("checkpoint exists");
+        assert_eq!(checkpoint.cursor_id, "backfill-7");
+    }
+
+    #[tokio::test]
+    async fn semantic_update_fails_without_llm_when_semantic_exceeds_budget() {
+        // Arrange: a small context window where the existing semantic.md plus
+        // the rendered prompt exceeds the sleep threshold.
+        let (db, dir) = test_db();
+        insert_episode_event(&db, "test-agent", "backfill-e1", "2026-01-01T00:00:01Z");
+        let memory_dir = dir.path().join("agents").join("test-agent").join("memory");
+        std::fs::create_dir_all(&memory_dir).expect("memory dir");
+        std::fs::write(memory_dir.join("semantic.md"), "x".repeat(3_000)).expect("base semantic");
+        let mut config = egopulse_core::test_support::test_config(&dir.path().to_string_lossy());
+        config
+            .providers
+            .get_mut(&egopulse_core::config::ProviderId::new("openai"))
+            .expect("openai provider")
+            .models
+            .get_mut("gpt-4o-mini")
+            .expect("model")
+            .context_window_tokens = Some(2_000);
+        let provider = Arc::new(ScenarioProvider::new(
+            r#"{"events":[]}"#.to_string(),
+            vec![semantic_response("# Semantic")],
+        ));
+        let state = crate::test_support::build_state_with_config(
+            config,
+            Some(provider.clone()),
+            None,
+            Some(Arc::new(db)),
+            None,
+        );
+
+        // Act
+        run_sleep_batch(&state, Some("test-agent"), SleepRunTrigger::Manual)
+            .await
+            .expect("batch");
+
+        // Assert
+        assert_eq!(provider.semantic_calls(), 0);
+        let runs = state
+            .db
+            .list_sleep_runs("test-agent", &[], None, 10)
+            .expect("list");
+        let steps = state.db.list_sleep_run_steps(&runs[0].id).expect("steps");
+        let semantic = steps
+            .iter()
+            .find(|step| step.step_name == SleepStepName::SemanticUpdate)
+            .expect("semantic step");
+        assert_eq!(semantic.status, SleepStepStatus::Failed);
+        assert!(
+            semantic
+                .error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("context overflow")),
+            "unexpected error: {:?}",
+            semantic.error_message
+        );
+    }
+
+    #[tokio::test]
     async fn semantic_update_carries_memory_across_batches() {
         // Arrange
         let (db, dir) = test_db();
@@ -4961,9 +5143,9 @@ mod tests {
             granularity: Some("week".to_string()),
             period_key: Some(period_key.to_string()),
             error: event_rollup::RollupOutputError::Length {
-                actual_chars: 8_001,
-                actual_bytes: 24_003,
-                max_chars: event_rollup::SUMMARY_MD_TARGET_CHARS,
+                actual_chars: 12_001,
+                actual_bytes: 36_003,
+                max_chars: event_rollup::SUMMARY_MD_MAX_CHARS,
             },
         }
     }
@@ -5002,10 +5184,15 @@ mod tests {
 
     #[test]
     fn length_retry_guard_uses_chars_only() {
+        // Arrange / Act
         let (guard, include_previous) = rollup_retry_guard(&[length_failure("2026-W22")]);
+
+        // Assert
         assert!(!include_previous);
-        assert!(guard.contains("8000"));
         assert!(guard.contains("2026-W22"));
+        assert!(guard.contains("12001"));
+        assert!(guard.contains("12000"));
+        assert!(guard.contains("8000"));
         assert!(!guard.contains("bytes"));
     }
 

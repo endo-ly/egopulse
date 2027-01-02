@@ -32,7 +32,7 @@ pub enum SleepBatchError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("chunk budget too small for {context}: {budget} chars")]
+    #[error("chunk budget too small for {context}: {budget} bytes")]
     ChunkBudgetTooSmall {
         context: &'static str,
         budget: usize,
