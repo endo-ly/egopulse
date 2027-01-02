@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use egopulse_core::config::SafePathId;
+use egopulse_core::util::fs::read_optional_to_string_bounded;
 
 use super::MAX_PROMPT_FILE_BYTES;
 
@@ -265,7 +266,9 @@ impl SoulAgentsLoader {
         }
 
         let canonical = content.trim();
-        if canonical.len() > MAX_PROMPT_FILE_BYTES {
+        // The written file also holds a trailing newline, and a file over the
+        // limit could not be read back.
+        if canonical.len() >= MAX_PROMPT_FILE_BYTES {
             return Err(PromptFileWriteError::TooLarge);
         }
 
@@ -327,13 +330,19 @@ impl SoulAgentsLoader {
     }
 }
 
+/// Reads trimmed content for prompt construction. An unreadable file is logged
+/// and treated as absent so it cannot block the turn.
 fn read_trimmed(path: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
+    match read_trimmed_optional(path) {
+        Ok(content) => content,
+        Err(error) => {
+            tracing::warn!(
+                path = %path.display(),
+                kind = ?error.kind(),
+                "skipping unreadable prompt file"
+            );
+            None
+        }
     }
 }
 
@@ -342,12 +351,18 @@ fn read_trimmed(path: &Path) -> Option<String> {
 /// Unlike [`read_trimmed`], anything except "not found" is an error. Treating
 /// an unreadable file as empty would let a save overwrite content that could
 /// not be read.
-fn read_trimmed_strict(path: &Path) -> io::Result<Option<String>> {
-    let Some(content) = egopulse_core::util::fs::read_optional_to_string(path)? else {
-        return Ok(None);
-    };
-    let trimmed = content.trim();
-    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+fn read_trimmed_strict(path: &Path) -> Result<Option<String>, PromptFileWriteError> {
+    read_trimmed_optional(path).map_err(|error| match error.kind() {
+        io::ErrorKind::FileTooLarge => PromptFileWriteError::TooLarge,
+        _ => PromptFileWriteError::Io(error),
+    })
+}
+
+fn read_trimmed_optional(path: &Path) -> io::Result<Option<String>> {
+    let content = read_optional_to_string_bounded(path, MAX_PROMPT_FILE_BYTES as u64)?;
+    Ok(content
+        .map(|content| content.trim().to_string())
+        .filter(|trimmed| !trimmed.is_empty()))
 }
 
 /// Hash of the canonical (trimmed) content. `None` and an empty file share the
@@ -959,7 +974,7 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().unwrap();
         let loader = make_loader(dir.path());
-        let content = "a".repeat(MAX_PROMPT_FILE_BYTES + 1);
+        let content = "a".repeat(MAX_PROMPT_FILE_BYTES);
 
         // Act
         let result = loader.write_prompt_file(
@@ -973,6 +988,53 @@ mod tests {
         // Assert
         assert!(matches!(result, Err(PromptFileWriteError::TooLarge)));
         assert!(!dir.path().join("agents/alice/SOUL.md").exists());
+    }
+
+    #[test]
+    fn largest_accepted_prompt_file_is_readable_after_writing() {
+        // Arrange
+        let dir = tempfile::tempdir().unwrap();
+        let loader = make_loader(dir.path());
+        let content = "a".repeat(MAX_PROMPT_FILE_BYTES - 1);
+
+        // Act
+        loader
+            .write_prompt_file(
+                "alice",
+                PromptFileKind::Soul,
+                PromptFileScope::Agent,
+                &content,
+                &prompt_content_hash(None),
+            )
+            .expect("write");
+
+        // Assert
+        assert_eq!(loader.load_soul(Some("alice")), Some(content));
+    }
+
+    #[test]
+    fn oversized_prompt_file_on_disk_is_neither_injected_nor_overwritten() {
+        // Arrange
+        let dir = tempfile::tempdir().unwrap();
+        let loader = make_loader(dir.path());
+        let path = dir.path().join("agents/alice/SOUL.md");
+        let original = "a".repeat(MAX_PROMPT_FILE_BYTES + 1);
+        write_file(&path, &original);
+
+        // Act
+        let loaded = loader.load_soul(Some("alice"));
+        let written = loader.write_prompt_file(
+            "alice",
+            PromptFileKind::Soul,
+            PromptFileScope::Agent,
+            "replacement",
+            &prompt_content_hash(None),
+        );
+
+        // Assert
+        assert_eq!(loaded, None);
+        assert!(matches!(written, Err(PromptFileWriteError::TooLarge)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 
     #[test]

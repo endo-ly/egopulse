@@ -3879,6 +3879,42 @@ channels:
 
 #[test]
 #[serial]
+fn config_sources_over_the_size_limit_are_rejected() {
+    // Arrange: a valid config, then one oversized source at a time.
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let _home = EnvVarGuard::set("HOME", temp_dir.path());
+    let yaml = "default_provider: local\nproviders:\n  local:\n    label: Local\n    base_url: http://127.0.0.1:1234/v1\n    default_model: test\n";
+    let padding = format!("#{}\n", "a".repeat(super::MAX_CONFIG_FILE_BYTES as usize));
+    let config_path = temp_dir.path().join("egopulse.config.yaml");
+    let dotenv_path = temp_dir.path().join(".env");
+    let is_too_large = |error: ConfigError| {
+        matches!(
+            error,
+            ConfigError::ConfigReadFailed { source, .. }
+                if source.kind() == std::io::ErrorKind::FileTooLarge
+        )
+    };
+    std::fs::write(&config_path, yaml).expect("write config");
+    super::manager::source_fingerprint(&config_path).expect("sources within the limit");
+
+    // Act
+    std::fs::write(&dotenv_path, &padding).expect("write dotenv");
+    let dotenv_fingerprint = super::manager::source_fingerprint(&config_path);
+    std::fs::remove_file(&dotenv_path).expect("remove dotenv");
+    std::fs::write(&config_path, format!("{yaml}{padding}")).expect("write config");
+    let yaml_fingerprint = super::manager::source_fingerprint(&config_path);
+    let loaded = Config::load_allow_missing_api_key(Some(&config_path));
+    let state_root = super::resolve_state_root(Some(&config_path));
+
+    // Assert
+    assert!(is_too_large(dotenv_fingerprint.expect_err("dotenv")));
+    assert!(is_too_large(yaml_fingerprint.expect_err("yaml")));
+    assert!(is_too_large(loaded.expect_err("load")));
+    assert!(is_too_large(state_root.expect_err("state root")));
+}
+
+#[test]
+#[serial]
 fn resolve_model_instructions_rejects_file_exceeding_size_limit() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let _home = EnvVarGuard::set("HOME", temp_dir.path());

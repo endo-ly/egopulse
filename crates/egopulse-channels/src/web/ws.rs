@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc};
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -51,8 +51,19 @@ struct AssistantDiscardedData {
 
 const PROTOCOL_VERSION: u64 = 2;
 const MAX_WS_CONNECTIONS: usize = 64;
-const MAX_WS_TEXT_BYTES: usize = 64 * 1024;
+/// Transport limit for one frame. It matches the default HTTP body limit and
+/// stays above the chat message limit, so an oversized message is answered with
+/// an error instead of a dropped connection.
+const MAX_WS_FRAME_BYTES: usize = 2 * 1024 * 1024;
+/// Time an unauthenticated connection may stay open, counted from the upgrade.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Outbound frames queued per connection before senders wait for the client.
+/// Holds a full run replay (`RUN_HISTORY_LIMIT`).
+const WS_OUTBOUND_CAPACITY: usize = 512;
+/// Time the client may take to accept one frame before it is disconnected.
+const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+type SendResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
@@ -217,10 +228,12 @@ struct SessionUpdatedPayload {
 }
 
 struct SocketRequestContext<'a> {
-    tx: &'a mpsc::UnboundedSender<Message>,
+    tx: &'a mpsc::Sender<Message>,
     connected: &'a AtomicBool,
     conn_id: &'a str,
     forwarded_runs: &'a Arc<Mutex<HashSet<String>>>,
+    /// Cancelled when the connection ends; cancelling it closes the connection.
+    connection_cancel: &'a CancellationToken,
 }
 
 /// Upgrades an authenticated request into the web gateway WebSocket.
@@ -238,80 +251,106 @@ pub(super) async fn ws_handler(
             .into_response();
     }
 
-    if state
-        .active_ws_connections
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-            (current < MAX_WS_CONNECTIONS).then_some(current + 1)
-        })
-        .is_err()
-    {
+    let Some(permit) = ConnectionPermit::try_acquire(&state.active_ws_connections) else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             "too_many_connections: websocket connection limit exceeded",
         )
             .into_response();
-    }
+    };
 
-    ws.max_message_size(MAX_WS_TEXT_BYTES)
-        .max_frame_size(MAX_WS_TEXT_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(MAX_WS_FRAME_BYTES)
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| handle_socket(socket, state, permit))
         .into_response()
 }
 
-async fn handle_socket(socket: WebSocket, state: WebState) {
-    let _connection_permit = ConnectionPermit::new(state.active_ws_connections.clone());
+async fn handle_socket<S>(socket: S, state: WebState, _permit: ConnectionPermit)
+where
+    S: Stream<Item = Result<Message, axum::Error>> + Sink<Message> + Send + 'static,
+{
+    let connect_deadline = Instant::now() + CONNECT_TIMEOUT;
     let (mut sender, mut receiver) = socket.split();
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
     let writer = tokio::spawn(async move {
         while let Some(message) = out_rx.recv().await {
-            if sender.send(message).await.is_err() {
-                break;
+            match timeout(WS_WRITE_TIMEOUT, sender.send(message)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    tracing::warn!("websocket client stopped reading; closing connection");
+                    break;
+                }
             }
         }
     });
 
+    let connection_cancel = CancellationToken::new();
+    serve_connection(
+        &state,
+        &mut receiver,
+        &out_tx,
+        connect_deadline,
+        &connection_cancel,
+    )
+    .await;
+
+    // 転送タスクは out_tx の複製を持ち続けるため、writer の自然終了を待たずに切断する。
+    connection_cancel.cancel();
+    writer.abort();
+}
+
+/// Runs the handshake and the request loop until the connection must close.
+async fn serve_connection<R>(
+    state: &WebState,
+    receiver: &mut R,
+    out_tx: &mpsc::Sender<Message>,
+    connect_deadline: Instant,
+    connection_cancel: &CancellationToken,
+) where
+    R: Stream<Item = Result<Message, axum::Error>> + Unpin,
+{
     let conn_id = Uuid::new_v4().to_string();
     if send_event(
-        &out_tx,
+        out_tx,
         "connect.challenge",
         ChallengePayload {
             protocol: PROTOCOL_VERSION,
             conn_id: conn_id.clone(),
         },
     )
+    .await
     .is_err()
     {
-        let _ = writer.await;
         return;
     }
 
-    let connected = Arc::new(AtomicBool::new(false));
+    let connected = AtomicBool::new(false);
     let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
-    let session_events_cancel = CancellationToken::new();
     let mut session_events_started = false;
-    // 接続完了前は connect を期限付きで待ち、以降は通常の受信ループとして扱う。
-    while let Some(Ok(message)) = receive_next_message(&mut receiver, &connected).await {
+    loop {
+        // 期限の判定を受信より先に行い、受信が途切れない未認証接続も期限で閉じる。
+        let received = tokio::select! {
+            biased;
+            () = connection_cancel.cancelled() => break,
+            () = out_tx.closed() => break,
+            () = sleep_until(connect_deadline), if !connected.load(Ordering::SeqCst) => break,
+            received = receiver.next() => received,
+        };
+        let Some(Ok(message)) = received else {
+            break;
+        };
         let Message::Text(text) = message else {
             continue;
         };
-        if text.len() > MAX_WS_TEXT_BYTES {
-            if send_error(
-                &out_tx,
-                "invalid",
-                "message_too_large",
-                format!("message exceeds {MAX_WS_TEXT_BYTES} bytes"),
-            )
-            .is_err()
-            {
-                break;
-            }
-            continue;
-        }
 
         let frame = match serde_json::from_str::<ClientFrame>(&text) {
             Ok(frame) => frame,
             Err(error) => {
-                if send_error(&out_tx, "invalid", "invalid_frame", error.to_string()).is_err() {
+                if send_error(out_tx, "invalid", "invalid_frame", error.to_string())
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 continue;
@@ -321,30 +360,22 @@ async fn handle_socket(socket: WebSocket, state: WebState) {
         match frame {
             ClientFrame::Request { id, method, params } => {
                 let request_context = SocketRequestContext {
-                    tx: &out_tx,
+                    tx: out_tx,
                     connected: &connected,
                     conn_id: &conn_id,
                     forwarded_runs: &forwarded_runs,
+                    connection_cancel,
                 };
-                if handle_request(&state, request_context, id, method, params).await {
+                if handle_request(state, request_context, id, method, params).await {
                     break;
                 }
                 if !session_events_started && connected.load(Ordering::SeqCst) {
                     session_events_started = true;
-                    spawn_session_event_forwarder(
-                        &state,
-                        out_tx.clone(),
-                        session_events_cancel.clone(),
-                    );
+                    spawn_session_event_forwarder(state, out_tx.clone(), connection_cancel.clone());
                 }
             }
         }
     }
-
-    // writer を閉じて送信タスクも終了させ、接続ライフサイクルをここで完結させる。
-    session_events_cancel.cancel();
-    drop(out_tx);
-    let _ = writer.await;
 }
 
 async fn handle_request(
@@ -355,7 +386,7 @@ async fn handle_request(
     params: serde_json::Value,
 ) -> bool {
     match method.as_str() {
-        "connect" => handle_connect(state, context, &id, params),
+        "connect" => handle_connect(state, context, &id, params).await,
         "chat.send" => handle_chat_send(state, context, &id, params).await,
         "run.subscribe" => handle_run_subscribe(state, context, &id, params).await,
         _ => send_error(
@@ -364,11 +395,12 @@ async fn handle_request(
             "unknown_method",
             format!("unknown method: {method}"),
         )
+        .await
         .is_err(),
     }
 }
 
-fn handle_connect(
+async fn handle_connect(
     state: &WebState,
     context: SocketRequestContext<'_>,
     id: &str,
@@ -381,13 +413,16 @@ fn handle_connect(
             "already_connected",
             "connection already established".to_string(),
         )
+        .await
         .is_err();
     }
 
     let payload = match serde_json::from_value::<ConnectParams>(params) {
         Ok(payload) => payload,
         Err(error) => {
-            return send_error(context.tx, id, "invalid_params", error.to_string()).is_err();
+            return send_error(context.tx, id, "invalid_params", error.to_string())
+                .await
+                .is_err();
         }
     };
 
@@ -398,6 +433,7 @@ fn handle_connect(
             "unsupported_protocol",
             format!("server supports protocol {PROTOCOL_VERSION}"),
         )
+        .await
         .is_err();
     }
 
@@ -409,6 +445,7 @@ fn handle_connect(
             "unauthorized",
             "invalid web auth token".to_string(),
         )
+        .await
         .is_err();
     }
 
@@ -436,12 +473,13 @@ fn handle_connect(
             },
         },
     )
+    .await
     .is_err()
 }
 
 fn spawn_session_event_forwarder(
     state: &WebState,
-    tx: mpsc::UnboundedSender<Message>,
+    tx: mpsc::Sender<Message>,
     cancel: CancellationToken,
 ) {
     let events = state.turn.conversation_events.subscribe();
@@ -450,7 +488,7 @@ fn spawn_session_event_forwarder(
 
 async fn forward_session_events(
     mut events: broadcast::Receiver<ConversationChanged>,
-    tx: mpsc::UnboundedSender<Message>,
+    tx: mpsc::Sender<Message>,
     cancel: CancellationToken,
 ) {
     loop {
@@ -467,7 +505,7 @@ async fn forward_session_events(
                         session_key: Some(format!("chat:{}", event.chat_id)),
                         resync: false,
                     };
-                    if send_event(&tx, "session_updated", payload).is_err() {
+                    if send_event(&tx, "session_updated", payload).await.is_err() {
                         break;
                     }
                 }
@@ -479,7 +517,7 @@ async fn forward_session_events(
                         session_key: None,
                         resync: true,
                     };
-                    if send_event(&tx, "session_updated", payload).is_err() {
+                    if send_event(&tx, "session_updated", payload).await.is_err() {
                         break;
                     }
                 }
@@ -496,13 +534,17 @@ async fn handle_chat_send(
     params: serde_json::Value,
 ) -> bool {
     if !context.connected.load(Ordering::SeqCst) {
-        return send_error(context.tx, id, "not_connected", "connect first".to_string()).is_err();
+        return send_error(context.tx, id, "not_connected", "connect first".to_string())
+            .await
+            .is_err();
     }
 
     let payload = match serde_json::from_value::<ChatSendParams>(params) {
         Ok(payload) => payload,
         Err(error) => {
-            return send_error(context.tx, id, "invalid_params", error.to_string()).is_err();
+            return send_error(context.tx, id, "invalid_params", error.to_string())
+                .await
+                .is_err();
         }
     };
 
@@ -519,17 +561,16 @@ async fn handle_chat_send(
             return send_error(
                 context.tx,
                 id,
-                if status == StatusCode::BAD_REQUEST {
-                    "invalid_params"
-                } else if status == StatusCode::TOO_MANY_REQUESTS {
-                    "busy"
-                } else if status == StatusCode::CONFLICT {
-                    "request_conflict"
-                } else {
-                    "internal_error"
+                match status {
+                    StatusCode::BAD_REQUEST => "invalid_params",
+                    StatusCode::PAYLOAD_TOO_LARGE => "message_too_large",
+                    StatusCode::TOO_MANY_REQUESTS => "busy",
+                    StatusCode::CONFLICT => "request_conflict",
+                    _ => "internal_error",
                 },
                 message,
             )
+            .await
             .is_err();
         }
     };
@@ -544,6 +585,7 @@ async fn handle_chat_send(
             status,
         },
     )
+    .await
     .is_err()
     {
         return true;
@@ -562,6 +604,7 @@ async fn handle_chat_send(
             started.session_key,
             None,
             Arc::clone(context.forwarded_runs),
+            context.connection_cancel.clone(),
         );
     }
     false
@@ -580,13 +623,17 @@ async fn handle_run_subscribe(
     params: serde_json::Value,
 ) -> bool {
     if !context.connected.load(Ordering::SeqCst) {
-        return send_error(context.tx, id, "not_connected", "connect first".to_string()).is_err();
+        return send_error(context.tx, id, "not_connected", "connect first".to_string())
+            .await
+            .is_err();
     }
 
     let payload = match serde_json::from_value::<RunSubscribeParams>(params) {
         Ok(payload) => payload,
         Err(error) => {
-            return send_error(context.tx, id, "invalid_params", error.to_string()).is_err();
+            return send_error(context.tx, id, "invalid_params", error.to_string())
+                .await
+                .is_err();
         }
     };
 
@@ -606,6 +653,7 @@ async fn handle_run_subscribe(
                 "run_not_found",
                 "run is gone or not replayable".to_string(),
             )
+            .await
             .is_err();
         }
         Err(RunLookupError::Forbidden) => {
@@ -615,6 +663,7 @@ async fn handle_run_subscribe(
                 "forbidden",
                 "run belongs to another actor".to_string(),
             )
+            .await
             .is_err();
         }
     };
@@ -635,6 +684,7 @@ async fn handle_run_subscribe(
             done,
         },
     )
+    .await
     .is_err()
     {
         return true;
@@ -647,24 +697,35 @@ async fn handle_run_subscribe(
 
     let forwarded_runs = Arc::clone(context.forwarded_runs);
     let tx = context.tx.clone();
+    let connection_cancel = context.connection_cancel.clone();
     let run_id = payload.run_id;
     tokio::spawn(async move {
         let _registration = ForwardedRunRegistration {
             run_id: run_id.clone(),
             forwarded_runs,
         };
-        forward_run_subscription(&tx, &run_id, &session_key, rx, replay, done).await;
+        forward_run_subscription(
+            &tx,
+            &run_id,
+            &session_key,
+            rx,
+            replay,
+            done,
+            &connection_cancel,
+        )
+        .await;
     });
     false
 }
 
 fn spawn_chat_stream_forwarder(
     state: WebState,
-    tx: mpsc::UnboundedSender<Message>,
+    tx: mpsc::Sender<Message>,
     run_id: String,
     session_key: String,
     last_event_id: Option<u64>,
     forwarded_runs: Arc<Mutex<HashSet<String>>>,
+    connection_cancel: CancellationToken,
 ) {
     tokio::spawn(async move {
         forward_chat_stream(
@@ -674,6 +735,7 @@ fn spawn_chat_stream_forwarder(
             session_key,
             last_event_id,
             forwarded_runs,
+            connection_cancel,
         )
         .await;
     });
@@ -681,11 +743,12 @@ fn spawn_chat_stream_forwarder(
 
 async fn forward_chat_stream(
     state: WebState,
-    tx: mpsc::UnboundedSender<Message>,
+    tx: mpsc::Sender<Message>,
     run_id: String,
     session_key: String,
     last_event_id: Option<u64>,
     forwarded_runs: Arc<Mutex<HashSet<String>>>,
+    connection_cancel: CancellationToken,
 ) {
     let _registration = ForwardedRunRegistration {
         run_id: run_id.clone(),
@@ -698,21 +761,35 @@ async fn forward_chat_stream(
     else {
         return;
     };
-    forward_run_subscription(&tx, &run_id, &session_key, rx, replay, done).await;
+    forward_run_subscription(
+        &tx,
+        &run_id,
+        &session_key,
+        rx,
+        replay,
+        done,
+        &connection_cancel,
+    )
+    .await;
 }
 
 /// Streams one subscription's replay plus live events until the run ends.
+///
+/// A subscriber that lags behind closes the connection: forwarding past the gap
+/// would advance the client's `lastSeq` beyond the missing events, while a
+/// reconnect resumes from the last contiguous event via `run.subscribe`.
 async fn forward_run_subscription(
-    tx: &mpsc::UnboundedSender<Message>,
+    tx: &mpsc::Sender<Message>,
     run_id: &str,
     session_key: &str,
     mut rx: tokio::sync::broadcast::Receiver<RunEvent>,
     replay: Vec<RunEvent>,
     done: bool,
+    connection_cancel: &CancellationToken,
 ) {
     // まず保持済みイベントを流し、その後に live イベントへ追従する。
     for event in replay {
-        if forward_run_event(tx, run_id, session_key, event) {
+        if forward_run_event(tx, run_id, session_key, event).await {
             return;
         }
     }
@@ -724,13 +801,14 @@ async fn forward_run_subscription(
     loop {
         match rx.recv().await {
             Ok(event) => {
-                if forward_run_event(tx, run_id, session_key, event) {
+                if forward_run_event(tx, run_id, session_key, event).await {
                     break;
                 }
             }
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                tracing::warn!(run_id = %run_id, skipped, "run event subscriber lagged");
-                continue;
+                tracing::warn!(run_id = %run_id, skipped, "run event subscriber lagged; closing connection");
+                connection_cancel.cancel();
+                break;
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
@@ -751,22 +829,8 @@ impl Drop for ForwardedRunRegistration {
     }
 }
 
-async fn receive_next_message(
-    receiver: &mut futures_util::stream::SplitStream<WebSocket>,
-    connected: &AtomicBool,
-) -> Option<Result<Message, axum::Error>> {
-    if connected.load(Ordering::SeqCst) {
-        return receiver.next().await;
-    }
-
-    timeout(CONNECT_TIMEOUT, receiver.next())
-        .await
-        .ok()
-        .flatten()
-}
-
-fn forward_run_event(
-    tx: &mpsc::UnboundedSender<Message>,
+async fn forward_run_event(
+    tx: &mpsc::Sender<Message>,
     run_id: &str,
     session_key: &str,
     event: RunEvent,
@@ -796,7 +860,7 @@ fn forward_run_event(
                 error_message: None,
                 terminal: event.terminal,
             };
-            send_event(tx, "chat", gateway_event).is_err()
+            send_event(tx, "chat", gateway_event).await.is_err()
         }
         "done" => {
             // Every legitimate done names its stable message id; a payload
@@ -832,7 +896,7 @@ fn forward_run_event(
                 error_message: None,
                 terminal: event.terminal,
             };
-            if send_event(tx, "chat", gateway_event).is_err() {
+            if send_event(tx, "chat", gateway_event).await.is_err() {
                 return true;
             }
             event.terminal
@@ -854,7 +918,7 @@ fn forward_run_event(
                 error_message: Some(data.error.unwrap_or_else(|| "stream error".to_string())),
                 terminal: event.terminal,
             };
-            if send_event(tx, "chat", gateway_event).is_err() {
+            if send_event(tx, "chat", gateway_event).await.is_err() {
                 return true;
             }
             event.terminal
@@ -872,6 +936,7 @@ fn forward_run_event(
                     serde_json::json!({ "messageId": data.message_id }),
                 ),
             )
+            .await
             .is_err()
         }
         "tool_start" => {
@@ -883,6 +948,7 @@ fn forward_run_event(
                 "tool_start",
                 routed_event_payload(run_id, session_key, payload),
             )
+            .await
             .is_err()
         }
         "tool_result" => {
@@ -894,6 +960,7 @@ fn forward_run_event(
                 "tool_result",
                 routed_event_payload(run_id, session_key, payload),
             )
+            .await
             .is_err()
         }
         "user_input" => {
@@ -905,6 +972,7 @@ fn forward_run_event(
                 "user_input",
                 routed_event_payload(run_id, session_key, payload),
             )
+            .await
             .is_err()
         }
         _ => false,
@@ -922,68 +990,83 @@ fn routed_event_payload(
     serde_json::Value::Object(object)
 }
 
-fn send_response<T: Serialize>(
-    tx: &mpsc::UnboundedSender<Message>,
+async fn send_response<T: Serialize>(
+    tx: &mpsc::Sender<Message>,
     id: &str,
     payload: T,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let frame = ResponseFrame {
-        kind: "res",
-        id: id.to_string(),
-        ok: true,
-        payload: Some(payload),
-        error: None,
-    };
-    let text = serde_json::to_string(&frame)?;
-    tx.send(Message::Text(text.into()))
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-    Ok(())
+) -> SendResult {
+    send_frame(
+        tx,
+        &ResponseFrame {
+            kind: "res",
+            id: id.to_string(),
+            ok: true,
+            payload: Some(payload),
+            error: None,
+        },
+    )
+    .await
 }
 
-fn send_error(
-    tx: &mpsc::UnboundedSender<Message>,
+async fn send_error(
+    tx: &mpsc::Sender<Message>,
     id: &str,
     code: &'static str,
     message: String,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let frame: ResponseFrame<()> = ResponseFrame {
-        kind: "res",
-        id: id.to_string(),
-        ok: false,
-        payload: None,
-        error: Some(ErrorShape { code, message }),
-    };
-    let text = serde_json::to_string(&frame)?;
-    tx.send(Message::Text(text.into()))
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
-    Ok(())
+) -> SendResult {
+    send_frame(
+        tx,
+        &ResponseFrame::<()> {
+            kind: "res",
+            id: id.to_string(),
+            ok: false,
+            payload: None,
+            error: Some(ErrorShape { code, message }),
+        },
+    )
+    .await
 }
 
-fn send_event<T: Serialize>(
-    tx: &mpsc::UnboundedSender<Message>,
+async fn send_event<T: Serialize>(
+    tx: &mpsc::Sender<Message>,
     event: &'static str,
     payload: T,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let frame = EventFrame {
-        kind: "event",
-        event,
-        payload: Some(payload),
-    };
-    let text = serde_json::to_string(&frame)?;
-    tx.send(Message::Text(text.into()))
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+) -> SendResult {
+    send_frame(
+        tx,
+        &EventFrame {
+            kind: "event",
+            event,
+            payload: Some(payload),
+        },
+    )
+    .await
+}
+
+/// Queues one frame, waiting while the outbound queue is full. Fails once the
+/// writer has stopped.
+async fn send_frame<T: Serialize>(tx: &mpsc::Sender<Message>, frame: &T) -> SendResult {
+    let text = serde_json::to_string(frame)?;
+    tx.send(Message::Text(text.into())).await?;
     Ok(())
 }
 
+/// Holds one slot of [`MAX_WS_CONNECTIONS`] and returns it on drop.
 struct ConnectionPermit {
     active_ws_connections: Arc<AtomicUsize>,
 }
 
 impl ConnectionPermit {
-    fn new(active_ws_connections: Arc<AtomicUsize>) -> Self {
-        Self {
-            active_ws_connections,
-        }
+    /// Takes a slot, or returns `None` when every slot is in use.
+    fn try_acquire(active_ws_connections: &Arc<AtomicUsize>) -> Option<Self> {
+        active_ws_connections
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                (current < MAX_WS_CONNECTIONS).then_some(current + 1)
+            })
+            .ok()?;
+        Some(Self {
+            active_ws_connections: Arc::clone(active_ws_connections),
+        })
     }
 }
 
@@ -997,16 +1080,23 @@ impl Drop for ConnectionPermit {
 mod tests {
     use super::*;
     use axum::extract::ws::Message;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_util::sync::{PollSendError, PollSender};
 
     use crate::web::RUN_HISTORY_LIMIT;
     use crate::web::RunHub;
     use crate::web::stream::resolve_send_request;
+    use egopulse_core::config::secret_ref::ResolvedValue;
     use egopulse_core::error::LlmError;
     use egopulse_core::messages::Message as LlmMessage;
+    use egopulse_core::test_support::test_config;
     use egopulse_runtime::llm::{LlmProvider, MessagesResponse};
-    use egopulse_runtime::test_support::build_state_with_provider;
+    use egopulse_runtime::test_support::build_state_with_config;
 
-    fn collect_text_messages(rx: &mut mpsc::UnboundedReceiver<Message>) -> Vec<String> {
+    fn collect_text_messages(rx: &mut mpsc::Receiver<Message>) -> Vec<String> {
         let mut result = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             if let Message::Text(text) = msg {
@@ -1018,7 +1108,7 @@ mod tests {
 
     /// Collects up to `limit` text frames without draining the channel.
     fn collect_text_messages_with_limit(
-        rx: &mut mpsc::UnboundedReceiver<Message>,
+        rx: &mut mpsc::Receiver<Message>,
         limit: usize,
     ) -> Vec<String> {
         let mut result = Vec::new();
@@ -1070,9 +1160,16 @@ mod tests {
         }
     }
 
+    const TEST_TOKEN: &str = "web-secret";
+
     fn test_web_state(dir: &tempfile::TempDir) -> WebState {
-        let state_root = dir.path().to_string_lossy().to_string();
-        let app_state = build_state_with_provider(&state_root, Box::new(StubLlm));
+        let mut config = test_config(&dir.path().to_string_lossy());
+        config
+            .channels
+            .get_mut("web")
+            .expect("web config")
+            .auth_token = Some(ResolvedValue::Literal(TEST_TOKEN.to_string()));
+        let app_state = build_state_with_config(config, Some(Arc::new(StubLlm)), None, None, None);
         WebState {
             turn: Arc::new(app_state.clone()),
             mcp_manager: None,
@@ -1084,9 +1181,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ws_chat_event_includes_session_key() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_chat_event_includes_session_key() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         let test_session = "test-session";
 
@@ -1096,7 +1193,7 @@ mod tests {
             data: r#"{"messageId":"turn:t1:assistant:1","delta":"chunk"}"#.to_string(),
             terminal: false,
         };
-        forward_run_event(&tx, "run-1", test_session, delta_event);
+        forward_run_event(&tx, "run-1", test_session, delta_event).await;
 
         let done_event = RunEvent {
             id: 2,
@@ -1104,7 +1201,7 @@ mod tests {
             data: r#"{"response":"final","messageId":"turn:t1:assistant:1"}"#.to_string(),
             terminal: true,
         };
-        forward_run_event(&tx, "run-1", test_session, done_event);
+        forward_run_event(&tx, "run-1", test_session, done_event).await;
 
         let messages = collect_text_messages(&mut rx);
         assert_eq!(messages.len(), 2);
@@ -1118,14 +1215,14 @@ mod tests {
             );
         }
 
-        let (tx2, mut rx2) = mpsc::unbounded_channel::<Message>();
+        let (tx2, mut rx2) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let error_event = RunEvent {
             id: 1,
             event: "error".to_string(),
             data: r#"{"error":"fail"}"#.to_string(),
             terminal: true,
         };
-        forward_run_event(&tx2, "run-2", test_session, error_event);
+        forward_run_event(&tx2, "run-2", test_session, error_event).await;
 
         let error_messages = collect_text_messages(&mut rx2);
         assert_eq!(error_messages.len(), 1);
@@ -1133,9 +1230,9 @@ mod tests {
         assert_eq!(parsed["payload"]["sessionKey"], "test-session");
     }
 
-    #[test]
-    fn ws_delta_without_intermediate_value() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_delta_without_intermediate_value() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         let delta_event = RunEvent {
             id: 1,
@@ -1144,7 +1241,7 @@ mod tests {
             terminal: false,
         };
 
-        let should_stop = forward_run_event(&tx, "run-1", "sess-1", delta_event);
+        let should_stop = forward_run_event(&tx, "run-1", "sess-1", delta_event).await;
         assert!(!should_stop, "delta event should not terminate the stream");
 
         let messages = collect_text_messages(&mut rx);
@@ -1166,9 +1263,9 @@ mod tests {
         assert!(payload.get("errorMessage").is_none());
     }
 
-    #[test]
-    fn ws_delta_without_message_id_is_skipped() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_delta_without_message_id_is_skipped() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         // A delta without a stable message id cannot be addressed by the
         // client, so it is dropped instead of rendered anonymously.
@@ -1179,15 +1276,15 @@ mod tests {
             terminal: false,
         };
 
-        let should_stop = forward_run_event(&tx, "run-1", "sess-1", delta_event);
+        let should_stop = forward_run_event(&tx, "run-1", "sess-1", delta_event).await;
         assert!(!should_stop);
         let messages = collect_text_messages(&mut rx);
         assert!(messages.is_empty());
     }
 
-    #[test]
-    fn ws_delta_with_empty_text_is_skipped() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_delta_with_empty_text_is_skipped() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         let delta_event = RunEvent {
             id: 1,
@@ -1196,15 +1293,15 @@ mod tests {
             terminal: false,
         };
 
-        let should_stop = forward_run_event(&tx, "run-1", "sess-1", delta_event);
+        let should_stop = forward_run_event(&tx, "run-1", "sess-1", delta_event).await;
         assert!(!should_stop);
         let messages = collect_text_messages(&mut rx);
         assert!(messages.is_empty());
     }
 
-    #[test]
-    fn ws_done_event_structure() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_done_event_structure() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         let done_event = RunEvent {
             id: 10,
@@ -1213,7 +1310,7 @@ mod tests {
             terminal: true,
         };
 
-        let should_stop = forward_run_event(&tx, "run-42", "sess-done", done_event);
+        let should_stop = forward_run_event(&tx, "run-42", "sess-done", done_event).await;
         assert!(should_stop, "done event should terminate the stream");
 
         let messages = collect_text_messages(&mut rx);
@@ -1237,9 +1334,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ws_done_event_forwards_the_stable_final_id() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_done_event_forwards_the_stable_final_id() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         let done_event = RunEvent {
             id: 11,
@@ -1248,7 +1345,7 @@ mod tests {
             terminal: true,
         };
 
-        let should_stop = forward_run_event(&tx, "run-42", "sess-done", done_event);
+        let should_stop = forward_run_event(&tx, "run-42", "sess-done", done_event).await;
         assert!(should_stop, "done event should terminate the stream");
 
         let messages = collect_text_messages(&mut rx);
@@ -1262,9 +1359,9 @@ mod tests {
         assert!(payload.get("assistantMessageId").is_none());
     }
 
-    #[test]
-    fn ws_done_without_response_has_no_message() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_done_without_response_has_no_message() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         let done_event = RunEvent {
             id: 1,
@@ -1273,7 +1370,7 @@ mod tests {
             terminal: true,
         };
 
-        let should_stop = forward_run_event(&tx, "run-1", "sess-1", done_event);
+        let should_stop = forward_run_event(&tx, "run-1", "sess-1", done_event).await;
         assert!(should_stop);
 
         let messages = collect_text_messages(&mut rx);
@@ -1284,9 +1381,9 @@ mod tests {
         assert!(payload.get("message").is_none());
     }
 
-    #[test]
-    fn ws_malformed_done_is_dropped() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_malformed_done_is_dropped() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         // A done without its stable message id cannot be addressed by the
         // client, so it is dropped (and must not terminate the stream)
@@ -1298,16 +1395,16 @@ mod tests {
             terminal: true,
         };
 
-        let should_stop = forward_run_event(&tx, "run-1", "sess-1", done_event);
+        let should_stop = forward_run_event(&tx, "run-1", "sess-1", done_event).await;
         assert!(!should_stop);
 
         let messages = collect_text_messages(&mut rx);
         assert!(messages.is_empty());
     }
 
-    #[test]
-    fn ws_error_event_structure() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_error_event_structure() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         let error_event = RunEvent {
             id: 1,
@@ -1316,7 +1413,7 @@ mod tests {
             terminal: true,
         };
 
-        let should_stop = forward_run_event(&tx, "run-1", "sess-1", error_event);
+        let should_stop = forward_run_event(&tx, "run-1", "sess-1", error_event).await;
         assert!(should_stop, "error event should terminate the stream");
 
         let messages = collect_text_messages(&mut rx);
@@ -1329,9 +1426,9 @@ mod tests {
         assert!(payload.get("message").is_none());
     }
 
-    #[test]
-    fn ws_nonterminal_error_does_not_stop_the_shared_run() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_nonterminal_error_does_not_stop_the_shared_run() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         let error_event = RunEvent {
             id: 1,
@@ -1339,7 +1436,7 @@ mod tests {
             data: r#"{"error":"parent failed"}"#.to_string(),
             terminal: false,
         };
-        assert!(!forward_run_event(&tx, "run-shared", "sess-1", error_event));
+        assert!(!forward_run_event(&tx, "run-shared", "sess-1", error_event).await);
 
         let done_event = RunEvent {
             id: 2,
@@ -1348,7 +1445,7 @@ mod tests {
                 .to_string(),
             terminal: true,
         };
-        assert!(forward_run_event(&tx, "run-shared", "sess-1", done_event));
+        assert!(forward_run_event(&tx, "run-shared", "sess-1", done_event).await);
 
         let messages = collect_text_messages(&mut rx);
         assert_eq!(messages.len(), 2);
@@ -1366,45 +1463,54 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ws_nonterminal_done_does_not_stop_the_shared_run() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_nonterminal_done_does_not_stop_the_shared_run() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
-        assert!(!forward_run_event(
-            &tx,
-            "run-shared",
-            "sess-1",
-            RunEvent {
-                id: 1,
-                event: "done".to_string(),
-                data: r#"{"response":"follow-up A","messageId":"turn:parent:assistant:2"}"#
-                    .to_string(),
-                terminal: false,
-            }
-        ));
-        assert!(!forward_run_event(
-            &tx,
-            "run-shared",
-            "sess-1",
-            RunEvent {
-                id: 2,
-                event: "error".to_string(),
-                data: r#"{"error":"follow-up A failed later"}"#.to_string(),
-                terminal: false,
-            }
-        ));
-        assert!(forward_run_event(
-            &tx,
-            "run-shared",
-            "sess-1",
-            RunEvent {
-                id: 3,
-                event: "done".to_string(),
-                data: r#"{"response":"follow-up B","messageId":"turn:child:assistant:1"}"#
-                    .to_string(),
-                terminal: true,
-            }
-        ));
+        assert!(
+            !forward_run_event(
+                &tx,
+                "run-shared",
+                "sess-1",
+                RunEvent {
+                    id: 1,
+                    event: "done".to_string(),
+                    data: r#"{"response":"follow-up A","messageId":"turn:parent:assistant:2"}"#
+                        .to_string(),
+                    terminal: false,
+                }
+            )
+            .await
+        );
+        assert!(
+            !forward_run_event(
+                &tx,
+                "run-shared",
+                "sess-1",
+                RunEvent {
+                    id: 2,
+                    event: "error".to_string(),
+                    data: r#"{"error":"follow-up A failed later"}"#.to_string(),
+                    terminal: false,
+                }
+            )
+            .await
+        );
+        assert!(
+            forward_run_event(
+                &tx,
+                "run-shared",
+                "sess-1",
+                RunEvent {
+                    id: 3,
+                    event: "done".to_string(),
+                    data: r#"{"response":"follow-up B","messageId":"turn:child:assistant:1"}"#
+                        .to_string(),
+                    terminal: true,
+                }
+            )
+            .await
+        );
 
         let messages = collect_text_messages(&mut rx);
         assert_eq!(messages.len(), 3);
@@ -1455,7 +1561,7 @@ mod tests {
                 r#"{"response":"continued","messageId":"turn:child:assistant:1"}"#.to_string(),
             )
             .await;
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         // Act
         forward_chat_stream(
@@ -1465,6 +1571,7 @@ mod tests {
             "sess-1".to_string(),
             None,
             Arc::new(Mutex::new(HashSet::new())),
+            CancellationToken::new(),
         )
         .await;
 
@@ -1488,8 +1595,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_web_state(&dir);
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let connected = AtomicBool::new(true);
+        let connection_cancel = CancellationToken::new();
         let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
 
         let context = SocketRequestContext {
@@ -1497,6 +1605,7 @@ mod tests {
             connected: &connected,
             conn_id: "test-conn",
             forwarded_runs: &forwarded_runs,
+            connection_cancel: &connection_cancel,
         };
 
         let params = serde_json::json!({
@@ -1526,8 +1635,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_web_state(&dir);
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let connected = AtomicBool::new(true);
+        let connection_cancel = CancellationToken::new();
         let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
 
         // Missing and malformed ids never reach the Turn boundary.
@@ -1558,6 +1668,7 @@ mod tests {
                 connected: &connected,
                 conn_id: "test-conn",
                 forwarded_runs: &forwarded_runs,
+                connection_cancel: &connection_cancel,
             };
             let _ = handle_chat_send(&state, context, &format!("rpc-bad-{index}"), params).await;
         }
@@ -1576,8 +1687,9 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_web_state(&dir);
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let connected = AtomicBool::new(true);
+        let connection_cancel = CancellationToken::new();
         let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
         let params = serde_json::json!({
             "sessionKey": "duplicate-forward-session",
@@ -1593,6 +1705,7 @@ mod tests {
             connected: &connected,
             conn_id: "test-conn",
             forwarded_runs: &forwarded_runs,
+            connection_cancel: &connection_cancel,
         };
         handle_chat_send(&state, first_context, "req-1", params.clone()).await;
         let second_context = SocketRequestContext {
@@ -1600,6 +1713,7 @@ mod tests {
             connected: &connected,
             conn_id: "test-conn",
             forwarded_runs: &forwarded_runs,
+            connection_cancel: &connection_cancel,
         };
         handle_chat_send(&state, second_context, "req-2", params).await;
 
@@ -1658,14 +1772,16 @@ mod tests {
             egopulse_core::turn_contract::ScheduleResult::Started(_)
         ));
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let connected = AtomicBool::new(true);
+        let connection_cancel = CancellationToken::new();
         let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
         let context = SocketRequestContext {
             tx: &tx,
             connected: &connected,
             conn_id: "test-conn",
             forwarded_runs: &forwarded_runs,
+            connection_cancel: &connection_cancel,
         };
 
         // Act
@@ -1732,14 +1848,16 @@ mod tests {
             )
             .expect("seed tools pending state");
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let connected = AtomicBool::new(true);
+        let connection_cancel = CancellationToken::new();
         let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
         let context = SocketRequestContext {
             tx: &tx,
             connected: &connected,
             conn_id: "test-conn",
             forwarded_runs: &forwarded_runs,
+            connection_cancel: &connection_cancel,
         };
         let resolved = resolve_send_request(
             &state,
@@ -1799,14 +1917,16 @@ mod tests {
                 .expect("count chats")
         };
         let before = chat_count(&state);
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let connected = AtomicBool::new(true);
+        let connection_cancel = CancellationToken::new();
         let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
         let context = SocketRequestContext {
             tx: &tx,
             connected: &connected,
             conn_id: "test-conn",
             forwarded_runs: &forwarded_runs,
+            connection_cancel: &connection_cancel,
         };
 
         // Act
@@ -1833,9 +1953,9 @@ mod tests {
         assert_eq!(chat_count(&state), before + 1);
     }
 
-    #[test]
-    fn ws_forwards_user_input_events() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_forwards_user_input_events() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let event = RunEvent {
             id: 1,
             event: "user_input".to_string(),
@@ -1849,7 +1969,7 @@ mod tests {
             terminal: false,
         };
 
-        assert!(!forward_run_event(&tx, "run-1", "sess-1", event));
+        assert!(!forward_run_event(&tx, "run-1", "sess-1", event).await);
 
         let messages = collect_text_messages(&mut rx);
         assert_eq!(messages.len(), 1);
@@ -1860,9 +1980,9 @@ mod tests {
         assert_eq!(parsed["payload"]["sessionKey"], "sess-1");
     }
 
-    #[test]
-    fn ws_forwards_tool_start_and_result_events() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_forwards_tool_start_and_result_events() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
 
         let start_event = RunEvent {
             id: 1,
@@ -1875,7 +1995,7 @@ mod tests {
             .unwrap(),
             terminal: false,
         };
-        assert!(!forward_run_event(&tx, "run-1", "sess-1", start_event));
+        assert!(!forward_run_event(&tx, "run-1", "sess-1", start_event).await);
 
         let result_event = RunEvent {
             id: 2,
@@ -1890,7 +2010,7 @@ mod tests {
             .unwrap(),
             terminal: false,
         };
-        assert!(!forward_run_event(&tx, "run-1", "sess-1", result_event));
+        assert!(!forward_run_event(&tx, "run-1", "sess-1", result_event).await);
 
         let messages = collect_text_messages(&mut rx);
         assert_eq!(messages.len(), 2);
@@ -1911,9 +2031,9 @@ mod tests {
         assert_eq!(result["payload"]["sessionKey"], "sess-1");
     }
 
-    #[test]
-    fn ws_forwards_assistant_discarded_events() {
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    #[tokio::test]
+    async fn ws_forwards_assistant_discarded_events() {
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let event = RunEvent {
             id: 3,
             event: "assistant_discarded".to_string(),
@@ -1921,7 +2041,7 @@ mod tests {
             terminal: false,
         };
 
-        assert!(!forward_run_event(&tx, "run-1", "sess-1", event));
+        assert!(!forward_run_event(&tx, "run-1", "sess-1", event).await);
 
         let messages = collect_text_messages(&mut rx);
         assert_eq!(messages.len(), 1);
@@ -1963,14 +2083,16 @@ mod tests {
             )
             .await;
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let connected = AtomicBool::new(true);
+        let connection_cancel = CancellationToken::new();
         let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
         let context = SocketRequestContext {
             tx: &tx,
             connected: &connected,
             conn_id: "test-conn",
             forwarded_runs: &forwarded_runs,
+            connection_cancel: &connection_cancel,
         };
 
         // Act: the client already holds seq 1 (the first delta).
@@ -2041,14 +2163,16 @@ mod tests {
             )
             .await;
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let connected = AtomicBool::new(true);
+        let connection_cancel = CancellationToken::new();
         let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
         let context = SocketRequestContext {
             tx: &tx,
             connected: &connected,
             conn_id: "test-conn",
             forwarded_runs: &forwarded_runs,
+            connection_cancel: &connection_cancel,
         };
 
         // Act
@@ -2099,14 +2223,16 @@ mod tests {
         // Arrange
         let dir = tempfile::tempdir().expect("tempdir");
         let state = test_web_state(&dir);
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let connected = AtomicBool::new(true);
+        let connection_cancel = CancellationToken::new();
         let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
         let context = SocketRequestContext {
             tx: &tx,
             connected: &connected,
             conn_id: "test-conn",
             forwarded_runs: &forwarded_runs,
+            connection_cancel: &connection_cancel,
         };
 
         // Act
@@ -2153,8 +2279,9 @@ mod tests {
             )
             .await;
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let connected = AtomicBool::new(true);
+        let connection_cancel = CancellationToken::new();
         let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
         forwarded_runs
             .lock()
@@ -2165,6 +2292,7 @@ mod tests {
             connected: &connected,
             conn_id: "test-conn",
             forwarded_runs: &forwarded_runs,
+            connection_cancel: &connection_cancel,
         };
 
         // Act
@@ -2216,14 +2344,16 @@ mod tests {
                 .await;
         }
 
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let connected = AtomicBool::new(true);
+        let connection_cancel = CancellationToken::new();
         let forwarded_runs = Arc::new(Mutex::new(HashSet::new()));
         let context = SocketRequestContext {
             tx: &tx,
             connected: &connected,
             conn_id: "test-conn",
             forwarded_runs: &forwarded_runs,
+            connection_cancel: &connection_cancel,
         };
 
         // Act: the client's last applied seq (1) was already evicted from
@@ -2257,7 +2387,7 @@ mod tests {
         // Arrange
         let bus = egopulse_core::conversation::ConversationEventBus::new(4);
         let events = bus.subscribe();
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let cancel = CancellationToken::new();
         let forwarder = tokio::spawn(forward_session_events(events, tx, cancel.clone()));
 
@@ -2303,7 +2433,7 @@ mod tests {
                 chat_id,
             });
         }
-        let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+        let (tx, mut rx) = mpsc::channel::<Message>(WS_OUTBOUND_CAPACITY);
         let cancel = CancellationToken::new();
         let forwarder = tokio::spawn(forward_session_events(events, tx, cancel.clone()));
 
@@ -2324,5 +2454,335 @@ mod tests {
 
         cancel.cancel();
         forwarder.await.expect("forwarder");
+    }
+
+    /// Server side of an in-memory connection, so the connection lifecycle can
+    /// run on a paused clock.
+    struct TestSocket {
+        incoming: mpsc::UnboundedReceiver<Message>,
+        outgoing: PollSender<Message>,
+    }
+
+    impl Stream for TestSocket {
+        type Item = Result<Message, axum::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.incoming.poll_recv(cx).map(|message| message.map(Ok))
+        }
+    }
+
+    impl Sink<Message> for TestSocket {
+        type Error = PollSendError<Message>;
+
+        fn poll_ready(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.outgoing.poll_ready_unpin(cx)
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.outgoing.start_send_unpin(item)
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.outgoing.poll_flush_unpin(cx)
+        }
+
+        fn poll_close(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            self.outgoing.poll_close_unpin(cx)
+        }
+    }
+
+    /// Client side of a [`TestSocket`]. The transport buffers a single frame,
+    /// so a client that stops reading stalls the server's writer.
+    struct TestClient {
+        tx: mpsc::UnboundedSender<Message>,
+        rx: mpsc::Receiver<Message>,
+        connection: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestClient {
+        fn open(state: &WebState) -> Self {
+            let (tx, incoming) = mpsc::unbounded_channel();
+            let (outgoing, rx) = mpsc::channel(1);
+            let permit =
+                ConnectionPermit::try_acquire(&state.active_ws_connections).expect("permit");
+            let socket = TestSocket {
+                incoming,
+                outgoing: PollSender::new(outgoing),
+            };
+            let connection = tokio::spawn(handle_socket(socket, state.clone(), permit));
+            Self { tx, rx, connection }
+        }
+
+        async fn connect(state: &WebState) -> Self {
+            let mut client = Self::open(state);
+            assert_eq!(
+                client.receive().await.expect("challenge")["event"],
+                "connect.challenge"
+            );
+            let ack = client.request(connect_request()).await;
+            assert_eq!(ack["ok"], true, "{ack}");
+            client
+        }
+
+        async fn receive(&mut self) -> Option<serde_json::Value> {
+            let message = self.rx.recv().await?;
+            let text = message.to_text().expect("text frame");
+            Some(serde_json::from_str(text).expect("json frame"))
+        }
+
+        async fn request(&mut self, request: serde_json::Value) -> serde_json::Value {
+            self.tx
+                .send(Message::Text(request.to_string().into()))
+                .expect("send request");
+            self.receive().await.expect("response")
+        }
+    }
+
+    fn connect_request() -> serde_json::Value {
+        serde_json::json!({
+            "type": "req",
+            "id": "connect",
+            "method": "connect",
+            "params": { "minProtocol": 2, "maxProtocol": 2, "authToken": TEST_TOKEN },
+        })
+    }
+
+    fn subscribe_request(run_id: &str, last_seq: u64) -> serde_json::Value {
+        serde_json::json!({
+            "type": "req",
+            "id": "subscribe",
+            "method": "run.subscribe",
+            "params": { "runId": run_id, "lastSeq": last_seq },
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unauthenticated_frames_do_not_extend_the_connect_deadline() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_web_state(&dir);
+        let started = Instant::now();
+        let mut client = TestClient::open(&state);
+        client.receive().await.expect("challenge");
+
+        // Act: keep sending well within the timeout of each other.
+        while client.tx.send(Message::Text("not a frame".into())).is_ok() {
+            if client.receive().await.is_none() || started.elapsed() > CONNECT_TIMEOUT * 3 {
+                break;
+            }
+            tokio::time::sleep(CONNECT_TIMEOUT / 4).await;
+        }
+
+        // Assert
+        timeout(Duration::from_secs(1), client.connection)
+            .await
+            .expect("connection must be closed")
+            .expect("connection task");
+        assert!(started.elapsed() < CONNECT_TIMEOUT * 2);
+        assert_eq!(state.active_ws_connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_that_stops_reading_is_disconnected() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_web_state(&dir);
+        let client = TestClient::connect(&state).await;
+
+        // Act: request more responses than the outbound queue can hold
+        // without reading any of them.
+        for _ in 0..WS_OUTBOUND_CAPACITY * 2 {
+            client
+                .tx
+                .send(Message::Text("not a frame".into()))
+                .expect("send");
+        }
+
+        // Assert
+        timeout(WS_WRITE_TIMEOUT * 2, client.connection)
+            .await
+            .expect("connection must be closed")
+            .expect("connection task");
+        assert_eq!(state.active_ws_connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn lagging_run_closes_the_connection_and_can_be_resubscribed() {
+        // Arrange: the client subscribes and then stops reading while the run
+        // publishes more than the queue and the broadcast buffer can hold.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_web_state(&dir);
+        state
+            .run_hub
+            .create("busy-run", WEB_ACTOR.to_string(), "chat:42".to_string())
+            .await;
+        let mut client = TestClient::connect(&state).await;
+        let ack = client.request(subscribe_request("busy-run", 0)).await;
+        assert_eq!(ack["ok"], true, "{ack}");
+        let published = (WS_OUTBOUND_CAPACITY + RUN_HISTORY_LIMIT) * 2;
+        for _ in 0..published {
+            state
+                .run_hub
+                .publish(
+                    "busy-run",
+                    "delta",
+                    r#"{"messageId":"turn:t1:assistant:1","delta":"x"}"#.to_string(),
+                )
+                .await;
+        }
+
+        // Act
+        let mut last_seq = 0;
+        while let Some(event) = timeout(Duration::from_secs(5), client.receive())
+            .await
+            .expect("connection must be closed")
+        {
+            let seq = event["payload"]["seq"].as_u64().expect("seq");
+            assert_eq!(seq, last_seq + 1, "events must stay contiguous");
+            last_seq = seq;
+        }
+        client.connection.await.expect("connection task");
+        let mut reconnected = TestClient::connect(&state).await;
+        let ack = reconnected
+            .request(subscribe_request("busy-run", last_seq))
+            .await;
+
+        // Assert: the gap is reported instead of being skipped silently.
+        assert!(last_seq < published as u64);
+        assert_eq!(ack["ok"], true, "{ack}");
+        assert_eq!(ack["payload"]["replayTruncated"], true);
+        assert_eq!(ack["payload"]["replayed"], RUN_HISTORY_LIMIT);
+    }
+
+    /// Serves `router` on a local port and returns the address.
+    async fn serve(router: axum::Router) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        addr
+    }
+
+    /// Sends a WebSocket upgrade request and returns the HTTP response head.
+    async fn request_upgrade(stream: &mut TcpStream, addr: std::net::SocketAddr) -> String {
+        let request = format!(
+            "GET /ws HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .expect("send upgrade");
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.expect("response head"));
+        }
+        String::from_utf8(head).expect("utf-8 head")
+    }
+
+    /// Writes one masked text frame; the all-zero mask leaves the payload as is.
+    async fn write_text_frame(stream: &mut TcpStream, text: &str) {
+        let mut frame = vec![0x81, 0x80 | 127];
+        frame.extend_from_slice(&(text.len() as u64).to_be_bytes());
+        frame.extend_from_slice(&[0; 4]);
+        frame.extend_from_slice(text.as_bytes());
+        stream.write_all(&frame).await.expect("send frame");
+    }
+
+    async fn read_text_frame(stream: &mut TcpStream) -> serde_json::Value {
+        assert_eq!(stream.read_u8().await.expect("opcode"), 0x81, "text frame");
+        let len = match stream.read_u8().await.expect("length") {
+            126 => u64::from(stream.read_u16().await.expect("length")),
+            127 => stream.read_u64().await.expect("length"),
+            len => u64::from(len),
+        };
+        let mut payload = vec![0; len as usize];
+        stream.read_exact(&mut payload).await.expect("payload");
+        serde_json::from_slice(&payload).expect("json frame")
+    }
+
+    #[tokio::test]
+    async fn oversized_message_is_rejected_with_the_request_id() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = axum::Router::new()
+            .route("/ws", axum::routing::get(ws_handler))
+            .with_state(test_web_state(&dir));
+        let addr = serve(router).await;
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        let head = request_upgrade(&mut stream, addr).await;
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        read_text_frame(&mut stream).await;
+        write_text_frame(&mut stream, &connect_request().to_string()).await;
+        assert_eq!(read_text_frame(&mut stream).await["ok"], true);
+
+        // Act
+        let request = serde_json::json!({
+            "type": "req",
+            "id": "oversized",
+            "method": "chat.send",
+            "params": {
+                "sessionKey": "main",
+                "agentId": "default",
+                "message": "a".repeat(512 * 1024 + 1),
+                "messageId": "web:11111111-1111-1111-1111-111111111111",
+            },
+        });
+        write_text_frame(&mut stream, &request.to_string()).await;
+        let response = read_text_frame(&mut stream).await;
+
+        // Assert
+        assert_eq!(response["id"], "oversized");
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["error"]["code"], "message_too_large");
+    }
+
+    #[tokio::test]
+    async fn failed_upgrade_returns_the_connection_slot() {
+        // Arrange: the handler accepts the upgrade, but the client receives
+        // another response, so the connection is never switched.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_web_state(&dir);
+        let active = Arc::clone(&state.active_ws_connections);
+        let router = axum::Router::new()
+            .route("/ws", axum::routing::get(ws_handler))
+            .layer(axum::middleware::from_fn(
+                |request: axum::extract::Request, next: axum::middleware::Next| async move {
+                    let response = next.run(request).await;
+                    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+                        StatusCode::BAD_GATEWAY.into_response()
+                    } else {
+                        response
+                    }
+                },
+            ))
+            .with_state(state);
+        let addr = serve(router).await;
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+
+        // Act
+        let head = request_upgrade(&mut stream, addr).await;
+        drop(stream);
+
+        // Assert
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+        timeout(Duration::from_secs(5), async {
+            while active.load(Ordering::SeqCst) != 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("connection slot must be returned");
     }
 }

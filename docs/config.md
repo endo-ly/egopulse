@@ -235,7 +235,7 @@ speech:
 | `max_history_messages` | `usize` | — | `50` | セッション復元時のフォールバック取得件数 |
 | `compaction.enabled` | `bool` | — | `true` | 自動 compaction の有効化（`false` でも手動 `/compact` は実行可能） |
 | `compaction.reserve_tokens` | `usize` | — | `16384` | 出力・tool schema・安全マージン用に確保する token 数（0 以上。context window 以上でもエラーにせず使用可能量 0 扱い） |
-| `compaction.keep_recent_tokens` | `usize` | — | `20000` | 原文のまま保持する直近履歴の下限 token 数（0 以上） |
+| `compaction.keep_recent_tokens` | `usize` | — | `20000` | 原文のまま保持する直近履歴の目安 token 数（0 以上） |
 | `compaction.model_overrides` | `map` | — | `{}` | `provider/model` 完全一致で `reserve_tokens` / `keep_recent_tokens` を個別上書き（`enabled` は全体設定を使用） |
 
 ### 3.2 プロバイダー定義（`providers.<id>`）

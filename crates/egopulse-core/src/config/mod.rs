@@ -21,5 +21,9 @@ pub use resolve::default_config_path;
 pub use resolve::default_state_root;
 pub use types::*;
 
+/// Upper bound on one configuration source file (YAML, `.env`, MCP JSON,
+/// `PULSE.yaml`) read into memory.
+pub const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 #[cfg(test)]
 mod tests;

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::Json;
-use axum::extract::OriginalUri;
+use axum::extract::{DefaultBodyLimit, OriginalUri};
 use axum::http::{HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
@@ -599,7 +599,8 @@ fn build_router(web_state: WebState) -> Router {
             "/api/agents/{agent_id}/avatar",
             get(agents::get_agent_avatar)
                 .put(agents::put_agent_avatar)
-                .delete(agents::delete_agent_avatar),
+                .delete(agents::delete_agent_avatar)
+                .layer(DefaultBodyLimit::max(agents::MAX_AVATAR_BYTES)),
         )
         .route(
             "/api/agents/{agent_id}/memory",
@@ -655,7 +656,7 @@ fn build_router(web_state: WebState) -> Router {
             "/api/webhooks/{receiver_id}",
             post(crate::web::webhooks::handler::receive_webhook),
         )
-        .layer(axum::extract::DefaultBodyLimit::max(
+        .layer(DefaultBodyLimit::max(
             crate::web::webhooks::handler::MAX_WEBHOOK_PAYLOAD_BYTES,
         ));
 
@@ -843,6 +844,13 @@ mod tests {
             .expect("body");
         let html = String::from_utf8_lossy(&body);
         assert!(html.contains(r#"<div id="root"></div>"#));
+    }
+
+    async fn json_body(response: Response) -> serde_json::Value {
+        let bytes = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("response body");
+        serde_json::from_slice(&bytes).expect("json body")
     }
 
     fn voice_test_router(dir: &tempfile::TempDir) -> (Router, Arc<TurnContext>) {
@@ -1235,6 +1243,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn voice_route_reports_oversized_body_as_payload_too_large() {
+        // Arrange: the JSON wrapper pushes the body over the default limit.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = "a".repeat(2 * 1024 * 1024);
+        let request = Request::post("/api/voice/turn")
+            .header(header::AUTHORIZATION, "Bearer voice-secret")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::json!({ "text": text }).to_string()))
+            .expect("request");
+
+        // Act
+        let response = voice_test_router(&dir)
+            .0
+            .oneshot(request)
+            .await
+            .expect("response");
+
+        // Assert
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(json_body(response).await["error"], "payload_too_large");
+    }
+
+    #[tokio::test]
     async fn voice_route_processes_and_persists_turn() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (app, app_state) = voice_test_router(&dir);
@@ -1461,6 +1492,68 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = json_body(response).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["error"], "payload_too_large");
+    }
+
+    #[tokio::test]
+    async fn webhook_route_reports_conflict_for_reused_event_id() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = webhook_test_router(&dir);
+        let post = |payload: &'static str| {
+            app.clone().oneshot(
+                Request::post("/api/webhooks/egograph")
+                    .header(header::AUTHORIZATION, "Bearer egograph-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .expect("request"),
+            )
+        };
+        let first = post(r#"{"event_id":"evt-1","value":1}"#)
+            .await
+            .expect("response");
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+
+        // Act
+        let conflict = post(r#"{"event_id":"evt-1","value":2}"#)
+            .await
+            .expect("response");
+
+        // Assert
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(conflict).await["error"], "request_conflict");
+    }
+
+    #[tokio::test]
+    async fn avatar_upload_limit_is_inclusive_and_reported_as_json() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (app, _) = authenticated_web_test_router(&dir);
+        let put = |bytes: usize| {
+            app.clone().oneshot(
+                Request::put("/api/agents/default/avatar")
+                    .header(header::AUTHORIZATION, "Bearer web-secret")
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .body(Body::from(vec![0u8; bytes]))
+                    .expect("request"),
+            )
+        };
+
+        // Act
+        let at_limit = put(agents::MAX_AVATAR_BYTES).await.expect("response");
+        let over_limit = put(agents::MAX_AVATAR_BYTES + 1).await.expect("response");
+        let over_default_limit = put(2 * 1024 * 1024 + 1).await.expect("response");
+
+        // Assert
+        assert_eq!(at_limit.status(), StatusCode::OK);
+        for response in [over_limit, over_default_limit] {
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let body = json_body(response).await;
+            assert_eq!(body["ok"], false);
+            assert_eq!(body["error"], "payload_too_large");
+        }
     }
 
     #[tokio::test]

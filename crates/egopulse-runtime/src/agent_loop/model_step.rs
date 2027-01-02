@@ -11,7 +11,7 @@ use tracing::warn;
 use crate::agent_loop::TurnServices;
 use crate::agent_loop::message_format::{sanitize_assistant_response_text, strip_thinking};
 use crate::agent_loop::response_guard::{EMPTY_REPLY_RUNTIME_GUARD, runtime_guard_suffix};
-use crate::llm::calibration::CalibrationKey;
+use crate::llm::calibration::{CalibrationKey, calibrated_tokens};
 use crate::llm::tokens::estimate_prompt_tokens;
 use crate::llm::{
     LlmProvider, LlmUsage, MAX_ATTEMPTS, MessagesResponse, RetryDecision, RetryPolicy, RetryStop,
@@ -439,13 +439,21 @@ async fn send_model_step(request: ModelStepRequest<'_>) -> Result<ModelStep, Ego
     let raw_estimate = estimate_prompt_tokens(
         request.system_prompt,
         tools_json.as_deref(),
-        &request.messages,
+        request.messages.iter(),
     );
     let calibration_key = CalibrationKey::new(
         request.llm.provider_name(),
         request.llm.model_name(),
         request.request_kind,
         has_tools,
+    );
+    let calibrated_prompt_tokens = calibrated_tokens(
+        raw_estimate,
+        request
+            .state
+            .usage_calibrator
+            .factor(&calibration_key)
+            .await,
     );
 
     let streamed = request
@@ -454,6 +462,7 @@ async fn send_model_step(request: ModelStepRequest<'_>) -> Result<ModelStep, Ego
             request.system_prompt,
             Arc::clone(&request.messages),
             request.tools.clone(),
+            Some(calibrated_prompt_tokens),
             request.on_delta,
         )
         .await
@@ -1170,6 +1179,57 @@ mod tests {
             ))
             .await;
         assert!(factor > DEFAULT_FACTOR);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn send_model_step_passes_the_calibrated_prompt_size() {
+        // Arrange: earlier requests used more tokens than their raw estimate.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = RecordingProvider::new(
+            vec![Ok(MessagesResponse {
+                content: "ok".to_string(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: None,
+            })],
+            vec![0],
+        );
+        let state = build_state_with_provider(
+            dir.path().to_str().expect("utf8").to_string(),
+            Box::new(provider.clone()),
+        );
+        let key = CalibrationKey::new("test", "test-model", "agent_loop", false);
+        for _ in 0..60 {
+            state
+                .usage_calibrator
+                .record(key.clone(), 1_000, 3_000)
+                .await;
+        }
+
+        // Act
+        send_model_step(ModelStepRequest {
+            state: &state.turn_services(),
+            llm: &provider,
+            system_prompt: "",
+            messages: Arc::new(vec![Message::user("x".repeat(4_000))]),
+            tools: None,
+            chat_id: 1,
+            caller_channel: "cli",
+            request_kind: "agent_loop",
+            usage_log_failure: "llm usage logging failed",
+            log_scope: "agent_loop",
+            send_failure_log: "LLM send_message failed",
+            iteration: 1,
+            scope: ConversationScope::Normal,
+            on_delta: &ignore_delta,
+        })
+        .await
+        .expect("response");
+
+        // Assert: 1,000 raw tokens are sent as about 3,000 provider tokens.
+        let sizes = provider.seen_calibrated_prompt_tokens();
+        assert_eq!(sizes, vec![Some(3_000)]);
     }
 
     #[tokio::test]

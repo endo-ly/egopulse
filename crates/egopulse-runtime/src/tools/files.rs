@@ -62,9 +62,9 @@ async fn read_bytes(path: CheckedPath, max_bytes: u64) -> io::Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         let file = path.open()?;
         egopulse_core::util::fs::read_bounded(file, max_bytes).map_err(|error| {
-            if error.kind() == io::ErrorKind::InvalidInput {
+            if error.kind() == io::ErrorKind::FileTooLarge {
                 io::Error::new(
-                    io::ErrorKind::InvalidInput,
+                    io::ErrorKind::FileTooLarge,
                     format!(
                         "file exceeds the maximum read size of {}",
                         format_size(max_bytes as usize)
@@ -173,7 +173,7 @@ impl Tool for ReadTool {
                     format!("File not found: {path}"),
                 );
             }
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
                 return ToolResult::error_with_kind(
                     ToolErrorKind::InvalidInput,
                     format!("Failed to read file: {error}"),
@@ -391,7 +391,7 @@ impl Tool for EditTool {
                     format!("File not found: {path}"),
                 );
             }
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
                 return ToolResult::error_with_kind(
                     ToolErrorKind::InvalidInput,
                     format!("Failed to read file: {error}"),
@@ -451,18 +451,6 @@ pub(crate) fn parse_edits(input: &serde_json::Value) -> Result<Vec<EditSpec>, St
 }
 
 fn image_read_result(bytes: &[u8], mime_type: &str) -> ToolResult {
-    let max_image_size = MAX_FILE_READ_BYTES as usize;
-    if bytes.len() > max_image_size {
-        return ToolResult::error_with_kind(
-            ToolErrorKind::InvalidInput,
-            format!(
-                "Image file too large ({}). Maximum size is {}.",
-                format_size(bytes.len()),
-                format_size(max_image_size)
-            ),
-        );
-    }
-
     let preview = format!("Read image file [{mime_type}]");
     let data_url = format!(
         "data:{mime_type};base64,{}",

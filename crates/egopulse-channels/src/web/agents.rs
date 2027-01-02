@@ -2,6 +2,7 @@
 
 use axum::Json;
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderName, StatusCode, header};
 use serde::Serialize;
@@ -23,7 +24,7 @@ pub(super) struct AgentInfo {
 
 /// Hard upload cap. The client resizes to a 256x256 WebP before upload, so
 /// legitimate payloads stay far below this; the cap only guards abuse.
-const MAX_AVATAR_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_AVATAR_BYTES: usize = 1024 * 1024;
 
 const ALLOWED_AVATAR_CONTENT_TYPES: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 
@@ -64,12 +65,13 @@ pub(super) async fn list_agents(State(state): State<WebState>) -> ApiResult {
 /// Stores the avatar image uploaded from the user's device.
 ///
 /// Returns `404` for unknown agents, `415` for unsupported content types,
-/// `413` for oversized bodies, and `400` for empty bodies.
+/// `413` for bodies over the route's [`MAX_AVATAR_BYTES`] limit, and `400` for
+/// empty or unreadable bodies.
 pub(super) async fn put_agent_avatar(
     State(state): State<WebState>,
     Path(agent_id): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> ApiResult {
     let agent_id = match resolved_agent_id(&state, &agent_id) {
         Some(id) => id,
@@ -94,14 +96,12 @@ pub(super) async fn put_agent_avatar(
             "unsupported_media_type",
         ));
     }
+    let body = body.map_err(|rejection| match rejection.status() {
+        status @ StatusCode::PAYLOAD_TOO_LARGE => api_error(status, "payload_too_large"),
+        _ => bad_request("invalid_body"),
+    })?;
     if body.is_empty() {
         return Err(bad_request("empty_body"));
-    }
-    if body.len() > MAX_AVATAR_BYTES {
-        return Err(api_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "payload_too_large",
-        ));
     }
 
     let db = state.turn.db.clone();
@@ -312,7 +312,7 @@ mod tests {
             State(web_state.clone()),
             Path("default".to_string()),
             png_headers(),
-            Bytes::from_static(b"fake-png-bytes"),
+            Ok(Bytes::from_static(b"fake-png-bytes")),
         )
         .await
         .expect("put ok");
@@ -347,7 +347,7 @@ mod tests {
             State(web_state),
             Path("../escape".to_string()),
             png_headers(),
-            Bytes::from_static(b"x"),
+            Ok(Bytes::from_static(b"x")),
         )
         .await
         .expect_err("unknown agent must fail");
@@ -365,27 +365,11 @@ mod tests {
             State(web_state),
             Path("default".to_string()),
             headers,
-            Bytes::from_static(b"x"),
+            Ok(Bytes::from_static(b"x")),
         )
         .await
         .expect_err("unsupported type must fail");
         assert_eq!(error.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    }
-
-    #[tokio::test]
-    async fn put_avatar_rejects_oversized_body() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let web_state = test_web_state(&dir);
-
-        let error = put_agent_avatar(
-            State(web_state),
-            Path("default".to_string()),
-            png_headers(),
-            Bytes::from(vec![0u8; MAX_AVATAR_BYTES + 1]),
-        )
-        .await
-        .expect_err("oversized body must fail");
-        assert_eq!(error.0, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
@@ -397,7 +381,7 @@ mod tests {
             State(web_state),
             Path("default".to_string()),
             png_headers(),
-            Bytes::new(),
+            Ok(Bytes::new()),
         )
         .await
         .expect_err("empty body must fail");
@@ -424,7 +408,7 @@ mod tests {
             State(web_state.clone()),
             Path("default".to_string()),
             png_headers(),
-            Bytes::from_static(b"fake-png-bytes"),
+            Ok(Bytes::from_static(b"fake-png-bytes")),
         )
         .await
         .expect("put ok");
@@ -444,7 +428,7 @@ mod tests {
             State(web_state.clone()),
             Path("default".to_string()),
             png_headers(),
-            Bytes::from_static(b"second"),
+            Ok(Bytes::from_static(b"second")),
         )
         .await
         .expect("re-put ok");

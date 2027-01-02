@@ -133,9 +133,9 @@ workspace を cwd にして `bash --noprofile --norc -c` でコマンドを実�
 | `glob` | `string` | — | — | ファイル絞り込み |
 | `ignoreCase` / `literal` | `boolean` | — | — | 大文字小文字無視 / リテラル一致 |
 | `context` | `integer` | — | — | 前後行数 |
-| `limit` | `integer` | — | `100` | 最大件数（最小 `1`） |
+| `limit` | `integer` | — | `100` | 一致行と文脈行を合わせた最大行数（最小 `1`） |
 
-- 1 行最大 `500` 文字、全体は先頭 `100KB` で切り詰め。上限到達・行短縮時は notice を追記する。
+- 1 行最大 `500` 文字、全体は先頭 `100KB` で切り詰め。上限到達・行短縮・途中打ち切り時は notice を追記する。
 - `details`: `truncation`, `matchLimitReached`, `linesTruncated`。
 - 主な失敗: `Missing required parameter: pattern` / `Path not found: ...` / `ripgrep (rg) is not available and could not be downloaded` / `ripgrep exited with code N`
 
@@ -151,7 +151,7 @@ workspace を cwd にして `bash --noprofile --norc -c` でコマンドを実�
 | `path` | `string` | — | `.` | 検索先 |
 | `limit` | `integer` | — | `1000` | 最大件数 |
 
-- nested `.gitignore` も `--ignore-file` で反映する。結果は検索ルート相対・`/` 区切り・先頭 `100KB` で切り詰め（上限時は `Use limit=... for more, or refine pattern`）。
+- nested `.gitignore` も `--ignore-file` で反映する。結果は検索ルート相対・`/` 区切り・先頭 `100KB` で切り詰め。
 - `details`: `truncation`, `resultLimitReached`。
 - 主な失敗: `Missing required parameter: pattern` / `Path not found: ...` / `fd is not available and could not be downloaded` / `fd exited with code N`
 
@@ -166,7 +166,7 @@ workspace を cwd にして `bash --noprofile --norc -c` でコマンドを実�
 | `path` | `string` | — | `.` | 対象ディレクトリ |
 | `limit` | `integer` | — | `500` | 最大件数 |
 
-- dotfiles を含み、大文字小文字無視でソートし、ディレクトリに `/` 接尾辞を付ける。先頭 `100KB` で切り詰め（上限時は `Use limit=... for more`）。
+- dotfiles を含み、大文字小文字無視でソートし、ディレクトリに `/` 接尾辞を付ける。先頭 `100KB` で切り詰め。
 - `details`: `truncation`, `entryLimitReached`。
 - 主な失敗: `Path not found: ...` / `Not a directory: ...` / `Cannot read directory: ...`
 
@@ -395,7 +395,7 @@ MCP（Model Context Protocol）サーバーを接続し、動的に取得した�
 - **命名**: LLM へ公開する名前は `mcp_{server}_{tool}`。英数字と `_` 以外は `_` に置換し、64 文字超はハッシュで短縮する。サニタイズ後に衝突する場合はハッシュ接尾辞（例: `mcp_a_b_c_<hash>`）を付け、接続順に依存せず決定的に解決する。
 - **入力**: 引数は JSON object が必須。それ以外は `mcp_tool_call_failed`。
 - **出力整形**: `Text` はそのまま、`Image` / `Audio` は `[image|audio: <mime> (<bytes> bytes)]`、`Resource` は要約、`ResourceLink` は `[resource_link: <uri> (<name>)]`。空出力は `(no output)`。
-- **出力上限**: `100KB`（102,400 バイト）を超える場合は先頭側を切り捨てて `... (output truncated to 102400 bytes)` を付ける。
+- **出力上限**: `100KB`（102,400 バイト）を超える場合は末尾を切り捨てて `... (output truncated to 102400 bytes)` を付ける。
 
 ### Agent 別の公開範囲
 

@@ -378,7 +378,11 @@ pub fn configured_server_definitions(
 }
 
 fn read_mcp_config_file(path: &Path) -> Result<McpConfigFile, McpError> {
-    let contents = std::fs::read_to_string(path).map_err(|source| McpError::ConfigReadFailed {
+    let contents = egopulse_core::util::fs::read_to_string_bounded(
+        path,
+        egopulse_core::config::MAX_CONFIG_FILE_BYTES,
+    )
+    .map_err(|source| McpError::ConfigReadFailed {
         path: path.to_path_buf(),
         source,
     })?;

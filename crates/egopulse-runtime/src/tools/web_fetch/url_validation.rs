@@ -268,9 +268,10 @@ pub(crate) fn validate_redirect(
     validate_url(&url_string, config)
 }
 
-/// Returns `true` when `redirect_count` has reached [`MAX_REDIRECTS`].
+/// Returns `true` when following the `redirect_count`-th redirect would exceed
+/// [`MAX_REDIRECTS`].
 pub(crate) fn is_redirect_limit_exceeded(redirect_count: u8) -> bool {
-    redirect_count >= MAX_REDIRECTS
+    redirect_count > MAX_REDIRECTS
 }
 
 #[cfg(test)]
@@ -649,11 +650,17 @@ mod tests {
 
     #[test]
     fn redirect_too_many() {
-        assert!(is_redirect_limit_exceeded(6));
-        assert!(is_redirect_limit_exceeded(100));
-        assert!(is_redirect_limit_exceeded(5));
-        assert!(!is_redirect_limit_exceeded(4));
-        assert!(!is_redirect_limit_exceeded(0));
+        // Arrange
+        let last_allowed = 5;
+        let first_rejected = 6;
+
+        // Act
+        let allowed = !is_redirect_limit_exceeded(last_allowed);
+        let rejected = is_redirect_limit_exceeded(first_rejected);
+
+        // Assert
+        assert!(allowed);
+        assert!(rejected);
     }
 
     #[test]

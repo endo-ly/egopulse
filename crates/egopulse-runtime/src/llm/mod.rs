@@ -81,11 +81,14 @@ pub trait LlmProvider: Send + Sync {
 
     /// Returns the output limit this provider would send for a request.
     ///
-    /// The provider estimates the prompt, fits it into the model's context
-    /// window, and applies the API surface's minimum output. Compaction calls
-    /// this for the projected context so a checkpoint is judged by exactly the
-    /// same calculation as the request that follows it. The message references
-    /// keep the check from cloning the conversation.
+    /// The provider fits the prompt into the model's context window and applies
+    /// the API surface's minimum output. Compaction calls this for the projected
+    /// context so a checkpoint is judged by exactly the same calculation as the
+    /// request that follows it. The message references keep the check from
+    /// cloning the conversation.
+    ///
+    /// `calibrated_prompt_tokens` is the prompt size corrected by observed
+    /// usage. Without it the provider falls back to its raw estimate.
     ///
     /// Returns `Ok(None)` when the provider does not enforce a model window.
     fn request_output_limit(
@@ -93,6 +96,7 @@ pub trait LlmProvider: Send + Sync {
         _system_prompt: &str,
         _tools_json: Option<&str>,
         _messages: &[&Message],
+        _calibrated_prompt_tokens: Option<usize>,
     ) -> Result<Option<usize>, LlmError> {
         Ok(None)
     }
@@ -130,11 +134,15 @@ pub trait LlmProvider: Send + Sync {
     /// Only the caller that can compact and retry needs the partial response
     /// and its usage. The default delegates to the strict method, which turns
     /// a truncation into an error.
+    ///
+    /// `calibrated_prompt_tokens` sizes the output limit as described in
+    /// [`LlmProvider::request_output_limit`].
     async fn send_message_streaming_with_truncation(
         &self,
         system: &str,
         messages: Arc<Vec<Message>>,
         tools: Option<Arc<Vec<ToolDefinition>>>,
+        _calibrated_prompt_tokens: Option<usize>,
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<StreamedResponse, LlmError> {
         self.send_message_streaming(system, messages, tools, on_delta)

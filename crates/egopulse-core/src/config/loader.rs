@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use url::Url;
 
+use super::MAX_CONFIG_FILE_BYTES;
 use super::ModelConfig;
 use super::secret_ref::{
     DotenvFile, ResolvedValue, SecretSource, StringOrRef, WEB_AUTH_TOKEN_ENV_NAME,
@@ -23,6 +23,7 @@ use super::{
     web_fetch::WebFetchConfig,
 };
 use crate::error::ConfigError;
+use crate::util::fs::read_to_string_bounded;
 
 fn deserialize_null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -456,12 +457,13 @@ pub fn resolve_state_root(config_path: Option<&Path>) -> Result<PathBuf, ConfigE
             }
         },
     };
-    let contents = fs::read_to_string(&resolved_config_path).map_err(|source| {
-        ConfigError::ConfigReadFailed {
-            path: resolved_config_path.clone(),
-            source,
-        }
-    })?;
+    let contents =
+        read_to_string_bounded(&resolved_config_path, MAX_CONFIG_FILE_BYTES).map_err(|source| {
+            ConfigError::ConfigReadFailed {
+                path: resolved_config_path.clone(),
+                source,
+            }
+        })?;
     let file_config: MinimalFileConfig =
         yaml_serde::from_str(&contents).map_err(|source| ConfigError::ConfigParseFailed {
             path: resolved_config_path,
@@ -583,9 +585,11 @@ fn read_file_config(path: Option<&Path>) -> Result<FileConfig, ConfigError> {
         });
     }
 
-    let contents = fs::read_to_string(path).map_err(|source| ConfigError::ConfigReadFailed {
-        path: PathBuf::from(path),
-        source,
+    let contents = read_to_string_bounded(path, MAX_CONFIG_FILE_BYTES).map_err(|source| {
+        ConfigError::ConfigReadFailed {
+            path: PathBuf::from(path),
+            source,
+        }
     })?;
     yaml_serde::from_str(&contents).map_err(|source| ConfigError::ConfigParseFailed {
         path: PathBuf::from(path),

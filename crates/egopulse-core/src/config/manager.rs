@@ -28,8 +28,9 @@ use std::sync::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use super::Config;
+use super::{Config, MAX_CONFIG_FILE_BYTES};
 use crate::error::{ConfigError, EgoPulseError};
+use crate::util::fs::read_file_bounded;
 
 /// Notification payload sent after a configuration snapshot is exchanged.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -130,21 +131,25 @@ fn fallback_fingerprint(config: &Config) -> String {
 /// Returns the fingerprint of the persisted configuration source.
 pub fn source_fingerprint(path: &Path) -> Result<String, ConfigError> {
     super::persist::validate_source_generation(path)?;
-    let yaml = std::fs::read(path).map_err(|source| ConfigError::ConfigReadFailed {
-        path: path.to_path_buf(),
-        source,
+    let yaml = read_file_bounded(path, MAX_CONFIG_FILE_BYTES).map_err(|source| {
+        ConfigError::ConfigReadFailed {
+            path: path.to_path_buf(),
+            source,
+        }
     })?;
     let dotenv = super::secret_ref::DotenvFile::for_config(Some(path))
         .path()
         .map(Path::to_path_buf)
-        .map(|dotenv_path| match std::fs::read(&dotenv_path) {
-            Ok(content) => Ok(content),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(source) => Err(ConfigError::ConfigReadFailed {
-                path: dotenv_path,
-                source,
-            }),
-        })
+        .map(
+            |dotenv_path| match read_file_bounded(&dotenv_path, MAX_CONFIG_FILE_BYTES) {
+                Ok(content) => Ok(content),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(source) => Err(ConfigError::ConfigReadFailed {
+                    path: dotenv_path,
+                    source,
+                }),
+            },
+        )
         .transpose()?
         .unwrap_or_default();
 

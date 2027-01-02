@@ -660,10 +660,6 @@ pub(super) fn default_web_port() -> u16 {
 /// the fallback when a session is restored.
 pub const DEFAULT_MAX_HISTORY_MESSAGES: usize = 50;
 
-pub fn default_compaction_config() -> super::CompactionConfig {
-    super::CompactionConfig::default()
-}
-
 // 64KB ceiling: `model_instructions_file` is re-read on every turn and every
 // Pulse activation, so an unbounded file would degrade latency and memory.
 // Roughly 16k tokens, ample for any system-prompt-level directive.
@@ -674,19 +670,15 @@ fn read_model_instructions_file(
     model: &str,
     path: &std::path::Path,
 ) -> Result<Option<String>, ConfigError> {
-    let file_size = std::fs::metadata(path)
-        .map_err(|e| model_instructions_io_err(provider_id, model, path, e.to_string()))?
-        .len();
-    if file_size > MAX_MODEL_INSTRUCTIONS_FILE_BYTES {
-        return Err(model_instructions_io_err(
-            provider_id,
-            model,
-            path,
-            format!("file too large: {file_size} bytes (max {MAX_MODEL_INSTRUCTIONS_FILE_BYTES})"),
-        ));
-    }
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| model_instructions_io_err(provider_id, model, path, e.to_string()))?;
+    let content = crate::util::fs::read_to_string_bounded(path, MAX_MODEL_INSTRUCTIONS_FILE_BYTES)
+        .map_err(|error| {
+            let detail = if error.kind() == std::io::ErrorKind::FileTooLarge {
+                format!("file too large (max {MAX_MODEL_INSTRUCTIONS_FILE_BYTES} bytes)")
+            } else {
+                error.to_string()
+            };
+            model_instructions_io_err(provider_id, model, path, detail)
+        })?;
     let trimmed = content.trim();
     Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
 }

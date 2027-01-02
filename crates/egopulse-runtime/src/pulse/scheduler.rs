@@ -7,7 +7,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
-use crate::pulse::capsule::RecoveryContext;
+use crate::pulse::capsule::{PULSE_RECENT_MESSAGES_LIMIT, RecoveryContext};
 use crate::pulse::runner::{ActivationResult, ToolPhase};
 use crate::turn::TurnContext;
 use egopulse_core::config::AgentId;
@@ -643,12 +643,13 @@ async fn update_run_skipped(
     .await
 }
 
-/// Load up to 10 recent messages for the given chat (for capsule context).
+/// Load up to [`PULSE_RECENT_MESSAGES_LIMIT`] recent messages for the given chat
+/// (for capsule context).
 ///
 /// Uses the LLM-visible view, which includes runs that ended without a result.
 async fn load_recent_messages(db: &Arc<Database>, chat_id: i64) -> Vec<String> {
     egopulse_storage::storage::call_blocking(Arc::clone(db), move |db| {
-        let messages = db.get_recent_context_messages(chat_id, 10)?;
+        let messages = db.get_recent_context_messages(chat_id, PULSE_RECENT_MESSAGES_LIMIT)?;
         Ok(messages.into_iter().map(|m| m.content).collect())
     })
     .await

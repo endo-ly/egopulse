@@ -1,6 +1,6 @@
 //! メッセージのフォーマット、サニタイズ、表示用テキスト変換。
 
-use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
+use crate::agent_loop::tool_execution::TOOL_RESULT_PREVIEW_MAX_CHARS;
 use egopulse_core::messages::MessageRole;
 
 use egopulse_core::error::FailureClass;
@@ -215,7 +215,7 @@ fn render_tool_body(payload: &str, truncate: bool) -> String {
     if truncate {
         return egopulse_core::util::text::truncate_by_chars(
             &strip_thinking(&tool_result_body(payload)),
-            MAX_TOOL_RESULT_TEXT_CHARS,
+            TOOL_RESULT_PREVIEW_MAX_CHARS,
         );
     }
 

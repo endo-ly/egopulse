@@ -19,8 +19,12 @@ use egopulse_storage::storage::{
 };
 use futures_util::future::join_all;
 
-/// Maximum number of characters included in tool-result event previews.
-pub(crate) const MAX_TOOL_RESULT_TEXT_CHARS: usize = 200;
+/// Maximum number of characters kept of a tool result outside the model context.
+///
+/// Shared by the live event preview, the stored message preview, and the tool
+/// results that Sleep reads for event extraction. The model itself receives the
+/// full result.
+pub(crate) const TOOL_RESULT_PREVIEW_MAX_CHARS: usize = 200;
 
 /// Number of `guard_denied` tool results allowed per Turn / Pulse activation.
 ///
@@ -554,7 +558,7 @@ fn summarize_tool_result_messages(tool_messages: &[Message]) -> String {
         .map(message_to_text)
         .collect::<Vec<_>>()
         .join("\n");
-    truncate_by_chars(&joined, MAX_TOOL_RESULT_TEXT_CHARS)
+    truncate_by_chars(&joined, TOOL_RESULT_PREVIEW_MAX_CHARS)
 }
 
 #[cfg(test)]

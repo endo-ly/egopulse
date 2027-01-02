@@ -9,7 +9,7 @@ use chrono::DateTime;
 use tracing::warn;
 
 use crate::agent_loop::message_format::strip_thinking;
-use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
+use crate::agent_loop::tool_execution::TOOL_RESULT_PREVIEW_MAX_CHARS;
 use crate::llm::LlmProvider;
 use egopulse_core::messages::Message;
 use egopulse_core::util::text::truncate_by_chars;
@@ -332,7 +332,7 @@ fn message_role(msg: &StoredMessage) -> &'static str {
 
 fn sanitized_message_body(msg: &StoredMessage) -> String {
     let content = if msg.message_kind == MessageKind::ToolResultPreview {
-        truncate_by_chars(&msg.content, MAX_TOOL_RESULT_TEXT_CHARS)
+        truncate_by_chars(&msg.content, TOOL_RESULT_PREVIEW_MAX_CHARS)
     } else {
         msg.content.clone()
     };

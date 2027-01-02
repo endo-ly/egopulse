@@ -201,6 +201,7 @@ impl OpenAiProvider {
         system: &str,
         messages: Arc<Vec<Message>>,
         tools: Option<Arc<Vec<ToolDefinition>>>,
+        calibrated_prompt_tokens: Option<usize>,
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<StreamedResponse, LlmError> {
         let url = format!("{}/responses", self.base_url.trim_end_matches('/'));
@@ -211,14 +212,20 @@ impl OpenAiProvider {
             tools.as_deref().map(|arc| arc.as_slice()),
             self.reasoning_effort.as_deref(),
         );
-        let tools_json = tools
-            .as_deref()
-            .filter(|tools| !tools.is_empty())
-            .and_then(|tools| serde_json::to_string(tools).ok());
+        let tools_json = calibrated_prompt_tokens
+            .is_none()
+            .then(|| {
+                tools
+                    .as_deref()
+                    .filter(|tools| !tools.is_empty())
+                    .and_then(|tools| serde_json::to_string(tools).ok())
+            })
+            .flatten();
         body["max_output_tokens"] = serde_json::Value::from(self.request_max_output_tokens(
             system,
             tools_json.as_deref(),
             messages.iter(),
+            calibrated_prompt_tokens,
             OPENAI_RESPONSES_MIN_OUTPUT_TOKENS,
         )?);
         body["stream"] = serde_json::Value::Bool(true);
@@ -277,6 +284,7 @@ impl OpenAiProvider {
         system: &str,
         messages: Arc<Vec<Message>>,
         tools: Option<Arc<Vec<ToolDefinition>>>,
+        calibrated_prompt_tokens: Option<usize>,
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<StreamedResponse, LlmError> {
         if self.is_codex {
@@ -286,20 +294,26 @@ impl OpenAiProvider {
         }
         if should_use_responses_api(&messages) {
             return self
-                .stream_responses_api(system, messages, tools, on_delta)
+                .stream_responses_api(system, messages, tools, calibrated_prompt_tokens, on_delta)
                 .await;
         }
 
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let headers = self.build_headers()?;
-        let tools_json = tools
-            .as_deref()
-            .filter(|tools| !tools.is_empty())
-            .and_then(|tools| serde_json::to_string(tools).ok());
+        let tools_json = calibrated_prompt_tokens
+            .is_none()
+            .then(|| {
+                tools
+                    .as_deref()
+                    .filter(|tools| !tools.is_empty())
+                    .and_then(|tools| serde_json::to_string(tools).ok())
+            })
+            .flatten();
         let max_output_tokens = self.request_max_output_tokens(
             system,
             tools_json.as_deref(),
             messages.iter(),
+            calibrated_prompt_tokens,
             chat_completions_min_output_tokens(&self.provider, &self.base_url),
         )?;
         let mut body = build_streaming_request_body(
@@ -331,15 +345,18 @@ impl OpenAiProvider {
     ///
     /// The provider only sees the clamped value; the compaction recovery uses
     /// the unclamped model limit to decide whether a `length` stop was early.
+    /// The raw estimate sizes the prompt when no calibrated size is given.
     fn request_max_output_tokens<'a>(
         &self,
         system: &str,
         tools_json: Option<&str>,
         messages: impl IntoIterator<Item = &'a Message>,
+        calibrated_prompt_tokens: Option<usize>,
         minimum_output_tokens: usize,
     ) -> Result<usize, LlmError> {
-        let (prompt_tokens, _) =
-            crate::llm::tokens::estimate_prompt_tokens_and_images(system, tools_json, messages);
+        let prompt_tokens = calibrated_prompt_tokens.unwrap_or_else(|| {
+            crate::llm::tokens::estimate_prompt_tokens(system, tools_json, messages)
+        });
         crate::llm::tokens::max_output_tokens_for_request(
             self.model_metadata.context_window,
             prompt_tokens,
@@ -434,13 +451,20 @@ impl LlmProvider for OpenAiProvider {
         system: &str,
         tools_json: Option<&str>,
         messages: &[&Message],
+        calibrated_prompt_tokens: Option<usize>,
     ) -> Result<Option<usize>, LlmError> {
         let has_images = messages
             .iter()
             .any(|message| message.content.is_multimodal());
         let minimum = self.minimum_output_tokens(has_images);
-        self.request_max_output_tokens(system, tools_json, messages.iter().copied(), minimum)
-            .map(Some)
+        self.request_max_output_tokens(
+            system,
+            tools_json,
+            messages.iter().copied(),
+            calibrated_prompt_tokens,
+            minimum,
+        )
+        .map(Some)
     }
 
     async fn send_message_streaming(
@@ -451,7 +475,7 @@ impl LlmProvider for OpenAiProvider {
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<MessagesResponse, LlmError> {
         match self
-            .send_streamed(system, messages, tools, on_delta)
+            .send_streamed(system, messages, tools, None, on_delta)
             .await?
         {
             StreamedResponse::Complete(response) => Ok(response),
@@ -464,9 +488,11 @@ impl LlmProvider for OpenAiProvider {
         system: &str,
         messages: Arc<Vec<Message>>,
         tools: Option<Arc<Vec<ToolDefinition>>>,
+        calibrated_prompt_tokens: Option<usize>,
         on_delta: &(dyn Fn(String) + Send + Sync),
     ) -> Result<StreamedResponse, LlmError> {
-        self.send_streamed(system, messages, tools, on_delta).await
+        self.send_streamed(system, messages, tools, calibrated_prompt_tokens, on_delta)
+            .await
     }
 }
 
@@ -1548,6 +1574,64 @@ mod tests {
         assert_eq!(response.content, "ok");
     }
 
+    #[tokio::test]
+    async fn the_calibrated_prompt_size_bounds_the_output_limit() {
+        // Arrange: the raw estimate is 60,000 tokens, but observed usage says
+        // the same prompt is 180,000 tokens in a 200,000-token window.
+        const CALIBRATED_PROMPT_TOKENS: usize = 180_000;
+        const EXPECTED_LIMIT: usize =
+            200_000 - CALIBRATED_PROMPT_TOKENS - crate::llm::tokens::CONTEXT_SAFETY_TOKENS;
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .and(body_partial_json(
+                serde_json::json!({ "max_tokens": EXPECTED_LIMIT }),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                "text/event-stream",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut llm_config = config(
+            "gpt-4o-mini",
+            format!("{}/v1", server.uri()),
+            Some("sk-test"),
+        );
+        llm_config.model_metadata = egopulse_core::config::ModelMetadata {
+            context_window: 200_000,
+            max_output_tokens: 64_000,
+            context_window_source: egopulse_core::config::ModelValueSource::Configured,
+            max_output_tokens_source: egopulse_core::config::ModelValueSource::Configured,
+        };
+        let provider = OpenAiProvider::new(&llm_config).expect("provider");
+        let messages = message(&"a".repeat(240_000));
+
+        // Act
+        let uncalibrated = provider
+            .request_output_limit("", None, &[&messages[0]], None)
+            .expect("raw estimate fits");
+        let calibrated = provider
+            .request_output_limit("", None, &[&messages[0]], Some(CALIBRATED_PROMPT_TOKENS))
+            .expect("calibrated size fits");
+        let response = provider
+            .send_message_streaming_with_truncation(
+                "",
+                messages,
+                None,
+                Some(CALIBRATED_PROMPT_TOKENS),
+                &|_| {},
+            )
+            .await
+            .expect("the request carries the calibrated limit");
+
+        // Assert
+        assert_eq!(uncalibrated, Some(64_000));
+        assert_eq!(calibrated, Some(EXPECTED_LIMIT));
+        assert!(matches!(response, StreamedResponse::Complete(_)));
+    }
+
     #[test]
     fn official_openai_endpoints_use_max_completion_tokens() {
         // The field follows the connection endpoint, not the configured
@@ -1633,7 +1717,7 @@ mod tests {
 
         // Act
         let error = provider
-            .request_output_limit("", None, &[&image])
+            .request_output_limit("", None, &[&image], None)
             .expect_err("the configured limit is below the Responses minimum");
 
         // Assert

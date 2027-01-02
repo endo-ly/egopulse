@@ -7,10 +7,16 @@ use super::{RecallError, RecallSort};
 
 const MAX_QUERY_CHARS: usize = 512;
 const MAX_QUERY_TOKENS: usize = 16;
-const DEFAULT_LIMIT: usize = 10;
-const MAX_LIMIT: usize = 30;
-const MIN_RIPPLE: i64 = 1;
-const MAX_RIPPLE: i64 = 5;
+/// The FTS index uses the trigram tokenizer, which cannot match shorter tokens.
+const TRIGRAM_MIN_CHARS: usize = 3;
+/// Number of search hits returned when the request sets no limit.
+pub const DEFAULT_LIMIT: usize = 10;
+/// Largest accepted number of search hits.
+pub const MAX_LIMIT: usize = 30;
+/// Weakest ripple strength of an episode event.
+pub const MIN_RIPPLE: i64 = 1;
+/// Strongest ripple strength of an episode event.
+pub const MAX_RIPPLE: i64 = 5;
 const GAP_SCAN_LIMIT_MINUTES: i64 = 7 * 24 * 60;
 
 type ResolvedRange = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
@@ -79,15 +85,16 @@ fn parse_tokens(query: Option<&str>) -> Result<SearchTokens, RecallError> {
             "query must contain at most {MAX_QUERY_TOKENS} tokens"
         )));
     }
-    let mut tokens = SearchTokens::default();
-    for token in raw_tokens {
-        if token.chars().count() >= 3 {
-            tokens.fts.push(token.to_string());
-        } else {
-            tokens.like.push(token.to_string());
-        }
-    }
-    Ok(tokens)
+    Ok(split_by_search_strategy(raw_tokens))
+}
+
+/// Assigns each token to trigram FTS, or to LIKE when it is too short for it.
+fn split_by_search_strategy(raw_tokens: Vec<&str>) -> SearchTokens {
+    let (fts, like) = raw_tokens
+        .into_iter()
+        .map(str::to_string)
+        .partition(|token| token.chars().count() >= TRIGRAM_MIN_CHARS);
+    SearchTokens { fts, like }
 }
 
 enum Endpoint {
