@@ -1544,13 +1544,16 @@ mod tests {
         // Act
         let at_limit = put(agents::MAX_AVATAR_BYTES).await.expect("response");
         let over_limit = put(agents::MAX_AVATAR_BYTES + 1).await.expect("response");
+        let over_default_limit = put(2 * 1024 * 1024 + 1).await.expect("response");
 
         // Assert
         assert_eq!(at_limit.status(), StatusCode::OK);
-        assert_eq!(over_limit.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let body = json_body(over_limit).await;
-        assert_eq!(body["ok"], false);
-        assert_eq!(body["error"], "payload_too_large");
+        for response in [over_limit, over_default_limit] {
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let body = json_body(response).await;
+            assert_eq!(body["ok"], false);
+            assert_eq!(body["error"], "payload_too_large");
+        }
     }
 
     #[tokio::test]

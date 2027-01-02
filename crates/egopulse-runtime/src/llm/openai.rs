@@ -212,10 +212,15 @@ impl OpenAiProvider {
             tools.as_deref().map(|arc| arc.as_slice()),
             self.reasoning_effort.as_deref(),
         );
-        let tools_json = tools
-            .as_deref()
-            .filter(|tools| !tools.is_empty())
-            .and_then(|tools| serde_json::to_string(tools).ok());
+        let tools_json = calibrated_prompt_tokens
+            .is_none()
+            .then(|| {
+                tools
+                    .as_deref()
+                    .filter(|tools| !tools.is_empty())
+                    .and_then(|tools| serde_json::to_string(tools).ok())
+            })
+            .flatten();
         body["max_output_tokens"] = serde_json::Value::from(self.request_max_output_tokens(
             system,
             tools_json.as_deref(),
@@ -295,10 +300,15 @@ impl OpenAiProvider {
 
         let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
         let headers = self.build_headers()?;
-        let tools_json = tools
-            .as_deref()
-            .filter(|tools| !tools.is_empty())
-            .and_then(|tools| serde_json::to_string(tools).ok());
+        let tools_json = calibrated_prompt_tokens
+            .is_none()
+            .then(|| {
+                tools
+                    .as_deref()
+                    .filter(|tools| !tools.is_empty())
+                    .and_then(|tools| serde_json::to_string(tools).ok())
+            })
+            .flatten();
         let max_output_tokens = self.request_max_output_tokens(
             system,
             tools_json.as_deref(),
