@@ -4,7 +4,7 @@
 //! `mcp.json` / `mcp.d/*.json` から global + workspace の設定をマージし、
 //! stdio / streamable_http 両対応で接続する。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -22,7 +22,7 @@ use rmcp::model::{
 };
 use rmcp::service::{DynService, Peer, RoleClient, RunningService, ServiceExt};
 use rmcp::transport::{
-    StreamableHttpClientTransport, TokioChildProcess,
+    IntoTransport, StreamableHttpClientTransport, TokioChildProcess,
     streamable_http_client::StreamableHttpClientTransportConfig,
 };
 
@@ -86,6 +86,9 @@ pub struct McpServerConfig {
     pub transport: TransportType,
     #[serde(default = "default_request_timeout_secs")]
     pub request_timeout_secs: u64,
+    /// Limit on connecting and listing the tools, taken together.
+    #[serde(default = "default_connection_timeout_secs")]
+    connection_timeout_secs: u64,
     pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
@@ -208,6 +211,10 @@ impl McpSecrets {
 
 fn default_request_timeout_secs() -> u64 {
     DEFAULT_REQUEST_TIMEOUT_SECS
+}
+
+fn default_connection_timeout_secs() -> u64 {
+    DEFAULT_CONNECTION_TIMEOUT_SECS
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -432,12 +439,19 @@ impl McpManager {
     pub async fn new(workspace_dir: &Path, dotenv: DotenvFile) -> Result<Self, ConfigError> {
         let file_configs = load_all_server_configs(workspace_dir)?;
         let configured_secrets = collect_configured_secrets(&file_configs);
-        let configs: HashMap<String, McpServerConfig> = file_configs.into_iter().collect();
+        // Sorted by name so that the server order never depends on which
+        // connection completes first.
+        let configs: BTreeMap<String, McpServerConfig> = file_configs.into_iter().collect();
+        let total = configs.len();
+        let connections = configs.into_iter().map(|(name, config)| async {
+            let result = connect_server(&name, &config, workspace_dir, &dotenv).await;
+            (name, config, result)
+        });
         let mut servers = Vec::new();
         let mut failed_servers = Vec::new();
 
-        for (name, config) in &configs {
-            match connect_server(name, config, workspace_dir, &dotenv).await {
+        for (name, config, result) in futures_util::future::join_all(connections).await {
+            match result {
                 Ok((client, tools, resolved)) => {
                     let tool_display_names: Vec<String> =
                         tools.iter().map(|tool| tool.name.to_string()).collect();
@@ -448,8 +462,8 @@ impl McpManager {
                         "MCP server connected"
                     );
                     servers.push(ConnectedServer {
-                        name: name.clone(),
-                        config: (*config).clone(),
+                        name,
+                        config,
                         resolved,
                         client,
                         cached_tools: tools,
@@ -458,8 +472,8 @@ impl McpManager {
                 Err(error) => {
                     warn!(server = name, "MCP server connection failed: {error}");
                     failed_servers.push(FailedServer {
-                        name: name.clone(),
-                        config: (*config).clone(),
+                        name,
+                        config,
                         error: error.to_string(),
                     });
                 }
@@ -468,7 +482,7 @@ impl McpManager {
 
         tracing::info!(
             connected = servers.len(),
-            total = configs.len(),
+            total,
             "MCP initialization complete"
         );
         let mut state = McpManagerState {
@@ -522,8 +536,9 @@ impl McpManager {
 
     /// Closes every connected server concurrently.
     ///
-    /// Stdio servers get their stdin closed, a short grace period to exit, and
-    /// are then killed together with their process group. Tool lookups return
+    /// Stdio servers get their stdin closed and a grace period to exit. Whatever
+    /// is left of their process group is then terminated and finally killed,
+    /// which takes about 6 seconds at most. Tool lookups return
     /// "unknown tool" afterwards, so call this only once the runtime has
     /// drained its turns.
     pub async fn shutdown(&self) {
@@ -542,16 +557,36 @@ impl McpManager {
         futures_util::future::join_all(closes).await;
     }
 
-    pub(crate) fn has_failed_servers(&self) -> bool {
-        !self.read_state().failed_servers.is_empty()
-    }
-
     fn failed_server_configs(&self) -> Vec<(String, McpServerConfig)> {
         self.read_state()
             .failed_servers
             .iter()
             .map(|server| (server.name.clone(), server.config.clone()))
             .collect()
+    }
+
+    /// Connects `targets` concurrently, publishing each server as soon as it is
+    /// ready. Returns whether any of them was connected.
+    async fn reconnect(
+        &self,
+        targets: Vec<(String, McpServerConfig)>,
+        workspace_dir: &Path,
+    ) -> bool {
+        let attempts = targets.into_iter().map(|(name, config)| async move {
+            match connect_server(&name, &config, workspace_dir, &self.dotenv).await {
+                Ok((client, tools, resolved)) => {
+                    self.apply_reconnected_server(name, config, resolved, client, tools)
+                }
+                Err(error) => {
+                    warn!(server = %name, "MCP server reconnect failed: {error}");
+                    self.update_failed_server_error(&name, error.to_string());
+                    false
+                }
+            }
+        });
+        futures_util::future::join_all(attempts)
+            .await
+            .contains(&true)
     }
 
     fn apply_reconnected_server(
@@ -799,67 +834,41 @@ impl PreparedMcpCall {
     }
 }
 
-/// Runs the background retry loop for MCP servers that failed during startup.
+/// Gives a server that was still starting up time to become ready, instead of
+/// adding more connection attempts to the startup load.
+const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(5);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(300);
+
+/// Retries the MCP servers that failed during startup until all are connected.
+///
+/// Servers are only ever marked as failed during startup, so nothing is left to
+/// retry once the failed set is empty.
 pub async fn run_reconnect_loop(
     mcp_manager: Arc<McpManager>,
     workspace_dir: PathBuf,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), EgoPulseError> {
-    const INITIAL_RETRY_SECS: u64 = 5;
-    const MAX_RETRY_SECS: u64 = 300;
-
-    let mut retry_secs = INITIAL_RETRY_SECS;
+    let mut delay = INITIAL_RECONNECT_DELAY;
     loop {
-        let has_failed_servers = mcp_manager.has_failed_servers();
-
-        let sleep_secs = if has_failed_servers {
-            retry_secs
-        } else {
-            MAX_RETRY_SECS
-        };
+        let targets = mcp_manager.failed_server_configs();
+        if targets.is_empty() {
+            return Ok(());
+        }
 
         tokio::select! {
             _ = shutdown.cancelled() => return Ok(()),
-            _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+            _ = tokio::time::sleep(delay) => {}
         }
 
-        if !has_failed_servers {
-            retry_secs = INITIAL_RETRY_SECS;
-            continue;
-        }
-
-        let reconnect_targets = mcp_manager.failed_server_configs();
-        let dotenv = mcp_manager.dotenv.clone();
-        if reconnect_targets.is_empty() {
-            retry_secs = INITIAL_RETRY_SECS;
-            continue;
-        }
-
-        let mut reconnected = 0;
-        for (name, config) in reconnect_targets {
-            let connection_result = tokio::select! {
-                _ = shutdown.cancelled() => return Ok(()),
-                result = connect_server(&name, &config, &workspace_dir, &dotenv) => result,
-            };
-            match connection_result {
-                Ok((client, tools, resolved)) => {
-                    let applied =
-                        mcp_manager.apply_reconnected_server(name, config, resolved, client, tools);
-                    reconnected += usize::from(applied);
-                }
-                Err(error) => {
-                    let error_text = error.to_string();
-                    warn!(server = %name, "MCP server reconnect failed: {error_text}");
-                    mcp_manager.update_failed_server_error(&name, error_text);
-                }
-            }
-        }
-
-        if reconnected > 0 {
-            retry_secs = INITIAL_RETRY_SECS;
+        let reconnected = tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            reconnected = mcp_manager.reconnect(targets, &workspace_dir) => reconnected,
+        };
+        delay = if reconnected {
+            INITIAL_RECONNECT_DELAY
         } else {
-            retry_secs = (retry_secs * 2).min(MAX_RETRY_SECS);
-        }
+            (delay * 2).min(MAX_RECONNECT_DELAY)
+        };
     }
 }
 
@@ -997,12 +1006,30 @@ async fn connect_server(
     workspace_dir: &Path,
     dotenv: &DotenvFile,
 ) -> Result<(DynClient, Vec<Tool>, ResolvedMcpSecrets), McpError> {
+    validate_timeouts(name, config)?;
     let resolved = resolve_server_secrets(name, config, dotenv).await?;
     let (client, tools) = match config.transport {
         TransportType::Stdio => connect_stdio(name, config, &resolved, workspace_dir).await?,
         TransportType::StreamableHttp => connect_http(name, config, &resolved).await?,
     };
     Ok((client, tools, resolved))
+}
+
+/// Checked per server rather than while parsing, where one bad value would
+/// discard every server defined in the same file.
+fn validate_timeouts(name: &str, config: &McpServerConfig) -> Result<(), McpError> {
+    for (key, secs) in [
+        ("request_timeout_secs", config.request_timeout_secs),
+        ("connection_timeout_secs", config.connection_timeout_secs),
+    ] {
+        if secs == 0 {
+            return Err(McpError::ConnectionFailed {
+                server: name.to_string(),
+                detail: format!("invalid configuration: {key} must be at least 1"),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// 設定ファイルにある全 server 定義（上書きされたものを含む）のリテラル値を集める。
@@ -1035,99 +1062,6 @@ async fn resolve_server_secrets(
         .map_err(|error| to_error(format!("secret resolution failed: {error}")))
 }
 
-/// Spawns a stdio MCP server as the leader of its own process group.
-///
-/// Launchers such as `npx` or `uv run` start the actual server as a grandchild.
-/// Running the server in a dedicated group lets transport shutdown kill the
-/// whole tree instead of only the launcher.
-fn spawn_stdio_transport(command: Command) -> std::io::Result<StdioTransport> {
-    let mut command = process_wrap::tokio::CommandWrap::from(command);
-    command.wrap(process_wrap::tokio::ProcessGroup::leader());
-    let inner = TokioChildProcess::new(command)?;
-    let pgid = inner.id().expect("newly spawned process has a PID");
-    Ok(StdioTransport {
-        inner,
-        pgid: Some(pgid),
-    })
-}
-
-/// Keeps the dedicated group alive as a shutdown responsibility even after
-/// rmcp has reaped its launcher. Orphaned descendants are not waitable children
-/// of this process, so process-wrap's wait alone cannot account for them.
-struct StdioTransport {
-    inner: TokioChildProcess,
-    pgid: Option<u32>,
-}
-
-impl StdioTransport {
-    async fn graceful_shutdown(&mut self) -> std::io::Result<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        let result = self.inner.graceful_shutdown().await;
-        if let Some(pgid) = self.pgid {
-            // The descendants also receive EOF on stdin. Give them the same
-            // grace deadline as the launcher before stopping any survivors.
-            while process_group_exists(pgid) && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            if process_group_exists(pgid) {
-                signal_process_group(pgid, libc::SIGKILL)?;
-            }
-            self.pgid = None;
-        }
-        result
-    }
-}
-
-fn process_group_exists(pgid: u32) -> bool {
-    // SAFETY: positive pgid is the leader PID of our dedicated process group;
-    // signal 0 checks existence without changing process state.
-    unsafe { libc::kill(-(pgid as i32), 0) == 0 }
-}
-
-fn signal_process_group(pgid: u32, signal: i32) -> std::io::Result<()> {
-    // SAFETY: only a dedicated process group created by spawn_stdio_transport
-    // is addressed, never the runtime's own group.
-    if unsafe { libc::kill(-(pgid as i32), signal) } == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::ESRCH) {
-        Ok(())
-    } else {
-        Err(error)
-    }
-}
-
-impl Drop for StdioTransport {
-    fn drop(&mut self) {
-        if let Some(pgid) = self.pgid.take() {
-            let _ = signal_process_group(pgid, libc::SIGKILL);
-        }
-    }
-}
-
-impl rmcp::transport::Transport<RoleClient> for StdioTransport {
-    type Error = std::io::Error;
-
-    fn send(
-        &mut self,
-        item: rmcp::service::TxJsonRpcMessage<RoleClient>,
-    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.inner.send(item)
-    }
-
-    fn receive(
-        &mut self,
-    ) -> impl std::future::Future<Output = Option<rmcp::service::RxJsonRpcMessage<RoleClient>>> + Send
-    {
-        self.inner.receive()
-    }
-
-    fn close(&mut self) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
-        self.graceful_shutdown()
-    }
-}
-
 async fn connect_stdio(
     name: &str,
     config: &McpServerConfig,
@@ -1147,47 +1081,15 @@ async fn connect_stdio(
     cmd.current_dir(workspace_dir);
     cmd.envs(resolved.env.iter().map(|(key, value)| (key, value.value())));
 
-    let child = spawn_stdio_transport(cmd).map_err(|error| McpError::ConnectionFailed {
+    // rmcp kills the process group from a spawned task when the transport is
+    // dropped. That task never runs once the runtime itself is shutting down.
+    cmd.kill_on_drop(true);
+
+    let transport = TokioChildProcess::new(cmd).map_err(|error| McpError::ConnectionFailed {
         server: name.to_string(),
         detail: error.to_string(),
     })?;
-
-    let client_info = ClientConfig::new(
-        ClientCapabilities::default(),
-        Implementation::new("egopulse", env!("CARGO_PKG_VERSION")),
-    );
-
-    let connect_timeout = Duration::from_secs(DEFAULT_CONNECTION_TIMEOUT_SECS);
-
-    let client = timeout(connect_timeout, client_info.into_dyn().serve(child))
-        .await
-        .map_err(|_| McpError::ConnectionFailed {
-            server: name.to_string(),
-            detail: format!(
-                "connection timed out after {}s",
-                DEFAULT_CONNECTION_TIMEOUT_SECS
-            ),
-        })?
-        .map_err(|error| McpError::ConnectionFailed {
-            server: name.to_string(),
-            detail: error.to_string(),
-        })?;
-
-    let tools = timeout(connect_timeout, client.list_all_tools())
-        .await
-        .map_err(|_| McpError::ToolListFailed {
-            server: name.to_string(),
-            detail: format!(
-                "tool listing timed out after {}s",
-                DEFAULT_CONNECTION_TIMEOUT_SECS
-            ),
-        })?
-        .map_err(|error| McpError::ToolListFailed {
-            server: name.to_string(),
-            detail: error.to_string(),
-        })?;
-
-    Ok((client, tools))
+    initialize_client(name, config, transport).await
 }
 
 async fn connect_http(
@@ -1227,47 +1129,63 @@ async fn connect_http(
     }
 
     let transport = StreamableHttpClientTransport::from_config(transport_config);
+    initialize_client(name, config, transport).await
+}
+
+/// Completes the handshake and lists the tools, both within the server's
+/// `connection_timeout_secs`.
+async fn initialize_client<T, E, A>(
+    name: &str,
+    config: &McpServerConfig,
+    transport: T,
+) -> Result<(DynClient, Vec<Tool>), McpError>
+where
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
     let client_info = ClientConfig::new(
         ClientCapabilities::default(),
         Implementation::new("egopulse", env!("CARGO_PKG_VERSION")),
     );
-
-    let connect_timeout = Duration::from_secs(DEFAULT_CONNECTION_TIMEOUT_SECS);
-
-    let client = timeout(connect_timeout, client_info.into_dyn().serve(transport))
-        .await
-        .map_err(|_| McpError::ConnectionFailed {
+    let initialize = async {
+        let client = client_info
+            .into_dyn()
+            .serve(transport)
+            .await
+            .map_err(|error| McpError::ConnectionFailed {
+                server: name.to_string(),
+                detail: error.to_string(),
+            })?;
+        let tools = client
+            .list_all_tools()
+            .await
+            .map_err(|error| McpError::ToolListFailed {
+                server: name.to_string(),
+                detail: error.to_string(),
+            })?;
+        Ok((client, tools))
+    };
+    timeout(
+        Duration::from_secs(config.connection_timeout_secs),
+        initialize,
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(McpError::ConnectionFailed {
             server: name.to_string(),
             detail: format!(
-                "connection timed out after {}s",
-                DEFAULT_CONNECTION_TIMEOUT_SECS
+                "connection and tool listing timed out after {}s",
+                config.connection_timeout_secs
             ),
-        })?
-        .map_err(|error| McpError::ConnectionFailed {
-            server: name.to_string(),
-            detail: error.to_string(),
-        })?;
-
-    let tools = timeout(connect_timeout, client.list_all_tools())
-        .await
-        .map_err(|_| McpError::ToolListFailed {
-            server: name.to_string(),
-            detail: format!(
-                "tool listing timed out after {}s",
-                DEFAULT_CONNECTION_TIMEOUT_SECS
-            ),
-        })?
-        .map_err(|error| McpError::ToolListFailed {
-            server: name.to_string(),
-            detail: error.to_string(),
-        })?;
-
-    Ok((client, tools))
+        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::test_support::process_running;
     use egopulse_core::config::secret_ref::SecretSource;
     use egopulse_core::test_support::EnvVarGuard;
     use serial_test::serial;
@@ -1278,18 +1196,6 @@ mod tests {
             "inputSchema": {"type": "object", "properties": {}},
         }))
         .expect("tool")
-    }
-
-    /// Returns false once the process is gone or only a zombie remains.
-    #[cfg(target_os = "linux")]
-    fn process_running(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| {
-                stat.rsplit_once(") ")
-                    .and_then(|(_, rest)| rest.chars().next())
-            })
-            .is_some_and(|state| state != 'Z')
     }
 
     #[cfg(target_os = "linux")]
@@ -1317,8 +1223,8 @@ mod tests {
             .arg("sleep 60 & echo $! > \"$1\"; exit 0")
             .arg("sh")
             .arg(&pid_file);
-        let mut transport = spawn_stdio_transport(command).expect("transport");
-        let parent = transport.inner.id().expect("parent pid");
+        let mut transport = TokioChildProcess::new(command).expect("transport");
+        let parent = transport.id().expect("parent pid");
         let _cleanup = TestProcessGroup(parent);
         let child = timeout(Duration::from_secs(2), async {
             loop {
@@ -1631,6 +1537,174 @@ for line in sys.stdin:
         // Assert
         let output = call_handle.await.expect("join").expect("call_tool");
         assert_eq!(output, "slow:ok");
+        manager.shutdown().await;
+    }
+
+    /// Writes `servers` to the global `mcp.json` below `home` and returns the
+    /// workspace directory.
+    fn write_mcp_config(home: &Path, servers: serde_json::Value) -> PathBuf {
+        let state_root = home.join(".egopulse");
+        let workspace = state_root.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace dir");
+        let config = serde_json::json!({ "mcpServers": servers });
+        std::fs::write(state_root.join("mcp.json"), config.to_string()).expect("write mcp.json");
+        workspace
+    }
+
+    fn tools_server_fixture() -> String {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/mcp_tools_server.py")
+            .to_string_lossy()
+            .to_string()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn servers_connect_concurrently_despite_unusable_ones() {
+        // Arrange: the two working servers only answer once both have started.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixture = tools_server_fixture();
+        let waiting_for_peer = |own: &str, peer: &str| {
+            let script =
+                "touch \"$1\"; until [ -e \"$2\" ]; do sleep 0.02; done; exec python3 \"$3\" ping";
+            serde_json::json!({
+                "transport": "stdio",
+                "command": "sh",
+                "args": ["-c", script, "sh", dir.path().join(own), dir.path().join(peer), fixture],
+                "connection_timeout_secs": 10
+            })
+        };
+        let zero = |key: &str| {
+            let mut server = serde_json::json!({
+                "transport": "stdio", "command": "python3", "args": [fixture, "ping"]
+            });
+            server[key] = 0.into();
+            server
+        };
+        let workspace = write_mcp_config(
+            dir.path(),
+            serde_json::json!({
+                "silent": {
+                    "transport": "stdio", "command": "sleep", "args": ["60"], "connection_timeout_secs": 1
+                },
+                "missing": {"transport": "stdio", "command": "/nonexistent/mcp"},
+                "zero_connection": zero("connection_timeout_secs"),
+                "zero_request": zero("request_timeout_secs"),
+                "z_ok": waiting_for_peer("z", "k"),
+                "k_ok": waiting_for_peer("k", "z"),
+            }),
+        );
+        let _home = EnvVarGuard::set("HOME", dir.path());
+
+        // Act
+        let manager = McpManager::new(&workspace, DotenvFile::default())
+            .await
+            .expect("manager");
+
+        // Assert
+        let connected: Vec<String> = manager
+            .read_state()
+            .servers
+            .iter()
+            .map(|server| server.name.clone())
+            .collect();
+        assert_eq!(connected, ["k_ok", "z_ok"]);
+        let failed: HashMap<String, String> = manager
+            .status_snapshot()
+            .failed
+            .into_iter()
+            .map(|server| (server.name, server.error))
+            .collect();
+        assert_eq!(failed.len(), 4);
+        assert!(failed["silent"].contains("timed out after 1s"));
+        assert!(failed["zero_connection"].contains("connection_timeout_secs must be at least 1"));
+        assert!(failed["zero_request"].contains("request_timeout_secs must be at least 1"));
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connecting_and_listing_tools_share_one_deadline() {
+        // Arrange: each step alone stays within the limit, both together do not.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let server = dir.path().join("slow_steps.py");
+        std::fs::write(
+            &server,
+            r#"import json, sys, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    time.sleep(0.7)
+    if msg["method"] == "initialize":
+        res = {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "slow", "version": "1"}}
+    else:
+        res = {"tools": []}
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": res}), flush=True)
+"#,
+        )
+        .expect("write slow server");
+        let config = server_config(serde_json::json!({
+            "transport": "stdio",
+            "command": "python3",
+            "args": [server],
+            "connection_timeout_secs": 1
+        }));
+
+        // Act
+        let result = connect_server("slow", &config, dir.path(), &DotenvFile::default()).await;
+
+        // Assert
+        let error = result.err().expect("shared deadline").to_string();
+        assert!(error.contains("timed out after 1s"), "{error}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn reconnect_loop_connects_a_recovered_server_and_then_ends() {
+        // Arrange: the server works only once `ready` exists.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ready = dir.path().join("ready");
+        let workspace = write_mcp_config(
+            dir.path(),
+            serde_json::json!({"late": {
+                "transport": "stdio",
+                "command": "sh",
+                "args": [
+                    "-c",
+                    "[ -e \"$1\" ] && exec python3 \"$2\" ping",
+                    "sh",
+                    ready,
+                    tools_server_fixture()
+                ]
+            }}),
+        );
+        let _home = EnvVarGuard::set("HOME", dir.path());
+        let manager = Arc::new(
+            McpManager::new(&workspace, DotenvFile::default())
+                .await
+                .expect("manager"),
+        );
+        assert_eq!(manager.status_snapshot().failed.len(), 1);
+        std::fs::write(&ready, "").expect("ready");
+
+        // Act
+        let reconnect = run_reconnect_loop(
+            Arc::clone(&manager),
+            workspace,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let skip_delay = async {
+            tokio::time::pause();
+            tokio::time::advance(INITIAL_RECONNECT_DELAY).await;
+            tokio::time::resume();
+        };
+        let (ended, ()) = tokio::join!(timeout(Duration::from_secs(20), reconnect), skip_delay);
+
+        // Assert
+        assert!(matches!(ended, Ok(Ok(()))));
+        let status = manager.status_snapshot();
+        assert_eq!(status.connected.len(), 1);
+        assert!(status.failed.is_empty());
         manager.shutdown().await;
     }
 
@@ -1951,7 +2025,7 @@ for line in sys.stdin:
         let manager = McpManager::new(&workspace, dotenv).await.expect("manager");
 
         // Assert
-        assert!(manager.has_failed_servers());
+        assert_eq!(manager.status_snapshot().failed.len(), 1);
         let mut secrets = manager.secrets().snapshot();
         secrets.sort();
         assert_eq!(

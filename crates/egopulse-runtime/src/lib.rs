@@ -6,6 +6,7 @@ pub mod agent_loop;
 pub mod backup_scheduler;
 pub mod llm;
 pub mod local_api;
+mod process_io;
 pub mod pulse;
 pub mod slash_commands;
 pub mod sleep;

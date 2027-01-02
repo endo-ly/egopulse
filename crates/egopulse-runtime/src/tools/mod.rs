@@ -60,8 +60,6 @@ const DEFAULT_FIND_LIMIT: usize = 1000;
 const DEFAULT_GREP_LIMIT: usize = 100;
 const DEFAULT_LS_LIMIT: usize = 500;
 const GREP_MAX_LINE_LENGTH: usize = 500;
-const DEFAULT_BASH_TIMEOUT_SECS: u64 = 30;
-const DEFAULT_GREP_TIMEOUT_SECS: u64 = 30;
 
 /// ガード遮断メッセージに付ける方針の明示。
 ///
@@ -147,7 +145,7 @@ pub enum ToolErrorKind {
     GuardDenied,
     /// Missing required parameters or schema mismatches.
     InvalidInput,
-    /// bash / web_fetch / grep timeouts.
+    /// bash / web_fetch / grep / find timeouts.
     Timeout,
     /// bash exited with a non-zero status.
     ExitNonZero,

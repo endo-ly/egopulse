@@ -4,6 +4,8 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use tokio::io::{AsyncRead, AsyncReadExt};
+
 /// Reads a UTF-8 file of at most `max_bytes` if it exists, returning `Ok(None)`
 /// only on `NotFound`.
 ///
@@ -34,6 +36,28 @@ pub fn read_bounded<R: Read>(reader: R, max_bytes: u64) -> io::Result<Vec<u8>> {
     reader
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
+    reject_oversized(bytes, max_bytes)
+}
+
+/// Asynchronous counterpart of [`read_bounded`].
+///
+/// # Errors
+///
+/// Returns [`io::ErrorKind::FileTooLarge`] when the stream exceeds `max_bytes`,
+/// or any underlying I/O read error.
+pub async fn read_bounded_async<R: AsyncRead + Unpin>(
+    reader: R,
+    max_bytes: u64,
+) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await?;
+    reject_oversized(bytes, max_bytes)
+}
+
+fn reject_oversized(bytes: Vec<u8>, max_bytes: u64) -> io::Result<Vec<u8>> {
     if bytes.len() as u64 > max_bytes {
         return Err(io::Error::new(
             io::ErrorKind::FileTooLarge,
@@ -197,6 +221,23 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let err = read_optional_to_string_bounded(&valid, 4).expect_err("overflow must error");
         assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+    }
+
+    #[tokio::test]
+    async fn read_bounded_async_accepts_the_exact_limit_and_rejects_overflow() {
+        // Arrange
+        let input = b"abcd".as_slice();
+
+        // Act
+        let exact = read_bounded_async(input, 4).await;
+        let over = read_bounded_async(input, 3).await;
+
+        // Assert
+        assert_eq!(exact.expect("exact"), b"abcd");
+        assert_eq!(
+            over.expect_err("overflow must fail").kind(),
+            io::ErrorKind::FileTooLarge
+        );
     }
 
     #[test]

@@ -6,12 +6,10 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use egopulse_core::error::SpeechError;
+use egopulse_core::util::fs::read_bounded_async;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, ProcessGroup};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
-
-/// How much of a command's stderr tail is retained for error reporting.
-pub(crate) const STDERR_TAIL_BYTES: usize = 4 * 1024;
 
 /// A spawned provider process leading its own process group.
 pub(crate) struct GroupChild {
@@ -84,24 +82,6 @@ impl Drop for GroupChild {
     }
 }
 
-/// Reads stderr to EOF, retaining only its last `max_bytes` bytes.
-pub(crate) async fn read_stderr_tail(mut stderr: ChildStderr, max_bytes: usize) -> Vec<u8> {
-    let mut tail: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match stderr.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(read) => {
-                tail.extend_from_slice(&buf[..read]);
-                if tail.len() > max_bytes {
-                    tail.drain(..tail.len() - max_bytes);
-                }
-            }
-        }
-    }
-    tail
-}
-
 /// Drains stderr in the background, forwarding chunks to the debug log.
 pub(crate) fn spawn_stderr_drain(mut stderr: ChildStderr) {
     tokio::spawn(async move {
@@ -126,15 +106,15 @@ pub(crate) async fn read_limited<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
 ) -> Result<Vec<u8>, SpeechError> {
-    let mut bytes = Vec::new();
-    reader
-        .take(max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .await?;
-    if bytes.len() > max_bytes {
-        return Err(SpeechError::PayloadTooLarge { max_bytes });
-    }
-    Ok(bytes)
+    read_bounded_async(reader, max_bytes as u64)
+        .await
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::FileTooLarge {
+                SpeechError::PayloadTooLarge { max_bytes }
+            } else {
+                error.into()
+            }
+        })
 }
 
 /// Reads a provider-written output file, bounded by `max_bytes`.

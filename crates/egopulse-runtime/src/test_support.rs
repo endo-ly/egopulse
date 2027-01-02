@@ -29,6 +29,15 @@ use egopulse_core::turn_contract::{ScheduledTurn, SubmitOutcome, TurnSubmitter};
 use egopulse_storage::memory::MemoryLoader;
 use egopulse_storage::storage::Database;
 
+/// Whether `pid` is still executing; a killed, unreaped process is not.
+#[cfg(target_os = "linux")]
+pub fn process_running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+    })
+}
+
 /// Lightweight channel directory used by runtime unit tests.
 #[derive(Default)]
 pub struct TestChannelRegistry {
