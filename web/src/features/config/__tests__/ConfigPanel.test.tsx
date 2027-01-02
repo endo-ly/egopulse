@@ -225,6 +225,19 @@ describe("ConfigPanel", () => {
     expect(screen.getByRole("button", { name: "Hide file" })).toBeTruthy();
   });
 
+  it("says_when_the_yaml_could_not_be_copied", async () => {
+    // Arrange: jsdom offers neither the Clipboard API nor execCommand.
+    stubConfigApi({ yaml: CONFIG_YAML });
+    renderPanel("t-yaml-copy");
+    fireEvent.click(await screen.findByRole("button", { name: "Show file" }));
+
+    // Act
+    fireEvent.click(await screen.findByRole("button", { name: "Copy" }));
+
+    // Assert
+    expect(await screen.findByRole("button", { name: "Failed" })).toBeTruthy();
+  });
+
   it("keeps_an_open_edit_when_the_route_moves_to_another_section", async () => {
     // Arrange
     stubConfigApi();

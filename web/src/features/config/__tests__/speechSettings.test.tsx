@@ -184,6 +184,27 @@ describe("speech settings", () => {
     });
   });
 
+  it("starts_a_new_provider_from_the_defaults_and_formats_the_server_reports", async () => {
+    // Arrange
+    const config = speechConfig([]);
+    config.speech.tts.defaults = { timeout_secs: 45, idle_timeout_secs: 90, response_format: "flac" };
+    config.speech.tts.audio_formats = ["flac", "opus"];
+    await renderConfig(config);
+
+    // Act
+    fireEvent.click(screen.getByRole("button", { name: "Add provider" }));
+    const form = within(card(/New speech provider/));
+
+    // Assert
+    expect((form.getByLabelText("Timeout (seconds)") as HTMLInputElement).value).toBe("45");
+    type(form.getByLabelText("Kind"), "worker");
+    expect((form.getByLabelText("Stop when idle (seconds)") as HTMLInputElement).value).toBe("90");
+    type(form.getByLabelText("Kind"), "openai_speech");
+    const format = form.getByLabelText("Audio format") as HTMLSelectElement;
+    expect(format.value).toBe("flac");
+    expect([...format.options].map((option) => option.value)).toEqual(["flac", "opus"]);
+  });
+
   it("replaces_a_whole_definition_keeping_the_untouched_fields", async () => {
     // Arrange
     const patches = await renderConfig(speechConfig([provider({ id: "local", options: { seed: 1 } })]));

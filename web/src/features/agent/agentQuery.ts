@@ -3,8 +3,14 @@ import { useServerState } from "../../shared/hooks/useServerState";
 /** Prefix shared by every Agent screen query, so one refresh reloads them all. */
 export const AGENT_QUERY_PREFIX = "agent-screen:";
 
+/** How often live Agent screen data is refetched while its tab is visible. */
+export const AGENT_ACTIVITY_POLL_MS = 10_000;
+
+/** Key parts of an agent's newest Pulse runs page, one cache entry shared by Overview and Timeline. */
+export const pulseRunsQueryKey = (agentId: string) => ["pulse-runs", agentId] as const;
+
 /** The cache key of one Agent screen query. */
-export function agentQueryKey(authToken: string, parts: string[]): string {
+export function agentQueryKey(authToken: string, parts: readonly string[]): string {
   return `${AGENT_QUERY_PREFIX}${parts.join(":")}:${authToken}`;
 }
 
@@ -21,7 +27,7 @@ export interface AgentQueryOptions {
  */
 export function useAgentQuery<T>(
   authToken: string,
-  parts: string[],
+  parts: readonly string[],
   fetcher: () => Promise<T>,
   { pollIntervalMs }: AgentQueryOptions = {},
 ) {

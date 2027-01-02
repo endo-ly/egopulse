@@ -1,9 +1,6 @@
 import type { ChatMessage, HistoryPage } from "./types";
 import { apiFetch } from "./client";
 
-/** Number of committed message rows requested per history page. */
-export const HISTORY_PAGE_SIZE = 300;
-
 interface HistoryPayload {
   ok: boolean;
   messages: ChatMessage[];
@@ -16,10 +13,7 @@ export async function fetchHistory(
   sessionKey: string,
   beforeSeq?: number | null,
 ): Promise<HistoryPage> {
-  const params = new URLSearchParams({
-    session_key: sessionKey,
-    limit: String(HISTORY_PAGE_SIZE),
-  });
+  const params = new URLSearchParams({ session_key: sessionKey });
   if (beforeSeq != null) {
     params.set("before_seq", String(beforeSeq));
   }

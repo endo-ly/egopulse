@@ -4,14 +4,14 @@ const mocks = vi.hoisted(() => ({ apiFetch: vi.fn() }));
 
 vi.mock("../client", () => ({ apiFetch: mocks.apiFetch }));
 
-import { fetchHistory, HISTORY_PAGE_SIZE } from "../history";
+import { fetchHistory } from "../history";
 
 describe("fetchHistory", () => {
   beforeEach(() => {
     mocks.apiFetch.mockReset();
   });
 
-  it("requests the configured page size and maps the cursor fields", async () => {
+  it("leaves the page size to the server and maps the cursor fields", async () => {
     // Arrange
     mocks.apiFetch.mockResolvedValue({
       ok: true,
@@ -26,7 +26,7 @@ describe("fetchHistory", () => {
     // Assert
     const path = mocks.apiFetch.mock.calls[0][0] as string;
     expect(path).toContain("session_key=chat%3A7");
-    expect(path).toContain(`limit=${HISTORY_PAGE_SIZE}`);
+    expect(path).not.toContain("limit=");
     expect(path).not.toContain("before_seq=");
     expect(page).toEqual({ messages: [], nextBeforeSeq: 42, newestSeq: 80 });
   });

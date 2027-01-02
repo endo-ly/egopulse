@@ -1,15 +1,13 @@
 import { fetchAgentPulse } from "../../shared/api/pulse";
 import { WORKED_SLEEP_STATUSES, fetchSleepOutlook, fetchSleepRuns } from "../../shared/api/sleep";
 import type { AgentPulse, PulseIntention, SleepOutlook, SleepRun } from "../../shared/api/types";
-import { useAgentQuery } from "./agentQuery";
+import { AGENT_ACTIVITY_POLL_MS, useAgentQuery } from "./agentQuery";
 import { latestProblems } from "./timeline";
 
 export interface AgentOutlookOptions {
-  /** Poll every 10s while the tab is visible (used on the Activity monitor). */
+  /** Poll while the tab is visible (used on the Activity monitor). */
   poll?: boolean;
 }
-
-const OUTLOOK_POLL_MS = 10_000;
 
 /**
  * What the agent is set to do and how it last went: the Pulse definition,
@@ -20,7 +18,7 @@ export function useAgentOutlook(
   authToken: string,
   { poll = false }: AgentOutlookOptions = {},
 ) {
-  const options = poll ? { pollIntervalMs: OUTLOOK_POLL_MS } : undefined;
+  const options = poll ? { pollIntervalMs: AGENT_ACTIVITY_POLL_MS } : undefined;
   const pulse = useAgentQuery(authToken, ["pulse", agentId], () => fetchAgentPulse(agentId, authToken), options);
   const sleep = useAgentQuery(authToken, ["sleep-outlook", agentId], () => fetchSleepOutlook(agentId, authToken), options);
   const lastSleep = useAgentQuery(

@@ -524,6 +524,20 @@ async fn config_reports_speech_settings_without_secrets() {
     assert_eq!(tts["providers"][0]["used_by"], json!(["default"]));
     assert_eq!(tts["providers"][1]["id"], "fake");
     assert_eq!(tts["providers"][1]["used_by"], json!([]));
+    assert_eq!(
+        tts["defaults"],
+        json!({
+            "timeout_secs": 60,
+            "idle_timeout_secs": 300,
+            "response_format": "wav",
+        })
+    );
+    assert_eq!(
+        tts["audio_formats"],
+        json!([
+            "wav", "mp3", "ogg", "oga", "opus", "m4a", "aac", "flac", "webm"
+        ])
+    );
     let default = &config["agents"][0];
     assert_eq!(
         default["voice"],
@@ -813,6 +827,14 @@ async fn speech_can_be_turned_off_and_on_again() {
             "max_chunk_chars": 220,
             "cache_max_bytes": 536_870_912,
             "providers": [],
+            "defaults": {
+                "timeout_secs": 60,
+                "idle_timeout_secs": 300,
+                "response_format": "wav",
+            },
+            "audio_formats": [
+                "wav", "mp3", "ogg", "oga", "opus", "m4a", "aac", "flac", "webm",
+            ],
         })
     );
     assert_eq!(

@@ -14,7 +14,7 @@ import { EmptyState } from "../../shared/ui/EmptyState";
 import { Input } from "../../shared/ui/form";
 import { MORE_ICON, PLUS_ICON } from "../../shared/ui/icons";
 import { StatusDot } from "../../shared/ui/StatusDot";
-import { copyText } from "../../shared/lib/clipboard";
+import { useCopyButton } from "../../shared/hooks/useCopyButton";
 import { channelLabel } from "../../shared/lib/format";
 import { sessionSubtitle, sessionTitle } from "../../shared/lib/session";
 import type { SessionEntry } from "../../shared/api/types";
@@ -61,7 +61,9 @@ interface SessionRowProps {
 }
 
 type MenuPosition = { x: number; y: number };
-type CopyState = "idle" | "copied" | "failed";
+
+/** Matches the server limit on PATCH /api/sessions/{chat_id}. */
+const SESSION_NAME_MAX_LENGTH = 200;
 
 const MENU_WIDTH = 168;
 const MENU_MARGIN = 8;
@@ -87,7 +89,7 @@ function SessionRow({
   const [menu, setMenu] = useState<MenuPosition | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [draft, setDraft] = useState(session.name ?? "");
-  const [copyState, setCopyState] = useState<CopyState>("idle");
+  const { copy, state: copyState } = useCopyButton();
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const cancelRenameRef = useRef(false);
@@ -96,15 +98,6 @@ function SessionRow({
     if (renaming) return;
     setDraft(session.name ?? "");
   }, [renaming, session.name]);
-
-  useEffect(() => {
-    if (copyState === "idle") return;
-    const timer = setTimeout(
-      () => setCopyState("idle"),
-      copyState === "copied" ? 1500 : 2500,
-    );
-    return () => clearTimeout(timer);
-  }, [copyState]);
 
   // The menu is portalled to the body so the scrollable sidebar cannot clip it,
   // and so sticky/transformed ancestors do not become its containing block.
@@ -205,10 +198,8 @@ function SessionRow({
 
   const copySessionId = () => {
     setMenu(null);
-    void copyText(sessionId).then((copied) => {
-      setCopyState(copied ? "copied" : "failed");
-      triggerRef.current?.focus();
-    });
+    triggerRef.current?.focus();
+    copy(sessionId);
   };
 
   return (
@@ -219,7 +210,7 @@ function SessionRow({
             size="sm"
             value={draft}
             autoFocus
-            maxLength={200}
+            maxLength={SESSION_NAME_MAX_LENGTH}
             aria-label="Session name"
             onChange={(event) => setDraft(event.target.value)}
             onBlur={commitRename}
@@ -315,9 +306,7 @@ function SessionRow({
               <button
                 type="button"
                 role="menuitem"
-                onClick={() => {
-                  void copySessionId();
-                }}
+                onClick={copySessionId}
               >
                 Copy session ID
               </button>
@@ -404,7 +393,7 @@ export function SessionsSection({
               size="sm"
               value={newName}
               autoFocus
-              maxLength={200}
+              maxLength={SESSION_NAME_MAX_LENGTH}
               placeholder="Session name (optional)"
               aria-label="New session name"
               aria-describedby="session-name-hint"
