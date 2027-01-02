@@ -69,7 +69,7 @@ Telegram / CLI / TUI は各チャネルの入力経路で解決された agent �
 
 - スロットが空なら即時実行、実行中で容量内ならキュー待機、超過時は拒否する。
 - **キュー上限**: セッション単位 **`32`** turn、Runtime 全体 **`512`** turn。超過時の応答は Webhook が `429`（`session_queue_full` / `global_queue_full` / `tracker_full` / `chain_terminated` / `shutdown`）、Discord / Telegram が busy 通知、`agent_send` が `delivered: false`。Web で同一 `request_key` に異なる本文を送った場合は `409 Conflict`。
-- **origin 追跡上限**: 完了済み origin は **24 時間 TTL** で破棄、同時追跡上限 **`4096`**。TTL 整理後も上限なら新規 origin を明示的に拒否する（既存 origin の更新は上限到達中も可能）。
+- **origin 追跡上限**: 完了済み origin は **24 時間 TTL** で破棄、同時追跡上限 **`4096`**。TTL は最後の受付を起点とし、再起動後も引き継ぐ。TTL 整理後も上限なら、実行中・待機中の Turn がない origin を最終受付の古い順に退避する。すべての origin が処理中の場合だけ新規 origin を拒否する。
 - 停止条件（深度・ターン数・agent 不在・LLM 失敗）で拒否された場合は Channel Log に `system_event`（例: `{"reason": "chain_depth_exceeded"}`）を記録する。
 
 ---
@@ -122,7 +122,7 @@ Tool 実行や保存を含む Turn 全体は自動再実行しない。同一 mo
 | assistant message 未 commit・Tool 未開始 | response event / assistant message を commit 済み |
 | 明示的に retryable（429 / 5xx / 接続失敗 / 読取り timeout / iteration deadline） | hash 不一致または retryability 不明 |
 
-- **期限**: 1 iteration 全体 **`300` 秒**、1 リクエストの無応答 **`90` 秒**（read ごとにリセット。sleep batch / compaction / ask も本文をストリーム受信して生成時間打ち切りを避ける）、1 リクエスト総時間 **`600` 秒**（実効するのは主に Sleep）、Sleep 全体予算 **`20` 分**。試行記録・バックオフ・`Retry-After` 待機も期限内で行う。
+- **期限**: 1 iteration 全体 **`600` 秒**、1 リクエストの無応答 **`180` 秒**（read ごとにリセット。sleep batch / compaction / ask も本文をストリーム受信して生成時間打ち切りを避ける）、1 リクエスト総時間 **`600` 秒**（実効するのは主に Sleep）、Sleep 全体予算 **`20` 分**。試行記録・バックオフ・`Retry-After` 待機も期限内で行う。
 - HTTP 200 後の失敗は `error_type` → `code` 優先で HTTP status へ写像する（未知は `502`）。
 
 | provider 側の事象 | 扱い |
@@ -250,7 +250,7 @@ compaction 発火時（および Sleep Batch クリア前）に、既存 checkpo
 |---|---|
 | `guard_denied` | コマンド/パス検閲、workspace 外アクセス、`web_fetch` URL/コンテンツ検証 |
 | `invalid_input` | 必須引数欠落、スキーマ不一致、不正 URL、JSON 解析失敗 |
-| `timeout` | `bash` / `web_fetch` / `grep` のタイムアウト |
+| `timeout` | `bash` / `web_fetch` / `grep` / `find` のタイムアウト |
 | `exit_nonzero` | `bash`・`rg`・`fd` の非 0 終了 |
 | `not_found` | ファイル / パス / スキル / エージェント / ツール不在 |
 | `upstream` | DNS / HTTP エラー / MCP transport / チャネル API エラー |
@@ -281,7 +281,7 @@ compaction 発火時（および Sleep Batch クリア前）に、既存 checkpo
 | `model_pending` / `model_completed` / `tools_pending` / `tools_completed`（永続要求なし） | `uncertain` |
 | 端末 4 状態 | 変更しない |
 
-定期 scan（既定 **5 秒**、Normal / Secret 両 DB）は次の順で処理する。
+Turn の受理時に即時起床し、定期 scan（既定 **5 秒**、Normal / Secret 両 DB）を保険として併用する。次の順で処理する。
 
 1. **terminal staged promotion**: 端末 Turn に残った `seq IS NULL` の human message の sender・本文・message ID・受信 timestamp を新 root Turn へ昇格（新 Turn の受理後にだけ旧 staged 行を削除するため、accept 後再起動でも同一 `request_key` を再利用できる）。
 2. **durable Turn 再投入**: `accepted` / `input_committed` / `tools_completed` を当プロセスで 1 回再投入（CAS で重複防止）。

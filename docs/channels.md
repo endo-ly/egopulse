@@ -51,7 +51,7 @@ Axum HTTP サーバーが `channels.web.host:port` で待ち受け、WebSocket�
 | 履歴ページング | 300 行単位で `seq` カーソルにより取得する |
 | Pulse 表示 | 履歴には最終応答に加えて Activation の経過（合成入力・途中発話・ツールカード）も保存され、UI は `pulse` メタデータで折りたたむ |
 | コマンドパレット検索 | 読み込み済みの履歴だけが対象で、折りたたまれた Pulse の経過は含まない |
-| 再接続リプレイ | SSE（`last_event_id`）と WS（`run.subscribe`）は最大 512 イベント・完了後 5 分 TTL で保持する。期限切れ時は `run_not_found` を返すため履歴から再構築する |
+| 再接続リプレイ | SSE（`last_event_id`）と WS（`run.subscribe`）は最大 2048 イベント・完了後 5 分 TTL で保持する。期限切れ時は `run_not_found` を返すため履歴から再構築する |
 | メッセージ読み上げ | 声を持つ Agent の保存済み応答を、利用者の操作で合成して再生する |
 | 添付ファイル | `send_attachment` と `speak` が `runtime/attachments/`（workspace 外）に保存し、`GET /api/attachments/{id}` を Bearer 認証で配信する。1 ファイル 50 MiB 上限・無期限保持・DB バックアップ対象外 |
 | 対象 agent | 既存の `chat:{id}` 再開時は保存済み `chats.agent_id` を使い、新規 Web セッションだけ `default_agent` を使う |
@@ -94,7 +94,7 @@ Axum HTTP サーバーが `channels.web.host:port` で待ち受け、WebSocket�
 - **受信判定**: 人間発言は `require_mention` に従い、受理されると該当チャンネル/スレッドのボット間チェーン状態をリセットする。他 Bot からの発言は `require_mention` に関わらず自 Bot への明示的な @mention が必須で、チェーン上限超過時は拒否する。自 Bot の発言は常に無視する。
 - **ボット間チェーンガード**: チャンネル/スレッド単位で最大深さ 5・TTL 300 秒。
 - **応答と制約**:
-  - 1 メッセージ 2000 文字で自動分割する。HTTP タイムアウトは 10 秒、429（Rate Limit）は `Retry-After` に従って最大 3 回リトライする。
+  - 1 メッセージ 2000 文字で自動分割する。REST API のタイムアウトは 10 秒、添付ファイルの送受信は 120 秒。429（Rate Limit）は `Retry-After` に従って最大 3 回リトライする。
   - 本文中のユーザー mention（`<@user_id>`）だけを `allowed_mentions.users` に指定し、role / everyone mention は許可しない。
   - 入力中表示（`/typing`）はキュー待機中ではなく、ターン実行中だけ更新する。
   - `channels` マップに含まれるチャンネルだけに応答する（マップが空ならギルドメッセージは全拒否、DM は常に許可）。
@@ -108,7 +108,7 @@ Axum HTTP サーバーが `channels.web.host:port` で待ち受け、WebSocket�
 
 - ターン開始から 5 秒未満で完了する場合は進捗を投稿しない。5 秒を超えてもツール実行中なら 1 件のメッセージを投稿し、以降のイベントごとに編集更新して完了後も残置する。
 - 状態表記は完了 `✓ <name> (<duration>s)`、エラー `✗ <name> (<duration>s) エラー`、実行中 `... <name>`、先行発言（narration）`💬 <text>`。最終応答は別メッセージで投稿するため進捗には含めない。
-- 編集間隔は最小 800ms で間引きし、本文が 2000 文字を超える場合は最新行を優先して切り詰める。
+- 編集間隔は最小 800ms で間引き、間引いた更新は次の間隔でまとめて反映する。本文が 2000 文字を超える場合は最新行を優先して切り詰める。
 - ツール引数と結果プレビューは進捗本文に含めない（公開チャネルへの漏洩防止）。
 - 最終応答送信が進捗更新の遅延で長時間ブロックされないよう、進捗終了待ちには短いタイムアウトを設ける。
 
@@ -199,7 +199,7 @@ Axum HTTP サーバーが `channels.web.host:port` で待ち受け、WebSocket�
 Ratatui の Inline viewport で動作し、Runtime の Unix ソケット（`<state_root>/runtime/egopulse.sock`）へ接続する。代替スクリーンは使わず、確定済みの会話は端末本来のスクロールバックへ出力し、画面下端の viewport だけを再描画する。
 
 - **アクティブターン領域**: ストリーミング本文、iteration、ツールカード
-- **入力コンポーザ**: 1〜8 行、入力履歴・ブラケットペースト対応
+- **入力コンポーザ**: 1〜8 行、入力履歴（500 件）・ブラケットペースト対応
 - **状態行**: セッション、agent、model、実行状態、終了操作
 - **セッションオーバーレイ**: `/sessions` で表示（`j/k`・上下キーで移動、`Enter` で切替、`n` で新規、`Esc` で閉じる）
 

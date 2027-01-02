@@ -122,8 +122,8 @@ Command Palette は検索対象にサーバー状態キャッシュのみを使�
 | Quick Actions | `New Session` / `Refresh current tab` |
 | Navigation | Chat / Agent / Metrics / Config への遷移 |
 | Agents | 選択中以外の agent への切替（現在の画面を維持） |
-| Sessions | 選択 agent の非アーカイブセッション先頭 5 件 |
-| Messages | クエリ入力時のみアクティブセッションの本文を検索（`tool_call` 除外、上限 20 件、Recent 非記録）。別タブ実行時は Chat へ遷移してジャンプ |
+| Sessions | 選択 agent の非アーカイブセッション。未入力時は先頭 5 件、クエリ入力時は全件を検索する |
+| Messages | クエリ入力時のみアクティブセッションの本文を検索（`tool_call` 除外、新しい順に上限 20 件、Recent 非記録）。別タブ実行時は Chat へ遷移してジャンプ |
 
 ## 6. UI 共通規約
 
