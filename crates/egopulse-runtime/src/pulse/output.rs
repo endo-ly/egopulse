@@ -14,7 +14,7 @@ use crate::agent_loop::session::{
     LoadedSession, PersistedTurn, persist_phase, persist_phase_messages,
 };
 use crate::agent_loop::session_snapshot::SessionContext;
-use crate::agent_loop::tool_execution::MAX_TOOL_RESULT_TEXT_CHARS;
+use crate::agent_loop::tool_execution::TOOL_RESULT_PREVIEW_MAX_CHARS;
 use crate::pulse::capsule::HomeSurface;
 use crate::pulse::runner::{ActivationResult, ToolPhase};
 use crate::turn::TurnContext;
@@ -413,7 +413,10 @@ async fn persist_tool_phases(
                     ..StoredMessage::tool_result_preview(
                         chat_id,
                         agent_id.to_string(),
-                        truncate_by_chars(&phase.tool_result_preview, MAX_TOOL_RESULT_TEXT_CHARS),
+                        truncate_by_chars(
+                            &phase.tool_result_preview,
+                            TOOL_RESULT_PREVIEW_MAX_CHARS,
+                        ),
                         phase.assistant_message_id.clone(),
                     )
                 },

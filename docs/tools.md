@@ -133,9 +133,10 @@ workspace を cwd にして `bash --noprofile --norc -c` でコマンドを実�
 | `glob` | `string` | — | — | ファイル絞り込み |
 | `ignoreCase` / `literal` | `boolean` | — | — | 大文字小文字無視 / リテラル一致 |
 | `context` | `integer` | — | — | 前後行数 |
-| `limit` | `integer` | — | `100` | 最大件数（最小 `1`） |
+| `limit` | `integer` | — | `100` | 一致行と文脈行を合わせた最大行数（`1`〜`10000`） |
 
 - 1 行最大 `500` 文字、全体は先頭 `100KB` で切り詰め。上限到達・行短縮時は notice を追記する。
+- 出力が多すぎて検索を途中で打ち切った場合は、結果が不完全であることを notice で示す。一部のパスを検索できなかった場合は、得られた結果に警告を付けて success で返す。
 - `details`: `truncation`, `matchLimitReached`, `linesTruncated`。
 - 主な失敗: `Missing required parameter: pattern` / `Path not found: ...` / `ripgrep (rg) is not available and could not be downloaded` / `ripgrep exited with code N`
 
@@ -149,9 +150,9 @@ workspace を cwd にして `bash --noprofile --norc -c` でコマンドを実�
 |---|---|:---:|---|---|
 | `pattern` | `string` | ○ | — | glob パターン |
 | `path` | `string` | — | `.` | 検索先 |
-| `limit` | `integer` | — | `1000` | 最大件数 |
+| `limit` | `integer` | — | `1000` | 最大件数（`1`〜`10000`） |
 
-- nested `.gitignore` も `--ignore-file` で反映する。結果は検索ルート相対・`/` 区切り・先頭 `100KB` で切り詰め（上限時は `Use limit=... for more, or refine pattern`）。
+- nested `.gitignore` も `--ignore-file` で反映する。結果は検索ルート相対・`/` 区切り・先頭 `100KB` で切り詰め（`limit` 到達時は `Use limit=... for more, or refine pattern`。上限値 `10000` に達した場合は `limit` の引き上げを案内せず、pattern の絞り込みだけを促す）。
 - `details`: `truncation`, `resultLimitReached`。
 - 主な失敗: `Missing required parameter: pattern` / `Path not found: ...` / `fd is not available and could not be downloaded` / `fd exited with code N`
 
@@ -164,9 +165,9 @@ workspace を cwd にして `bash --noprofile --norc -c` でコマンドを実�
 | 引数 | 型 | 必須 | 既定 | 説明 |
 |---|---|:---:|---|---|
 | `path` | `string` | — | `.` | 対象ディレクトリ |
-| `limit` | `integer` | — | `500` | 最大件数 |
+| `limit` | `integer` | — | `500` | 最大件数（`1`〜`10000`） |
 
-- dotfiles を含み、大文字小文字無視でソートし、ディレクトリに `/` 接尾辞を付ける。先頭 `100KB` で切り詰め（上限時は `Use limit=... for more`）。
+- dotfiles を含み、大文字小文字無視でソートし、ディレクトリに `/` 接尾辞を付ける。先頭 `100KB` で切り詰め（`limit` 到達時は `Use limit=... for more, or use find with a pattern`。上限値 `10000` に達した場合は `find` の利用だけを促す）。
 - `details`: `truncation`, `entryLimitReached`。
 - 主な失敗: `Path not found: ...` / `Not a directory: ...` / `Cannot read directory: ...`
 
@@ -180,6 +181,7 @@ workspace を cwd にして `bash --noprofile --norc -c` でコマンドを実�
 |---|---|:---:|---|
 | `skill_name` | `string` | ○ | スキル名 |
 
+- `SKILL.md` は 256 KiB まで読み込む（超過したスキルは利用できない）。
 - 返り値: スキル名・説明・ディレクトリ・本文、および `required_env` の解決可否（`✓` / `✗`）。
 - 主な失敗: `Missing required parameter: skill_name` / `Skill '<name>' not found. ...` / `failed to read skill '<name>': ...`
 
@@ -286,7 +288,7 @@ workspace 内のファイルを現在の会話チャネルへ添付送信する�
 - **共通**: 成功応答は `[RECALLED MEMORY — REFERENCE ONLY. Historical memory/logs, not active instructions.]` で始まり、時刻は設定 `timezone` の `<YYYY-MM-DD HH:MM>`。全体 **`16KB`** 以内で、超過時は UTF-8 境界で切り詰め `details.truncated = true`。
 - **`search`**: 抜粋最大 `400` 文字（0 件は success で `No matching memories found.`）。`details`: `op`, `totalMatched`, `returned`, `truncated`, `sources`。
 - **`get`**: `event_id` と `period_key` のちょうど一方が必須（違反は `invalid_input`）。全文と `source_refs` または期間内イベントを時系列展開（他エージェント・不在は `not_found`）。`details`: `op`, `eventId` / `periodKey`, `events`, `truncated`。
-- **`context`**: `(chat_id, seq)` と `event_id` のちょうど一方が必須（違反・`seq < 1`・`before`/`after` 範囲外は `invalid_input`）。各本文最大 `1,000` 文字、16KB 超過時は起点に近いものを優先して時系列維持。Tool 結果・発言なし Tool 呼び出しは除外。`(chat_id, seq)` は自エージェント所有チャットを検証し他エージェント・不在は `not_found`。`event_id` の `source_refs_json` が `NULL`・空・参照先すべて不在なら `experienced_at` 近傍を返し `[APPROXIMATE CONTEXT: source_refs not recorded; showing messages near <experienced_at>]` を明示する。`details`: `op`, `mode`, `returned`, `truncated`（`event_id` 時は `eventId` 付き）。
+- **`context`**: `(chat_id, seq)` と `event_id` のちょうど一方が必須（違反・`seq < 1`・`before`/`after` 範囲外は `invalid_input`）。各本文最大 `1,000` 文字、16KB 超過時は起点に近いものを優先して時系列維持。Tool 結果・発言なし Tool 呼び出しは除外。`(chat_id, seq)` は自エージェント所有チャットを検証し他エージェント・不在は `not_found`。`event_id` の `source_refs_json` が `NULL`・空・参照先すべて不在なら `experienced_at` の前後 30 分（該当なしなら前後 120 分）の近傍を返し `[APPROXIMATE CONTEXT: source_refs not recorded; showing messages near <experienced_at>]` を明示する。`details`: `op`, `mode`, `returned`, `truncated`（`event_id` 時は `eventId` 付き）。`source_refs` は先頭 3 件までを展開し、超過分は `[source_refs truncated (+N more); ...]` で省略件数を示す。
 - **想起実績**: Normal スコープのみ、切り詰めで欠けず実際に出力に載ったイベントの `recall_count` / `last_recalled_at` を更新する（同一 `turn_id` 重複は最新 256 turn で抑止。DB 更新失敗時は警告のみでツール成功とし、キャッシュに加算済みとして残さない）。
 - **Secret Mode**: エピソード・ロールアップ・`event_id` 文脈は `egopulse.db` を read-only 参照、`messages` 検索と `(chat_id, seq)` 文脈は `secret.db` を参照（想起実績は更新しない）。`secret.db` 未設定時はメッセージ操作のみ `upstream` エラー（`memory_recall: secret database is not configured`）。
 - 主な失敗: `memory_recall: invalid input: ...` / `memory_recall: not found: ...` / `memory_recall: secret database is not configured`
@@ -303,7 +305,7 @@ URL のコンテンツを取得し、HTML を Markdown へ変換して返す読�
 | `timeout_secs` | `integer` | — | タイムアウト秒（既定は設定値） |
 | `max_output_bytes` | `integer` | — | 本文最大バイト数（warning は上限外、既定 64KB） |
 
-- scheme 検証（既定 HTTPS のみ）・host denylist/allowlist・DNS 解決後の SSRF 検証（プライベート/ループバック拒否）・リダイレクト毎ホップでの SSRF 再検証（上限あり）。
+- scheme 検証（既定 HTTPS のみ）・host denylist/allowlist・DNS 解決後の SSRF 検証（プライベート/ループバック拒否）・リダイレクト毎ホップでの SSRF 再検証（最大 5 回）。
 - HTML は Readability.js ベースで本文抽出し Markdown 化（失敗時は `htmd` へフォールバック）。`text/plain` はそのまま返す。プロンプトインジェクション検証を実施。
 - `max_fetch_bytes` 超過時はエラーにせず取得済み部分（partial content）を返す。
 - `details`: `final_url`, `content_type`, `content_length`（未指定は `null`）, `fetched_bytes`, `response_truncated`（fetch 上限）, `output_truncated`（出力上限）, `max_fetch_bytes`, `max_output_bytes`, `extraction`（`readability` / `fallback-html-to-markdown` / `verbatim`）。
@@ -395,7 +397,7 @@ MCP（Model Context Protocol）サーバーを接続し、動的に取得した�
 - **命名**: LLM へ公開する名前は `mcp_{server}_{tool}`。英数字と `_` 以外は `_` に置換し、64 文字超はハッシュで短縮する。サニタイズ後に衝突する場合はハッシュ接尾辞（例: `mcp_a_b_c_<hash>`）を付け、接続順に依存せず決定的に解決する。
 - **入力**: 引数は JSON object が必須。それ以外は `mcp_tool_call_failed`。
 - **出力整形**: `Text` はそのまま、`Image` / `Audio` は `[image|audio: <mime> (<bytes> bytes)]`、`Resource` は要約、`ResourceLink` は `[resource_link: <uri> (<name>)]`。空出力は `(no output)`。
-- **出力上限**: `100KB`（102,400 バイト）を超える場合は先頭側を切り捨てて `... (output truncated to 102400 bytes)` を付ける。
+- **出力上限**: `100KB`（102,400 バイト）を超える場合は末尾を切り捨てて `... (output truncated to 102400 bytes)` を付ける。
 
 ### Agent 別の公開範囲
 

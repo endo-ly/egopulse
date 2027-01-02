@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::agent_loop::loop_runner::{
-    MAX_TOOL_ITERATIONS, append_guard_denial_wrap, apply_guard_denial_state, messages_for_iteration,
+    MAX_TOOL_ITERATIONS, append_guard_denial_wrap, messages_for_iteration, tools_for_iteration,
 };
 use crate::agent_loop::model_step::{ModelRunner, ModelStep, ModelStepRequest, ignore_delta};
 use crate::agent_loop::tool_execution::{
@@ -200,7 +200,7 @@ pub(crate) async fn run_activation_with_snapshot(
             llm: channel_llm.as_ref(),
             system_prompt: &system_prompt,
             messages: Arc::clone(&request_messages),
-            tools: Some(apply_guard_denial_state(&tool_defs, &guard_tracker)),
+            tools: Some(tools_for_iteration(&tool_defs, &guard_tracker, iteration)),
             chat_id,
             caller_channel: &context.channel,
             request_kind: "pulse",
@@ -262,6 +262,9 @@ pub(crate) async fn run_activation_with_snapshot(
                     guard_tracker.limit_reached(),
                 ));
             }
+            // No model step is left to read the results, so running the calls
+            // would only leave unreported side effects.
+            ModelStep::ToolCalls(_) if iteration >= MAX_TOOL_ITERATIONS => break,
             ModelStep::ToolCalls(assistant_phase) => assistant_phase,
             ModelStep::Truncated { reason, .. } => {
                 return Err(egopulse_core::error::EgoPulseError::Llm(
@@ -729,6 +732,13 @@ mod tests {
         // Assert: Pulse uses the same final-response guards as a normal Turn.
         assert_eq!(result.output_text, "The Pulse result is ready.");
         assert_eq!(result.output_kind, PulseOutputKind::Notify);
+
+        // Assert: only the last request is sent without Tool definitions.
+        let seen_tools = observer.seen_tools();
+        assert_eq!(seen_tools.len(), MAX_TOOL_ITERATIONS);
+        let offers_tools = |index: usize| seen_tools[index].as_ref().is_some_and(|t| !t.is_empty());
+        assert!((0..MAX_TOOL_ITERATIONS - 1).all(offers_tools));
+        assert!(!offers_tools(MAX_TOOL_ITERATIONS - 1));
         let seen_messages = observer.seen_messages();
         let warning_message = seen_messages
             [crate::agent_loop::loop_runner::FINAL_RESPONSE_WARNING_ITERATION - 1]
@@ -738,7 +748,7 @@ mod tests {
             warning_message
                 .content
                 .as_text_lossy()
-                .contains(crate::agent_loop::loop_runner::FINAL_RESPONSE_WARNING_GUARD)
+                .contains(&crate::agent_loop::loop_runner::final_response_warning_guard())
         );
         let final_guard_message = seen_messages
             [crate::agent_loop::loop_runner::FINAL_RESPONSE_WARNING_ITERATION + 1]
@@ -750,6 +760,91 @@ mod tests {
                 .as_text_lossy()
                 .contains(crate::agent_loop::loop_runner::FINAL_RESPONSE_GUARD)
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_tool_call_on_the_last_iteration_is_not_executed() {
+        // Arrange: the model keeps calling the Tool even when none is offered.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let responses = (1..=MAX_TOOL_ITERATIONS)
+            .map(|iteration| {
+                Ok(crate::llm::MessagesResponse {
+                    content: String::new(),
+                    reasoning_content: None,
+                    tool_calls: vec![egopulse_core::messages::ToolCall {
+                        id: format!("probe-{iteration}"),
+                        name: "write_probe".to_string(),
+                        arguments: serde_json::json!({ "iteration": iteration }),
+                        invalid_arguments: None,
+                    }],
+                    usage: None,
+                })
+            })
+            .collect();
+        let provider = crate::agent_loop::test_support::RecordingProvider::new(
+            responses,
+            vec![0; MAX_TOOL_ITERATIONS],
+        );
+        let config = egopulse_core::test_support::test_config(dir.path().to_str().expect("utf8"));
+        let mut state = crate::test_support::build_state_with_config(
+            config,
+            Some(std::sync::Arc::new(provider)),
+            None,
+            None,
+            None,
+        );
+        Arc::get_mut(&mut state.tools)
+            .expect("tool registry is uniquely owned")
+            .register_tool(Box::new(SideEffectProbeTool {
+                calls: Arc::clone(&calls),
+            }));
+        let chat_id = egopulse_storage::storage::call_blocking(Arc::clone(&state.db), move |db| {
+            db.resolve_or_create_chat_id(
+                "cli",
+                "cli:last-iteration:agent:default",
+                "cli",
+                "default",
+            )
+        })
+        .await
+        .expect("chat id");
+        let surface = HomeSurface {
+            chat_id,
+            channel: "cli".to_string(),
+            external_chat_id: "last-iteration".to_string(),
+            chat_type: "cli".to_string(),
+        };
+        let capsule = build_capsule(
+            "default",
+            &test_intention(),
+            &[],
+            &surface,
+            "2026-05-10T09:00:00+09:00",
+        );
+
+        // Act
+        let error = run_activation_with_snapshot(
+            &state,
+            "default",
+            &capsule,
+            &surface,
+            "run-test",
+            state.config_manager.current_blocking(),
+            None,
+        )
+        .await
+        .expect_err("the activation ends without an answer");
+
+        // Assert
+        assert!(matches!(
+            error,
+            EgoPulseError::IterationLimitExceeded {
+                limit: MAX_TOOL_ITERATIONS
+            }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), MAX_TOOL_ITERATIONS - 1);
     }
 
     #[tokio::test]

@@ -11,7 +11,8 @@
 //! 2. Trigger when the estimate exceeds `context_window - reserve_tokens`.
 //!    The token settings are resolved for the model that is about to run.
 //! 3. Cut the history backwards from the newest message until at least
-//!    `keep_recent_tokens` are retained. The cut never lands on a tool result.
+//!    `keep_recent_tokens` are retained, bounded by half of the usable window.
+//!    The cut never lands on a tool result.
 //! 4. Summarize the compacted range, updating the previous checkpoint when one
 //!    exists. A turn split mid-way gets a second, turn-prefix summary.
 //! 5. Store the summary as a checkpoint and keep the retained messages
@@ -35,7 +36,7 @@ use crate::agent_loop::message_format::{
 use crate::agent_loop::session_snapshot::{
     CompactionCheckpoint, ContextUsageAnchor, SessionContext, checkpoint_message,
 };
-use crate::llm::calibration::CalibrationKey;
+use crate::llm::calibration::{CalibrationKey, REQUEST_KIND_AGENT_LOOP, calibrated_tokens};
 use crate::llm::tokens::{
     chars_to_tokens, estimate_message_tokens, estimate_messages_tokens, estimate_text_tokens,
     tokens_to_chars,
@@ -70,6 +71,10 @@ const SUMMARY_REQUEST_KIND: &str = "compaction";
 /// The first attempt uses the calibrated estimate. A provider-side rejection
 /// means the estimate was too low, so each retry halves the input budget.
 const SUMMARY_OVERFLOW_RETRIES: usize = 2;
+
+/// Number of times one summary may fold an oversized checkpoint back into the
+/// history it summarizes.
+const MAX_CHECKPOINT_RECOVERIES: usize = 3;
 
 /// System prompt for every checkpoint summarization request.
 const SUMMARIZATION_SYSTEM_PROMPT: &str = "\
@@ -443,10 +448,10 @@ pub(crate) fn project_context_tokens(
     });
 
     let Some(anchor) = anchor_matches else {
-        return clamp_tokens(calibrated_estimate(
-            estimate_request_tokens(prompt, session, request_only_messages) as i64,
+        return calibrated_tokens(
+            estimate_request_tokens(prompt, session, request_only_messages),
             factor,
-        ));
+        );
     };
 
     // The provider measured the whole request. Remove the overhead it was
@@ -472,6 +477,17 @@ pub(crate) fn should_compact(
     context_tokens > context_window.saturating_sub(reserve_tokens)
 }
 
+/// Returns the retained history budget in raw estimate units.
+///
+/// At most half of the usable window is retained, so the checkpoint and the
+/// next messages have room before the trigger fires again. The configured
+/// budget is in provider tokens while history is measured with the raw
+/// estimate, so the calibration factor converts between the two.
+fn keep_recent_budget(keep_recent_tokens: usize, usable_tokens: usize, factor: f64) -> usize {
+    let keep_tokens = keep_recent_tokens.min(usable_tokens / 2);
+    (keep_tokens as f64 / factor).floor() as usize
+}
+
 fn is_cut_point(message: &Message) -> bool {
     matches!(message.role, MessageRole::User | MessageRole::Assistant)
 }
@@ -482,6 +498,7 @@ fn is_turn_start(message: &Message) -> bool {
 
 /// Finds the boundary that keeps approximately `keep_recent_tokens` verbatim.
 ///
+/// The budget is in the same raw units as [`estimate_message_tokens`].
 /// Walks backwards accumulating estimated message sizes until the budget is
 /// reached, then cuts at the closest user or assistant message at or after that
 /// position. Tool results are never cut points, so a tool call and its results
@@ -671,6 +688,16 @@ fn conversation_parts(messages: &[Message]) -> Vec<ConversationPart> {
     parts
 }
 
+/// Calibration bucket of the summary requests sent to the current model.
+fn summary_calibration_key(request: &CompactionRequest<'_>) -> CalibrationKey {
+    CalibrationKey::new(
+        request.llm.provider_name(),
+        request.llm.model_name(),
+        SUMMARY_REQUEST_KIND,
+        false,
+    )
+}
+
 /// Returns the raw token budget for one summarization request.
 ///
 /// The summarizer needs room for its own answer. Reserve the configured
@@ -682,15 +709,6 @@ fn conversation_parts(messages: &[Message]) -> Vec<ConversationPart> {
 /// conservative default factor leaves headroom for text that tokenizes denser
 /// than the UTF-16 estimate; a provider overflow is still retried with a
 /// smaller budget by the caller.
-fn summary_calibration_key(request: &CompactionRequest<'_>) -> CalibrationKey {
-    CalibrationKey::new(
-        request.llm.provider_name(),
-        request.llm.model_name(),
-        SUMMARY_REQUEST_KIND,
-        false,
-    )
-}
-
 async fn summary_input_budget(request: &CompactionRequest<'_>) -> usize {
     let metadata = request.config.resolve_model_metadata(
         &egopulse_core::config::ProviderId::new(request.llm.provider_name()),
@@ -1033,7 +1051,7 @@ fn prepare_previous_summary(
     {
         return Ok(());
     }
-    if *recovery_attempts >= 3 {
+    if *recovery_attempts >= MAX_CHECKPOINT_RECOVERIES {
         return Err(EgoPulseError::Llm(LlmError::SummaryInputCapacityExceeded {
             budget_tokens: budget,
             required_tokens: summary_request_estimate(&fixed),
@@ -1211,7 +1229,7 @@ pub(crate) async fn compact(
         .factor(&CalibrationKey::new(
             request.llm.provider_name(),
             request.llm.model_name(),
-            "agent_loop",
+            REQUEST_KIND_AGENT_LOOP,
             request.prompt.has_tools,
         ))
         .await;
@@ -1230,7 +1248,12 @@ pub(crate) async fn compact(
         return Ok(CompactionOutcome::Unchanged);
     }
 
-    let Some(preparation) = prepare_compaction(session, settings.keep_recent_tokens) else {
+    let keep_recent = keep_recent_budget(
+        settings.keep_recent_tokens,
+        context_window.saturating_sub(settings.reserve_tokens),
+        factor,
+    );
+    let Some(preparation) = prepare_compaction(session, keep_recent) else {
         info!(
             channel = %request.context.channel,
             chat_id = request.chat_id,
@@ -1263,10 +1286,10 @@ pub(crate) async fn compact(
         last_usage: None,
     };
 
-    let tokens_after = clamp_tokens(calibrated_estimate(
-        estimate_request_tokens(&request.prompt, &context, &request.request_only_messages) as i64,
+    let tokens_after = calibrated_tokens(
+        estimate_request_tokens(&request.prompt, &context, &request.request_only_messages),
         factor,
-    ));
+    );
     let mut projected_messages =
         Vec::with_capacity(context.messages.len() + 1 + request.request_only_messages.len());
     let checkpoint = context.checkpoint.as_ref().map(checkpoint_message);
@@ -1277,12 +1300,12 @@ pub(crate) async fn compact(
     projected_messages.extend(request.request_only_messages.iter().copied());
     // Validate the projected request with the provider's own sizing so a
     // checkpoint is never saved for a request the next model call would reject.
-    // This uses the raw prompt estimate and the resolved output limit instead
-    // of the calibrated projection used for trigger/logging.
+    // The calibrated size is the one the next model step sends.
     request.llm.request_output_limit(
         request.prompt.system_prompt,
         request.prompt.tools_json,
         &projected_messages,
+        Some(tokens_after),
     )?;
     archive_before_compaction(request, session).await;
     info!(
@@ -2575,6 +2598,175 @@ mod tests {
         );
         assert_eq!(provider.seen_systems().len(), 2);
         assert!(started.elapsed() < SUMMARY_REQUEST_DEADLINE);
+    }
+
+    /// Learns `factor` for the Agent Loop requests of the test model.
+    async fn learn_agent_loop_factor(request: &CompactionRequest<'_>, factor: i64) {
+        let key = CalibrationKey::new("test", "test-model", REQUEST_KIND_AGENT_LOOP, false);
+        for _ in 0..60 {
+            request
+                .state
+                .usage_calibrator
+                .record(key.clone(), 1_000, factor * 1_000)
+                .await;
+        }
+    }
+
+    /// Alternating turns of 1,000 raw tokens per message.
+    fn long_history(messages: usize) -> Vec<Message> {
+        (0..messages)
+            .map(|index| {
+                let role = if index % 2 == 0 {
+                    MessageRole::User
+                } else {
+                    MessageRole::Assistant
+                };
+                text(role, &"x".repeat(4_000))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_small_window_falls_below_the_threshold_after_compaction() {
+        // Arrange: the configured 20,000 tokens exceed the 15,616 usable
+        // tokens of a 32,000-token window.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = RecordingProvider::new(
+            (0..10).map(|_| Ok(summary_response("summary"))).collect(),
+            vec![0; 10],
+        );
+        let mut config = crate::agent_loop::test_support::test_config_with_compaction_window(
+            dir.path().to_string_lossy().to_string(),
+            20_000,
+            32_000,
+        );
+        config.compaction.reserve_tokens = 16_384;
+        let fixture = CompactionFixture::new(config, &provider, "small-window").await;
+        let request = fixture.request();
+
+        // Act
+        let outcome = compact_if_needed(&request, &session(long_history(30)), None)
+            .await
+            .expect("compact");
+        let CompactionOutcome::Compacted(compacted) = outcome else {
+            panic!("expected a compacted context");
+        };
+        let next = compact_if_needed(&request, &compacted, None)
+            .await
+            .expect("second check");
+
+        // Assert
+        assert!(compacted.messages.len() > 1, "recent history is retained");
+        assert!(matches!(next, CompactionOutcome::Unchanged));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn retained_history_is_measured_in_provider_tokens() {
+        // Arrange: every raw unit costs three provider tokens, so the 20,000
+        // configured tokens cover seven messages of 1,000 raw units.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = RecordingProvider::new(
+            (0..10).map(|_| Ok(summary_response("summary"))).collect(),
+            vec![0; 10],
+        );
+        let mut config = crate::agent_loop::test_support::test_config_with_compaction_window(
+            dir.path().to_string_lossy().to_string(),
+            20_000,
+            128_000,
+        );
+        config.compaction.reserve_tokens = 16_384;
+        let fixture = CompactionFixture::new(config, &provider, "dense-history").await;
+        let request = fixture.request();
+        learn_agent_loop_factor(&request, 3).await;
+
+        // Act
+        let outcome = compact_if_needed(&request, &session(long_history(40)), None)
+            .await
+            .expect("compact");
+
+        // Assert
+        let CompactionOutcome::Compacted(compacted) = outcome else {
+            panic!("expected a compacted context");
+        };
+        assert_eq!(compacted.messages.len(), 7);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_window_without_usable_tokens_keeps_only_the_last_message() {
+        // Arrange: the reserve is larger than the whole window.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = RecordingProvider::new(vec![Ok(summary_response("summary"))], vec![0]);
+        let mut config = crate::agent_loop::test_support::test_config_with_compaction_window(
+            dir.path().to_string_lossy().to_string(),
+            20_000,
+            32_000,
+        );
+        config.compaction.reserve_tokens = 40_000;
+        let fixture = CompactionFixture::new(config, &provider, "no-usable-window").await;
+        let messages = vec![
+            text(MessageRole::User, "old question"),
+            text(MessageRole::Assistant, "old answer"),
+            text(MessageRole::User, "fresh question"),
+        ];
+
+        // Act
+        let outcome = compact_if_needed(&fixture.request(), &session(messages), None)
+            .await
+            .expect("compact");
+
+        // Assert
+        let CompactionOutcome::Compacted(compacted) = outcome else {
+            panic!("expected a compacted context");
+        };
+        assert_eq!(compacted.messages.len(), 1);
+        assert_eq!(
+            compacted.messages[0].content.as_text_lossy(),
+            "fresh question"
+        );
+    }
+
+    #[test]
+    fn a_normal_window_keeps_the_configured_budget() {
+        assert_eq!(keep_recent_budget(20_000, 128_000 - 16_384, 1.0), 20_000);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_checkpoint_is_rejected_when_its_calibrated_size_exceeds_the_window() {
+        // Arrange: the retained message is 4,000 raw tokens, which fits the
+        // 9,000-token window, but costs about 12,000 provider tokens.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = RecordingProvider::new(vec![Ok(summary_response("summary"))], vec![0])
+            .with_output_limits(TestOutputLimits {
+                context_window: 9_000,
+                max_output_tokens: 4_096,
+                minimum_output_tokens: 1,
+            });
+        let config = crate::agent_loop::test_support::test_config_with_compaction(
+            dir.path().to_string_lossy().to_string(),
+            1,
+        );
+        let fixture = CompactionFixture::new(config, &provider, "dense-checkpoint").await;
+        let request = fixture.request();
+        learn_agent_loop_factor(&request, 3).await;
+        let session = session(vec![
+            text(MessageRole::User, "old question"),
+            text(MessageRole::User, &"x".repeat(16_000)),
+        ]);
+
+        // Act
+        let error = compact(&request, &session, CompactionReason::Manual, None)
+            .await
+            .expect_err("the next request would not fit");
+
+        // Assert
+        assert!(matches!(
+            error,
+            EgoPulseError::Llm(LlmError::OutputCapacityExceeded { .. })
+        ));
     }
 
     #[tokio::test]

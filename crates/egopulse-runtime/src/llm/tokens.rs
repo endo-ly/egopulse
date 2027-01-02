@@ -96,35 +96,20 @@ pub(crate) fn estimate_text_tokens(text: &str) -> usize {
 }
 
 /// Estimates the raw prompt size of a request without a checkpoint.
-pub(crate) fn estimate_prompt_tokens(
-    system_prompt: &str,
-    tools_json: Option<&str>,
-    messages: &[Message],
-) -> usize {
-    estimate_prompt_tokens_and_images(system_prompt, tools_json, messages).0
-}
-
-/// Estimates the raw prompt size and reports whether a message contains an image.
 ///
-/// The image check selects the API surface: an image request uses the Responses
-/// API, whose output minimum is larger than Chat Completions. The estimator
-/// borrows messages so compaction can size a projected request without cloning
-/// large text or image payloads.
-pub(crate) fn estimate_prompt_tokens_and_images<'a>(
+/// The estimator borrows messages so compaction can size a projected request
+/// without cloning large text or image payloads.
+pub(crate) fn estimate_prompt_tokens<'a>(
     system_prompt: &str,
     tools_json: Option<&str>,
     messages: impl IntoIterator<Item = &'a Message>,
-) -> (usize, bool) {
-    let mut tokens = estimate_text_tokens(system_prompt);
-    if let Some(tools) = tools_json {
-        tokens += estimate_text_tokens(tools);
-    }
-    let mut has_images = false;
-    for message in messages {
-        tokens += estimate_message_tokens(message);
-        has_images |= message.content.is_multimodal();
-    }
-    (tokens, has_images)
+) -> usize {
+    estimate_text_tokens(system_prompt)
+        + tools_json.map(estimate_text_tokens).unwrap_or_default()
+        + messages
+            .into_iter()
+            .map(estimate_message_tokens)
+            .sum::<usize>()
 }
 
 /// Fits the requested output limit into the room left by the prompt.

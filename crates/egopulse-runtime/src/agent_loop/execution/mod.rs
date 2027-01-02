@@ -26,6 +26,7 @@ use egopulse_core::conversation::{ConversationScope, SurfaceContext, SystemEvent
 use egopulse_core::error::{EgoPulseError, StorageError};
 use egopulse_core::messages::{Message, ToolDefinition};
 use egopulse_core::turn_contract::{ScheduledTurn, TurnInputKind, serialize_scheduled_turn};
+use egopulse_core::util::text::truncate_by_chars;
 use egopulse_storage::storage::{TurnRun, call_blocking};
 use std::sync::Arc;
 use tracing::Instrument;
@@ -38,6 +39,38 @@ enum ResumeMode {
 
 /// Maximum number of Channel Log events to inject as Shared Room Context.
 const CHANNEL_CONTEXT_LIMIT: usize = 30;
+
+/// Maximum number of characters of recent conversation injected into one request.
+///
+/// A message count alone does not bound the injected size, because a single
+/// message can be arbitrarily long.
+pub(crate) const CHANNEL_CONTEXT_MAX_CHARS: usize = 32_000;
+
+/// Joins the newest `entries` that fit in `max_chars`, one per line.
+///
+/// `entries` are ordered oldest-first and keep that order. Selection starts at
+/// the newest entry and stops at the first one that does not fit. When even the
+/// newest entry is too long, it is truncated instead of being dropped.
+pub(crate) fn join_recent_within_budget(entries: &[String], max_chars: usize) -> String {
+    let Some(newest) = entries.last() else {
+        return String::new();
+    };
+    let mut used = 0usize;
+    let fitting = entries
+        .iter()
+        .rev()
+        .enumerate()
+        .take_while(|(index, entry)| {
+            let separator = usize::from(*index > 0);
+            used += separator + entry.chars().count();
+            used <= max_chars
+        })
+        .count();
+    if fitting == 0 {
+        return truncate_by_chars(newest, max_chars);
+    }
+    entries[entries.len() - fitting..].join("\n")
+}
 
 /// Derives the deterministic assistant message id for one model iteration
 /// of a durable Turn.
@@ -710,17 +743,21 @@ async fn load_channel_context(state: &TurnServices, context: &SurfaceContext) ->
         db.get_channel_log_messages_for_agent(log_chat_id, &agent_id, CHANNEL_CONTEXT_LIMIT)
     })
     .await
+    .inspect_err(|error| {
+        warn!(
+            error = %error,
+            log_chat_id,
+            "failed to load channel context; continuing without it"
+        );
+    })
     .ok()?;
 
     if messages.is_empty() {
         return None;
     }
 
-    let formatted: String = messages
-        .iter()
-        .map(format_channel_log_message)
-        .collect::<Vec<_>>()
-        .join("\n");
+    let entries: Vec<String> = messages.iter().map(format_channel_log_message).collect();
+    let formatted = join_recent_within_budget(&entries, CHANNEL_CONTEXT_MAX_CHARS);
 
     Some(Message::user(format!(
         "# Shared Room Context\n\n\
@@ -740,6 +777,7 @@ mod tests {
     use serial_test::serial;
     use std::sync::{Arc, Mutex};
 
+    use super::{CHANNEL_CONTEXT_MAX_CHARS, join_recent_within_budget};
     use crate::agent_loop::event::AgentEvent;
     use crate::agent_loop::{process_turn, process_turn_with_events, resolve_chat_id};
     use crate::llm::MessagesResponse;
@@ -1480,6 +1518,93 @@ mod tests {
             ctx_text.contains("msg 49"),
             "expected msg 49 to be included, got: {ctx_text}"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn oversized_channel_context_keeps_the_newest_messages_within_the_budget() {
+        // Arrange: a huge message sits between older and newer normal ones.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = RecordingProvider::new(
+            vec![Ok(MessagesResponse {
+                content: "ok".to_string(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                usage: None,
+            })],
+            vec![0],
+        );
+        let state = build_state_with_provider(
+            dir.path().to_str().expect("utf8").to_string(),
+            Box::new(provider.clone()),
+        );
+        let log_chat_id = call_blocking(Arc::clone(&state.db), |db| {
+            db.resolve_channel_log_chat_id(88888)
+        })
+        .await
+        .expect("channel log chat");
+        let huge = "z".repeat(CHANNEL_CONTEXT_MAX_CHARS);
+        for (id, content) in [
+            ("cl-old", "old message"),
+            ("cl-huge", huge.as_str()),
+            ("cl-new-1", "newer message"),
+            ("cl-new-2", "newest message"),
+        ] {
+            insert_channel_log_message(
+                &state.db,
+                log_chat_id,
+                id,
+                "alice",
+                content,
+                SenderKind::User,
+            );
+        }
+
+        // Act
+        process_turn(
+            &state.turn_services(),
+            &multi_agent_context("ctx-budget", log_chat_id),
+            "test input",
+        )
+        .await
+        .expect("turn");
+
+        // Assert
+        let seen = provider.seen_messages();
+        let text = seen[0][0].content.as_text_lossy();
+        let (_, shared) = text.split_once("<shared-context>\n").expect("open tag");
+        let (shared, _) = shared.split_once("\n</shared-context>").expect("close tag");
+        assert!(shared.chars().count() <= CHANNEL_CONTEXT_MAX_CHARS);
+        assert!(!shared.contains("old message") && !shared.contains('z'));
+        let newer = shared.find("newer message").expect("newer message");
+        let newest = shared.find("newest message").expect("newest message");
+        assert!(newer < newest, "messages stay in chronological order");
+    }
+
+    #[test]
+    fn recent_entries_fill_the_budget_exactly_including_separators() {
+        // Arrange
+        let entries = ["aaaa", "bbbb", "cccc"].map(String::from);
+
+        // Act
+        let all = join_recent_within_budget(&entries, 14);
+        let one_short = join_recent_within_budget(&entries, 13);
+
+        // Assert
+        assert_eq!(all, "aaaa\nbbbb\ncccc");
+        assert_eq!(one_short, "bbbb\ncccc");
+    }
+
+    #[test]
+    fn a_single_oversized_entry_is_truncated_to_the_budget() {
+        // Arrange
+        let entries = ["古い".to_string(), "あ".repeat(50)];
+
+        // Act
+        let joined = join_recent_within_budget(&entries, 20);
+
+        // Assert
+        assert_eq!(joined, format!("{}...", "あ".repeat(17)));
     }
 
     #[tokio::test]

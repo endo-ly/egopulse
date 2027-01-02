@@ -8,7 +8,14 @@ use egopulse_core::ports::CalibrationObservation;
 
 const EMA_ALPHA: f64 = 0.3;
 const MIN_FACTOR: f64 = 0.5;
-const MAX_FACTOR: f64 = 3.0;
+/// Japanese text needs up to about 4.8 provider tokens per raw estimate unit.
+const MAX_FACTOR: f64 = 5.0;
+
+/// Request kind of model steps that belong to an Agent Loop.
+///
+/// Requests and compaction must use the same bucket, so the compaction
+/// projection is corrected by what the loop's own requests measured.
+pub(crate) const REQUEST_KIND_AGENT_LOOP: &str = "agent_loop";
 
 /// Conservative factor for unmeasured prompt estimates.
 ///
@@ -48,6 +55,17 @@ impl CalibrationKey {
     }
 }
 
+/// Folds one observation into `current` with the shared moving average.
+fn next_factor(current: f64, estimated: usize, actual: i64) -> f64 {
+    let observed = (actual as f64 / estimated as f64).clamp(MIN_FACTOR, MAX_FACTOR);
+    (current * (1.0 - EMA_ALPHA) + observed * EMA_ALPHA).clamp(MIN_FACTOR, MAX_FACTOR)
+}
+
+/// Converts a raw estimate into provider tokens, rounding up.
+pub(crate) fn calibrated_tokens(estimated: usize, factor: f64) -> usize {
+    (estimated as f64 * factor).ceil() as usize
+}
+
 /// Learns correction factors between raw prompt estimates and observed usage.
 #[derive(Default)]
 pub struct UsageCalibrator {
@@ -76,12 +94,9 @@ impl UsageCalibrator {
             return;
         }
 
-        let observed = (actual as f64 / estimated as f64).clamp(MIN_FACTOR, MAX_FACTOR);
         let mut factors = self.factors.write().await;
-        let current = factors.get(&key).copied().unwrap_or(DEFAULT_FACTOR);
-        let updated =
-            (current * (1.0 - EMA_ALPHA) + observed * EMA_ALPHA).clamp(MIN_FACTOR, MAX_FACTOR);
-        factors.insert(key, updated);
+        let factor = factors.entry(key).or_insert(DEFAULT_FACTOR);
+        *factor = next_factor(*factor, estimated, actual);
     }
 
     /// Rebuilds factors from persisted observations.
@@ -123,9 +138,7 @@ impl UsageCalibrator {
         for (key, pairs) in grouped {
             let mut factor = DEFAULT_FACTOR;
             for (estimated, actual) in pairs {
-                let observed = (actual as f64 / estimated as f64).clamp(MIN_FACTOR, MAX_FACTOR);
-                factor = (factor * (1.0 - EMA_ALPHA) + observed * EMA_ALPHA)
-                    .clamp(MIN_FACTOR, MAX_FACTOR);
+                factor = next_factor(factor, estimated, actual);
             }
             factors.insert(key, factor);
         }
@@ -170,6 +183,21 @@ mod tests {
         assert!(first < MAX_FACTOR);
         assert!(second > first);
         assert!(second < MAX_FACTOR);
+    }
+
+    #[tokio::test]
+    async fn factor_converges_to_the_density_of_japanese_text() {
+        // Arrange
+        let calibrator = UsageCalibrator::new();
+        let key = key("agent_loop", true);
+
+        // Act
+        for _ in 0..40 {
+            calibrator.record(key.clone(), 100, 450).await;
+        }
+
+        // Assert
+        assert!((calibrator.factor(&key).await - 4.5).abs() < 0.01);
     }
 
     #[tokio::test]

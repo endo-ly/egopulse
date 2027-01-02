@@ -4,9 +4,7 @@ use egopulse_core::messages::MessageRole;
 use std::sync::Arc;
 
 use crate::llm::LlmProvider;
-use crate::llm::tokens::{
-    estimate_message_tokens, estimate_text_tokens, max_output_tokens_for_request,
-};
+use crate::llm::tokens::{estimate_prompt_tokens, max_output_tokens_for_request};
 use crate::turn::TurnContext;
 use egopulse_core::conversation::SurfaceContext;
 use egopulse_core::messages::Message;
@@ -78,6 +76,7 @@ pub struct RecordingProvider {
     seen_messages: Arc<std::sync::Mutex<Vec<Vec<Message>>>>,
     seen_systems: Arc<std::sync::Mutex<Vec<String>>>,
     seen_tools: Arc<std::sync::Mutex<Vec<Option<Vec<egopulse_core::messages::ToolDefinition>>>>>,
+    seen_calibrated_prompt_tokens: Arc<std::sync::Mutex<Vec<Option<usize>>>>,
     delays_ms: Arc<std::sync::Mutex<Vec<u64>>>,
     streaming_delta: Option<String>,
     output_limits: Option<TestOutputLimits>,
@@ -163,21 +162,36 @@ impl LlmProvider for RecordingProvider {
         "test-model"
     }
 
+    async fn send_message_streaming_with_truncation(
+        &self,
+        system: &str,
+        messages: Arc<Vec<Message>>,
+        tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
+        calibrated_prompt_tokens: Option<usize>,
+        on_delta: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<crate::llm::StreamedResponse, egopulse_core::error::LlmError> {
+        self.seen_calibrated_prompt_tokens
+            .lock()
+            .expect("calibrated prompt tokens")
+            .push(calibrated_prompt_tokens);
+        self.send_message_streaming(system, messages, tools, on_delta)
+            .await
+            .map(crate::llm::StreamedResponse::Complete)
+    }
+
     fn request_output_limit(
         &self,
         system: &str,
         tools_json: Option<&str>,
         messages: &[&Message],
+        calibrated_prompt_tokens: Option<usize>,
     ) -> Result<Option<usize>, egopulse_core::error::LlmError> {
         let Some(limits) = self.output_limits else {
             return Ok(None);
         };
-        let prompt_tokens = estimate_text_tokens(system)
-            + tools_json.map(estimate_text_tokens).unwrap_or_default()
-            + messages
-                .iter()
-                .map(|message| estimate_message_tokens(message))
-                .sum::<usize>();
+        let prompt_tokens = calibrated_prompt_tokens.unwrap_or_else(|| {
+            estimate_prompt_tokens(system, tools_json, messages.iter().copied())
+        });
         max_output_tokens_for_request(
             limits.context_window,
             prompt_tokens,
@@ -204,6 +218,7 @@ impl RecordingProvider {
             seen_messages: Arc::new(std::sync::Mutex::new(Vec::new())),
             seen_systems: Arc::new(std::sync::Mutex::new(Vec::new())),
             seen_tools: Arc::new(std::sync::Mutex::new(Vec::new())),
+            seen_calibrated_prompt_tokens: Arc::new(std::sync::Mutex::new(Vec::new())),
             delays_ms: Arc::new(std::sync::Mutex::new(delays_ms)),
             streaming_delta: None,
             output_limits: None,
@@ -230,6 +245,13 @@ impl RecordingProvider {
 
     pub fn seen_tools(&self) -> Vec<Option<Vec<egopulse_core::messages::ToolDefinition>>> {
         self.seen_tools.lock().expect("tools").clone()
+    }
+
+    pub fn seen_calibrated_prompt_tokens(&self) -> Vec<Option<usize>> {
+        self.seen_calibrated_prompt_tokens
+            .lock()
+            .expect("calibrated prompt tokens")
+            .clone()
     }
 }
 

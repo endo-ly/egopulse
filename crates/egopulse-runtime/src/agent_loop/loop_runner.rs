@@ -22,10 +22,11 @@ use crate::agent_loop::model_step::{
 use crate::agent_loop::response_guard::{is_declarative_only_reply, runtime_guard_suffix};
 use crate::agent_loop::session_snapshot::{SessionContext, checkpoint_message};
 use crate::agent_loop::tool_execution::{
-    ExecutedToolCall, GuardDenialTracker, MAX_TOOL_RESULT_TEXT_CHARS, ToolExecutionHooks,
+    ExecutedToolCall, GuardDenialTracker, TOOL_RESULT_PREVIEW_MAX_CHARS, ToolExecutionHooks,
     ToolExecutor, build_tool_result_phase,
 };
 
+use crate::llm::calibration::REQUEST_KIND_AGENT_LOOP;
 use egopulse_core::conversation::SurfaceContext;
 use egopulse_core::error::{EgoPulseError, LlmError};
 use egopulse_core::messages::{Message, ToolCall, ToolDefinition, TruncationReason};
@@ -38,12 +39,21 @@ pub(crate) const MAX_TOOL_ITERATIONS: usize = 50;
 const TRUNCATED_TOOL_CALL_REASON: &str =
     "the output limit truncated the tool arguments before they were complete";
 
-/// The iteration at which the model is warned that the hard loop limit is near.
-pub(crate) const FINAL_RESPONSE_WARNING_ITERATION: usize = MAX_TOOL_ITERATIONS - 2;
+/// Number of iterations at the end of the loop reserved for the final response.
+pub(crate) const FINAL_RESPONSE_WINDOW: usize = 2;
 
-/// Runtime guard appended to the iteration-48 request to warn the model that
-/// the tool loop is nearing its hard limit and begin final-response preparation.
-pub(crate) const FINAL_RESPONSE_WARNING_GUARD: &str = "[runtime_guard]: The tool loop is near its hard limit. Two model iterations remain after this one. Do not start broad new work; prepare the best concise answer for the user now and state any uncertainty. If this is a Pulse activation and you have used tools, summarize the result instead of returning PULSE_OK.";
+/// The iteration at which the model is warned that the hard loop limit is near.
+pub(crate) const FINAL_RESPONSE_WARNING_ITERATION: usize =
+    MAX_TOOL_ITERATIONS - FINAL_RESPONSE_WINDOW;
+
+/// Runtime guard appended to the [`FINAL_RESPONSE_WARNING_ITERATION`] request to
+/// warn the model that the tool loop is nearing its hard limit and begin
+/// final-response preparation.
+pub(crate) fn final_response_warning_guard() -> String {
+    format!(
+        "[runtime_guard]: The tool loop is near its hard limit. {FINAL_RESPONSE_WINDOW} model iterations remain after this one. Do not start broad new work; prepare the best concise answer for the user now and state any uncertainty. If this is a Pulse activation and you have used tools, summarize the result instead of returning PULSE_OK."
+    )
+}
 
 /// Runtime guard appended to requests in the final-response window to
 /// prioritize a concise final response over starting new broad tool work.
@@ -187,7 +197,7 @@ impl<'a> AgentLoop<'a> {
             // Tools and request-only messages are fixed for the whole
             // iteration, so the compaction decision, the request itself, and
             // the usage anchor all describe exactly the same request.
-            let tools = apply_guard_denial_state(&self.prepared.tool_defs, &guard_tracker);
+            let tools = tools_for_iteration(&self.prepared.tool_defs, &guard_tracker, iteration);
             let tools_json = if tools.is_empty() {
                 None
             } else {
@@ -231,7 +241,7 @@ impl<'a> AgentLoop<'a> {
                     tools: Some(Arc::clone(&tools)),
                     chat_id: self.prepared.chat_id,
                     caller_channel: &self.context.channel,
-                    request_kind: "agent_loop",
+                    request_kind: REQUEST_KIND_AGENT_LOOP,
                     usage_log_failure: "llm usage logging failed",
                     log_scope: "agent_loop",
                     send_failure_log: "LLM send_message failed",
@@ -485,6 +495,14 @@ impl<'a> AgentLoop<'a> {
                             "model output was truncated".to_string(),
                         ),
                     ));
+                }
+                ModelStep::ToolCalls(_) if iteration >= MAX_TOOL_ITERATIONS => {
+                    // No model step is left to read the results, so running
+                    // the calls would only leave unreported side effects.
+                    if output_published.load(Ordering::SeqCst) {
+                        self.lifecycle.mark_output_published().await;
+                    }
+                    break;
                 }
                 ModelStep::ToolCalls(assistant_phase) => {
                     self.execute_tool_phase(
@@ -897,7 +915,7 @@ impl<'a> AgentLoop<'a> {
                     call_id: outcome.tool_call.id.clone(),
                     name: outcome.tool_call.name.clone(),
                     is_error: outcome.result.is_error,
-                    preview: truncate_by_chars(&preview, MAX_TOOL_RESULT_TEXT_CHARS),
+                    preview: truncate_by_chars(&preview, TOOL_RESULT_PREVIEW_MAX_CHARS),
                     duration_ms: outcome.duration_ms,
                     attachments: outcome.result.attachments.clone(),
                     error_kind: outcome
@@ -947,12 +965,17 @@ fn request_messages(context: &SessionContext, scope: &RequestScope) -> Arc<Vec<M
     Arc::new(messages)
 }
 
-/// Applies the same post-denial stop state to Turn and Pulse model requests.
-pub(crate) fn apply_guard_denial_state(
+/// Returns the Tool definitions offered to one Turn or Pulse model request.
+///
+/// No Tool is offered after the security-guard denial limit, nor on the last
+/// iteration: its results could not be read by another model step, so the model
+/// must answer with text.
+pub(crate) fn tools_for_iteration(
     tool_defs: &Arc<Vec<ToolDefinition>>,
     tracker: &GuardDenialTracker,
+    iteration: usize,
 ) -> Arc<Vec<ToolDefinition>> {
-    if tracker.limit_reached() {
+    if iteration >= MAX_TOOL_ITERATIONS || tracker.limit_reached() {
         Arc::new(Vec::new())
     } else {
         Arc::clone(tool_defs)
@@ -972,10 +995,12 @@ pub(crate) fn append_guard_denial_wrap(
 }
 
 /// Returns the runtime guard that applies to one iteration, if any.
-fn iteration_guard(iteration: usize) -> Option<&'static str> {
+fn iteration_guard(iteration: usize) -> Option<String> {
     match iteration {
-        FINAL_RESPONSE_WARNING_ITERATION => Some(FINAL_RESPONSE_WARNING_GUARD),
-        iteration if iteration > FINAL_RESPONSE_WARNING_ITERATION => Some(FINAL_RESPONSE_GUARD),
+        FINAL_RESPONSE_WARNING_ITERATION => Some(final_response_warning_guard()),
+        iteration if iteration > FINAL_RESPONSE_WARNING_ITERATION => {
+            Some(FINAL_RESPONSE_GUARD.to_string())
+        }
         _ => None,
     }
 }
@@ -2155,7 +2180,7 @@ mod tests {
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<MessagesResponse, egopulse_core::error::LlmError> {
             match self
-                .send_message_streaming_with_truncation(system, messages, tools, on_delta)
+                .send_message_streaming_with_truncation(system, messages, tools, None, on_delta)
                 .await?
             {
                 crate::llm::StreamedResponse::Complete(response) => Ok(response),
@@ -2173,6 +2198,7 @@ mod tests {
             _system: &str,
             messages: Arc<Vec<egopulse_core::messages::Message>>,
             _tools: Option<Arc<Vec<egopulse_core::messages::ToolDefinition>>>,
+            _calibrated_prompt_tokens: Option<usize>,
             on_delta: &(dyn Fn(String) + Send + Sync),
         ) -> Result<crate::llm::StreamedResponse, egopulse_core::error::LlmError> {
             self.inner
@@ -2283,6 +2309,13 @@ mod tests {
         // Assert: the final response is returned at the hard-cap boundary.
         assert_eq!(reply, "The available results are complete.");
 
+        // Assert: only the last request is sent without Tool definitions.
+        let seen_tools = provider.seen_tools();
+        assert_eq!(seen_tools.len(), MAX_TOOL_ITERATIONS);
+        let offers_tools = |index: usize| seen_tools[index].as_ref().is_some_and(|t| !t.is_empty());
+        assert!((0..MAX_TOOL_ITERATIONS - 1).all(offers_tools));
+        assert!(!offers_tools(MAX_TOOL_ITERATIONS - 1));
+
         let seen_messages = provider.seen_messages();
         let warning_message = seen_messages[FINAL_RESPONSE_WARNING_ITERATION - 1]
             .last()
@@ -2291,7 +2324,7 @@ mod tests {
             warning_message
                 .content
                 .as_text_lossy()
-                .contains(FINAL_RESPONSE_WARNING_GUARD)
+                .contains(&final_response_warning_guard())
         );
         let final_guard_message = seen_messages[FINAL_RESPONSE_WARNING_ITERATION + 1]
             .last()
@@ -2322,8 +2355,59 @@ mod tests {
         .expect("session");
         assert!(loaded.context.messages.iter().all(|message| {
             let text = message.content.as_text_lossy();
-            !text.contains(FINAL_RESPONSE_WARNING_GUARD) && !text.contains(FINAL_RESPONSE_GUARD)
+            !text.contains(&final_response_warning_guard()) && !text.contains(FINAL_RESPONSE_GUARD)
         }));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_tool_call_on_the_last_iteration_is_not_executed() {
+        // Arrange: the model keeps calling the Tool even when none is offered.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let responses = (1..=MAX_TOOL_ITERATIONS)
+            .map(|iteration| {
+                Ok(MessagesResponse {
+                    content: String::new(),
+                    reasoning_content: None,
+                    tool_calls: vec![ToolCall {
+                        id: format!("write-{iteration}"),
+                        name: "write".to_string(),
+                        arguments: serde_json::json!({
+                            "path": format!("out-{iteration}.txt"),
+                            "content": "x",
+                        }),
+                        invalid_arguments: None,
+                    }],
+                    usage: None,
+                })
+            })
+            .collect();
+        let provider = RecordingProvider::new(responses, vec![0; MAX_TOOL_ITERATIONS]);
+        let state = build_state_with_provider(
+            dir.path().to_str().expect("utf8").to_string(),
+            Box::new(provider),
+        );
+        let workspace = state.config.workspace_dir().expect("workspace");
+
+        // Act
+        let error = process_turn(
+            &state.turn_services(),
+            &cli_context("last-iteration-tool"),
+            "write files",
+        )
+        .await
+        .expect_err("the loop ends without an answer");
+
+        // Assert
+        assert!(matches!(
+            error,
+            EgoPulseError::IterationLimitExceeded {
+                limit: MAX_TOOL_ITERATIONS
+            }
+        ));
+        let written = |iteration: usize| workspace.join(format!("out-{iteration}.txt")).exists();
+        assert!(written(MAX_TOOL_ITERATIONS - 1));
+        assert!(!written(MAX_TOOL_ITERATIONS));
     }
 
     #[tokio::test]
@@ -2542,7 +2626,7 @@ mod tests {
                 .expect("warning message")
                 .content
                 .as_text_lossy()
-                .contains(FINAL_RESPONSE_WARNING_GUARD)
+                .contains(&final_response_warning_guard())
         );
         assert!(
             final_window

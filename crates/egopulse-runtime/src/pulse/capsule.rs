@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use crate::agent_loop::execution::{CHANNEL_CONTEXT_MAX_CHARS, join_recent_within_budget};
 use crate::agent_loop::message_format::RECOVERY_INSTRUCTIONS;
 use egopulse_storage::storage::Database;
 
@@ -263,12 +264,16 @@ pub(crate) fn build_recovery_capsule(
     capsule
 }
 
+/// Maximum number of recent Home Surface messages included in a capsule.
+pub(super) const PULSE_RECENT_MESSAGES_LIMIT: usize = 10;
+
 /// Build a Pulse Capsule from the resolved components.
 ///
 /// # Arguments
 /// * `agent_id` - Agent identifier
 /// * `intention` - The due intention
-/// * `recent_messages` - Recent user-visible messages from Home Surface (max 10)
+/// * `recent_messages` - Recent user-visible messages from Home Surface, oldest
+///   first. The newest ones within [`CHANNEL_CONTEXT_MAX_CHARS`] are included.
 /// * `home_surface` - The resolved home surface
 /// * `now_rfc3339` - Current timestamp in RFC3339
 pub(crate) fn build_capsule(
@@ -308,11 +313,11 @@ pub(crate) fn build_capsule(
     if recent_messages.is_empty() {
         sections.push_str("No recent context.\n\n");
     } else {
-        for msg in recent_messages {
-            sections.push_str(msg);
-            sections.push('\n');
-        }
-        sections.push('\n');
+        sections.push_str(&join_recent_within_budget(
+            recent_messages,
+            CHANNEL_CONTEXT_MAX_CHARS,
+        ));
+        sections.push_str("\n\n");
     }
 
     PulseCapsule { prompt: sections }
@@ -934,7 +939,7 @@ mod tests {
         let intention = test_intention();
         let surface = test_home_surface();
         let mut recent = Vec::new();
-        for i in 0..10 {
+        for i in 0..PULSE_RECENT_MESSAGES_LIMIT {
             recent.push(format!("Message number {i}"));
         }
 
@@ -947,12 +952,39 @@ mod tests {
         );
 
         let prompt = &capsule.prompt;
-        for i in 0..10 {
+        for i in 0..PULSE_RECENT_MESSAGES_LIMIT {
             assert!(
                 prompt.contains(&format!("Message number {i}")),
                 "prompt should contain message {i}"
             );
         }
+    }
+
+    #[test]
+    fn capsule_keeps_the_newest_messages_within_the_character_budget() {
+        // Arrange
+        let recent = vec![
+            "old message".to_string(),
+            "z".repeat(CHANNEL_CONTEXT_MAX_CHARS),
+            "newer message".to_string(),
+            "newest message".to_string(),
+        ];
+
+        // Act
+        let capsule = build_capsule(
+            "lyre",
+            &test_intention(),
+            &recent,
+            &test_home_surface(),
+            "2026-05-10T09:00:00+09:00",
+        );
+
+        // Assert
+        let (_, context) = capsule
+            .prompt
+            .split_once("## Recent Visible Context\n\n")
+            .expect("recent context section");
+        assert_eq!(context, "newer message\nnewest message\n\n");
     }
 
     #[test]
