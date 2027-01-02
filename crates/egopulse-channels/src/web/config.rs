@@ -18,13 +18,13 @@ use serde_json::{Value, json};
 
 use egopulse_core::config::loader::active_env_overrides;
 use egopulse_core::config::manager::ConfigSnapshot;
-use egopulse_core::config::resolve::{default_compaction_config, default_max_history_messages};
+use egopulse_core::config::resolve::default_compaction_config;
 use egopulse_core::config::secret_ref::{
     EnvOrigin, ResolvedValue, env_resolved_value, provider_api_key_env_name,
 };
 use egopulse_core::config::{
-    AgentId, AgentVoiceConfig, BotId, Config, LlmSettingSource, ModelConfig, ProviderId,
-    default_config_path, parse_duration,
+    AgentId, AgentVoiceConfig, BotId, Config, DEFAULT_MAX_HISTORY_MESSAGES, LlmSettingSource,
+    ModelConfig, ProviderId, default_config_path, parse_duration,
 };
 use egopulse_core::error::{ConfigError, EgoPulseError};
 use egopulse_runtime::tools::mcp::{McpServerConfig, configured_server_definitions};
@@ -146,7 +146,7 @@ fn general_payload(config: &Config) -> Value {
         "log_level": config.log_level,
         "state_root": config.state_root,
         "defaults": {
-            "max_history_messages": default_max_history_messages(),
+            "max_history_messages": DEFAULT_MAX_HISTORY_MESSAGES,
             "compaction_enabled": default_compaction.enabled,
             "compaction_reserve_tokens": default_compaction.reserve_tokens,
             "compaction_keep_recent_tokens": default_compaction.keep_recent_tokens,

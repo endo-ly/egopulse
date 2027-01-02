@@ -3,6 +3,9 @@ import { copyText } from "../lib/clipboard";
 
 type CopyState = "idle" | "copied" | "failed";
 
+/** How long the outcome of a copy stays visible. */
+const COPY_FEEDBACK_MS = 2000;
+
 /** Tracks transient clipboard feedback and clears pending timers on unmount. */
 export function useCopyButton() {
   const [copyState, setCopyState] = useState<CopyState>("idle");
@@ -30,12 +33,12 @@ export function useCopyButton() {
       resetTimerRef.current = setTimeout(() => {
         setCopyState("idle");
         resetTimerRef.current = null;
-      }, 2000);
+      }, COPY_FEEDBACK_MS);
     });
   };
 
   const label =
     copyState === "copied" ? "Copied" : copyState === "failed" ? "Failed" : "Copy";
 
-  return { copy, label };
+  return { copy, label, state: copyState };
 }

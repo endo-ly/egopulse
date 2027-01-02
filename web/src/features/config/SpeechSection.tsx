@@ -49,7 +49,7 @@ export function SpeechSection({ ctx }: { ctx: ConfigSectionContext }) {
         <EditableCard
           key={provider.id}
           cardKey={speechProviderCard(provider.id)}
-          edit={speechProviderTarget(provider)}
+          edit={speechProviderTarget(tts, provider)}
           title={
             <span className="card-title-with-id">
               <code>{provider.id}</code>

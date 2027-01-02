@@ -199,12 +199,6 @@ fn parse_attachment_id(raw: &str) -> Option<(&str, &'static str)> {
     if uuid.hyphenated().to_string() != stem {
         return None;
     }
-    if extension.is_empty()
-        || extension.len() > 8
-        || !extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
-    {
-        return None;
-    }
     media::attachment_content_type(extension).map(|content_type| (extension, content_type))
 }
 
@@ -350,5 +344,15 @@ mod tests {
             parse_attachment_id("00000000-0000-4000-8000-000000000000"),
             None
         );
+    }
+
+    #[test]
+    fn parse_attachment_id_rejects_non_canonical_extension_case() {
+        // Arrange
+        let stem = "00000000-0000-4000-8000-000000000000";
+
+        // Act / Assert
+        assert_eq!(parse_attachment_id(&format!("{stem}.MP3")), None);
+        assert_eq!(parse_attachment_id(&format!("{stem}.BIN")), None);
     }
 }

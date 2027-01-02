@@ -37,6 +37,8 @@ interface Tts {
 }
 
 const DEFAULTS = { max_concurrency: 1, max_chunk_chars: 220, cache_max_bytes: 536_870_912 };
+const PROVIDER_DEFAULTS = { timeout_secs: 60, idle_timeout_secs: 300, response_format: "wav" };
+const AUDIO_FORMATS = ["wav", "mp3", "ogg", "oga", "opus", "m4a", "aac", "flac", "webm"];
 const NO_SECRET: Secret = { kind: null, ref: null, origin: null, configured: false };
 
 let tts: Tts | null = {
@@ -83,6 +85,8 @@ export function speechConfigPayload() {
       providers: Object.entries(current.providers)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([id, provider]) => ({ id, ...provider, used_by: usersOf(id) })),
+      defaults: PROVIDER_DEFAULTS,
+      audio_formats: AUDIO_FORMATS,
     },
   };
 }
@@ -148,7 +152,7 @@ export function patchSpeech(changes: Record<string, unknown>): string | null {
     }
     next.providers[id] = {
       options: {},
-      timeout_secs: 60,
+      timeout_secs: PROVIDER_DEFAULTS.timeout_secs,
       ...rest,
       ...(rest.kind === "openai_speech" ? { api_key: secret } : {}),
     };

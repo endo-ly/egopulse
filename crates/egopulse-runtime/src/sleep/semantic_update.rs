@@ -5,14 +5,12 @@ use std::sync::Arc;
 use tracing::warn;
 
 use crate::llm::LlmProvider;
+use crate::llm::tokens::estimate_uncalibrated_tokens;
 use egopulse_core::messages::Message;
 use egopulse_storage::storage::EpisodeEvent;
 
 use super::SleepBatchError;
-use super::prompt::{
-    ESTIMATED_CHARS_PER_TOKEN, SLEEP_BATCH_OVERFLOW_RATIO, escape_xml_content,
-    normalize_llm_response,
-};
+use super::prompt::{SLEEP_BATCH_OVERFLOW_RATIO, escape_xml_content, normalize_llm_response};
 
 const SEMANTIC_RETRY_GUARD: &str = "\
 Your previous response was not valid JSON. \
@@ -29,10 +27,10 @@ pub(super) struct SemanticInput {
     pub events_json: String,
 }
 
-/// Splits events into prompt batches of at most `max_chars` serialized
-/// characters, preserving order. An event larger than `max_chars` forms a
+/// Splits events into prompt batches of at most `max_bytes` serialized
+/// UTF-8 bytes, preserving order. An event larger than `max_bytes` forms a
 /// batch of its own; events are never split.
-pub(super) fn build_event_batches(events: &[EpisodeEvent], max_chars: usize) -> Vec<String> {
+pub(super) fn build_event_batches(events: &[EpisodeEvent], max_bytes: usize) -> Vec<String> {
     let mut batches = Vec::new();
     let mut current: Vec<serde_json::Value> = Vec::new();
 
@@ -48,7 +46,7 @@ pub(super) fn build_event_batches(events: &[EpisodeEvent], max_chars: usize) -> 
 
         if current.len() > 1 {
             let serialized = serde_json::to_string(&current).expect("events serialize");
-            if serialized.len() > max_chars {
+            if serialized.len() > max_bytes {
                 let last = current.pop().expect("at least one event");
                 batches.push(serde_json::to_string(&current).expect("events serialize"));
                 current = vec![last];
@@ -83,8 +81,8 @@ pub(super) fn build_semantic_input(
         return Err(SleepBatchError::UnsafeAgentId(agent_id.to_string()));
     }
 
-    let semantic_tokens = estimate_text_tokens(&semantic);
-    let events_tokens = estimate_text_tokens(&events_json);
+    let semantic_tokens = estimate_uncalibrated_tokens(&semantic);
+    let events_tokens = estimate_uncalibrated_tokens(&events_json);
     let threshold = (context_window_tokens as f64 * SLEEP_BATCH_OVERFLOW_RATIO) as usize;
     if semantic_tokens.saturating_add(events_tokens) > threshold {
         return Err(SleepBatchError::ContextOverflow {
@@ -227,10 +225,6 @@ fn parse_semantic_response(response: &str) -> Result<String, SleepBatchError> {
     Ok(semantic.to_string())
 }
 
-fn estimate_text_tokens(text: &str) -> usize {
-    text.len().div_ceil(ESTIMATED_CHARS_PER_TOKEN)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,6 +356,20 @@ mod tests {
     fn build_semantic_input_rejects_context_overflow() {
         // Arrange / Act
         let error = build_semantic_input("agent-a", "x".repeat(300), "y".repeat(300), 100)
+            .expect_err("should overflow");
+
+        // Assert
+        assert!(matches!(error, SleepBatchError::ContextOverflow { .. }));
+    }
+
+    #[test]
+    fn build_semantic_input_sizes_japanese_text_by_utf8_length() {
+        // Arrange: 200 characters would fit an 80-token threshold at 4
+        // characters per token, but their 600 bytes do not.
+        let semantic = "あ".repeat(200);
+
+        // Act
+        let error = build_semantic_input("agent-a", semantic, String::new(), 100)
             .expect_err("should overflow");
 
         // Assert

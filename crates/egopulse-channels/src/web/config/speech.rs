@@ -13,6 +13,7 @@ use egopulse_core::config::{
     AgentId, AgentVoiceConfig, Config, DEFAULT_TTS_IDLE_TIMEOUT_SECS, DEFAULT_TTS_RESPONSE_FORMAT,
     DEFAULT_TTS_TIMEOUT_SECS, TtsConfig, TtsProviderConfig, TtsProviderId,
 };
+use egopulse_core::speech::media::AUDIO_MEDIA_TYPES;
 
 use super::super::{ApiError, ApiResult, WebState, bad_request};
 use super::{ApiKeyChange, apply, changed_api_key, clean, dotenv_key, present, secret_payload};
@@ -35,7 +36,25 @@ pub(super) fn tts_payload(config: &Config) -> Value {
         "max_chunk_chars": tts.max_chunk_chars,
         "cache_max_bytes": tts.cache_max_bytes,
         "providers": providers,
+        "defaults": {
+            "timeout_secs": DEFAULT_TTS_TIMEOUT_SECS,
+            "idle_timeout_secs": DEFAULT_TTS_IDLE_TIMEOUT_SECS,
+            "response_format": DEFAULT_TTS_RESPONSE_FORMAT,
+        },
+        "audio_formats": audio_formats(),
     })
+}
+
+/// Selectable response formats, starting with the default one.
+fn audio_formats() -> Vec<&'static str> {
+    std::iter::once(DEFAULT_TTS_RESPONSE_FORMAT)
+        .chain(
+            AUDIO_MEDIA_TYPES
+                .iter()
+                .map(|(extension, _)| *extension)
+                .filter(|extension| *extension != DEFAULT_TTS_RESPONSE_FORMAT),
+        )
+        .collect()
 }
 
 fn provider_payload(config: &Config, id: &TtsProviderId, provider: &TtsProviderConfig) -> Value {

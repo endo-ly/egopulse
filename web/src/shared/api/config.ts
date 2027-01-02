@@ -98,6 +98,14 @@ export interface SpeechTtsConfig {
   max_chunk_chars: number;
   cache_max_bytes: number;
   providers: SpeechProviderEntry[];
+  /** What the server applies to provider fields left out of a definition. */
+  defaults: {
+    timeout_secs: number;
+    idle_timeout_secs: number;
+    response_format: string;
+  };
+  /** Audio formats a provider's `response_format` accepts. */
+  audio_formats: string[];
 }
 
 export interface ProviderConfigEntry {

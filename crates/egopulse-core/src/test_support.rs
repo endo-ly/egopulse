@@ -85,7 +85,7 @@ pub fn test_config(state_root: &str) -> Config {
         state_root: state_root.to_string(),
         log_level: "info".to_string(),
         compaction: crate::config::CompactionConfig::default(),
-        max_history_messages: 50,
+        max_history_messages: crate::config::DEFAULT_MAX_HISTORY_MESSAGES,
         channels: HashMap::from([(
             ChannelName::new("web"),
             ChannelConfig {

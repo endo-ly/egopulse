@@ -15,7 +15,7 @@ use egopulse_core::messages::ToolDefinition;
 use egopulse_core::skills::{SkillManager, resolve_required_env};
 
 use super::bash_sandbox::BashSandbox;
-use super::text::{format_size, truncate_tail};
+use super::text::{format_byte_limit, format_size, truncate_tail};
 use super::{
     DEFAULT_BASH_TIMEOUT_SECS, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Tool, ToolExecutionContext,
     ToolResult, command_guard, kill_process_group, path_guard, redact_secret_patterns,
@@ -223,7 +223,10 @@ impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "bash".to_string(),
-            description: "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last 2000 lines or 100KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.".to_string(),
+            description: format!(
+                "Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last {DEFAULT_MAX_LINES} lines or {} (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.",
+                format_byte_limit(DEFAULT_MAX_BYTES)
+            ),
             parameters: schema_object(
                 json!({
                     "command": {
@@ -232,7 +235,9 @@ impl Tool for BashTool {
                     },
                     "timeout": {
                         "type": "integer",
-                        "description": "Timeout in seconds (optional, default: 30)"
+                        "description": format!(
+                            "Timeout in seconds (optional, default: {DEFAULT_BASH_TIMEOUT_SECS})"
+                        )
                     }
                 }),
                 &["command"],

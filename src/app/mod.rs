@@ -569,7 +569,8 @@ impl AppState {
 
     #[cfg(feature = "channel-discord")]
     fn spawn_discord_bots(&self) {
-        use egopulse_channels::discord::{BotChainState, start_discord_bot_for_bot};
+        use egopulse_channels::bot_chain::BotChainState;
+        use egopulse_channels::discord::start_discord_bot_for_bot;
 
         let bots = self.turn.config.discord_bots();
         let bots = bots.iter().map(|bot| (bot.bot_id, bot.token)).collect();
@@ -583,7 +584,8 @@ impl AppState {
 
     #[cfg(feature = "channel-telegram")]
     fn spawn_telegram_bots(&self) {
-        use egopulse_channels::telegram::{BotChainState, start_telegram_bot_for_bot};
+        use egopulse_channels::bot_chain::BotChainState;
+        use egopulse_channels::telegram::start_telegram_bot_for_bot;
 
         let bots = self.turn.config.telegram_bots();
         let bots = bots.iter().map(|bot| (bot.bot_id, bot.token)).collect();

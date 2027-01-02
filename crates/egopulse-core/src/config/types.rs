@@ -567,7 +567,7 @@ impl ResolvedLlmConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SleepBatchConfig {
     pub provider: Option<ProviderId>,
     pub model: Option<String>,
@@ -597,6 +597,18 @@ impl Default for SleepBatchConfig {
 impl SleepBatchConfig {
     pub fn scheduler_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Whether every setting equals its default.
+    pub(super) fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whether any retry setting differs from its default.
+    pub(super) fn has_custom_retry(&self) -> bool {
+        let defaults = Self::default();
+        self.retry_max_attempts != defaults.retry_max_attempts
+            || self.retry_interval_minutes != defaults.retry_interval_minutes
     }
 }
 

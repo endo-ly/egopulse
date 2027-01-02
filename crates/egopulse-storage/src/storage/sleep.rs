@@ -815,6 +815,7 @@ impl Database {
         limit: usize,
     ) -> Result<Vec<AgentSessionInfo>, StorageError> {
         let conn = self.get_conn()?;
+        // `estimated_tokens` is an uncalibrated estimate: UTF-8 bytes divided by 4.
         let mut stmt = conn.prepare_cached(
             "WITH pending_messages AS (
                 SELECT
@@ -824,7 +825,7 @@ impl Database {
                     s.updated_at,
                     (SELECT COUNT(*) FROM messages
                      WHERE chat_id = c.chat_id AND seq IS NOT NULL) AS message_count,
-                    LENGTH(COALESCE(s.messages_json, '')) / 3 AS estimated_tokens,
+                    OCTET_LENGTH(COALESCE(s.messages_json, '')) / 4 AS estimated_tokens,
                     m.timestamp AS pending_ts,
                     m.id AS pending_id,
                     ROW_NUMBER() OVER (
@@ -1970,6 +1971,29 @@ mod tests {
                 .expect("sessions")
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn pending_session_token_estimate_counts_utf8_bytes() {
+        // Arrange: 12 Japanese characters occupy 36 UTF-8 bytes.
+        let (db, _dir) = test_db();
+        insert_message(&db, "agent-a", 1, "m-1", "2026-01-01T00:00:01Z");
+        db.get_conn()
+            .expect("pool")
+            .execute(
+                "UPDATE sessions SET messages_json = ?1 WHERE chat_id = 1",
+                params!["あ".repeat(12)],
+            )
+            .expect("update session");
+
+        // Act
+        let sessions = db
+            .get_agent_sessions_with_pending_sleep_messages("agent-a", 10)
+            .expect("sessions");
+
+        // Assert
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].estimated_tokens, 9);
     }
 
     fn insert_episode_event(db: &Database, agent_id: &str, id: &str, encoded_at: &str) {

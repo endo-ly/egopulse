@@ -2,8 +2,6 @@
 
 /// Fraction of the context window a sleep LLM call may occupy.
 pub(super) const SLEEP_BATCH_OVERFLOW_RATIO: f64 = 0.80;
-/// Rough characters-per-token ratio used for prompt budget estimates.
-pub(super) const ESTIMATED_CHARS_PER_TOKEN: usize = 3;
 const MAX_SLEEP_CHUNK_SESSION_TOKENS: usize = 12_000;
 const MIN_SLEEP_CHUNK_SESSION_TOKENS: usize = 4_000;
 
@@ -16,9 +14,9 @@ fn chunk_token_budget(context_window_tokens: usize) -> usize {
     )
 }
 
-/// Character budget for one sleep prompt chunk derived from the token budget.
-pub(super) fn chunk_char_budget(context_window_tokens: usize) -> usize {
-    chunk_token_budget(context_window_tokens).saturating_mul(ESTIMATED_CHARS_PER_TOKEN)
+/// UTF-8 byte budget for one sleep prompt chunk derived from the token budget.
+pub(super) fn chunk_byte_budget(context_window_tokens: usize) -> usize {
+    crate::llm::tokens::tokens_to_utf8_bytes(chunk_token_budget(context_window_tokens))
 }
 
 /// Normalizes a raw LLM response into a string that is more likely to parse as JSON.

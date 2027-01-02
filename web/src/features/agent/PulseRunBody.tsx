@@ -4,7 +4,7 @@ import { formatDuration } from "../../shared/lib/format";
 import { TextLink } from "../../shared/ui/Button";
 import { MarkdownRenderer } from "../../shared/ui/MarkdownRenderer";
 import { QueryState } from "../../shared/ui/QueryState";
-import { useAgentQuery } from "./agentQuery";
+import { AGENT_ACTIVITY_POLL_MS, useAgentQuery } from "./agentQuery";
 import { MetaLine, OutcomeLabel } from "./parts";
 import { pulseTone } from "./runStatus";
 import { deliveryLabel, formatRunTime, pulseOutcomeLabel } from "./scheduleFormat";
@@ -30,7 +30,7 @@ export function PulseRunBody({
   onOpenIntention,
 }: PulseRunBodyProps) {
   const state = useAgentQuery(authToken, ["pulse-run", runId], () => fetchPulseRunDetail(runId, authToken), {
-    pollIntervalMs: 10_000,
+    pollIntervalMs: AGENT_ACTIVITY_POLL_MS,
   });
   return (
     <QueryState state={state}>

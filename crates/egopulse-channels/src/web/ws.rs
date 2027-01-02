@@ -728,8 +728,11 @@ async fn forward_run_subscription(
                     break;
                 }
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!(run_id = %run_id, skipped, "run event subscriber lagged");
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
         }
     }
 }

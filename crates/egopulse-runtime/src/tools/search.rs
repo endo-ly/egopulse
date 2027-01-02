@@ -15,7 +15,7 @@ use egopulse_core::messages::ToolDefinition;
 
 use super::bash_sandbox::BashSandbox;
 use super::path_guard::{self, PathAccessMode, RuntimePathPolicy};
-use super::text::{format_size, truncate_head};
+use super::text::{format_byte_limit, format_size, truncate_head};
 use super::{
     DEFAULT_FIND_LIMIT, DEFAULT_GREP_LIMIT, DEFAULT_GREP_TIMEOUT_SECS, DEFAULT_LS_LIMIT,
     DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, Tool, ToolErrorKind, ToolExecutionContext, ToolResult,
@@ -128,7 +128,10 @@ impl Tool for GrepTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "grep".to_string(),
-            description: "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 100KB (whichever is hit first). Long lines are truncated to 500 chars.".to_string(),
+            description: format!(
+                "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to {DEFAULT_GREP_LIMIT} matches or {} (whichever is hit first). Long lines are truncated to {GREP_MAX_LINE_LENGTH} chars.",
+                format_byte_limit(DEFAULT_MAX_BYTES)
+            ),
             parameters: schema_object(
                 json!({
                     "pattern": {
@@ -157,7 +160,7 @@ impl Tool for GrepTool {
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of matches to return (default: 100)"
+                        "description": format!("Maximum number of matches to return (default: {DEFAULT_GREP_LIMIT})")
                     }
                 }),
                 &["pattern"],
@@ -436,7 +439,10 @@ impl Tool for FindTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "find".to_string(),
-            description: "Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects .gitignore. Output is truncated to 1000 results or 100KB (whichever is hit first).".to_string(),
+            description: format!(
+                "Search for files by glob pattern. Returns matching file paths relative to the search directory. Respects .gitignore. Output is truncated to {DEFAULT_FIND_LIMIT} results or {} (whichever is hit first).",
+                format_byte_limit(DEFAULT_MAX_BYTES)
+            ),
             parameters: schema_object(
                 json!({
                     "pattern": {
@@ -449,7 +455,7 @@ impl Tool for FindTool {
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of results (default: 1000)"
+                        "description": format!("Maximum number of results (default: {DEFAULT_FIND_LIMIT})")
                     }
                 }),
                 &["pattern"],
@@ -682,7 +688,10 @@ impl Tool for LsTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "ls".to_string(),
-            description: "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to 500 entries or 100KB (whichever is hit first).".to_string(),
+            description: format!(
+                "List directory contents. Returns entries sorted alphabetically, with '/' suffix for directories. Includes dotfiles. Output is truncated to {DEFAULT_LS_LIMIT} entries or {} (whichever is hit first).",
+                format_byte_limit(DEFAULT_MAX_BYTES)
+            ),
             parameters: schema_object(
                 json!({
                     "path": {
@@ -691,7 +700,7 @@ impl Tool for LsTool {
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of entries to return (default: 500)"
+                        "description": format!("Maximum number of entries to return (default: {DEFAULT_LS_LIMIT})")
                     }
                 }),
                 &[],

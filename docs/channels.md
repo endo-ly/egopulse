@@ -94,7 +94,7 @@ Axum HTTP サーバーが `channels.web.host:port` で待ち受け、WebSocket�
 - **受信判定**: 人間発言は `require_mention` に従い、受理されると該当チャンネル/スレッドのボット間チェーン状態をリセットする。他 Bot からの発言は `require_mention` に関わらず自 Bot への明示的な @mention が必須で、チェーン上限超過時は拒否する。自 Bot の発言は常に無視する。
 - **ボット間チェーンガード**: チャンネル/スレッド単位で最大深さ 5・TTL 300 秒。
 - **応答と制約**:
-  - 1 メッセージ 2000 文字で自動分割する。HTTP タイムアウトは 10 秒、429（Rate Limit）は `Retry-After` に従って最大 3 回リトライする。
+  - 1 メッセージ 2000 文字で自動分割する。HTTP タイムアウトは 10 秒、429（Rate Limit）は `Retry-After`（上限 60 秒・不在時は Telegram 本文の `parameters.retry_after` または 2 秒）に従って最大 3 回リトライする。
   - 本文中のユーザー mention（`<@user_id>`）だけを `allowed_mentions.users` に指定し、role / everyone mention は許可しない。
   - 入力中表示（`/typing`）はキュー待機中ではなく、ターン実行中だけ更新する。
   - `channels` マップに含まれるチャンネルだけに応答する（マップが空ならギルドメッセージは全拒否、DM は常に許可）。

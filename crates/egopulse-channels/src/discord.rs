@@ -6,10 +6,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::time::Duration;
-use std::time::Instant;
 
 use async_trait::async_trait;
 use reqwest::multipart::{Form, Part};
@@ -22,6 +20,8 @@ use serenity::model::id::{GenericChannelId, UserId};
 use serenity::prelude::*;
 use tracing::{error, info, warn};
 
+use crate::bot_chain::BotChainState;
+use crate::http_retry::send_with_rate_limit_retry;
 use egopulse_core::attachment::{MAX_ATTACHMENT_BYTES, format_attachment_size_limit_error};
 use egopulse_core::config::DiscordChannelConfig;
 use egopulse_core::config::manager::ConfigSnapshot;
@@ -35,12 +35,6 @@ use egopulse_runtime::turn::intake::{ChannelLogKey, HumanChannelLogMessage};
 
 /// Discord API リクエストのタイムアウト (秒)。
 const DISCORD_REQUEST_TIMEOUT_SECS: u64 = 10;
-
-/// 429 レート制限時の最大リトライ回数。
-const DISCORD_MAX_RETRIES: u32 = 3;
-
-/// 429 の Re　try-After ヘッダがない場合のフォールバック待機時間 (秒)。
-const DISCORD_RETRY_AFTER_FALLBACK_SECS: u64 = 2;
 
 /// Discord メッセージ長制限 (文字数)。
 const DISCORD_MAX_MESSAGE_LEN: usize = 2000;
@@ -57,83 +51,8 @@ fn validate_attachment_text(text: &str) -> Result<(), String> {
 /// Discord typing indicator の更新間隔 (秒)。
 const DISCORD_TYPING_REFRESH_SECS: u64 = 8;
 
-/// Bot-to-bot 連鎖の最大深さ（チャンネル/スレッド単位）。
-const BOT_CHAIN_MAX_DEPTH: u32 = 5;
-
-/// Bot-to-bot 連鎖状態の TTL（秒）。
-const BOT_CHAIN_TTL_SECS: u64 = 300;
-
 /// Discord `allowed_mentions` で指定可能な最大ユーザー数。
 const DISCORD_ALLOWED_MENTIONS_MAX_USERS: usize = 100;
-
-/// 連鎖の現在の深さと最終更新時刻。
-struct ChainEntry {
-    depth: u32,
-    last_updated: Instant,
-}
-
-/// Bot-to-bot 連鎖の深さをチャンネル単位で追跡し、制限を超えたメッセージを拒否する。
-pub struct BotChainState {
-    ttl: Duration,
-    chains: Mutex<HashMap<u64, ChainEntry>>,
-}
-
-impl Default for BotChainState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BotChainState {
-    pub fn new() -> Self {
-        Self::with_ttl(Duration::from_secs(BOT_CHAIN_TTL_SECS))
-    }
-
-    pub(crate) fn with_ttl(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            chains: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// 連鎖深さをインクリメントし、制限内なら `true` を返す。
-    /// TTL を超過したエントリは併せて削除する。
-    pub(crate) fn check_and_increment(&self, channel_id: u64) -> bool {
-        let mut chains = self.chains.lock().expect("bot chain state lock poisoned");
-        let now = Instant::now();
-
-        chains.retain(|_, e| now.duration_since(e.last_updated) < self.ttl);
-
-        let entry = chains.get_mut(&channel_id);
-        match entry {
-            Some(e) => {
-                if e.depth >= BOT_CHAIN_MAX_DEPTH {
-                    false
-                } else {
-                    e.depth += 1;
-                    e.last_updated = now;
-                    true
-                }
-            }
-            None => {
-                chains.insert(
-                    channel_id,
-                    ChainEntry {
-                        depth: 1,
-                        last_updated: now,
-                    },
-                );
-                true
-            }
-        }
-    }
-
-    /// チャンネルの連鎖状態をリセットする（人間のメッセージ受信時に呼ぶ）。
-    pub(crate) fn reset(&self, channel_id: u64) {
-        let mut chains = self.chains.lock().expect("bot chain state lock poisoned");
-        chains.remove(&channel_id);
-    }
-}
 
 /// メッセージ受信可否の判定結果。
 #[derive(Debug, PartialEq)]
@@ -403,53 +322,13 @@ async fn send_discord_typing(
     .await
 }
 
-/// Discord API リクエストを送信し、429 レート制限を自動リトライする。
+/// Discord API リクエストを送信し、成功時のレスポンス本文を破棄する。
 async fn send_discord_api<F>(client: &reqwest::Client, build_request: F) -> Result<(), String>
 where
     F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
 {
-    discord_request_with_retry(client, build_request).await?;
+    send_with_rate_limit_retry("Discord", client, build_request).await?;
     Ok(())
-}
-
-/// Discord API リクエストを送信し、429 を自動リトライして成功時のレスポンスを返す。
-async fn discord_request_with_retry<F>(
-    client: &reqwest::Client,
-    build_request: F,
-) -> Result<reqwest::Response, String>
-where
-    F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
-{
-    let mut attempt = 0;
-    loop {
-        let resp = build_request(client)
-            .send()
-            .await
-            .map_err(|_| "Discord API request failed".to_string())?;
-
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(resp);
-        }
-
-        if status.as_u16() == 429 && attempt < DISCORD_MAX_RETRIES {
-            let retry_after = resp
-                .headers()
-                .get("Retry-After")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(DISCORD_RETRY_AFTER_FALLBACK_SECS);
-            tokio::time::sleep(Duration::from_secs(retry_after)).await;
-            attempt += 1;
-            continue;
-        }
-
-        let body = egopulse_core::util::http::read_response_text_lossy_prefix(resp, 8 * 1024).await;
-        return Err(format!(
-            "Discord API error: HTTP {status} {}",
-            body.chars().take(300).collect::<String>()
-        ));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -508,7 +387,7 @@ impl ToolProgressSink for DiscordToolProgressSink {
         let payload = Self::build_message_payload(&content);
         let url = format!("{}/channels/{channel_id}/messages", self.base_url);
 
-        let response = discord_request_with_retry(&self.http_client, |client| {
+        let response = send_with_rate_limit_retry("Discord", &self.http_client, |client| {
             client
                 .post(&url)
                 .timeout(Duration::from_secs(DISCORD_REQUEST_TIMEOUT_SECS))
@@ -556,7 +435,7 @@ impl ToolProgressHandle for DiscordToolProgressHandle {
             self.base_url, self.channel_id, self.message_id
         );
         let token = self.token.clone();
-        discord_request_with_retry(&self.http_client, |client| {
+        send_with_rate_limit_retry("Discord", &self.http_client, |client| {
             client
                 .patch(&url)
                 .timeout(Duration::from_secs(DISCORD_REQUEST_TIMEOUT_SECS))
@@ -579,7 +458,7 @@ struct Handler {
     turn: Arc<TurnContext>,
     bot_id: String,
     bot_user_id: OnceLock<UserId>,
-    chain_state: Arc<BotChainState>,
+    chain_state: Arc<BotChainState<u64>>,
     http_client: reqwest::Client,
 }
 
@@ -1328,7 +1207,7 @@ pub async fn start_discord_bot_for_bot(
     state: Arc<TurnContext>,
     token: &str,
     bot_id: &egopulse_core::config::BotId,
-    chain_state: Arc<BotChainState>,
+    chain_state: Arc<BotChainState<u64>>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let intents = GatewayIntents::GUILD_MESSAGES
@@ -1392,6 +1271,7 @@ pub async fn start_discord_bot_for_bot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     fn test_state(
         channels: HashMap<u64, DiscordChannelConfig>,
@@ -1456,7 +1336,7 @@ mod tests {
     fn test_handler_with_chain(
         channels: HashMap<u64, DiscordChannelConfig>,
         bot_user_id: u64,
-        chain_state: Arc<BotChainState>,
+        chain_state: Arc<BotChainState<u64>>,
     ) -> Handler {
         let lock = OnceLock::new();
         lock.set(UserId::new(bot_user_id)).expect("OnceLock set");
@@ -2097,36 +1977,6 @@ mod tests {
         assert!(route_accepts_channel(&handler, 100));
     }
 
-    // --- BotChainState tests ---
-
-    #[test]
-    fn bot_chain_enforces_depth_reset_expiry_and_thread_scope() {
-        let state = BotChainState::with_ttl(Duration::from_secs(BOT_CHAIN_TTL_SECS));
-        assert!(state.check_and_increment(600));
-        for _ in 1..BOT_CHAIN_MAX_DEPTH {
-            assert!(state.check_and_increment(600));
-        }
-        assert!(
-            !state.check_and_increment(600),
-            "the same thread must be rejected after the maximum depth"
-        );
-        assert!(
-            state.check_and_increment(700),
-            "different thread_id should have independent state"
-        );
-
-        state.reset(600);
-        assert!(
-            state.check_and_increment(600),
-            "reset should start a new chain"
-        );
-
-        let expiring = BotChainState::with_ttl(Duration::from_millis(1));
-        assert!(expiring.check_and_increment(800));
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(expiring.check_and_increment(800), "expired chains restart");
-    }
-
     // --- Sender-type receive judgment tests ---
 
     #[test]
@@ -2243,12 +2093,11 @@ mod tests {
     fn bot_mentioning_this_bot_is_ignored_after_depth_limit() {
         let handler = test_handler_with_bot_id(HashMap::new(), 9999);
 
-        for _ in 0..BOT_CHAIN_MAX_DEPTH {
-            assert_eq!(
-                should_process(&handler, 1111, true, false, 200, true),
-                ReceiveDecision::Accept { reset_chain: false }
-            );
-        }
+        assert_eq!(
+            should_process(&handler, 1111, true, false, 200, true),
+            ReceiveDecision::Accept { reset_chain: false }
+        );
+        handler.chain_state.exhaust(200);
 
         assert_eq!(
             should_process(&handler, 1111, true, false, 200, true),
@@ -2329,9 +2178,7 @@ mod tests {
             "developer",
             agents(&[("lyre", Some("main"))]),
         );
-        for _ in 0..BOT_CHAIN_MAX_DEPTH {
-            assert!(handler.chain_state.check_and_increment(100));
-        }
+        handler.chain_state.exhaust(100);
         let inbound = slash_inbound(100, 1111, true, true);
         let delivered = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&delivered);
@@ -2409,15 +2256,9 @@ mod tests {
             "handler2: second bot mention on same channel 500 should see depth 2"
         );
 
-        for _ in 2..BOT_CHAIN_MAX_DEPTH {
-            assert!(
-                shared.check_and_increment(500),
-                "should allow up to max depth"
-            );
-        }
-
-        assert!(
-            !shared.check_and_increment(500),
+        assert_eq!(
+            shared.exhaust(500) + 2,
+            BotChainState::new().exhaust(500),
             "shared state should track cumulative depth across handlers"
         );
     }
@@ -2428,13 +2269,11 @@ mod tests {
 
         let handler1 = test_handler_with_chain(HashMap::new(), 1001, Arc::clone(&shared));
 
-        for _ in 0..BOT_CHAIN_MAX_DEPTH {
-            assert_eq!(
-                should_process(&handler1, 1111, true, false, 100, true),
-                ReceiveDecision::Accept { reset_chain: false },
-                "fill channel 100 to max depth"
-            );
-        }
+        assert_eq!(
+            should_process(&handler1, 1111, true, false, 100, true),
+            ReceiveDecision::Accept { reset_chain: false }
+        );
+        shared.exhaust(100);
 
         assert!(
             !shared.check_and_increment(100),

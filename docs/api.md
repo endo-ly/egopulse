@@ -509,15 +509,17 @@ GET /api/config
 | `general` | `object` | 既定 agent / provider / model、timezone、履歴・compaction、`log_level`、`state_root`、`defaults` |
 | `agents` | `array` | `id`, `label`, `is_default`, `provider`, `model`, `reasoning_effort`, `discord_bot`, `telegram_bot`, `effective`, `profiles`, `voice`, `available_voice_files` |
 | `providers` | `array` | `id`, `label`, `base_url`, `default_model`, `models`, `api_key`（秘密の状態）, `api_key_optional`, `header_names`, `used_by` |
-| `speech` | `object` | `tts`: `enabled`, `default_provider`, `max_concurrency`, `max_chunk_chars`, `cache_max_bytes`, `providers`（ID 昇順） |
+| `speech` | `object` | `tts`: `enabled`, `default_provider`, `max_concurrency`, `max_chunk_chars`, `cache_max_bytes`, `providers`（ID 昇順）, `defaults`, `audio_formats` |
 | `channels` | `object` | `web` / `discord` / `telegram` / `voice`（Bot と許可チャネルの各設定。token は秘密の状態） |
 | `sleep` | `object` | `sleep_batch` の各値と `effective`（解決後の provider / model） |
 | `pulse` | `object` | `tick_interval`, `default_tick_interval`（Duration 文字列） |
 | `webhooks` | `array` | `id`, `token`（秘密の状態）, `channel`, `thread`, `agent` |
 | `backup` / `web_fetch` | `object` | 各設定値 |
 
-- `speech.tts.enabled` は `speech.tts` の有無。無効時は `default_provider: null`、数値は既定値、`providers: []` を返す。
+- `speech.tts.enabled` は `speech.tts` の有無。無効時は `default_provider: null`、数値は既定値、`providers: []` を返す。`defaults` と `audio_formats` は有無によらず同じ値を返す。
 - `speech.tts.providers[]` は `id`, `kind`, `timeout_secs`, `options`, `used_by` に加え、`command`（`command` / `worker`）、`idle_timeout_secs`（`worker`）、`base_url`, `model`, `response_format`, `api_key`（秘密の状態。`openai_speech`）を持つ。`used_by` は `voice.provider` で明示参照している Agent。
+- `speech.tts.defaults` はプロバイダー定義で省略した項目に適用する既定値: `timeout_secs`, `idle_timeout_secs`, `response_format`。
+- `speech.tts.audio_formats` は `response_format` に指定できる音声形式の拡張子一覧（`string[]`）。先頭は `defaults.response_format`。
 - `agents[].voice` は `null` または `{file, preset, provider, effective_provider, file_exists}`（`file_exists` は `file` 指定時のみ boolean）。`available_voice_files` は声ディレクトリのファイル名（隠しファイルを除き昇順）。
 
 秘密の状態は `{ "kind": "env" | "exec" | "literal" | null, "ref": string | null, "origin": "process" | "dotenv" | null, "configured": boolean }`。`ref` は `env` の変数名、`origin` は取得元（プロセス環境変数 / `.env`）を示す。秘密値・`exec` のコマンド・provider の追加ヘッダ値は返さない。

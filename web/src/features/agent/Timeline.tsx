@@ -8,7 +8,7 @@ import { Button, TextLink } from "../../shared/ui/Button";
 import { Checkbox } from "../../shared/ui/form";
 import { SegmentedControl } from "../../shared/ui/SegmentedControl";
 import { Spinner } from "../../shared/ui/Spinner";
-import { useAgentQuery } from "./agentQuery";
+import { AGENT_ACTIVITY_POLL_MS, pulseRunsQueryKey, useAgentQuery } from "./agentQuery";
 import { sleepWillRun, upcomingItems, type UpcomingItem } from "./outlook";
 import { LaneGlyph, OutcomeLabel } from "./parts";
 import { pulseTone, statusLabel, statusTone } from "./runStatus";
@@ -23,8 +23,6 @@ import {
   sleepTitle,
 } from "./scheduleFormat";
 import { groupTimeline, isIssueRun, isQuiet, mergeRunPages, type TimelineEntry, type TimelineRun } from "./timeline";
-
-const PAGE_SIZE = 20;
 
 export interface TimelineProps {
   agentId: string;
@@ -202,15 +200,15 @@ function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
 
   const pulseRuns = useAgentQuery(
     authToken,
-    ["pulse-runs", agentId],
-    () => fetchPulseRuns(agentId, authToken, { limit: PAGE_SIZE }),
-    { pollIntervalMs: paged === null ? 10_000 : undefined },
+    pulseRunsQueryKey(agentId),
+    () => fetchPulseRuns(agentId, authToken),
+    { pollIntervalMs: paged === null ? AGENT_ACTIVITY_POLL_MS : undefined },
   );
   const sleepRuns = useAgentQuery(
     authToken,
     ["sleep-runs", agentId],
-    () => fetchSleepRuns(agentId, authToken, { limit: PAGE_SIZE }),
-    { pollIntervalMs: paged === null ? 10_000 : undefined },
+    () => fetchSleepRuns(agentId, authToken),
+    { pollIntervalMs: paged === null ? AGENT_ACTIVITY_POLL_MS : undefined },
   );
 
   const loadEarlier = async () => {
@@ -224,10 +222,10 @@ function History({ agentId, authToken, openRun, onOpenRun }: TimelineProps) {
       const [nextPulse, nextSleep] = await Promise.all([
         pulseFrom === null
           ? null
-          : fetchPulseRuns(agentId, authToken, { limit: PAGE_SIZE, before: pulseFrom }),
+          : fetchPulseRuns(agentId, authToken, { before: pulseFrom }),
         sleepFrom === null
           ? null
-          : fetchSleepRuns(agentId, authToken, { limit: PAGE_SIZE, before: sleepFrom }),
+          : fetchSleepRuns(agentId, authToken, { before: sleepFrom }),
       ]);
       setPaged({
         pulse: {

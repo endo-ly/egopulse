@@ -1,5 +1,5 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
-import { render, screen, fireEvent, cleanup, within } from "@testing-library/react";
+import { act, render, screen, fireEvent, cleanup, within } from "@testing-library/react";
 import { SessionsSection } from "../SessionsSection";
 import type { SessionEntry } from "../../../shared/api/types";
 
@@ -465,6 +465,36 @@ describe("SessionsSection", () => {
     expect(await screen.findByText("Copied")).toBeTruthy();
     expect(screen.queryByText("chat:1")).toBeNull();
     cleanup();
+  });
+
+  it("sessions_section_reports_a_failed_copy_briefly_and_returns_focus", async () => {
+    // Arrange
+    vi.useFakeTimers();
+    Object.defineProperty(document, "execCommand", {
+      configurable: true,
+      value: vi.fn().mockReturnValue(false),
+    });
+    render(
+      <SessionsSection
+        sessions={SESSIONS}
+        selectedAgent="lyre"
+        selectedSession=""
+        onSelectSession={() => {}}
+        onUpdateSession={() => {}}
+      />,
+    );
+    const trigger = screen.getAllByRole("button", { name: "Session actions" })[0];
+
+    // Act
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy session ID" }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+
+    // Assert
+    expect(screen.getByRole("status").textContent).toBe("Copy failed");
+    expect(document.activeElement).toBe(trigger);
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
   it("sessions_section_falls_back_to_preview_for_unnamed_sessions", () => {

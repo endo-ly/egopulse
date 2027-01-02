@@ -9,9 +9,6 @@ import type { EditTarget } from "./configForms";
 import type { FieldSpec, FormValues, SecretChange } from "./EditForm";
 
 const MIB = 1024 * 1024;
-const DEFAULT_TIMEOUT_SECS = 60;
-const DEFAULT_IDLE_TIMEOUT_SECS = 300;
-const AUDIO_FORMATS = ["wav", "mp3", "ogg", "oga", "opus", "m4a", "aac", "flac", "webm"];
 
 export const PROVIDER_KIND_LABELS: Record<SpeechProviderKind, string> = {
   command: "Command, run once per chunk",
@@ -140,22 +137,22 @@ function providerDefinition(values: FormValues, storedCommand?: string[]): Recor
   };
 }
 
-function providerValues(provider: SpeechProviderEntry | null): FormValues {
+function providerValues({ defaults }: SpeechTtsConfig, provider: SpeechProviderEntry | null): FormValues {
   return {
     kind: provider?.kind ?? "command",
     command: provider?.command?.join("\n") ?? "",
     base_url: provider?.base_url ?? "",
     model: provider?.model ?? "",
-    response_format: provider?.response_format ?? "wav",
+    response_format: provider?.response_format ?? defaults.response_format,
     api_key: { action: "keep" },
-    timeout_secs: provider?.timeout_secs ?? DEFAULT_TIMEOUT_SECS,
-    idle_timeout_secs: provider?.idle_timeout_secs ?? DEFAULT_IDLE_TIMEOUT_SECS,
+    timeout_secs: provider?.timeout_secs ?? defaults.timeout_secs,
+    idle_timeout_secs: provider?.idle_timeout_secs ?? defaults.idle_timeout_secs,
     options:
       provider && Object.keys(provider.options).length > 0 ? JSON.stringify(provider.options, null, 2) : "",
   };
 }
 
-function providerSpecs(provider: SpeechProviderEntry | null): FieldSpec[] {
+function providerSpecs(tts: SpeechTtsConfig, provider: SpeechProviderEntry | null): FieldSpec[] {
   const runsCommand = (draft: FormValues) => draft.kind !== "openai_speech";
   const callsApi = (draft: FormValues) => draft.kind === "openai_speech";
   const secret = provider?.api_key;
@@ -185,7 +182,7 @@ function providerSpecs(provider: SpeechProviderEntry | null): FieldSpec[] {
       label: "Audio format",
       kind: "select",
       visible: callsApi,
-      options: () => AUDIO_FORMATS.map((format) => ({ value: format, label: format })),
+      options: () => tts.audio_formats.map((format) => ({ value: format, label: format })),
       hint: "Long voice messages from the speak tool can only be joined as wav.",
     },
     {
@@ -217,12 +214,12 @@ function providerSpecs(provider: SpeechProviderEntry | null): FieldSpec[] {
   ];
 }
 
-export function speechProviderTarget(provider: SpeechProviderEntry): EditTarget {
-  const values = providerValues(provider);
+export function speechProviderTarget(tts: SpeechTtsConfig, provider: SpeechProviderEntry): EditTarget {
+  const values = providerValues(tts, provider);
   return {
     target: { kind: "speech" },
     values,
-    specs: providerSpecs(provider),
+    specs: providerSpecs(tts, provider),
     validateAll: true,
     toPatch: (changes) => ({
       providers: {
@@ -236,7 +233,7 @@ export function speechProviderTarget(provider: SpeechProviderEntry): EditTarget 
 }
 
 export function newSpeechProviderTarget(tts: SpeechTtsConfig): EditTarget {
-  const values: FormValues = { id: "", ...providerValues(null) };
+  const values: FormValues = { id: "", ...providerValues(tts, null) };
   const taken = new Set(tts.providers.map((provider) => provider.id));
   const normalize = (id: unknown) => String(id).trim().toLowerCase();
   return {
@@ -249,7 +246,7 @@ export function newSpeechProviderTarget(tts: SpeechTtsConfig): EditTarget {
         kind: "text",
         validate: (value) => (taken.has(normalize(value)) ? "A provider with this ID already exists" : null),
       },
-      ...providerSpecs(null),
+      ...providerSpecs(tts, null),
     ],
     validateAll: true,
     toPatch: (changes) => {

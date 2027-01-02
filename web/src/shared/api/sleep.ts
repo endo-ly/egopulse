@@ -13,7 +13,8 @@ export const WORKED_SLEEP_STATUSES: readonly SleepRunStatus[] = [
 ];
 
 export interface SleepRunsQuery {
-  limit: number;
+  /** Page size; the server default when omitted. */
+  limit?: number;
   /** Keeps only these statuses; every status when omitted. */
   statuses?: readonly SleepRunStatus[];
   /** Cursor below which to continue listing: `{started_at}|{id}` of the oldest run already shown. */
@@ -24,9 +25,10 @@ export interface SleepRunsQuery {
 export async function fetchSleepRuns(
   agentId: string,
   authToken: string,
-  { limit, statuses = [], before }: SleepRunsQuery,
+  { limit, statuses = [], before }: SleepRunsQuery = {},
 ): Promise<RunPage<SleepRun>> {
-  const params = new URLSearchParams({ agent_id: agentId, limit: String(limit) });
+  const params = new URLSearchParams({ agent_id: agentId });
+  if (limit !== undefined) params.set("limit", String(limit));
   if (statuses.length > 0) params.set("status", statuses.join(","));
   if (before !== undefined) params.set("before", before);
   const data = await apiFetch<{ ok: boolean } & RunPage<SleepRun>>(

@@ -20,7 +20,7 @@ import { StatTile } from "../../shared/ui/StatTile";
 import { QueryState } from "../../shared/ui/QueryState";
 import { StatusDot } from "../../shared/ui/StatusDot";
 import { AgentAvatarEditor } from "./AgentAvatarEditor";
-import { useAgentQuery } from "./agentQuery";
+import { pulseRunsQueryKey, useAgentQuery } from "./agentQuery";
 import { isSleepScheduled, sleepWillRun, upcomingItems, type UpcomingItem } from "./outlook";
 import { LaneGlyph, OutcomeLabel, ProblemsBanner } from "./parts";
 import { formatChars, llmSourceKey, totalMemoryChars } from "./profileFormat";
@@ -50,7 +50,6 @@ export interface AgentOverviewProps {
 
 const RECENT_ACTIVITY = 5;
 const UP_NEXT_LIMIT = 3;
-const PULSE_RECENT_PAGE = 20;
 
 /** The agent at a glance: alerts, identity, usage, model, prompt makeup, upcoming and recent activity. */
 export function AgentOverview(props: AgentOverviewProps) {
@@ -66,9 +65,9 @@ export function AgentOverview(props: AgentOverviewProps) {
   const sleepRunsState = useAgentQuery(authToken, ["sleep-runs-worked", agentId], () =>
     fetchSleepRuns(agentId, authToken, { limit: RECENT_ACTIVITY, statuses: WORKED_SLEEP_STATUSES }),
   );
-  // Reuses Timeline's `pulse-runs` cache and filters out quiet firings.
-  const pulseRunsState = useAgentQuery(authToken, ["pulse-runs", agentId], () =>
-    fetchPulseRuns(agentId, authToken, { limit: PULSE_RECENT_PAGE }),
+  // Shares Timeline's newest page and filters out quiet firings.
+  const pulseRunsState = useAgentQuery(authToken, pulseRunsQueryKey(agentId), () =>
+    fetchPulseRuns(agentId, authToken),
   );
 
   const agentSessions = useMemo(

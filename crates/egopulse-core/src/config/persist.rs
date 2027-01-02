@@ -364,48 +364,32 @@ where
 
 #[derive(Serialize)]
 struct SerializableWebFetchConfig {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    allowed_schemes: Vec<String>,
-    #[serde(skip_serializing_if = "is_default_u64")]
-    timeout_secs: u64,
-    #[serde(skip_serializing_if = "is_default_usize_512k")]
-    max_fetch_bytes: usize,
-    #[serde(skip_serializing_if = "is_default_usize_64k")]
-    max_output_bytes: usize,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    allow_private_ips: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    denylist: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    allowlist: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowed_schemes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeout_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_fetch_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_output_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_private_ips: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    denylist: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allowlist: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     content_validation: Option<SerializableWebFetchContentValidation>,
 }
 
-fn is_default_u64(v: &u64) -> bool {
-    *v == 0 || *v == 15
-}
-
-fn is_default_usize_512k(v: &usize) -> bool {
-    *v == 0 || *v == 512 * 1024
-}
-
-fn is_default_usize_64k(v: &usize) -> bool {
-    *v == 0 || *v == 64 * 1024
-}
-
 #[derive(Serialize)]
 struct SerializableWebFetchContentValidation {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    enabled: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    strict_mode: bool,
-    #[serde(skip_serializing_if = "is_default_usize_64k_scan")]
-    max_scan_bytes: usize,
-}
-
-fn is_default_usize_64k_scan(v: &usize) -> bool {
-    *v == 64 * 1024
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict_mode: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_scan_bytes: Option<usize>,
 }
 
 impl From<&Config> for SerializableConfig {
@@ -587,14 +571,7 @@ impl From<&Config> for SerializableConfig {
             },
             sleep_batch: {
                 let sb = &config.sleep_batch;
-                let has_content = sb.provider.is_some()
-                    || sb.model.is_some()
-                    || sb.enabled
-                    || sb.schedule.is_some()
-                    || sb.agents.is_some()
-                    || sb.retry_max_attempts != 3
-                    || sb.retry_interval_minutes != 5;
-                if !has_content {
+                if sb.is_default() {
                     None
                 } else {
                     Some(SerializableSleepBatch {
@@ -607,7 +584,7 @@ impl From<&Config> for SerializableConfig {
                             .agents
                             .as_ref()
                             .map(|list| list.iter().map(|a| a.to_string()).collect()),
-                        retry: if sb.retry_max_attempts != 3 || sb.retry_interval_minutes != 5 {
+                        retry: if sb.has_custom_retry() {
                             Some(SerializableRetry {
                                 max_attempts: sb.retry_max_attempts,
                                 interval_minutes: sb.retry_interval_minutes,
@@ -651,42 +628,35 @@ impl From<&Config> for SerializableConfig {
             web_fetch: {
                 let wf = &config.web_fetch;
                 let wf_defaults = super::web_fetch::WebFetchConfig::default();
-                let is_default = wf.allowed_schemes == wf_defaults.allowed_schemes
-                    && wf.timeout_secs == wf_defaults.timeout_secs
-                    && wf.max_fetch_bytes == wf_defaults.max_fetch_bytes
-                    && wf.max_output_bytes == wf_defaults.max_output_bytes
-                    && !wf.allow_private_ips
-                    && wf.denylist.is_empty()
-                    && wf.allowlist.is_empty()
-                    && wf.content_validation == wf_defaults.content_validation;
-                if is_default {
+                if *wf == wf_defaults {
                     None
                 } else {
+                    let cv = &wf.content_validation;
+                    let cv_defaults = &wf_defaults.content_validation;
                     Some(SerializableWebFetchConfig {
-                        allowed_schemes: wf.allowed_schemes.clone(),
-                        timeout_secs: wf.timeout_secs,
-                        max_fetch_bytes: wf.max_fetch_bytes,
-                        max_output_bytes: wf.max_output_bytes,
-                        allow_private_ips: wf.allow_private_ips,
-                        denylist: wf.denylist.clone(),
-                        allowlist: wf.allowlist.clone(),
-                        content_validation: {
-                            let cv = &wf.content_validation;
-                            let cv_defaults =
-                                super::web_fetch::WebFetchContentValidationConfig::default();
-                            if cv.enabled == cv_defaults.enabled
-                                && cv.strict_mode == cv_defaults.strict_mode
-                                && cv.max_scan_bytes == cv_defaults.max_scan_bytes
-                            {
-                                None
-                            } else {
-                                Some(SerializableWebFetchContentValidation {
-                                    enabled: cv.enabled,
-                                    strict_mode: cv.strict_mode,
-                                    max_scan_bytes: cv.max_scan_bytes,
-                                })
+                        allowed_schemes: (wf.allowed_schemes != wf_defaults.allowed_schemes)
+                            .then(|| wf.allowed_schemes.clone()),
+                        timeout_secs: (wf.timeout_secs != wf_defaults.timeout_secs)
+                            .then_some(wf.timeout_secs),
+                        max_fetch_bytes: (wf.max_fetch_bytes != wf_defaults.max_fetch_bytes)
+                            .then_some(wf.max_fetch_bytes),
+                        max_output_bytes: (wf.max_output_bytes != wf_defaults.max_output_bytes)
+                            .then_some(wf.max_output_bytes),
+                        allow_private_ips: (wf.allow_private_ips != wf_defaults.allow_private_ips)
+                            .then_some(wf.allow_private_ips),
+                        denylist: (wf.denylist != wf_defaults.denylist)
+                            .then(|| wf.denylist.clone()),
+                        allowlist: (wf.allowlist != wf_defaults.allowlist)
+                            .then(|| wf.allowlist.clone()),
+                        content_validation: (cv != cv_defaults).then(|| {
+                            SerializableWebFetchContentValidation {
+                                enabled: (cv.enabled != cv_defaults.enabled).then_some(cv.enabled),
+                                strict_mode: (cv.strict_mode != cv_defaults.strict_mode)
+                                    .then_some(cv.strict_mode),
+                                max_scan_bytes: (cv.max_scan_bytes != cv_defaults.max_scan_bytes)
+                                    .then_some(cv.max_scan_bytes),
                             }
-                        },
+                        }),
                     })
                 }
             },
@@ -1774,6 +1744,57 @@ channels:
             .get(&crate::config::AgentId::new("reviewer"))
             .expect("reviewer agent");
         assert_eq!(agent.discord_bot.as_ref(), Some(&BotId::new("main")));
+    }
+
+    fn saved_section(yaml: &str, section: &str) -> yaml_serde::Value {
+        let document: yaml_serde::Value = yaml_serde::from_str(yaml).expect("parse yaml");
+        document.get(section).expect("section").clone()
+    }
+
+    #[test]
+    #[serial]
+    fn disabled_web_fetch_content_validation_round_trips_without_default_fields() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _home = crate::test_support::EnvVarGuard::set("HOME", dir.path());
+        let path = dir.path().join("egopulse.config.yaml");
+        let mut config = sample_config();
+        config.state_root = dir.path().to_str().expect("state root").to_string();
+        config.web_fetch.content_validation.enabled = false;
+
+        // Act
+        save_config_with_secrets(&config, &path).expect("save config");
+        let loaded = Config::load_allow_missing_api_key(Some(&path)).expect("reload");
+
+        // Assert
+        assert_eq!(loaded.web_fetch, config.web_fetch);
+        let yaml = fs::read_to_string(&path).expect("yaml");
+        let expected: yaml_serde::Value =
+            yaml_serde::from_str("content_validation: {enabled: false}").expect("expected yaml");
+        assert_eq!(saved_section(&yaml, "web_fetch"), expected);
+    }
+
+    #[test]
+    #[serial]
+    fn sleep_batch_reasoning_effort_alone_round_trips_without_default_retry() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _home = crate::test_support::EnvVarGuard::set("HOME", dir.path());
+        let path = dir.path().join("egopulse.config.yaml");
+        let mut config = sample_config();
+        config.state_root = dir.path().to_str().expect("state root").to_string();
+        config.sleep_batch.reasoning_effort = Some("high".to_string());
+
+        // Act
+        save_config_with_secrets(&config, &path).expect("save config");
+        let loaded = Config::load_allow_missing_api_key(Some(&path)).expect("reload");
+
+        // Assert
+        assert_eq!(loaded.sleep_batch, config.sleep_batch);
+        let yaml = fs::read_to_string(&path).expect("yaml");
+        let expected: yaml_serde::Value =
+            yaml_serde::from_str("reasoning_effort: high").expect("expected yaml");
+        assert_eq!(saved_section(&yaml, "sleep_batch"), expected);
     }
 
     #[test]

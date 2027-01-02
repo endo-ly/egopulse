@@ -10,6 +10,7 @@ import type {
   ProviderConfigEntry,
   RuntimeConfig,
 } from "../../shared/api/config";
+import { useCopyButton } from "../../shared/hooks/useCopyButton";
 import { Button, TextLink } from "../../shared/ui/Button";
 import { QueryState } from "../../shared/ui/QueryState";
 import { StatusDot } from "../../shared/ui/StatusDot";
@@ -666,7 +667,7 @@ function YamlSection({ ctx }: SectionProps) {
 
 function YamlView({ authToken, revision }: { authToken: string; revision: number }) {
   const yaml = useConfigYaml(authToken, revision);
-  const [copied, setCopied] = useState(false);
+  const { copy, label: copyLabel } = useCopyButton();
   return (
     <QueryState state={yaml}>
       {(data) => {
@@ -674,21 +675,8 @@ function YamlView({ authToken, revision }: { authToken: string; revision: number
         return (
           <>
             <div className="yaml-toolbar">
-              <Button
-                size="sm"
-                onClick={() => {
-                  void navigator.clipboard
-                    ?.writeText(data.content)
-                    .then(() => {
-                      setCopied(true);
-                      setTimeout(() => setCopied(false), 1500);
-                    })
-                    .catch(() => {
-                      // Clipboard access can be denied; the text stays selectable.
-                    });
-                }}
-              >
-                {copied ? "Copied" : "Copy"}
+              <Button size="sm" onClick={() => copy(data.content)}>
+                {copyLabel}
               </Button>
             </div>
             <pre className="yaml-view">

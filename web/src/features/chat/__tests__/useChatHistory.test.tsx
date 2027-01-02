@@ -6,7 +6,6 @@ import { invalidateQueries } from "../../../shared/hooks/useServerState";
 const mocks = vi.hoisted(() => ({ fetchHistory: vi.fn() }));
 
 vi.mock("../../../shared/api/history", () => ({
-  HISTORY_PAGE_SIZE: 300,
   fetchHistory: mocks.fetchHistory,
 }));
 

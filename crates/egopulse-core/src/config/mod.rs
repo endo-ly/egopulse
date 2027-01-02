@@ -16,6 +16,7 @@ pub use loader::is_valid_base_url;
 pub use loader::resolve_state_root;
 pub use manager::ConfigManager;
 pub use model_metadata::{ModelMetadata, ModelValueSource};
+pub use resolve::DEFAULT_MAX_HISTORY_MESSAGES;
 pub use resolve::default_config_path;
 pub use resolve::default_state_root;
 pub use types::*;

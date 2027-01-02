@@ -15,8 +15,8 @@ use super::path_guard::{PathAccessMode, RuntimePathPolicy};
 use super::search::resolve_workspace_path;
 use super::text::{
     EditSpec, apply_edits_to_normalized_content, detect_line_ending, first_changed_line,
-    format_size, generate_diff_string, normalize_newlines, restore_line_endings, strip_bom,
-    truncate_head,
+    format_byte_limit, format_size, generate_diff_string, normalize_newlines, restore_line_endings,
+    strip_bom, truncate_head,
 };
 use super::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Tool, ToolErrorKind, ToolExecutionContext, ToolResult,
@@ -113,7 +113,10 @@ impl Tool for ReadTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "read".to_string(),
-            description: "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). For text files, output is truncated to 2000 lines or 100KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.".to_string(),
+            description: format!(
+                "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). For text files, output is truncated to {DEFAULT_MAX_LINES} lines or {} (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+                format_byte_limit(DEFAULT_MAX_BYTES)
+            ),
             parameters: schema_object(
                 json!({
                     "path": {

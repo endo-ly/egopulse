@@ -10,11 +10,13 @@ use std::time::Duration;
 
 /// Total time one HTTP request may take, from connect to the last body byte.
 ///
-/// Turn and Pulse bound each attempt with their 300s iteration deadline, and
-/// Compaction (180s by default) and one-shot ask (300s) pass tighter budgets.
-/// Sleep's 20 minute budget is the only one wider than this cap, so a single
-/// Sleep attempt is bounded here; a full memory rewrite can legitimately
-/// exceed the turn budget.
+/// Callers set their own budget, including retries and waits, around this cap:
+///
+/// - Turn and Pulse: 300s per model iteration.
+/// - One-shot ask: 300s.
+/// - Compaction: this cap, shared by every request of one compaction.
+/// - Sleep: twice this cap, so a full memory rewrite can use a whole attempt
+///   and still be retried. Only here does this cap bound a single attempt.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Smallest output limit accepted by the Responses API.
@@ -25,6 +27,9 @@ const OPENAI_COMPLETIONS_MIN_OUTPUT_TOKENS: usize = 1;
 
 /// Smallest output limit accepted by OpenRouter for some routed models.
 const OPENROUTER_MIN_OUTPUT_TOKENS: usize = 16;
+
+/// Largest prefix of a rejected response body kept for error classification.
+const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
 
 /// Inactivity deadline between reads of one request.
 ///
@@ -179,6 +184,18 @@ impl OpenAiProvider {
         }
     }
 
+    /// Consumes a rejected response and classifies it from a bounded body prefix.
+    async fn read_api_error(response: reqwest::Response) -> LlmError {
+        let status = response.status();
+        let retry_after = parse_retry_after(response.headers());
+        let body = egopulse_core::util::http::read_response_text_lossy_prefix(
+            response,
+            ERROR_BODY_MAX_BYTES,
+        )
+        .await;
+        Self::api_error(status, &body, retry_after)
+    }
+
     async fn stream_responses_api(
         &self,
         system: &str,
@@ -213,13 +230,8 @@ impl OpenAiProvider {
             .json(&body)
             .send()
             .await?;
-        let status = response.status();
-        if !status.is_success() {
-            let retry_after = parse_retry_after(response.headers());
-            let body =
-                egopulse_core::util::http::read_response_text_lossy_prefix(response, 64 * 1024)
-                    .await;
-            return Err(Self::api_error(status, &body, retry_after));
+        if !response.status().is_success() {
+            return Err(Self::read_api_error(response).await);
         }
 
         consume_responses_stream(response.bytes_stream(), on_delta).await
@@ -252,13 +264,8 @@ impl OpenAiProvider {
             .json(&body)
             .send()
             .await?;
-        let status = response.status();
-        if !status.is_success() {
-            let retry_after = parse_retry_after(response.headers());
-            let text =
-                egopulse_core::util::http::read_response_text_lossy_prefix(response, 64 * 1024)
-                    .await;
-            return Err(Self::api_error(status, &text, retry_after));
+        if !response.status().is_success() {
+            return Err(Self::read_api_error(response).await);
         }
 
         consume_responses_stream(response.bytes_stream(), on_delta).await
@@ -313,13 +320,8 @@ impl OpenAiProvider {
             .json(&body)
             .send()
             .await?;
-        let status = response.status();
-        if !status.is_success() {
-            let retry_after = parse_retry_after(response.headers());
-            let body =
-                egopulse_core::util::http::read_response_text_lossy_prefix(response, 64 * 1024)
-                    .await;
-            return Err(Self::api_error(status, &body, retry_after));
+        if !response.status().is_success() {
+            return Err(Self::read_api_error(response).await);
         }
 
         consume_chat_completion_stream(response.bytes_stream(), on_delta).await

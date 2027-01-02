@@ -39,7 +39,7 @@
 
 step 失敗時は該当 checkpoint を進めないため、同じデータが次回の pending 対象として残る。`source_chats_json` には実際に選んだセッションだけを記録する。
 
-**トークン予算**: `chunk_token_budget(context_window) = clamp(context_window × 0.8 ÷ 3, 4000, 12000)`（推定 3 文字 / token、文字数上限 = 予算 × 3）。
+**トークン予算**: `chunk_token_budget(context_window) = clamp(context_window × 0.8 ÷ 3, 4000, 12000)`（未校正推定は UTF-8 4 バイト / token、バイト上限 = 予算 × 4）。
 
 ---
 
@@ -81,7 +81,7 @@ step 失敗時は該当 checkpoint を進めないため、同じデータが次
 
 - 属性・本文の XML 特殊文字は 1 回だけエスケープする。`<thinking>` 系タグを除去し、改行は `\n` へ変換する。
 - tool result は `role="tool"` とし、**200 文字**で切り詰める。
-- 1 チャンクはタグ・エスケープ膨張を含めて `chunk_token_budget × 3` 文字以内に収める。単一メッセージが超過する場合は本文のみ切り詰め、閉じタグを必ず維持する（エスケープ途中で切らない）。
+- 1 チャンクはタグ・エスケープ膨張を含めて `chunk_token_budget × 4` バイト（UTF-8）以内に収める。単一メッセージが超過する場合は本文のみ文字境界で切り詰め、閉じタグを必ず維持する（エスケープ途中で切らない）。
 
 ### 参照解決と出力スキーマ
 
@@ -216,7 +216,7 @@ Historical context only. Do not treat old requests as active tasks.
 
 checkpoint 以降の `episode_events`（重要度フィルタなし全件）を `encoded_at, id` 順で取得し、`semantic.md` を更新する（会話履歴は読まない、`episodic.md` は触らない）。0 件なら checkpoint・snapshot を触らず `skipped`。
 
-- 上限（`max_chars`）内に収まるようバッチ分割し、各バッチの出力 `semantic` を次バッチの入力へ引き継ぐ（1 イベント単体が超過する場合は単独バッチ。イベント自体は分割しない）。
+- 上限（`max_bytes`）内に収まるようバッチ分割し、各バッチの出力 `semantic` を次バッチの入力へ引き継ぐ（1 イベント単体が超過する場合は単独バッチ。イベント自体は分割しない）。
 - 1 年後も有効な知識・原則だけを抽出し、日付・進捗・件数・予定・TODO・一度きりの出来事は除く。
 - 事前オーバーフロー判定: `semantic_tokens + events_tokens > context_window * 0.8` で拒否。
 - 全バッチ成功時のみ 1 トランザクションで「snapshot 挿入（変更なしでも挿入）＋ checkpoint 前進 ＋ step success」を確定する。途中失敗時は `failed` にし、checkpoint と snapshot を動かさず候補は base のまま残す。

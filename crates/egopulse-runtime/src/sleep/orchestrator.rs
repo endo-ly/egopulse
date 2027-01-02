@@ -27,7 +27,7 @@ use super::SleepBatchError;
 use super::episodic_renderer;
 use super::event_extraction;
 use super::event_rollup;
-use super::prompt::chunk_char_budget;
+use super::prompt::chunk_byte_budget;
 use super::semantic_update;
 
 /// Threshold (≤ 64) at which sleep is skipped due to too few new messages.
@@ -294,7 +294,7 @@ pub async fn run_events_extract(
                 &resolved.model,
             )
             .context_window;
-        let max_chars = chunk_char_budget(context_tokens);
+        let max_bytes = chunk_byte_budget(context_tokens);
 
         let agent_for_chats = resolved_agent.clone();
         let from_for_chats = from_owned.clone();
@@ -332,7 +332,7 @@ pub async fn run_events_extract(
             }
         })?;
 
-        let chunks = event_extraction::build_extract_chunks(&sessions, max_chars)?;
+        let chunks = event_extraction::build_extract_chunks(&sessions, max_bytes)?;
 
         let total_chunks = chunks.len();
         let (extracted_events, input_tokens, output_tokens) =
@@ -662,7 +662,7 @@ fn load_extraction_input(
     db: &Database,
     agent_id: &str,
 ) -> Result<ExtractionInput, SleepBatchError> {
-    let max_chars = chunk_char_budget(ctx.context_tokens);
+    let max_bytes = chunk_byte_budget(ctx.context_tokens);
     let mut sessions = Vec::new();
     let mut checkpoints = Vec::new();
 
@@ -706,7 +706,7 @@ fn load_extraction_input(
         });
     }
 
-    let chunks = event_extraction::build_extract_chunks(&sessions, max_chars)?;
+    let chunks = event_extraction::build_extract_chunks(&sessions, max_bytes)?;
 
     Ok(ExtractionInput {
         chunks,
@@ -1493,8 +1493,8 @@ async fn run_semantic_update_step(
         return Ok(());
     }
 
-    let max_chars = chunk_char_budget(ctx.context_tokens);
-    let batches = semantic_update::build_event_batches(&events, max_chars);
+    let max_bytes = chunk_byte_budget(ctx.context_tokens);
+    let batches = semantic_update::build_event_batches(&events, max_bytes);
     let total_batches = batches.len();
     let mut working = ctx.candidate_memory.semantic.clone();
     let mut total_input: i64 = 0;

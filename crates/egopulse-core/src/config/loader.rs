@@ -364,7 +364,7 @@ pub(super) fn build_config(
 
     let compaction = normalize_compaction(file_compaction);
     let max_history_messages =
-        file_max_history_messages.unwrap_or_else(super::resolve::default_max_history_messages);
+        file_max_history_messages.unwrap_or(super::DEFAULT_MAX_HISTORY_MESSAGES);
 
     let agents = normalize_agents(file_agents.unwrap_or_default(), &dotenv)?;
     validate_agent_provider_references(&providers, &agents)?;
@@ -970,13 +970,14 @@ fn normalize_sleep_batch(
     agents: &HashMap<AgentId, AgentConfig>,
     default_agent: &AgentId,
 ) -> Result<SleepBatchConfig, ConfigError> {
+    let defaults = SleepBatchConfig::default();
     let Some(fb) = file else {
-        return Ok(SleepBatchConfig::default());
+        return Ok(defaults);
     };
 
     let provider = normalize_string(fb.provider).map(|p| ProviderId::new(&p));
 
-    let enabled = fb.enabled.unwrap_or(false);
+    let enabled = fb.enabled.unwrap_or(defaults.enabled);
     let schedule = normalize_string(fb.schedule);
 
     let mut resolved_agents = normalize_agent_list(fb.agents, agents)?;
@@ -985,8 +986,10 @@ fn normalize_sleep_batch(
     }
 
     let retry = fb.retry.unwrap_or_default();
-    let retry_max_attempts = retry.max_attempts.unwrap_or(3);
-    let retry_interval_minutes = retry.interval_minutes.unwrap_or(5);
+    let retry_max_attempts = retry.max_attempts.unwrap_or(defaults.retry_max_attempts);
+    let retry_interval_minutes = retry
+        .interval_minutes
+        .unwrap_or(defaults.retry_interval_minutes);
     let config = SleepBatchConfig {
         provider,
         model: normalize_string(fb.model),
@@ -1602,28 +1605,26 @@ fn parse_bool(value: &str) -> Option<bool> {
 }
 
 fn normalize_web_fetch(file: Option<FileWebFetchConfig>) -> WebFetchConfig {
+    let defaults = WebFetchConfig::default();
     let Some(fw) = file else {
-        return WebFetchConfig::default();
+        return defaults;
     };
+    let cv = fw.content_validation.unwrap_or_default();
+    let cv_defaults = defaults.content_validation;
 
     WebFetchConfig {
-        allowed_schemes: fw
-            .allowed_schemes
-            .unwrap_or_else(|| vec!["https".to_string()]),
-        timeout_secs: fw.timeout_secs.unwrap_or(15),
-        max_fetch_bytes: fw.max_fetch_bytes.unwrap_or(512 * 1024),
-        max_output_bytes: fw.max_output_bytes.unwrap_or(64 * 1024),
-        allow_private_ips: fw.allow_private_ips.unwrap_or(false),
-        denylist: fw.denylist.unwrap_or_default(),
-        allowlist: fw.allowlist.unwrap_or_default(),
-        content_validation: fw
-            .content_validation
-            .map(|cv| super::web_fetch::WebFetchContentValidationConfig {
-                enabled: cv.enabled.unwrap_or(true),
-                strict_mode: cv.strict_mode.unwrap_or(false),
-                max_scan_bytes: cv.max_scan_bytes.unwrap_or(64 * 1024),
-            })
-            .unwrap_or_default(),
+        allowed_schemes: fw.allowed_schemes.unwrap_or(defaults.allowed_schemes),
+        timeout_secs: fw.timeout_secs.unwrap_or(defaults.timeout_secs),
+        max_fetch_bytes: fw.max_fetch_bytes.unwrap_or(defaults.max_fetch_bytes),
+        max_output_bytes: fw.max_output_bytes.unwrap_or(defaults.max_output_bytes),
+        allow_private_ips: fw.allow_private_ips.unwrap_or(defaults.allow_private_ips),
+        denylist: fw.denylist.unwrap_or(defaults.denylist),
+        allowlist: fw.allowlist.unwrap_or(defaults.allowlist),
+        content_validation: super::web_fetch::WebFetchContentValidationConfig {
+            enabled: cv.enabled.unwrap_or(cv_defaults.enabled),
+            strict_mode: cv.strict_mode.unwrap_or(cv_defaults.strict_mode),
+            max_scan_bytes: cv.max_scan_bytes.unwrap_or(cv_defaults.max_scan_bytes),
+        },
     }
     .normalize()
 }

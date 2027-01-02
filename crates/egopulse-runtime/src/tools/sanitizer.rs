@@ -37,9 +37,12 @@ pub(crate) const SECRET_PATTERNS: &[&str] = &[
 
 /// 明示的な秘密参照ではない値（リテラル・`.env` の全値）を値ベースのリダクション
 /// 対象にする最小長。`PORT=8080` や `true` のようなありふれた値を除外する。
+///
+/// `.env` や `mcp.json` は秘密が置かれている見込みの高い情報源なので、短めの
+/// 秘密も逃さないよう、`contextual_redaction` の代入形判定より意図的に緩くしている。
 const MIN_PLAUSIBLE_SECRET_LEN: usize = 12;
 
-/// 同上のエントロピー下限（bit/文字）。
+/// 同上のエントロピー下限（bit/文字）。同じ理由で `contextual_redaction` より緩い。
 const MIN_PLAUSIBLE_SECRET_ENTROPY: f64 = 3.0;
 
 /// 文字列の Shannon エントロピー（bit/文字）。
