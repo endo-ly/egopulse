@@ -18,10 +18,10 @@ use super::SleepBatchError;
 
 /// Total time one logical request may take, including all attempts and waits.
 ///
-/// One attempt may use the transport's 600s cap (a full memory rewrite), so
-/// this budget leaves room for one full retry while still bounding how long a
-/// repeatedly failing request can hold the sequential sleep scheduler.
-const MAX_REQUEST_DURATION: Duration = Duration::from_secs(1_200);
+/// One attempt may use the whole [`crate::llm::REQUEST_TIMEOUT`] (a full memory
+/// rewrite), so this budget leaves room for one full retry while still bounding
+/// how long a repeatedly failing request can hold the sequential sleep scheduler.
+const MAX_REQUEST_DURATION: Duration = crate::llm::REQUEST_TIMEOUT.saturating_mul(2);
 
 /// Longest server-supplied `Retry-After` worth honoring.
 ///

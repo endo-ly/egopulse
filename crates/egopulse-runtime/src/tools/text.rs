@@ -55,6 +55,20 @@ pub(crate) fn format_size(bytes: usize) -> String {
     }
 }
 
+/// 説明文やヒントに載せる上限値の表記。KB / MB の整数倍は小数点を付けない。
+pub(crate) fn format_byte_limit(bytes: usize) -> String {
+    const KB: usize = 1024;
+    const MB: usize = 1024 * KB;
+
+    if bytes >= MB && bytes.is_multiple_of(MB) {
+        format!("{}MB", bytes / MB)
+    } else if (KB..MB).contains(&bytes) && bytes.is_multiple_of(KB) {
+        format!("{}KB", bytes / KB)
+    } else {
+        format_size(bytes)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 切り詰め
 // ---------------------------------------------------------------------------
@@ -577,4 +591,31 @@ pub(crate) fn first_changed_line(base_content: &str, new_content: &str) -> Optio
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_byte_limit_omits_the_fraction_only_for_whole_units() {
+        // Arrange
+        let cases = [
+            (0, "0B"),
+            (512, "512B"),
+            (16 * 1024, "16KB"),
+            (100 * 1024, "100KB"),
+            (1536, "1.5KB"),
+            (1024 * 1024, "1MB"),
+            (1536 * 1024, "1.5MB"),
+        ];
+
+        for (bytes, expected) in cases {
+            // Act
+            let formatted = format_byte_limit(bytes);
+
+            // Assert
+            assert_eq!(formatted, expected);
+        }
+    }
 }

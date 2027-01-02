@@ -13,8 +13,13 @@ use super::sanitizer::{SECRET_KEY_PATTERN, shannon_entropy};
 
 const REPLACEMENT: &str = "[REDACTED:secret]";
 
-/// 代入形の値として扱う最小長とエントロピー（bit/文字）。
+/// 代入形の値を秘密とみなす最小長。
+///
+/// 走査対象は任意のコードやツール出力で、通常の識別子や式を伏せると `read` で得た
+/// 内容を `edit` に使えなくなる。この偽陽性を防ぐため、`sanitizer` の値フィルタより
+/// 意図的に厳しくしている。
 const ASSIGNMENT_MIN_LEN: usize = 20;
+/// 同上のエントロピー下限（bit/文字）。同じ理由で `sanitizer` より厳しい。
 const ASSIGNMENT_MIN_ENTROPY: f64 = 3.5;
 /// `Bearer <value>` 単体の値の最小長。
 const BEARER_MIN_LEN: usize = 16;

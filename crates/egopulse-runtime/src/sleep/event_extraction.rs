@@ -362,20 +362,21 @@ fn messages_to_extract_lines(messages: &[StoredMessage]) -> Vec<String> {
         .collect()
 }
 
+/// UTF-8 bytes `ch` occupies after XML content escaping.
 fn escaped_content_width(ch: char) -> usize {
     match ch {
         '&' => 5,
         '<' | '>' => 4,
-        _ => 1,
+        _ => ch.len_utf8(),
     }
 }
 
-/// Escapes the longest prefix of `value` that fits in `max_chars` together with
-/// a trailing ellipsis, never cutting through an escaped entity.
-fn truncate_escaped_content(value: &str, max_chars: usize) -> String {
+/// Escapes the longest prefix of `value` that fits in `max_bytes` together with
+/// a trailing ellipsis, never cutting through a character or an escaped entity.
+fn truncate_escaped_content(value: &str, max_bytes: usize) -> String {
     const ELLIPSIS: &str = "...";
 
-    let budget = max_chars.saturating_sub(ELLIPSIS.len());
+    let budget = max_bytes.saturating_sub(ELLIPSIS.len());
     let mut used = 0usize;
     let prefix: String = value
         .chars()
@@ -385,23 +386,23 @@ fn truncate_escaped_content(value: &str, max_chars: usize) -> String {
         })
         .collect();
     let mut escaped = escape_xml_content(&prefix);
-    escaped.extend(ELLIPSIS.chars().take(max_chars));
+    escaped.extend(ELLIPSIS.chars().take(max_bytes));
     escaped
 }
 
 fn truncate_message_line(
     msg: &StoredMessage,
-    max_line_chars: usize,
+    max_line_bytes: usize,
 ) -> Result<String, SleepBatchError> {
     let open = message_open_tag(msg);
-    let overhead = open.chars().count() + MESSAGE_CLOSE_TAG.chars().count();
-    if overhead > max_line_chars {
+    let overhead = open.len() + MESSAGE_CLOSE_TAG.len();
+    if overhead > max_line_bytes {
         return Err(SleepBatchError::ChunkBudgetTooSmall {
             context: "message tags",
-            budget: max_line_chars,
+            budget: max_line_bytes,
         });
     }
-    let body_budget = max_line_chars - overhead;
+    let body_budget = max_line_bytes - overhead;
     let mut line = open;
     line.push_str(&truncate_escaped_content(
         &sanitized_message_body(msg),
@@ -413,29 +414,29 @@ fn truncate_message_line(
 
 pub(super) fn build_extract_chunks(
     sessions: &[ExtractSession],
-    max_chars: usize,
+    max_bytes: usize,
 ) -> Result<Vec<ExtractChunk>, SleepBatchError> {
     let mut fragments = Vec::new();
     for session in sessions {
         if session.messages.is_empty() {
             continue;
         }
-        fragments.extend(build_session_fragments(session, max_chars)?);
+        fragments.extend(build_session_fragments(session, max_bytes)?);
     }
-    Ok(pack_chunks(fragments, max_chars))
+    Ok(pack_chunks(fragments, max_bytes))
 }
 
 struct SessionFragment {
     lines: Vec<String>,
-    total_chars: usize,
+    total_bytes: usize,
     message_refs: HashMap<String, Vec<(i64, String)>>,
 }
 
 impl SessionFragment {
-    fn new(wrapper_chars: usize) -> Self {
+    fn new(wrapper_bytes: usize) -> Self {
         Self {
             lines: Vec::new(),
-            total_chars: wrapper_chars,
+            total_bytes: wrapper_bytes,
             message_refs: HashMap::new(),
         }
     }
@@ -444,18 +445,18 @@ impl SessionFragment {
         self.lines.is_empty()
     }
 
-    fn can_append(&self, line_chars: usize, max_chars: usize) -> bool {
+    fn can_append(&self, line_bytes: usize, max_bytes: usize) -> bool {
         let separator = usize::from(!self.lines.is_empty());
-        self.total_chars
+        self.total_bytes
             .saturating_add(separator)
-            .saturating_add(line_chars)
-            <= max_chars
+            .saturating_add(line_bytes)
+            <= max_bytes
     }
 
     fn push(&mut self, line: String, message: &StoredMessage) {
-        let line_chars = line.chars().count();
+        let line_bytes = line.len();
         let separator = usize::from(!self.lines.is_empty());
-        self.total_chars += separator + line_chars;
+        self.total_bytes += separator + line_bytes;
         self.lines.push(line);
         self.message_refs
             .entry(message.id.clone())
@@ -478,41 +479,41 @@ impl SessionFragment {
 
 fn build_session_fragments(
     session: &ExtractSession,
-    max_chars: usize,
+    max_bytes: usize,
 ) -> Result<Vec<ExtractChunk>, SleepBatchError> {
     let open = format!(
         "<session channel=\"{}\" chat=\"{}\">",
         escape_xml_attr(&session.channel),
         escape_xml_attr(&session.external_chat_id),
     );
-    let wrapper_chars = open.chars().count() + "</session>".chars().count() + 3;
-    if max_chars <= wrapper_chars {
+    let wrapper_bytes = open.len() + "</session>".len() + 3;
+    if max_bytes <= wrapper_bytes {
         return Err(SleepBatchError::ChunkBudgetTooSmall {
             context: "session wrapper",
-            budget: max_chars,
+            budget: max_bytes,
         });
     }
-    let max_line_chars = max_chars - wrapper_chars;
+    let max_line_bytes = max_bytes - wrapper_bytes;
     let lines = messages_to_extract_lines(&session.messages);
     let mut fragments = Vec::new();
-    let mut current = SessionFragment::new(wrapper_chars);
+    let mut current = SessionFragment::new(wrapper_bytes);
 
     for (message, full_line) in session.messages.iter().zip(lines) {
-        let full_line_chars = full_line.chars().count();
-        if current.can_append(full_line_chars, max_chars) {
+        let full_line_bytes = full_line.len();
+        if current.can_append(full_line_bytes, max_bytes) {
             current.push(full_line, message);
             continue;
         }
 
         if !current.is_empty() {
-            let finished = std::mem::replace(&mut current, SessionFragment::new(wrapper_chars));
+            let finished = std::mem::replace(&mut current, SessionFragment::new(wrapper_bytes));
             fragments.push(finished.into_chunk(&open));
         }
 
-        if current.can_append(full_line_chars, max_chars) {
+        if current.can_append(full_line_bytes, max_bytes) {
             current.push(full_line, message);
         } else {
-            let line = truncate_message_line(message, max_line_chars)?;
+            let line = truncate_message_line(message, max_line_bytes)?;
             current.push(line, message);
         }
     }
@@ -524,12 +525,12 @@ fn build_session_fragments(
     Ok(fragments)
 }
 
-fn pack_chunks(fragments: Vec<ExtractChunk>, max_chars: usize) -> Vec<ExtractChunk> {
+fn pack_chunks(fragments: Vec<ExtractChunk>, max_bytes: usize) -> Vec<ExtractChunk> {
     let mut chunks: Vec<ExtractChunk> = Vec::new();
     for fragment in fragments {
-        let fits = chunks.last().is_some_and(|current| {
-            current.text.chars().count() + fragment.text.chars().count() <= max_chars
-        });
+        let fits = chunks
+            .last()
+            .is_some_and(|current| current.text.len() + fragment.text.len() <= max_bytes);
         if fits {
             let current = chunks.last_mut().expect("checked last chunk");
             current.text.push_str(&fragment.text);
@@ -1040,13 +1041,13 @@ mod tests {
         let session = make_session("chat-5", messages);
 
         // Act
-        let chunks = build_extract_chunks(&[session], 400).expect("chunks");
+        let chunks = build_extract_chunks(&[session], 600).expect("chunks");
 
         // Assert
         assert!(chunks.len() > 1, "should split into multiple chunks");
         for chunk in &chunks {
-            let chars = chunk.text.chars().count();
-            assert!(chars <= 400, "chunk has {chars} chars");
+            let bytes = chunk.text.len();
+            assert!(bytes <= 600, "chunk has {bytes} bytes");
             assert!(
                 chunk
                     .text
@@ -1088,11 +1089,7 @@ mod tests {
         // Assert
         assert_eq!(chunks.len(), 1);
         let text = &chunks[0].text;
-        assert!(
-            text.chars().count() <= 220,
-            "chars={}",
-            text.chars().count()
-        );
+        assert!(text.len() <= 220, "bytes={}", text.len());
         assert!(text.starts_with("<session channel=\"test\" chat=\"chat-1\">\n"));
         assert!(text.contains("<message id=\"m1\" ts=\"2025-01-01T00:00:00Z\" role=\"user\">"));
         assert!(text.ends_with("...</message>\n</session>\n"));
@@ -1101,6 +1098,38 @@ mod tests {
         let a_count = text.chars().filter(|ch| *ch == 'A').count();
         assert!(a_count > 0 && a_count < 1000, "a_count={a_count}");
         assert_eq!(chunks[0].message_refs.len(), 1);
+    }
+
+    #[test]
+    fn build_extract_chunks_truncates_multibyte_text_on_character_boundaries() {
+        // Arrange: consecutive budgets cover every offset within a 3-byte
+        // character.
+        for max_bytes in 220..223 {
+            let session = make_session(
+                "chat-1",
+                vec![make_message(
+                    "m1",
+                    1,
+                    SenderKind::User,
+                    &"あ".repeat(150),
+                    "2025-01-01T00:00:00Z",
+                )],
+            );
+
+            // Act
+            let chunks = build_extract_chunks(&[session], max_bytes).expect("chunks");
+
+            // Assert: the prefix fills the budget up to the last whole character.
+            assert_eq!(chunks.len(), 1);
+            let text = &chunks[0].text;
+            assert!(text.len() <= max_bytes, "bytes={}", text.len());
+            assert!(
+                max_bytes - text.len() < 'あ'.len_utf8(),
+                "bytes={}",
+                text.len()
+            );
+            assert!(text.ends_with("あ...</message>\n</session>\n"));
+        }
     }
 
     #[test]
@@ -1123,11 +1152,7 @@ mod tests {
         // Assert
         assert_eq!(chunks.len(), 1);
         let text = &chunks[0].text;
-        assert!(
-            text.chars().count() <= 200,
-            "chars={}",
-            text.chars().count()
-        );
+        assert!(text.len() <= 200, "bytes={}", text.len());
         assert!(text.contains("</message>\n</session>\n"));
         assert!(text.contains("&amp;"));
         assert_valid_xml_entities(text);

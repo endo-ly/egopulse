@@ -13,7 +13,7 @@ use egopulse_core::error::OutputCapacityError;
 use egopulse_core::messages::{Message, MessageContent, MessageContentPart};
 
 /// Characters per token used by the raw estimate.
-pub(crate) const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
+const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
 
 /// Character budget attributed to one image part.
 pub(crate) const ESTIMATED_IMAGE_CHARS: usize = 4_800;
@@ -35,6 +35,25 @@ pub(crate) fn text_chars(text: &str) -> usize {
 
 pub(crate) fn chars_to_tokens(chars: usize) -> usize {
     chars.div_ceil(CHARS_PER_TOKEN_ESTIMATE)
+}
+
+/// Character budget, in UTF-16 units, covered by a raw token estimate.
+pub(crate) fn tokens_to_chars(tokens: usize) -> usize {
+    tokens.saturating_mul(CHARS_PER_TOKEN_ESTIMATE)
+}
+
+/// Estimates tokens from the UTF-8 length for paths without usage calibration.
+///
+/// Nothing corrects the estimate on these paths, so the byte length stands in
+/// for the higher token density of CJK text: ASCII counts as 4 characters per
+/// token, while a 3-byte Japanese character counts as 0.75 tokens.
+pub(crate) fn estimate_uncalibrated_tokens(text: &str) -> usize {
+    text.len().div_ceil(CHARS_PER_TOKEN_ESTIMATE)
+}
+
+/// UTF-8 byte budget matching [`estimate_uncalibrated_tokens`].
+pub(crate) fn tokens_to_utf8_bytes(tokens: usize) -> usize {
+    tokens.saturating_mul(CHARS_PER_TOKEN_ESTIMATE)
 }
 
 /// Estimates the tokens of one message from its serialized size.
@@ -217,10 +236,7 @@ mod tests {
         let tokens = estimate_message_tokens(&message);
 
         // Assert
-        assert_eq!(
-            tokens,
-            ESTIMATED_IMAGE_CHARS.div_ceil(CHARS_PER_TOKEN_ESTIMATE)
-        );
+        assert_eq!(tokens, chars_to_tokens(ESTIMATED_IMAGE_CHARS));
     }
 
     #[test]

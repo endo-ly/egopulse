@@ -22,8 +22,9 @@
 use egopulse_core::messages::MessageRole;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::agent_loop::TurnServices;
@@ -36,8 +37,8 @@ use crate::agent_loop::session_snapshot::{
 };
 use crate::llm::calibration::CalibrationKey;
 use crate::llm::tokens::{
-    CHARS_PER_TOKEN_ESTIMATE, estimate_message_tokens, estimate_messages_tokens,
-    estimate_text_tokens,
+    chars_to_tokens, estimate_message_tokens, estimate_messages_tokens, estimate_text_tokens,
+    tokens_to_chars,
 };
 use crate::llm::{LlmProvider, MessagesResponse};
 use crate::llm::{RetryPolicy, complete_response};
@@ -54,11 +55,12 @@ const SPLIT_TURN_SEPARATOR: &str = "\n\n---\n\n**Turn Context (split turn):**\n\
 /// Text used when a split turn has no summarized history before it.
 const NO_PRIOR_HISTORY: &str = "No prior history.";
 
-/// One summarization request shares the LLM client's own request ceiling.
+/// Total time one compaction may spend generating its summary.
 ///
-/// Retries, backoff, and `Retry-After` waits are bounded by this deadline, so a
-/// provider that keeps failing cannot stretch one compaction indefinitely.
-const SUMMARY_REQUEST_DEADLINE: Duration = Duration::from_secs(600);
+/// Every chunk, split-turn prefix, retry, backoff, and `Retry-After` wait
+/// shares this budget, so neither a long history nor a provider that keeps
+/// failing can stretch one compaction indefinitely.
+const SUMMARY_REQUEST_DEADLINE: Duration = crate::llm::REQUEST_TIMEOUT;
 
 /// Calibration bucket for the summary request input estimate.
 const SUMMARY_REQUEST_KIND: &str = "compaction";
@@ -735,9 +737,7 @@ where
     let fixed = build("", previous, instructions);
     let fixed_chars = crate::llm::tokens::text_chars(&fixed)
         + crate::llm::tokens::text_chars(SUMMARIZATION_SYSTEM_PROMPT);
-    let capacity = budget
-        .saturating_mul(CHARS_PER_TOKEN_ESTIMATE)
-        .saturating_sub(fixed_chars);
+    let capacity = tokens_to_chars(budget).saturating_sub(fixed_chars);
     let mut chunk = String::new();
     let mut used = 0;
     let mut pos = cursor.index;
@@ -833,18 +833,20 @@ fn turn_prefix_prompt(conversation: &str, instructions: Option<&str>) -> String 
 }
 
 fn summary_request_estimate(prompt: &str) -> usize {
-    (crate::llm::tokens::text_chars(prompt)
-        + crate::llm::tokens::text_chars(SUMMARIZATION_SYSTEM_PROMPT))
-    .div_ceil(CHARS_PER_TOKEN_ESTIMATE)
+    chars_to_tokens(
+        crate::llm::tokens::text_chars(prompt)
+            + crate::llm::tokens::text_chars(SUMMARIZATION_SYSTEM_PROMPT),
+    )
     .max(1)
 }
 
 async fn request_summary(
     llm: &Arc<dyn LlmProvider>,
     prompt: String,
+    deadline: Instant,
 ) -> Result<MessagesResponse, LlmError> {
     let messages = Arc::new(vec![Message::user(prompt)]);
-    let policy = RetryPolicy::new(tokio::time::Instant::now() + SUMMARY_REQUEST_DEADLINE);
+    let policy = RetryPolicy::new(deadline);
     complete_response(
         policy,
         || llm.send_message(SUMMARIZATION_SYSTEM_PROMPT, Arc::clone(&messages), None),
@@ -929,6 +931,7 @@ async fn log_summarizer_usage(
 async fn summarize<F>(
     request: &CompactionRequest<'_>,
     label: &str,
+    deadline: Instant,
     build_prompt: F,
 ) -> Result<(String, SummaryCursor), EgoPulseError>
 where
@@ -939,7 +942,7 @@ where
     loop {
         let chunk = build_prompt(budget)?;
         let estimate = summary_request_estimate(&chunk.prompt);
-        let response = match request_summary(request.llm, chunk.prompt).await {
+        let response = match request_summary(request.llm, chunk.prompt, deadline).await {
             Ok(response) => response,
             Err(error) => {
                 // If the prompt is already far below the budget, halving the
@@ -1057,6 +1060,7 @@ async fn summarize_conversation(
     instructions: Option<&str>,
     label: &str,
     turn_prefix: bool,
+    deadline: Instant,
 ) -> Result<String, EgoPulseError> {
     let mut units = conversation_parts(messages);
     for part in &mut units {
@@ -1075,7 +1079,7 @@ async fn summarize_conversation(
             summary_input_budget(request).await,
             &mut recovery_attempts,
         )?;
-        let (summary, next) = summarize(request, label, |budget| {
+        let (summary, next) = summarize(request, label, deadline, |budget| {
             summary_chunk(
                 budget,
                 &units,
@@ -1112,6 +1116,7 @@ async fn generate_summary(
     previous_summary: Option<&str>,
     instructions: Option<&str>,
     label: &str,
+    deadline: Instant,
 ) -> Result<String, EgoPulseError> {
     summarize_conversation(
         request,
@@ -1120,6 +1125,7 @@ async fn generate_summary(
         instructions,
         label,
         false,
+        deadline,
     )
     .await
 }
@@ -1128,8 +1134,18 @@ async fn generate_turn_prefix_summary(
     request: &CompactionRequest<'_>,
     messages: &[Message],
     instructions: Option<&str>,
+    deadline: Instant,
 ) -> Result<String, EgoPulseError> {
-    summarize_conversation(request, messages, None, instructions, "turn prefix", true).await
+    summarize_conversation(
+        request,
+        messages,
+        None,
+        instructions,
+        "turn prefix",
+        true,
+        deadline,
+    )
+    .await
 }
 
 /// Compacts the context when it no longer fits the provider window.
@@ -1226,9 +1242,10 @@ pub(crate) async fn compact(
     };
 
     let started = Instant::now();
-    let summary = tokio::time::timeout(
-        SUMMARY_REQUEST_DEADLINE,
-        build_summary(request, &preparation, instructions),
+    let deadline = started + SUMMARY_REQUEST_DEADLINE;
+    let summary = tokio::time::timeout_at(
+        deadline,
+        build_summary(request, &preparation, instructions, deadline),
     )
     .await
     .map_err(|_| EgoPulseError::Llm(LlmError::DeadlineExceeded))??;
@@ -1287,11 +1304,12 @@ pub(crate) async fn compact(
     Ok(CompactionOutcome::Compacted(context))
 }
 
-/// Generates the checkpoint text.
+/// Generates the checkpoint text within `deadline`.
 async fn build_summary(
     request: &CompactionRequest<'_>,
     preparation: &CompactionPreparation,
     instructions: Option<&str>,
+    deadline: Instant,
 ) -> Result<String, EgoPulseError> {
     if !preparation.is_split_turn {
         return generate_summary(
@@ -1300,6 +1318,7 @@ async fn build_summary(
             preparation.previous_summary.as_deref(),
             instructions,
             "history",
+            deadline,
         )
         .await;
     }
@@ -1316,13 +1335,18 @@ async fn build_summary(
             preparation.previous_summary.as_deref(),
             instructions,
             "history",
+            deadline,
         )
         .await?
     };
 
-    let turn_prefix =
-        generate_turn_prefix_summary(request, &preparation.turn_prefix_messages, instructions)
-            .await?;
+    let turn_prefix = generate_turn_prefix_summary(
+        request,
+        &preparation.turn_prefix_messages,
+        instructions,
+        deadline,
+    )
+    .await?;
 
     Ok(format!("{history}{SPLIT_TURN_SEPARATOR}{turn_prefix}"))
 }
@@ -2041,7 +2065,7 @@ mod tests {
         let request = fixture.request();
         let input_budget = summary_input_budget(&request).await;
         assert!(
-            text_chars(&huge_answer) > input_budget * CHARS_PER_TOKEN_ESTIMATE,
+            text_chars(&huge_answer) > tokens_to_chars(input_budget),
             "the test history must exceed the summarizer input budget"
         );
 
@@ -2254,6 +2278,7 @@ mod tests {
             Some(&oversized),
             None,
             "history",
+            Instant::now() + SUMMARY_REQUEST_DEADLINE,
         )
         .await;
 
@@ -2498,6 +2523,58 @@ mod tests {
         let turn_prefix_prompt = provider.seen_messages()[1][0].content.as_text_lossy();
         assert!(turn_prefix_prompt.contains("# Conversation"));
         assert!(turn_prefix_prompt.contains(TURN_PREFIX_SUMMARY_PROMPT));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn split_turn_requests_share_one_retry_budget() {
+        // Arrange: the history summary uses all but 10s of the budget, then the
+        // turn prefix request is asked to wait longer than what is left.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history_duration = SUMMARY_REQUEST_DEADLINE - Duration::from_secs(10);
+        let provider = RecordingProvider::new(
+            vec![
+                Ok(summary_response("history summary")),
+                Err(LlmError::ApiError {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    body_preview: "rate limited".to_string(),
+                    retry_after_secs: Some(30),
+                }),
+            ],
+            vec![history_duration.as_millis() as u64, 0],
+        );
+        let config = crate::agent_loop::test_support::test_config_with_compaction(
+            dir.path().to_string_lossy().to_string(),
+            1,
+        );
+        let session = session(vec![
+            text(MessageRole::User, "old question"),
+            text(MessageRole::Assistant, "old answer"),
+            text(MessageRole::User, "big request"),
+            text(MessageRole::Assistant, &"partial ".repeat(50)),
+        ]);
+        let fixture = CompactionFixture::new(config, &provider, "deadline-compact").await;
+        let request = fixture.request();
+        tokio::time::pause();
+        let started = Instant::now();
+
+        // Act
+        let result = compact(&request, &session, CompactionReason::Manual, None).await;
+
+        // Assert: the wait cannot fit, so the provider error is reported
+        // without sleeping until the deadline.
+        assert!(
+            matches!(
+                result,
+                Err(EgoPulseError::Llm(LlmError::ApiError {
+                    status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                    ..
+                }))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(provider.seen_systems().len(), 2);
+        assert!(started.elapsed() < SUMMARY_REQUEST_DEADLINE);
     }
 
     #[tokio::test]

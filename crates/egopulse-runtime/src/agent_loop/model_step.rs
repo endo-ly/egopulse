@@ -30,6 +30,9 @@ use egopulse_storage::storage::call_blocking;
 /// fails.
 const MODEL_ITERATION_DEADLINE: Duration = Duration::from_secs(300);
 
+// The transport cap must not cut an attempt short of the iteration deadline.
+const _: () = assert!(MODEL_ITERATION_DEADLINE.as_secs() <= crate::llm::REQUEST_TIMEOUT.as_secs());
+
 pub(crate) struct AssistantToolPhase {
     pub(crate) assistant_message: Message,
     pub(crate) assistant_text: String,
