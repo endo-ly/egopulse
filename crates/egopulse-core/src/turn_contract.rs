@@ -230,16 +230,18 @@ const MAX_AGENT_TURNS_PER_INPUT: usize = 12;
 
 /// Maximum turns queued for a single session before new turns are rejected.
 ///
-/// Bounds memory growth from a single hot session under burst load (e.g.
-/// webhook storms or channel floods) while preserving in-session ordering for
-/// the accepted window.
+/// Bounds the in-memory `TurnScheduler` queue of a single hot session under
+/// burst load (e.g. webhook storms or channel floods) while preserving
+/// in-session ordering. Durable acceptance in `egopulse-storage` applies the
+/// same limit to each session's pending input.
 pub const MAX_QUEUED_TURNS_PER_SESSION: usize = 32;
 
-/// Maximum turns queued across the whole runtime before new turns are rejected.
+/// Maximum turns queued across all sessions before new turns are rejected.
 ///
-/// Bounds total scheduler memory across all sessions during sustained
-/// overload. Until a durable queue replaces the in-memory one, this is an
-/// explicit finite capacity rather than an unbounded delay.
+/// Bounds the total in-memory `TurnScheduler` queue across the runtime during
+/// sustained overload. Durable acceptance in `egopulse-storage` applies the
+/// same limit to the pending input of each storage scope (normal or secret)
+/// independently.
 pub const MAX_GLOBAL_QUEUED_TURNS: usize = 512;
 
 /// Maximum distinct origin IDs tracked by `TurnTracker` before new origins
@@ -288,12 +290,14 @@ impl std::str::FromStr for StopReason {
     }
 }
 
-/// Reason a turn was rejected by the scheduler queue capacity.
+/// Reason a turn was rejected at durable acceptance or by the scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectReason {
-    /// The per-session queue reached `MAX_QUEUED_TURNS_PER_SESSION`.
+    /// The session's durable pending turns or in-memory queue reached
+    /// [`MAX_QUEUED_TURNS_PER_SESSION`].
     SessionQueueFull,
-    /// The runtime-wide queue reached `MAX_GLOBAL_QUEUED_TURNS`.
+    /// The storage scope's durable pending turns or the runtime-wide in-memory
+    /// queue reached [`MAX_GLOBAL_QUEUED_TURNS`].
     GlobalQueueFull,
     /// The request key was already used for a different payload.
     RequestConflict,

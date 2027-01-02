@@ -13,8 +13,9 @@ use egopulse_core::config::secret_ref::{
     WEB_AUTH_TOKEN_ENV_NAME, env_resolved_value, env_yaml_value, provider_api_key_env_name,
 };
 use egopulse_core::config::{
-    AgentId, BotId, ChannelConfig, ChannelName, Config, DiscordBotConfig, ProviderConfig,
-    ProviderId, TelegramBotConfig, default_state_root, is_valid_base_url,
+    AgentId, BotId, ChannelConfig, ChannelName, Config, DEFAULT_MAX_HISTORY_MESSAGES,
+    DiscordBotConfig, ProviderConfig, ProviderId, TelegramBotConfig, default_state_root,
+    is_valid_base_url,
 };
 use egopulse_core::error::{ConfigError, SetupWizardError};
 use yaml_serde::Value;
@@ -209,7 +210,7 @@ fn blank_config() -> Config {
         state_root: String::new(),
         log_level: "info".to_string(),
         compaction: Default::default(),
-        max_history_messages: 50,
+        max_history_messages: DEFAULT_MAX_HISTORY_MESSAGES,
         channels: HashMap::new(),
         default_agent: AgentId::new(""),
         agents: HashMap::new(),

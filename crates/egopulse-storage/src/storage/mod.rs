@@ -18,11 +18,13 @@ pub const SESSION_SNAPSHOT_VERSION: u32 = 1;
 /// Maximum durable-pending turns (`turn_runs` in `accepted`/`input_committed`)
 /// allowed per session. Enforced atomically with the accept INSERT so a
 /// capacity rejection never leaves a runnable row.
-pub const MAX_DURABLE_PENDING_PER_SESSION: i64 = 32;
+pub(crate) const MAX_DURABLE_PENDING_PER_SESSION: i64 =
+    egopulse_core::turn_contract::MAX_QUEUED_TURNS_PER_SESSION as i64;
 /// Maximum durable-pending turns per scope (i.e. per database: normal or
 /// secret). The check is enforced inside a single `Database` transaction, so it
 /// bounds each scope independently rather than pooling both scopes together.
-pub const MAX_DURABLE_PENDING_PER_SCOPE: i64 = 512;
+pub(crate) const MAX_DURABLE_PENDING_PER_SCOPE: i64 =
+    egopulse_core::turn_contract::MAX_GLOBAL_QUEUED_TURNS as i64;
 /// Upper bound on how many durable-pending turns the dispatcher re-enqueues per
 /// scan, so a large backlog cannot turn each 5s tick into a full-table walk.
 pub const DISPATCHER_BATCH_LIMIT: i64 = 256;

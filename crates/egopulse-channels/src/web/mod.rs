@@ -1983,7 +1983,7 @@ mod tests {
 
         // Fill the per-session durable-pending queue up to the limit; each is
         // accepted (202).
-        for i in 1..=egopulse_storage::storage::MAX_DURABLE_PENDING_PER_SESSION {
+        for i in 1..=egopulse_core::turn_contract::MAX_QUEUED_TURNS_PER_SESSION {
             let resp = post(i as u64).await.expect("response");
             assert_eq!(resp.status(), StatusCode::ACCEPTED);
         }

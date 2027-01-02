@@ -656,9 +656,9 @@ pub(super) fn default_web_port() -> u16 {
     10961
 }
 
-pub fn default_max_history_messages() -> usize {
-    50
-}
+/// Default for `max_history_messages`: how many recent messages are loaded as
+/// the fallback when a session is restored.
+pub const DEFAULT_MAX_HISTORY_MESSAGES: usize = 50;
 
 pub fn default_compaction_config() -> super::CompactionConfig {
     super::CompactionConfig::default()
