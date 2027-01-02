@@ -33,6 +33,7 @@ export interface BuildPaletteItemsInput {
 }
 
 const MAX_MESSAGE_RESULTS = 20;
+const MAX_SESSION_RESULTS = 5;
 
 export function buildPaletteItems({
   agents,
@@ -46,7 +47,7 @@ export function buildPaletteItems({
     ...quickActions(actions),
     ...navigationItems(actions),
     ...agentItems(agents, selectedAgent, actions),
-    ...sessionItems(sessions, selectedAgent, actions),
+    ...sessionItems(sessions, selectedAgent, query, actions),
     ...messageItems(messages, query, actions),
   ];
   const recentItems = loadPaletteHistory().map((historyItem) => {
@@ -104,26 +105,27 @@ function agentItems(
 function sessionItems(
   sessions: SessionEntry[],
   selectedAgent: string,
+  query: string,
   actions: PaletteActions,
 ): PaletteItem[] {
-  return sessions
-    .filter((session) => session.agent_id === selectedAgent && !session.archived)
-    .slice(0, 5)
-    .map((session) => {
-      const label = sessionTitle(session);
-      return {
-        id: `session-${session.session_key}`,
-        label,
-        section: "Sessions",
-        description: channelLabel(session.channel),
-        onSelect: () =>
-          selectAndRemember(
-            { id: `session-${session.session_key}`, label, section: "Sessions" },
-            () => actions.selectSession(session.session_key),
-            actions,
-          ),
-      };
-    });
+  const active = sessions.filter(
+    (session) => session.agent_id === selectedAgent && !session.archived,
+  );
+  return (query ? active : active.slice(0, MAX_SESSION_RESULTS)).map((session) => {
+    const label = sessionTitle(session);
+    return {
+      id: `session-${session.session_key}`,
+      label,
+      section: "Sessions",
+      description: channelLabel(session.channel),
+      onSelect: () =>
+        selectAndRemember(
+          { id: `session-${session.session_key}`, label, section: "Sessions" },
+          () => actions.selectSession(session.session_key),
+          actions,
+        ),
+    };
+  });
 }
 
 function messageItems(
@@ -134,7 +136,7 @@ function messageItems(
   if (!query) return [];
   const q = query.toLowerCase();
   const results: PaletteItem[] = [];
-  for (let index = 0; index < messages.length; index++) {
+  for (let index = messages.length - 1; index >= 0; index--) {
     if (results.length >= MAX_MESSAGE_RESULTS) break;
     const message = messages[index];
     if (message.message_kind === "tool_call") continue;

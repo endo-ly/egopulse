@@ -10,6 +10,7 @@ import {
   type RuntimeStatus,
 } from "../../shared/api/metrics";
 import { formatRelativeTime } from "../../shared/lib/format";
+import { TextLink } from "../../shared/ui/Button";
 import { EmptyState } from "../../shared/ui/EmptyState";
 import { Select } from "../../shared/ui/form";
 import { QueryState } from "../../shared/ui/QueryState";
@@ -586,6 +587,8 @@ function PulseIntentionsTable({ report, agentLabel }: { report: MetricsReport; a
 // Reliability
 // ---------------------------------------------------------------------------
 
+const MAX_FAILING_TOOLS = 10;
+
 const SOURCE_LABELS: Record<FailureEntry["source"], string> = {
   turn: "Turn",
   pulse: "Pulse",
@@ -610,6 +613,10 @@ function ReliabilityView({
   const toolFailures = tools.reduce((sum, tool) => sum + tool.failed, 0);
   const runFailures = runs.pulse.failed + runs.sleep.failed + runs.sleep.partial_failure;
   const failingTools = tools.filter((tool) => tool.failed > 0);
+  const [showAllFailingTools, setShowAllFailingTools] = useState(false);
+  const visibleFailingTools = showAllFailingTools
+    ? failingTools
+    : failingTools.slice(0, MAX_FAILING_TOOLS);
 
   return (
     <div className="metrics-stack">
@@ -668,7 +675,7 @@ function ReliabilityView({
               </tr>
             </thead>
             <tbody>
-              {failingTools.slice(0, 10).map((tool) => (
+              {visibleFailingTools.map((tool) => (
                 <tr key={tool.tool}>
                   <td>
                     <code>{tool.tool}</code>
@@ -680,6 +687,15 @@ function ReliabilityView({
               ))}
             </tbody>
           </table>
+          {failingTools.length > MAX_FAILING_TOOLS && (
+            <TextLink
+              className="fold-toggle"
+              aria-expanded={showAllFailingTools}
+              onClick={() => setShowAllFailingTools((expanded) => !expanded)}
+            >
+              {showAllFailingTools ? "Show less" : `Show all (${failingTools.length} tools)`}
+            </TextLink>
+          )}
         </div>
       )}
 

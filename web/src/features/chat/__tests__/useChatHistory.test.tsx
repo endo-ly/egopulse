@@ -289,21 +289,14 @@ describe("useChatHistory", () => {
     unmount();
   });
 
-  it("defers a gap that needs more than one poll and retries it whole", async () => {
+  it("rebases on the newest page when a gap exceeds the fetch budget", async () => {
     // Arrange: loaded history stops at seq 1, then the newest page starts at
-    // seq 100. A single poll may fetch only 10 gap pages, so the partial gap
-    // must not be appended out of order.
+    // seq 100. A single poll may fetch only 10 gap pages.
     let newestPage = page(["1"], null, 1);
-    let partial = true;
     mocks.fetchHistory.mockImplementation(
       (_token: string, _session: string, before?: number | null) => {
         if (before == null) return Promise.resolve(newestPage);
-        if (partial) {
-          return Promise.resolve(
-            page([`g${before - 1}`], before - 1, before - 1),
-          );
-        }
-        return Promise.resolve(page([`g${before - 1}`], 1, before - 1));
+        return Promise.resolve(page([`g${before - 1}`], before - 1, before - 1));
       },
     );
     const { result, unmount } = renderHook(() =>
@@ -312,33 +305,108 @@ describe("useChatHistory", () => {
     await waitFor(() =>
       expect(result.current.messages.map((m) => m.id)).toEqual(["1"]),
     );
-    const callsBefore = mocks.fetchHistory.mock.calls.length;
 
     // Act: a large jump exhausts the per-poll gap budget.
     newestPage = page(["100"], 100, 100);
     act(() => {
       invalidateQueries("history:chat:test-gap-cap");
     });
+
+    // Assert: the view restarts from the newest page instead of staying stale.
     await waitFor(() =>
-      expect(mocks.fetchHistory.mock.calls.length).toBeGreaterThanOrEqual(
-        callsBefore + 11,
-      ),
+      expect(result.current.messages.map((m) => m.id)).toEqual(["100"]),
+    );
+    await act(async () => {
+      await result.current.loadOlder();
+    });
+    expect(result.current.messages.map((m) => m.id)).toEqual(["g99", "100"]);
+    unmount();
+  });
+
+  it("drops manually paged rows on a gap rebase and keeps paging available", async () => {
+    // Arrange: rows 40, 50, and 51 are loaded from two pages.
+    let newestPage = page(["50", "51"], 50, 51);
+    let rebased = false;
+    mocks.fetchHistory.mockImplementation(
+      (_token: string, _session: string, before?: number | null) => {
+        if (before == null) return Promise.resolve(newestPage);
+        if (before === 50) return Promise.resolve(page(["40"], 40, 40));
+        if (before === 100 && rebased) return Promise.resolve(page(["99"], null, 99));
+        return Promise.resolve(page([`g${before - 1}`], before - 1, before - 1));
+      },
+    );
+    const { result, unmount } = renderHook(() =>
+      useChatHistory("chat:test-gap-rebase", "token"),
+    );
+    await waitFor(() =>
+      expect(result.current.messages.map((m) => m.id)).toEqual(["50", "51"]),
+    );
+    await act(async () => {
+      await result.current.loadOlder();
+    });
+    expect(result.current.messages.map((m) => m.id)).toEqual(["40", "50", "51"]);
+    expect(result.current.loadSeq).toBe(1);
+
+    // Act: commits jump past the gap budget so the history rebases.
+    newestPage = page(["100"], 100, 100);
+    act(() => {
+      invalidateQueries("history:chat:test-gap-rebase");
+    });
+    await waitFor(() =>
+      expect(result.current.messages.map((m) => m.id)).toEqual(["100"]),
+    );
+
+    // Assert: the prepend counter stays monotonic and older pages restart
+    // from the rebased cursor.
+    expect(result.current.loadSeq).toBe(1);
+    rebased = true;
+    await act(async () => {
+      await result.current.loadOlder();
+    });
+    expect(result.current.messages.map((m) => m.id)).toEqual(["99", "100"]);
+    expect(result.current.atHistoryStart).toBe(true);
+    expect(result.current.loadSeq).toBe(2);
+    unmount();
+  });
+
+  it("keeps the current view when a gap fetch fails and retries on the next poll", async () => {
+    // Arrange: loaded history stops at seq 1 and the first gap request fails.
+    let newestPage = page(["1"], null, 1);
+    let failGap = true;
+    mocks.fetchHistory.mockImplementation(
+      (_token: string, _session: string, before?: number | null) => {
+        if (before == null) return Promise.resolve(newestPage);
+        if (failGap) return Promise.reject(new Error("network down"));
+        return Promise.resolve(page(["g99"], 2, 2));
+      },
+    );
+    const { result, unmount } = renderHook(() =>
+      useChatHistory("chat:test-gap-error", "token"),
+    );
+    await waitFor(() =>
+      expect(result.current.messages.map((m) => m.id)).toEqual(["1"]),
+    );
+
+    // Act: a jump's gap fetch fails, then the next poll succeeds.
+    newestPage = page(["100"], 100, 100);
+    act(() => {
+      invalidateQueries("history:chat:test-gap-error");
+    });
+    await waitFor(() =>
+      expect(mocks.fetchHistory.mock.calls.length).toBeGreaterThanOrEqual(3),
     );
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-
-    // Assert: the view stays stable instead of showing a hole.
     expect(result.current.messages.map((m) => m.id)).toEqual(["1"]);
 
-    // Act: the next poll closes the gap in one page.
-    partial = false;
+    failGap = false;
     newestPage = page(["100"], 100, 100);
     act(() => {
-      invalidateQueries("history:chat:test-gap-cap");
+      invalidateQueries("history:chat:test-gap-error");
     });
 
-    // Assert
+    // Assert: the retried gap closes and merges with the loaded view.
     await waitFor(() =>
       expect(result.current.messages.map((m) => m.id)).toEqual([
         "1",

@@ -24,6 +24,7 @@ export interface TimelineProps {
 
 const FOLLOW_THRESHOLD_RATIO = 0.1;
 const TOP_TRIGGER_PX = 240;
+const SEARCH_HIGHLIGHT_MS = 1500;
 
 export function Timeline({
   children,
@@ -157,9 +158,12 @@ export function Timeline({
     targetChild.classList.add("search-highlight");
     const timeout = setTimeout(
       () => targetChild.classList.remove("search-highlight"),
-      1500,
+      SEARCH_HIGHLIGHT_MS,
     );
-    return () => clearTimeout(timeout);
+    return () => {
+      clearTimeout(timeout);
+      targetChild.classList.remove("search-highlight");
+    };
   }, [jumpRequest]);
 
   return (

@@ -8,6 +8,7 @@ import {
 import type { ChatMessage, HistoryPage } from "../../shared/api/types";
 import { fetchHistory } from "../../shared/api/history";
 import { useServerState } from "../../shared/hooks/useServerState";
+import { SESSION_SYNC_FALLBACK_POLL_MS } from "../../shared/lib/session";
 import {
   gapBounds,
   mergeHistoryMessages,
@@ -15,7 +16,6 @@ import {
 } from "./historyPaging";
 
 const EMPTY_MESSAGES: ChatMessage[] = [];
-const HISTORY_POLL_MS = 60_000;
 const MAX_OLDER_PAGE_FETCHES = 5;
 const MAX_GAP_PAGE_FETCHES = 10;
 
@@ -104,9 +104,14 @@ function applyNewestPage(
   }
 
   // Applying only part of a gap would append older rows after rows that are
-  // already newer. Keep the current view and let the next poll retry the
-  // whole range.
-  if (!gap.complete) return previous;
+  // already newer. Rebase on the newest page; older history can be paged
+  // again from its cursor.
+  if (!gap.complete) {
+    return {
+      ...seedHistory(sessionKey, page),
+      loadSeq: previous.loadSeq,
+    };
+  }
 
   let messages = previous.messages;
   if (gap.messages.length > 0) {
@@ -162,7 +167,8 @@ export interface ChatHistory {
  *
  * The newest page keeps the existing server-state cache (polling and
  * invalidation). Older pages are prepended without dropping anything, and a
- * newest-page jump fills the skipped seq range before merging.
+ * newest-page jump fills the skipped seq range before merging. A jump beyond
+ * the fetch budget restarts the view from the newest page.
  */
 export function useChatHistory(sessionKey: string, authToken: string): ChatHistory {
   const fetcher = useCallback(
@@ -170,7 +176,7 @@ export function useChatHistory(sessionKey: string, authToken: string): ChatHisto
     [authToken, sessionKey],
   );
   const newest = useServerState(`history:${sessionKey}`, fetcher, {
-    pollIntervalMs: HISTORY_POLL_MS,
+    pollIntervalMs: SESSION_SYNC_FALLBACK_POLL_MS,
   });
 
   const [state, setState] = useState<LoadedHistory>(() => emptyHistory(sessionKey));

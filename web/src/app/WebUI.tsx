@@ -12,6 +12,7 @@ import { ConfigPanel } from "../features/config/ConfigPanel";
 import { CONFIG_QUERY_PREFIX } from "../features/config/configQuery";
 import type { ConfigSection } from "../features/config/configSections";
 import { METRICS_RANGES, type MetricsRange } from "../shared/api/metrics";
+import { SESSION_SYNC_FALLBACK_POLL_MS } from "../shared/lib/session";
 import { confirmDiscardUnsaved } from "../shared/lib/unsaved";
 import { Toast } from "../shared/ui/Toast";
 import { useChatTransport } from "../features/chat/useChatTransport";
@@ -198,7 +199,7 @@ export function WebUI() {
 
   const agentsState = useServerState("agents", () => fetchAgents(authToken));
   const sessionsState = useServerState("sessions", () => fetchSessions(authToken), {
-    pollIntervalMs: 60_000,
+    pollIntervalMs: SESSION_SYNC_FALLBACK_POLL_MS,
   });
   const history = useChatHistory(selectedSession, authToken);
 
