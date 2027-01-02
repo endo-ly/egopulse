@@ -5,12 +5,20 @@ use std::sync::Arc;
 use tracing::warn;
 
 use crate::llm::LlmProvider;
-use crate::llm::tokens::estimate_uncalibrated_tokens;
+use crate::llm::tokens::{estimate_uncalibrated_tokens, tokens_to_utf8_bytes};
 use egopulse_core::messages::Message;
 use egopulse_storage::storage::EpisodeEvent;
 
 use super::SleepBatchError;
-use super::prompt::{SLEEP_BATCH_OVERFLOW_RATIO, escape_xml_content, normalize_llm_response};
+use super::prompt::{
+    MAX_SLEEP_CHUNK_SESSION_TOKENS, escape_xml_content, normalize_llm_response,
+    sleep_context_threshold,
+};
+
+const SEMANTIC_PROMPT_TEMPLATE: &str = include_str!("prompts/semantic_prompt.md");
+const SEMANTIC_INPUT_HEADER: &str = "\n\n## 入力データ\n\n";
+const EVENTS_SECTION_OPEN: &str = "<episode-events>\n";
+const EVENTS_SECTION_CLOSE: &str = "\n</episode-events>\n";
 
 const SEMANTIC_RETRY_GUARD: &str = "\
 Your previous response was not valid JSON. \
@@ -27,44 +35,75 @@ pub(super) struct SemanticInput {
     pub events_json: String,
 }
 
-/// Splits events into prompt batches of at most `max_bytes` serialized
-/// UTF-8 bytes, preserving order. An event larger than `max_bytes` forms a
-/// batch of its own; events are never split.
-pub(super) fn build_event_batches(events: &[EpisodeEvent], max_bytes: usize) -> Vec<String> {
-    let mut batches = Vec::new();
-    let mut current: Vec<serde_json::Value> = Vec::new();
+fn serialize_event(event: &EpisodeEvent) -> serde_json::Value {
+    serde_json::json!({
+        "experienced_at": event.experienced_at,
+        "kind": event.kind.to_string(),
+        "title": event.title,
+        "body_md": event.body_md,
+        "ripple_strength": event.ripple_strength,
+        "certainty": event.certainty.to_string(),
+    })
+}
 
-    for event in events {
-        current.push(serde_json::json!({
-            "experienced_at": event.experienced_at,
-            "kind": event.kind.to_string(),
-            "title": event.title,
-            "body_md": event.body_md,
-            "ripple_strength": event.ripple_strength,
-            "certainty": event.certainty.to_string(),
-        }));
+/// Serializes the next ordered batch of events within the escaped UTF-8 byte
+/// budget used by the rendered prompt.
+///
+/// A single event larger than the budget is returned alone so prompt validation
+/// can reject it instead of stalling the loop. Returns `None` only for an empty
+/// input slice.
+pub(super) fn next_event_batch(
+    events: &[EpisodeEvent],
+    max_escaped_bytes: usize,
+) -> Option<(String, usize)> {
+    let (first, rest) = events.split_first()?;
+    let mut current = vec![serialize_event(first)];
+    let mut consumed = 1;
 
-        if current.len() > 1 {
-            let serialized = serde_json::to_string(&current).expect("events serialize");
-            if serialized.len() > max_bytes {
-                let last = current.pop().expect("at least one event");
-                batches.push(serde_json::to_string(&current).expect("events serialize"));
-                current = vec![last];
-            }
+    for event in rest {
+        current.push(serialize_event(event));
+        let serialized = serde_json::to_string(&current).expect("events serialize");
+        if escape_xml_content(&serialized).len() > max_escaped_bytes {
+            current.pop();
+            break;
         }
+        consumed += 1;
     }
 
-    if !current.is_empty() {
-        batches.push(serde_json::to_string(&current).expect("events serialize"));
-    }
+    Some((
+        serde_json::to_string(&current).expect("events serialize"),
+        consumed,
+    ))
+}
 
-    batches
+/// Escaped event JSON bytes available in one rendered semantic prompt.
+pub(super) fn semantic_events_byte_budget(
+    agent_id: &str,
+    context_window_tokens: usize,
+    semantic_text: &str,
+) -> usize {
+    let prompt_limit = tokens_to_utf8_bytes(sleep_context_threshold(context_window_tokens));
+    let base_prompt = build_semantic_system_prompt(&SemanticInput {
+        agent_id: agent_id.to_string(),
+        semantic: semantic_text.to_string(),
+        events_json: String::new(),
+    });
+    let event_overhead = if semantic_text.is_empty() {
+        SEMANTIC_INPUT_HEADER.len()
+    } else {
+        0
+    } + EVENTS_SECTION_OPEN.len()
+        + EVENTS_SECTION_CLOSE.len();
+    let remaining = prompt_limit
+        .saturating_sub(base_prompt.len())
+        .saturating_sub(event_overhead);
+    remaining.min(tokens_to_utf8_bytes(MAX_SLEEP_CHUNK_SESSION_TOKENS))
 }
 
 /// # Errors
 ///
-/// `UnsafeAgentId` for unsafe ids, `ContextOverflow` when
-/// semantic + events tokens exceed `context_window_tokens * 0.80`.
+/// `UnsafeAgentId` for unsafe ids, `ContextOverflow` when the rendered prompt
+/// exceeds the sleep context threshold.
 pub(super) fn build_semantic_input(
     agent_id: &str,
     semantic: String,
@@ -81,25 +120,23 @@ pub(super) fn build_semantic_input(
         return Err(SleepBatchError::UnsafeAgentId(agent_id.to_string()));
     }
 
-    let semantic_tokens = estimate_uncalibrated_tokens(&semantic);
-    let events_tokens = estimate_uncalibrated_tokens(&events_json);
-    let threshold = (context_window_tokens as f64 * SLEEP_BATCH_OVERFLOW_RATIO) as usize;
-    if semantic_tokens.saturating_add(events_tokens) > threshold {
+    let input = SemanticInput {
+        agent_id: agent_id.to_string(),
+        semantic,
+        events_json,
+    };
+    let prompt = build_semantic_system_prompt(&input);
+    if estimate_uncalibrated_tokens(&prompt) > sleep_context_threshold(context_window_tokens) {
         return Err(SleepBatchError::ContextOverflow {
             agent_id: agent_id.to_string(),
         });
     }
 
-    Ok(SemanticInput {
-        agent_id: agent_id.to_string(),
-        semantic,
-        events_json,
-    })
+    Ok(input)
 }
 
 pub(super) fn build_semantic_system_prompt(input: &SemanticInput) -> String {
-    let mut prompt =
-        include_str!("prompts/semantic_prompt.md").replace("{AGENT_NAME}", &input.agent_id);
+    let mut prompt = SEMANTIC_PROMPT_TEMPLATE.replace("{AGENT_NAME}", &input.agent_id);
 
     let mut input_data = String::new();
     if !input.semantic.is_empty() {
@@ -110,13 +147,13 @@ pub(super) fn build_semantic_system_prompt(input: &SemanticInput) -> String {
     }
     if !input.events_json.is_empty() {
         input_data.push_str(&format!(
-            "<episode-events>\n{}\n</episode-events>\n",
+            "{EVENTS_SECTION_OPEN}{}{EVENTS_SECTION_CLOSE}",
             escape_xml_content(&input.events_json)
         ));
     }
 
     if !input_data.is_empty() {
-        prompt.push_str("\n\n## 入力データ\n\n");
+        prompt.push_str(SEMANTIC_INPUT_HEADER);
         prompt.push_str(&input_data);
     }
 
@@ -132,10 +169,9 @@ pub(super) async fn send_semantic_request(
     agent_id: &str,
     system_prompt: &str,
     batch_index: usize,
-    total_batches: usize,
 ) -> Result<(String, i64, i64), SleepBatchError> {
     let user_message = Message::user(format!(
-        "Please process semantic update batch {batch_index} of {total_batches}."
+        "Please process semantic update batch {batch_index}."
     ));
     let response = super::llm_call::send(
         provider,
@@ -152,7 +188,6 @@ pub(super) async fn send_semantic_request(
             warn!(
                 agent_id = %agent_id,
                 batch_index,
-                total_batches,
                 error = %first_error,
                 "semantic update parse failed; retrying once with JSON guard"
             );
@@ -185,7 +220,6 @@ pub(super) async fn send_semantic_request(
                     warn!(
                         agent_id = %agent_id,
                         batch_index,
-                        total_batches,
                         error = %retry_error,
                         "semantic update retry also failed"
                     );
@@ -295,8 +329,19 @@ mod tests {
         }
     }
 
+    fn drain_batches(events: &[EpisodeEvent], max_bytes: usize) -> Vec<(String, usize)> {
+        let mut batches = Vec::new();
+        let mut remaining = events;
+        while let Some((batch, consumed)) = next_event_batch(remaining, max_bytes) {
+            assert!(consumed > 0, "each batch must consume an event");
+            batches.push((batch, consumed));
+            remaining = &remaining[consumed..];
+        }
+        batches
+    }
+
     #[test]
-    fn build_event_batches_preserves_order_and_splits_within_bound() {
+    fn next_event_batch_preserves_order_and_splits_within_bound() {
         // Arrange
         let events = vec![
             event("e-1", "first", "body-1"),
@@ -305,21 +350,27 @@ mod tests {
         ];
 
         // Act
-        let batches = build_event_batches(&events, 200);
+        let batches = drain_batches(&events, 200);
 
         // Assert
         assert_eq!(batches.len(), 3);
-        let parsed: Vec<serde_json::Value> = serde_json::from_str(&batches[0]).expect("batch json");
+        let parsed: Vec<serde_json::Value> =
+            serde_json::from_str(&batches[0].0).expect("batch json");
         assert_eq!(parsed[0]["title"], "first");
-        let parsed: Vec<serde_json::Value> = serde_json::from_str(&batches[2]).expect("batch json");
+        let parsed: Vec<serde_json::Value> =
+            serde_json::from_str(&batches[2].0).expect("batch json");
         assert_eq!(parsed[0]["title"], "third");
-        for batch in &batches {
-            assert!(batch.len() <= 200, "batch exceeds bound: {}", batch.len());
+        for (batch, _) in &batches {
+            assert!(
+                escape_xml_content(batch).len() <= 200,
+                "batch exceeds bound: {}",
+                escape_xml_content(batch).len()
+            );
         }
     }
 
     #[test]
-    fn build_event_batches_keeps_oversized_event_as_its_own_batch() {
+    fn next_event_batch_keeps_oversized_event_as_its_own_batch() {
         // Arrange
         let events = vec![
             event("e-1", "small", "x"),
@@ -327,29 +378,64 @@ mod tests {
         ];
 
         // Act
-        let batches = build_event_batches(&events, 220);
+        let batches = drain_batches(&events, 220);
 
         // Assert
         assert_eq!(batches.len(), 2);
         assert_eq!(
-            serde_json::from_str::<Vec<serde_json::Value>>(&batches[1]).expect("json")[0]["title"],
+            serde_json::from_str::<Vec<serde_json::Value>>(&batches[1].0).expect("json")[0]["title"],
             "huge"
         );
-        assert!(batches[1].len() > 220);
+        assert!(escape_xml_content(&batches[1].0).len() > 220);
     }
 
     #[test]
-    fn build_event_batches_omits_event_ids() {
+    fn next_event_batch_omits_event_ids() {
         // Arrange
         let events = vec![event("secret-event-id", "title", "body")];
 
         // Act
-        let batches = build_event_batches(&events, 10_000);
+        let (batch, consumed) = next_event_batch(&events, 10_000).expect("batch");
 
         // Assert
-        assert_eq!(batches.len(), 1);
-        assert!(!batches[0].contains("secret-event-id"));
-        assert!(!batches[0].contains("\"id\""));
+        assert_eq!(consumed, 1);
+        assert!(!batch.contains("secret-event-id"));
+        assert!(!batch.contains("\"id\""));
+    }
+
+    #[test]
+    fn next_event_batch_measures_escaped_xml_length() {
+        // Arrange: escaping "&" expands the first event well past its raw size.
+        let first = event("e-1", "tag & more", &"&".repeat(100));
+        let second = event("e-2", "second", "body");
+        let (first_json, _) =
+            next_event_batch(std::slice::from_ref(&first), usize::MAX).expect("first batch");
+        let escaped_budget = escape_xml_content(&first_json).len();
+
+        // Act
+        let (batch, consumed) = next_event_batch(&[first, second], escaped_budget).expect("batch");
+
+        // Assert
+        assert_eq!(consumed, 1);
+        assert_eq!(batch, first_json);
+    }
+
+    #[test]
+    fn semantic_events_byte_budget_uses_rendered_prompt() {
+        // Arrange
+        let window = 10_000;
+
+        // Act
+        let empty = semantic_events_byte_budget("agent-a", window, "");
+        let with_semantic = semantic_events_byte_budget("agent-a", window, &"a".repeat(1_000));
+        let with_escaped = semantic_events_byte_budget("agent-a", window, &"&".repeat(1_000));
+        let longer_agent = semantic_events_byte_budget("agent-with-longer-name", window, "");
+
+        // Assert
+        assert!(empty > with_semantic);
+        assert!(empty - with_semantic >= 1_000);
+        assert!(empty - with_escaped > empty - with_semantic);
+        assert!(longer_agent < empty);
     }
 
     #[test]
@@ -357,6 +443,19 @@ mod tests {
         // Arrange / Act
         let error = build_semantic_input("agent-a", "x".repeat(300), "y".repeat(300), 100)
             .expect_err("should overflow");
+
+        // Assert
+        assert!(matches!(error, SleepBatchError::ContextOverflow { .. }));
+    }
+
+    #[test]
+    fn build_semantic_input_counts_the_fixed_prompt_tokens() {
+        // Arrange: the semantic text fits the threshold alone, but not together
+        // with the rendered system prompt.
+
+        // Act
+        let error = build_semantic_input("agent-a", "x".repeat(3_000), "[]".to_string(), 2_000)
+            .expect_err("fixed prompt must consume budget");
 
         // Assert
         assert!(matches!(error, SleepBatchError::ContextOverflow { .. }));

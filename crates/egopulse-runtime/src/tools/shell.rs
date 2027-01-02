@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
+use std::num::NonZeroU64;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -22,10 +23,12 @@ use super::text::{
     truncate_tail,
 };
 use super::{
-    DEFAULT_BASH_TIMEOUT_SECS, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Tool, ToolExecutionContext,
-    ToolResult, command_guard, kill_process_group, path_guard, redact_secret_patterns,
-    schema_object,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, Tool, ToolExecutionContext, ToolResult, command_guard,
+    kill_process_group, path_guard, redact_secret_patterns, schema_object,
 };
+
+/// Long enough for builds and test suites, which are the usual slow commands.
+const DEFAULT_BASH_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Executes bash commands in the workspace with configurable timeout and output capture.
 pub(crate) struct BashTool {
@@ -86,7 +89,7 @@ impl BashTool {
         struct Params {
             command: String,
             #[serde(default)]
-            timeout: Option<u64>,
+            timeout: Option<NonZeroU64>,
         }
 
         let params: Params = match super::parse_params(input) {
@@ -100,7 +103,9 @@ impl BashTool {
         if let Err(reason) = path_guard::check_command_paths(command) {
             return ToolResult::error_with_kind(super::ToolErrorKind::GuardDenied, reason);
         }
-        let timeout_secs = params.timeout.unwrap_or(DEFAULT_BASH_TIMEOUT_SECS);
+        let time_limit = params
+            .timeout
+            .map_or(DEFAULT_BASH_TIMEOUT, |secs| Duration::from_secs(secs.get()));
         let temp_dir = self.temp_dir();
         if let Err(error) = tokio::fs::create_dir_all(&temp_dir).await {
             return ToolResult::error(format!(
@@ -116,7 +121,7 @@ impl BashTool {
             Err(error) => return ToolResult::error(error),
         };
 
-        let status = match timeout(Duration::from_secs(timeout_secs), child.wait()).await {
+        let status = match timeout(time_limit, child.wait()).await {
             Ok(Ok(status)) => Some(status),
             Ok(Err(error)) => {
                 return ToolResult::error(format!("Failed to execute bash command: {error}"));
@@ -142,7 +147,8 @@ impl BashTool {
         let failure = match status {
             None => {
                 text.push_str(&format!(
-                    "\n\nCommand timed out after {timeout_secs} seconds"
+                    "\n\nCommand timed out after {} seconds",
+                    time_limit.as_secs()
                 ));
                 Some(super::ToolErrorKind::Timeout)
             }
@@ -269,8 +275,10 @@ impl Tool for BashTool {
                     },
                     "timeout": {
                         "type": "integer",
+                        "minimum": 1,
                         "description": format!(
-                            "Timeout in seconds (optional, default: {DEFAULT_BASH_TIMEOUT_SECS})"
+                            "Timeout in seconds (optional, default: {})",
+                            DEFAULT_BASH_TIMEOUT.as_secs()
                         )
                     }
                 }),

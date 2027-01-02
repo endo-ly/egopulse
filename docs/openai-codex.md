@@ -35,6 +35,11 @@
 - tools がある場合は `tools` と `"tool_choice": "auto"` を追加する。
 - 画像などの multimodal content がある場合のみ `content` を `[{"type": "input_text", ...}, {"type": "input_image", ...}]` の配列にする。
 
+## 認証
+
+- `codex login` によるトークンの更新は、次のリクエストから反映する。
+- アクセストークンは有効期限の 60 秒前から更新する。
+
 ## SSE Parsing
 
 SSE 全体を走査し、最終応答の `output` が空のときだけ中間イベントで拾った内容で補完する。

@@ -9,7 +9,7 @@ use std::{fs, io};
 use async_trait::async_trait;
 use serde_json::json;
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, ChildStdout};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
 
 use egopulse_core::messages::ToolDefinition;
@@ -18,19 +18,22 @@ use super::bash_sandbox::BashSandbox;
 use super::path_guard::{self, PathAccessMode, RuntimePathPolicy};
 use super::text::{format_byte_limit, format_size, truncate_head};
 use super::{
-    DEFAULT_FIND_LIMIT, DEFAULT_GREP_LIMIT, DEFAULT_GREP_TIMEOUT_SECS, DEFAULT_LS_LIMIT,
-    DEFAULT_MAX_BYTES, GREP_MAX_LINE_LENGTH, Tool, ToolErrorKind, ToolExecutionContext, ToolResult,
-    schema_object,
+    DEFAULT_FIND_LIMIT, DEFAULT_GREP_LIMIT, DEFAULT_LS_LIMIT, DEFAULT_MAX_BYTES,
+    GREP_MAX_LINE_LENGTH, Tool, ToolErrorKind, ToolExecutionContext, ToolResult, schema_object,
 };
+use crate::process_io::read_stderr_tail;
 
 /// Upper bound of the `limit` parameter shared by `grep`, `find` and `ls`.
 const MAX_RESULT_LIMIT: usize = 10_000;
 /// Lines read beyond `limit`, so that records hidden by the path policy do not
 /// crowd out visible ones.
 const GREP_FILTER_MARGIN_LINES: usize = 50;
-/// Upper bound of ripgrep stdout held in memory. Wider than the output limit
+const DEFAULT_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound of search results held in memory. Wider than the output limit
 /// because long lines are shortened after reading.
-const GREP_READ_MAX_BYTES: usize = DEFAULT_MAX_BYTES * 2;
+const SEARCH_READ_MAX_BYTES: usize = DEFAULT_MAX_BYTES * 2;
+/// Notice for a search stopped at a [`ReadCap`].
+const STOPPED_EARLY_NOTICE: &str = "Search stopped early because of too much output; results are incomplete. Refine pattern or narrow path";
 const RG_EXIT_NO_MATCH: i32 = 1;
 /// ripgrep exit code for an error, which may follow matches from other files.
 const RG_EXIT_ERROR: i32 = 2;
@@ -78,16 +81,22 @@ fn limit_reached_notice(limit: usize, unit: &str, refinement: &str) -> String {
     format!("{limit} {unit} limit reached. Use limit={next_limit} for more, or {refinement}")
 }
 
-struct GrepStdout {
+/// How much search output is read before the program is stopped.
+struct ReadCap {
+    lines: usize,
+    bytes: usize,
+}
+
+struct SearchStdout {
     /// Newline-terminated records only.
     bytes: Vec<u8>,
-    /// Reading stopped at a cap before ripgrep finished its output.
+    /// Reading stopped at a cap before the program finished its output.
     exceeded: bool,
 }
 
-/// Reads ripgrep stdout until EOF, or until it holds more than `max_lines`
-/// lines or [`GREP_READ_MAX_BYTES`]. An unterminated final record is dropped.
-async fn read_grep_stdout(mut stdout: ChildStdout, max_lines: usize) -> io::Result<GrepStdout> {
+/// Reads search output until EOF, or until it holds more than `cap`. An
+/// unterminated final record is dropped.
+async fn read_search_stdout(mut stdout: ChildStdout, cap: ReadCap) -> io::Result<SearchStdout> {
     let mut bytes = Vec::new();
     let mut line_count = 0usize;
     let mut exceeded = false;
@@ -99,7 +108,7 @@ async fn read_grep_stdout(mut stdout: ChildStdout, max_lines: usize) -> io::Resu
         }
         bytes.extend_from_slice(&chunk[..read]);
         line_count += chunk[..read].iter().filter(|&&byte| byte == b'\n').count();
-        if line_count > max_lines || bytes.len() > GREP_READ_MAX_BYTES {
+        if line_count > cap.lines || bytes.len() > cap.bytes {
             exceeded = true;
             break;
         }
@@ -109,39 +118,82 @@ async fn read_grep_stdout(mut stdout: ChildStdout, max_lines: usize) -> io::Resu
         .rposition(|&byte| byte == b'\n')
         .map_or(0, |index| index + 1);
     bytes.truncate(complete_len);
-    Ok(GrepStdout { bytes, exceeded })
+    Ok(SearchStdout { bytes, exceeded })
 }
 
-struct GrepRun {
+struct SearchRun {
     status: ExitStatus,
-    stdout: GrepStdout,
+    stdout: SearchStdout,
     stderr: String,
 }
 
-/// Collects ripgrep output and reaps the process, killing its group as soon as
+/// Collects search output and reaps the process, killing its group as soon as
 /// a read cap is hit.
-async fn collect_grep_output(child: &mut Child, max_lines: usize) -> io::Result<GrepRun> {
+async fn collect_search_output(child: &mut Child, cap: ReadCap) -> io::Result<SearchRun> {
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        return Err(io::Error::other("ripgrep output is not piped"));
+        return Err(io::Error::other("search output is not piped"));
     };
     let read_and_reap = async {
-        let stdout = read_grep_stdout(stdout, max_lines).await?;
+        let stdout = read_search_stdout(stdout, cap).await?;
         if stdout.exceeded {
             super::kill_process_group(child);
         }
         let status = child.wait().await?;
         Ok::<_, io::Error>((stdout, status))
     };
-    let (outcome, stderr) = tokio::join!(
-        read_and_reap,
-        crate::speech::read_stderr_tail(stderr, crate::speech::STDERR_TAIL_BYTES)
-    );
+    let (outcome, stderr) = tokio::join!(read_and_reap, read_stderr_tail(stderr));
     let (stdout, status) = outcome?;
-    Ok(GrepRun {
+    Ok(SearchRun {
         status,
         stdout,
         stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
     })
+}
+
+/// Runs `command` in its own process group within [`DEFAULT_SEARCH_TIMEOUT`].
+///
+/// `tool` and `program` name the tool and the executable in error messages.
+async fn run_search(
+    mut command: Command,
+    tool: &str,
+    program: &str,
+    cap: ReadCap,
+) -> Result<SearchRun, ToolResult> {
+    let run_error = |error: io::Error| {
+        let message = if error.kind() == io::ErrorKind::NotFound {
+            format!("{program} is not available and could not be downloaded")
+        } else {
+            format!("Failed to run {program}: {error}")
+        };
+        ToolResult::error_with_kind(ToolErrorKind::Upstream, message)
+    };
+    let mut child = command
+        .process_group(0)
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(run_error)?;
+
+    match timeout(
+        DEFAULT_SEARCH_TIMEOUT,
+        collect_search_output(&mut child, cap),
+    )
+    .await
+    {
+        Ok(outcome) => outcome.map_err(run_error),
+        Err(_) => {
+            super::kill_process_group(&mut child);
+            let _ = child.wait().await;
+            Err(ToolResult::error_with_kind(
+                ToolErrorKind::Timeout,
+                format!(
+                    "{tool} timed out after {}s. Try a simpler pattern or narrow the search path.",
+                    DEFAULT_SEARCH_TIMEOUT.as_secs()
+                ),
+            ))
+        }
+    }
 }
 
 /// Searches file contents via ripgrep with regex/literal and context line support.
@@ -262,7 +314,6 @@ impl Tool for GrepTool {
         let (cwd, target) = command_scope_for_path(&resolved);
         let show_path = resolved.is_dir();
         let mut command = self.sandbox.command("rg", cwd);
-        command.process_group(0).kill_on_drop(true);
         command
             .arg("--line-number")
             .arg("--with-filename")
@@ -287,58 +338,19 @@ impl Tool for GrepTool {
         for pattern in self.policy.search_exclude_patterns(cwd, context) {
             command.arg("--glob").arg(format!("!{pattern}"));
         }
-        command
-            .arg("-e")
-            .arg(pattern)
-            .arg("--")
-            .arg(target)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        command.arg("-e").arg(pattern).arg("--").arg(target);
 
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return ToolResult::error_with_kind(
-                    ToolErrorKind::Upstream,
-                    "ripgrep (rg) is not available and could not be downloaded".to_string(),
-                );
-            }
-            Err(error) => {
-                return ToolResult::error_with_kind(
-                    ToolErrorKind::Upstream,
-                    format!("Failed to run ripgrep: {error}"),
-                );
-            }
+        let cap = ReadCap {
+            lines: limit.saturating_add(GREP_FILTER_MARGIN_LINES),
+            bytes: SEARCH_READ_MAX_BYTES,
         };
-
-        let max_lines = limit.saturating_add(GREP_FILTER_MARGIN_LINES);
-        let outcome = timeout(
-            Duration::from_secs(DEFAULT_GREP_TIMEOUT_SECS),
-            collect_grep_output(&mut child, max_lines),
-        )
-        .await;
-        let GrepRun {
+        let SearchRun {
             status,
             stdout,
             stderr,
-        } = match outcome {
-            Ok(Ok(run)) => run,
-            Ok(Err(error)) => {
-                return ToolResult::error_with_kind(
-                    ToolErrorKind::Upstream,
-                    format!("Failed to run ripgrep: {error}"),
-                );
-            }
-            Err(_) => {
-                super::kill_process_group(&mut child);
-                let _ = child.wait().await;
-                return ToolResult::error_with_kind(
-                    ToolErrorKind::Timeout,
-                    format!(
-                        "Grep timed out after {DEFAULT_GREP_TIMEOUT_SECS}s. Try a simpler pattern or narrow the search path."
-                    ),
-                );
-            }
+        } = match run_search(command, "Grep", "ripgrep (rg)", cap).await {
+            Ok(run) => run,
+            Err(error) => return error,
         };
 
         let mut lines_truncated = false;
@@ -389,10 +401,7 @@ impl Tool for GrepTool {
             notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
         }
         if stdout.exceeded {
-            notices.push(
-                "Search stopped early because of too much output; results are incomplete. Refine pattern or narrow path"
-                    .to_string(),
-            );
+            notices.push(STOPPED_EARLY_NOTICE.to_string());
         }
         if lines_truncated {
             notices.push(format!(
@@ -544,33 +553,31 @@ impl Tool for FindTool {
         command
             .arg("--")
             .arg(&params.pattern)
-            .arg(search_dir.to_string_lossy().to_string())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .arg(search_dir.to_string_lossy().to_string());
 
-        let output = match command.output().await {
-            Ok(output) => output,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return ToolResult::error_with_kind(
-                    ToolErrorKind::Upstream,
-                    "fd is not available and could not be downloaded".to_string(),
-                );
-            }
-            Err(error) => {
-                return ToolResult::error_with_kind(
-                    ToolErrorKind::Upstream,
-                    format!("Failed to run fd: {error}"),
-                );
-            }
+        // fd prefixes every result with the search directory, which is removed
+        // below, so the prefix must not eat into the bytes left for results.
+        let max_results = limit.saturating_add(1);
+        let prefix_bytes = search_dir.as_os_str().len() + 1;
+        let cap = ReadCap {
+            lines: max_results,
+            bytes: SEARCH_READ_MAX_BYTES + max_results * prefix_bytes,
+        };
+        let SearchRun {
+            status,
+            stdout: SearchStdout { bytes, exceeded },
+            stderr,
+        } = match run_search(command, "Find", "fd", cap).await {
+            Ok(run) => run,
+            Err(error) => return error,
         };
 
-        let stdout = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
-        if !output.status.success() && stdout.trim().is_empty() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+        if !exceeded && !status.success() && stdout.trim().is_empty() {
             return ToolResult::error_with_kind(
                 ToolErrorKind::ExitNonZero,
                 if stderr.is_empty() {
-                    format!("fd exited with code {}", output.status.code().unwrap_or(-1))
+                    format!("fd exited with code {}", status.code().unwrap_or(-1))
                 } else {
                     stderr
                 },
@@ -607,7 +614,7 @@ impl Tool for FindTool {
                 }
             })
             .collect::<Vec<_>>();
-        if results.is_empty() {
+        if results.is_empty() && !exceeded {
             return ToolResult::success("No files found matching pattern".to_string());
         }
 
@@ -624,13 +631,16 @@ impl Tool for FindTool {
         if output_truncated {
             notices.push(format!("{} limit reached", format_size(DEFAULT_MAX_BYTES)));
         }
+        if exceeded {
+            notices.push(STOPPED_EARLY_NOTICE.to_string());
+        }
         finalize_listing_output(
             raw_output,
             notices,
             json!({
                 "resultLimitReached": result_limit_reached.then_some(limit)
             }),
-            None,
+            exceeded.then_some("No complete result line was collected"),
         )
     }
 }
@@ -1429,7 +1439,7 @@ mod tests {
         let line = format!("needle {}\n", "x".repeat(92));
         std::fs::write(
             workspace.join("big.txt"),
-            line.repeat(GREP_READ_MAX_BYTES * 5 / line.len()),
+            line.repeat(SEARCH_READ_MAX_BYTES * 5 / line.len()),
         )
         .expect("big file");
         let context = crate::test_support::test_tool_context();
@@ -1458,7 +1468,7 @@ mod tests {
         let line = format!("needle {}\n", "x".repeat(3_000));
         std::fs::write(
             workspace.join("wide.txt"),
-            line.repeat(GREP_READ_MAX_BYTES * 2 / line.len()),
+            line.repeat(SEARCH_READ_MAX_BYTES * 2 / line.len()),
         )
         .expect("wide file");
         let context = crate::test_support::test_tool_context();
@@ -1491,7 +1501,7 @@ mod tests {
         let (policy, workspace) = test_policy(dir.path());
         std::fs::write(
             workspace.join("minified.js"),
-            format!("needle{}", "x".repeat(GREP_READ_MAX_BYTES * 2)),
+            format!("needle{}", "x".repeat(SEARCH_READ_MAX_BYTES * 2)),
         )
         .expect("minified file");
         let context = crate::test_support::test_tool_context();
@@ -1535,6 +1545,80 @@ mod tests {
             partial.content
         );
         assert_eq!(failed.error_kind, Some(ToolErrorKind::ExitNonZero));
+    }
+
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(script);
+        command
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn search_timeout_kills_the_process_group() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("descendant.pid");
+        let command = shell(&format!(
+            "sleep 60 & echo $! > '{0}.tmp'; mv '{0}.tmp' '{0}'; wait",
+            pid_file.display()
+        ));
+        let cap = ReadCap { lines: 1, bytes: 1 };
+        let descendant = async {
+            while !pid_file.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The child is running, so its deadline can pass without waiting.
+            tokio::time::pause();
+            let pid = std::fs::read_to_string(&pid_file).expect("pid");
+            pid.trim().parse::<u32>().expect("numeric pid")
+        };
+
+        // Act
+        let (result, descendant) = tokio::join!(run_search(command, "Find", "fd", cap), descendant);
+        tokio::time::resume();
+
+        // Assert
+        let error = result.err().expect("timeout");
+        assert_eq!(error.error_kind, Some(ToolErrorKind::Timeout));
+        assert!(
+            error.content.starts_with("Find timed out after"),
+            "{}",
+            error.content
+        );
+        timeout(Duration::from_secs(2), async {
+            while crate::test_support::process_running(descendant) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("descendants must not outlive the search");
+    }
+
+    #[tokio::test]
+    async fn find_returns_every_result_below_a_long_search_directory() {
+        // Arrange: the absolute paths exceed the read cap, the results do not.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (policy, workspace) = test_policy(dir.path());
+        let deep = workspace.join("d".repeat(200)).join("e".repeat(200));
+        std::fs::create_dir_all(&deep).expect("deep dir");
+        let count = SEARCH_READ_MAX_BYTES / 400 + 1;
+        for index in 0..count {
+            std::fs::write(deep.join(index.to_string()), "").expect("file");
+        }
+        let find = FindTool::new(workspace, policy, unsandboxed());
+
+        // Act
+        let result = find
+            .execute(
+                json!({"pattern": "*", "path": deep}),
+                &crate::test_support::test_tool_context(),
+            )
+            .await;
+
+        // Assert
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(result.content.lines().count(), count);
     }
 
     #[test]

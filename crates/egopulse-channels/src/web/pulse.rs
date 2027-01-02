@@ -11,8 +11,8 @@ use serde::Deserialize;
 
 use super::agents::resolved_agent_id;
 use super::{
-    ApiError, ApiResult, DEFAULT_RUN_LIMIT, MAX_RUN_LIMIT, WebState, internal_error, not_found,
-    parse_before, parse_statuses,
+    ApiError, ApiResult, WebState, clamp_run_limit, internal_error, not_found, parse_before,
+    parse_statuses,
 };
 use egopulse_runtime::pulse::capsule::{HomeSurface, resolve_home_surface};
 use egopulse_storage::pulse_core::definition::{
@@ -186,7 +186,7 @@ pub(super) async fn list_pulse_runs(
 ) -> ApiResult {
     let statuses = parse_statuses::<PulseRunStatus>(query.status.as_deref())?;
     let before = parse_before(query.before.as_deref())?;
-    let limit = query.limit.unwrap_or(DEFAULT_RUN_LIMIT).min(MAX_RUN_LIMIT);
+    let limit = clamp_run_limit(query.limit);
     let agent_id = query.agent_id;
     let (runs, has_more) = call_blocking(Arc::clone(&state.turn.db), move |db| {
         // One row past the page tells us whether older runs exist.

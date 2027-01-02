@@ -12,12 +12,15 @@ use std::time::Duration;
 ///
 /// Callers set their own budget, including retries and waits, around this cap:
 ///
-/// - Turn and Pulse: 300s per model iteration.
-/// - One-shot ask: 300s.
+/// - Turn, Pulse, and one-shot ask: this cap per model request, so a slow model
+///   can use all of it in one attempt.
 /// - Compaction: this cap, shared by every request of one compaction.
 /// - Sleep: twice this cap, so a full memory rewrite can use a whole attempt
 ///   and still be retried. Only here does this cap bound a single attempt.
-pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Time to establish a connection, which never depends on the model.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Smallest output limit accepted by the Responses API.
 const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: usize = 16;
@@ -33,11 +36,22 @@ const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
 
 /// Inactivity deadline between reads of one request.
 ///
-/// A provider that accepts the connection but never produces a byte (a
-/// saturated prefill queue, for example) fails here instead of holding the
-/// request open until the total deadline. The timer resets on every successful
-/// read, so a slow but progressing generation is unaffected.
-const READ_TIMEOUT_SECS: u64 = 90;
+/// It also covers the wait for the first byte, where reasoning models and local
+/// prefill legitimately stay silent for minutes. A provider that never produces
+/// a byte still fails here instead of holding the request open until the total
+/// deadline. The timer resets on every successful read, so a slow but
+/// progressing generation is unaffected.
+const READ_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Probes an idle connection, so a dead peer or a NAT that drops silent flows is
+/// not mistaken for a thinking model.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+
+// A phase limit above the one enclosing it would never fire.
+const _: () = {
+    assert!(CONNECT_TIMEOUT.as_secs() <= READ_TIMEOUT.as_secs());
+    assert!(READ_TIMEOUT.as_secs() <= REQUEST_TIMEOUT.as_secs());
+};
 
 /// HTTP client shared by every provider.
 ///
@@ -45,14 +59,15 @@ const READ_TIMEOUT_SECS: u64 = 90;
 /// connection pool.
 static SHARED_HTTP: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
-fn shared_http_client() -> Result<reqwest::Client, LlmError> {
+pub(super) fn shared_http_client() -> Result<reqwest::Client, LlmError> {
     SHARED_HTTP
         .get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent(format!("egopulse/{}", env!("CARGO_PKG_VERSION")))
-                .connect_timeout(Duration::from_secs(10))
+                .connect_timeout(CONNECT_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT)
-                .read_timeout(Duration::from_secs(READ_TIMEOUT_SECS))
+                .read_timeout(READ_TIMEOUT)
+                .tcp_keepalive(TCP_KEEPALIVE)
                 .build()
                 .map_err(|error| error.to_string())
         })
@@ -69,7 +84,6 @@ pub(crate) struct OpenAiProvider {
     base_url: String,
     provider: String,
     model_metadata: ModelMetadata,
-    account_id: Option<String>,
     is_codex: bool,
     extra_headers: Vec<(HeaderName, HeaderValue)>,
 }
@@ -85,18 +99,17 @@ impl OpenAiProvider {
         let http = shared_http_client()?;
 
         let is_codex = egopulse_core::config::types::is_codex_provider(&config.provider);
-        let (api_key, account_id) = if is_codex {
-            let auth = egopulse_core::config::codex_auth::resolve_codex_auth()
+        let api_key = if is_codex {
+            // Only checks that a login exists. Each request resolves it again,
+            // because `codex login` can switch accounts while this is cached.
+            egopulse_core::config::codex_auth::resolve_codex_auth()
                 .map_err(|error| LlmError::InitFailed(error.to_string()))?;
-            (None, auth.account_id)
+            None
         } else {
-            (
-                config
-                    .api_key
-                    .as_ref()
-                    .map(|key| key.expose_secret().to_string()),
-                None,
-            )
+            config
+                .api_key
+                .as_ref()
+                .map(|key| key.expose_secret().to_string())
         };
 
         let mut extra_headers = Vec::with_capacity(config.headers.len());
@@ -133,7 +146,6 @@ impl OpenAiProvider {
             base_url: config.base_url.clone(),
             provider: config.provider.clone(),
             model_metadata: config.model_metadata,
-            account_id,
             is_codex,
             extra_headers,
         })
@@ -150,7 +162,7 @@ impl OpenAiProvider {
                 .map_err(|error| LlmError::RequestConstructionFailed(error.to_string()))?;
             headers.insert(AUTHORIZATION, auth_value);
 
-            if let Some(account_id) = &self.account_id {
+            if let Some(account_id) = &auth.account_id {
                 let header_name = HeaderName::from_static("chatgpt-account-id");
                 let value = HeaderValue::from_str(account_id)
                     .map_err(|error| LlmError::RequestConstructionFailed(error.to_string()))?;
@@ -1191,6 +1203,37 @@ mod tests {
         assert!(failure.error.expect("provider error").is_retryable());
         let requests = server.received_requests().await.expect("requests");
         assert_eq!(requests.len(), crate::llm::MAX_ATTEMPTS);
+    }
+
+    #[test]
+    fn codex_requests_follow_an_account_switch() {
+        // Arrange
+        let codex_dir = tempfile::tempdir().expect("tempdir");
+        let _env = egopulse_core::test_support::EnvVarGuard::set("OPENAI_CODEX_ACCESS_TOKEN", "")
+            .also_set("CODEX_HOME", codex_dir.path());
+        let log_in = |account: &str| {
+            let auth = serde_json::json!({
+                "tokens": {"access_token": format!("token-{account}"), "account_id": account}
+            });
+            std::fs::write(codex_dir.path().join("auth.json"), auth.to_string())
+                .expect("write auth.json");
+        };
+        log_in("first");
+        let provider = OpenAiProvider::new(&egopulse_core::test_support::llm_config(
+            "openai-codex",
+            "gpt-5.3-codex",
+            "https://codex.invalid/v1".to_string(),
+            None,
+        ))
+        .expect("provider");
+
+        // Act
+        log_in("another");
+        let headers = provider.build_headers().expect("headers");
+
+        // Assert
+        assert_eq!(headers["authorization"], "Bearer token-another");
+        assert_eq!(headers["chatgpt-account-id"], "another");
     }
 
     #[test]

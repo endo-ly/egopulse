@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use egopulse_core::conversation::ConversationScope;
@@ -71,8 +71,8 @@ impl Clock for SystemClock {
     }
 }
 
-/// Per-origin turn counter, terminal stop reason, and last-touched time for
-/// runaway prevention. Each origin is one human-input chain.
+/// Per-origin turn counters, terminal stop reason, and expiry for runaway
+/// prevention. Each origin is one human-input chain.
 pub struct TurnTracker {
     origins: Mutex<HashMap<String, OriginState>>,
     clock: Arc<dyn Clock>,
@@ -87,8 +87,53 @@ struct OriginState {
     /// reserved up front so a rejected turn is refused before `202 Accepted`,
     /// but reservations must not inflate [`executed_turn_count`].
     pending_reservations: usize,
+    /// Number of turns running right now, held by [`OriginExecution`] guards.
+    running_turns: usize,
     terminal_reason: Option<StopReason>,
-    last_touched: Instant,
+    /// [`ORIGIN_TTL`] after the last activity. Stored instead of the activity
+    /// time because activity before a restart can predate the clock's epoch.
+    expires_at: Instant,
+}
+
+impl OriginState {
+    fn new(expires_at: Instant) -> Self {
+        Self {
+            executed_turn_count: 0,
+            pending_reservations: 0,
+            running_turns: 0,
+            terminal_reason: None,
+            expires_at,
+        }
+    }
+
+    /// Whether forgetting the origin cannot weaken a chain guard: nothing runs
+    /// or waits for it, and it holds no stop reason to enforce.
+    fn is_idle(&self) -> bool {
+        self.running_turns == 0 && self.pending_reservations == 0 && self.terminal_reason.is_none()
+    }
+}
+
+/// Marks one turn of an origin as running until dropped, which also covers
+/// early returns, cancellation and panics.
+#[must_use = "the turn counts as running only while this is held"]
+pub(crate) struct OriginExecution<'a> {
+    tracker: &'a TurnTracker,
+    origin_id: String,
+}
+
+impl Drop for OriginExecution<'_> {
+    fn drop(&mut self) {
+        // Dropping during a panic must not panic again on a poisoned lock.
+        let mut origins = self
+            .tracker
+            .origins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = origins.get_mut(&self.origin_id) {
+            state.running_turns -= 1;
+            state.expires_at = self.tracker.next_expiry();
+        }
+    }
 }
 
 impl TurnTracker {
@@ -107,9 +152,10 @@ impl TurnTracker {
     ///
     /// 1. If the origin already has a terminal stop reason, returns
     ///    `Err(ChainTerminated)` — the chain already ended.
-    /// 2. Otherwise, for a brand-new origin, returns `Err(OriginTrackerFull)`
-    ///    when [`MAX_TRACKED_ORIGINS`] capacity is reached. Existing origins are
-    ///    always reservable.
+    /// 2. Otherwise, for a brand-new origin at [`MAX_TRACKED_ORIGINS`] capacity,
+    ///    evicts the oldest idle origin, or returns `Err(OriginTrackerFull)` when
+    ///    every tracked origin is still needed. Existing origins are always
+    ///    reservable.
     ///
     /// On success the origin's pending reservation count is incremented. The
     /// reservation is independent of the executed turn count (see
@@ -126,28 +172,30 @@ impl TurnTracker {
     pub fn reserve(&self, origin_id: &str) -> Result<(), RejectReason> {
         let mut origins = self.origins.lock().expect("turn_tracker lock");
         self.prune_stale_locked(&mut origins);
-        let now = self.clock.now();
+        let expires_at = self.next_expiry();
         if let Some(state) = origins.get_mut(origin_id) {
             if state.terminal_reason.is_some() {
                 return Err(RejectReason::ChainTerminated);
             }
             state.pending_reservations += 1;
-            state.last_touched = now;
+            state.expires_at = expires_at;
             return Ok(());
         }
-        if origins.len() >= MAX_TRACKED_ORIGINS {
-            return Err(RejectReason::OriginTrackerFull);
+        // Rehydration can leave more origins than the capacity, so one eviction
+        // is not always enough.
+        while origins.len() >= MAX_TRACKED_ORIGINS {
+            if !evict_oldest_idle_origin(&mut origins) {
+                return Err(RejectReason::OriginTrackerFull);
+            }
         }
-        origins.insert(
-            origin_id.to_string(),
-            OriginState {
-                executed_turn_count: 0,
-                pending_reservations: 1,
-                terminal_reason: None,
-                last_touched: now,
-            },
-        );
+        let mut state = OriginState::new(expires_at);
+        state.pending_reservations = 1;
+        origins.insert(origin_id.to_string(), state);
         Ok(())
+    }
+
+    fn next_expiry(&self) -> Instant {
+        self.clock.now() + ORIGIN_TTL
     }
 
     /// Releases a reservation made by [`TurnTracker::reserve`].
@@ -160,10 +208,7 @@ impl TurnTracker {
         let mut origins = self.origins.lock().expect("turn_tracker lock");
         if let Some(state) = origins.get_mut(origin_id) {
             state.pending_reservations = state.pending_reservations.saturating_sub(1);
-            if state.pending_reservations == 0
-                && state.executed_turn_count == 0
-                && state.terminal_reason.is_none()
-            {
+            if state.is_idle() && state.executed_turn_count == 0 {
                 origins.remove(origin_id);
             }
         }
@@ -185,10 +230,10 @@ impl TurnTracker {
     /// 2. Evaluate every stop condition (chain depth, per-chain turn count,
     ///    agent validity) against the prospective executed count (`current + 1`).
     /// 3. On failure, record the terminal reason and release the reservation.
-    /// 4. On success, decrement `pending_reservations` and increment
-    ///    `executed_turn_count`, returning the new count.
+    /// 4. On success, decrement `pending_reservations`, increment
+    ///    `executed_turn_count` and mark the turn as running.
     ///
-    /// Returns `Ok(executed_turn_count)` when the turn may proceed, or
+    /// Returns the guard to hold for as long as the turn runs, or
     /// `Err(reason)` when it must be rejected. On either path the reservation is
     /// consumed here, so the caller must not call `TurnTracker::release`.
     ///
@@ -201,17 +246,14 @@ impl TurnTracker {
         chain_depth: usize,
         agent_id: &str,
         valid_agent_ids: &[&str],
-    ) -> Result<usize, StopReason> {
+    ) -> Result<OriginExecution<'_>, StopReason> {
         let mut origins = self.origins.lock().expect("turn_tracker lock");
         self.prune_stale_locked(&mut origins);
-        let now = self.clock.now();
-        let state = origins.entry(origin_id.to_string()).or_insert(OriginState {
-            executed_turn_count: 0,
-            pending_reservations: 0,
-            terminal_reason: None,
-            last_touched: now,
-        });
-        state.last_touched = now;
+        let expires_at = self.next_expiry();
+        let state = origins
+            .entry(origin_id.to_string())
+            .or_insert_with(|| OriginState::new(expires_at));
+        state.expires_at = expires_at;
 
         // A chain that already terminated refuses further turns. Release this
         // turn's reservation without incrementing the executed count.
@@ -234,31 +276,41 @@ impl TurnTracker {
 
         state.pending_reservations = state.pending_reservations.saturating_sub(1);
         state.executed_turn_count = prospective;
-        Ok(state.executed_turn_count)
+        Ok(self.start_running(origin_id, state))
+    }
+
+    /// Counts a turn of `state` as running and returns the guard that ends it.
+    fn start_running(&self, origin_id: &str, state: &mut OriginState) -> OriginExecution<'_> {
+        state.running_turns += 1;
+        OriginExecution {
+            tracker: self,
+            origin_id: origin_id.to_string(),
+        }
     }
 
     /// Reclaims an execution slot for a Turn that already began before a
     /// process restart and reached a safely resumable boundary.
     ///
-    /// The Turn has already been counted in `executed_turn_count`, so this only
-    /// refreshes the origin and checks that another Turn has not terminated the
-    /// chain while the process was down. It deliberately does not increment the
-    /// count a second time.
-    pub(crate) fn try_resume_execution(&self, origin_id: &str) -> Result<(), StopReason> {
+    /// The Turn has already been counted in `executed_turn_count`, so this
+    /// consumes the reservation restored for it, checks that another Turn has
+    /// not terminated the chain while the process was down, and marks the Turn
+    /// as running. It deliberately does not increment the count a second time.
+    pub(crate) fn try_resume_execution(
+        &self,
+        origin_id: &str,
+    ) -> Result<OriginExecution<'_>, StopReason> {
         let mut origins = self.origins.lock().expect("turn_tracker lock");
         self.prune_stale_locked(&mut origins);
-        let now = self.clock.now();
-        let state = origins.entry(origin_id.to_string()).or_insert(OriginState {
-            executed_turn_count: 0,
-            pending_reservations: 0,
-            terminal_reason: None,
-            last_touched: now,
-        });
-        state.last_touched = now;
+        let expires_at = self.next_expiry();
+        let state = origins
+            .entry(origin_id.to_string())
+            .or_insert_with(|| OriginState::new(expires_at));
+        state.expires_at = expires_at;
+        state.pending_reservations = state.pending_reservations.saturating_sub(1);
         if let Some(reason) = state.terminal_reason.clone() {
             return Err(reason);
         }
-        Ok(())
+        Ok(self.start_running(origin_id, state))
     }
 
     /// Records the reason a turn chain stopped for the given origin.
@@ -274,19 +326,12 @@ impl TurnTracker {
     pub(crate) fn set_terminal_reason(&self, origin_id: &str, reason: StopReason) {
         let mut origins = self.origins.lock().expect("turn_tracker lock");
         self.prune_stale_locked(&mut origins);
-        let now = self.clock.now();
-        origins
+        let expires_at = self.next_expiry();
+        let state = origins
             .entry(origin_id.to_string())
-            .and_modify(|s| {
-                s.terminal_reason = Some(reason.clone());
-                s.last_touched = now;
-            })
-            .or_insert(OriginState {
-                executed_turn_count: 0,
-                pending_reservations: 0,
-                terminal_reason: Some(reason),
-                last_touched: now,
-            });
+            .or_insert_with(|| OriginState::new(expires_at));
+        state.terminal_reason = Some(reason);
+        state.expires_at = expires_at;
     }
 
     /// Returns the terminal reason previously recorded for an origin, if any.
@@ -307,7 +352,7 @@ impl TurnTracker {
             .and_then(|s| s.terminal_reason.clone())
     }
 
-    /// Rehydrates per-origin execution counts and terminal reasons from a prior
+    /// Rehydrates per-origin turn counts and terminal reasons from a prior
     /// process.
     ///
     /// Called once at startup before the turn dispatcher begins, so a chain
@@ -315,29 +360,38 @@ impl TurnTracker {
     /// limit enforced instead of resetting to zero, and a chain that already
     /// terminated keeps its terminal stop reason so the dispatcher does not
     /// silently resume it. `accepted` / `input_committed` turns are not included
-    /// in the counts (see [`egopulse_storage::storage::Database::recover_origin_tracker`]);
+    /// in the executed counts (see [`egopulse_storage::storage::Database::recover_origin_tracker`]);
     /// the dispatcher re-executes them after startup and they increment the
     /// count live via `TurnTracker::try_begin_execution`. A `tools_completed`
     /// turn is already included because its Tool phase consumed an execution
     /// slot; [`TurnTracker::try_resume_execution`] therefore only reclaims it
-    /// without incrementing the count again.
+    /// without incrementing the count again. Turns the dispatcher will pick up
+    /// hold a reservation, so their origin is not evicted before they start.
+    ///
+    /// Each origin keeps the remainder of its TTL as of its last accepted turn.
     pub(crate) fn rehydrate_executed(&self, origins: &[RecoveredOrigin]) {
         if origins.is_empty() {
             return;
         }
         let mut map = self.origins.lock().expect("turn_tracker lock");
         let now = self.clock.now();
+        let wall_now = chrono::Utc::now();
         for recovered in origins {
+            // A timestamp in the future means the wall clock was set back since
+            // the turn was accepted; treat it as current activity.
+            let idle_for = (wall_now - recovered.last_accepted_at)
+                .to_std()
+                .unwrap_or(Duration::ZERO);
+            let Some(remaining_ttl) = ORIGIN_TTL.checked_sub(idle_for) else {
+                continue;
+            };
+            let expires_at = now + remaining_ttl;
             let state = map
                 .entry(recovered.origin_id.clone())
-                .or_insert(OriginState {
-                    executed_turn_count: 0,
-                    pending_reservations: 0,
-                    terminal_reason: None,
-                    last_touched: now,
-                });
+                .or_insert_with(|| OriginState::new(expires_at));
             state.executed_turn_count = recovered.executed_turn_count;
-            state.last_touched = now;
+            state.pending_reservations = recovered.pending_turn_count;
+            state.expires_at = expires_at;
             if let Some(reason_str) = &recovered.terminal_reason {
                 match reason_str.parse::<StopReason>() {
                     Ok(reason) => state.terminal_reason = Some(reason),
@@ -351,18 +405,17 @@ impl TurnTracker {
         }
     }
 
-    /// Removes origins whose `last_touched` is older than [`ORIGIN_TTL`].
+    /// Removes origins without activity for longer than [`ORIGIN_TTL`].
     ///
-    /// Active chains refresh `last_touched` on every operation and are never
-    /// evicted while progressing. Removed entries with a terminal reason or
-    /// non-zero count are logged so operators can distinguish a genuine stale
-    /// eviction from a still-active chain.
+    /// An origin with a running turn is kept however long the turn takes.
+    /// Reservations alone do not keep it, so one whose turn was cancelled
+    /// before it started is reclaimed here. Removed entries with a terminal
+    /// reason or non-zero count are logged so operators can distinguish a
+    /// genuine stale eviction from a still-active chain.
     fn prune_stale_locked(&self, origins: &mut HashMap<String, OriginState>) {
         let now = self.clock.now();
         origins.retain(|origin_id, state| {
-            let stale = now
-                .checked_duration_since(state.last_touched)
-                .is_some_and(|elapsed| elapsed > ORIGIN_TTL);
+            let stale = state.running_turns == 0 && now > state.expires_at;
             if stale && (state.executed_turn_count > 0 || state.terminal_reason.is_some()) {
                 tracing::debug!(
                     origin_id = %origin_id,
@@ -374,6 +427,22 @@ impl TurnTracker {
             !stale
         });
     }
+}
+
+/// Removes the idle origin that has been inactive the longest. Returns `false`
+/// when no origin is idle.
+fn evict_oldest_idle_origin(origins: &mut HashMap<String, OriginState>) -> bool {
+    let Some(oldest) = origins
+        .iter()
+        .filter(|(_, state)| state.is_idle())
+        .min_by_key(|(_, state)| state.expires_at)
+        .map(|(origin_id, _)| origin_id.clone())
+    else {
+        return false;
+    };
+    origins.remove(&oldest);
+    tracing::debug!(origin_id = %oldest, "evicted idle origin from full turn tracker");
+    true
 }
 
 impl Default for TurnTracker {
@@ -395,6 +464,8 @@ struct SchedulerInner {
     slots: HashMap<String, TurnSlot>,
     /// Total queued turns across all sessions (excludes the in-progress turn).
     global_queued: usize,
+    /// Whether a turn was turned away for capacity since the flag was last taken.
+    deferred: bool,
 }
 
 /// Per-session busy flag and input queue for ordered turn execution with
@@ -440,6 +511,7 @@ impl TurnScheduler {
             inner: Mutex::new(SchedulerInner {
                 slots: HashMap::new(),
                 global_queued: 0,
+                deferred: false,
             }),
             session_locks: SessionLocks::default(),
         }
@@ -514,10 +586,8 @@ impl TurnScheduler {
             .slots
             .get(&session_key)
             .is_some_and(|s| s.queue.len() >= MAX_QUEUED_TURNS_PER_SESSION);
-        if session_full {
-            return ScheduleResult::DeferredCapacity;
-        }
-        if inner.global_queued >= MAX_GLOBAL_QUEUED_TURNS {
+        if session_full || inner.global_queued >= MAX_GLOBAL_QUEUED_TURNS {
+            inner.deferred = true;
             return ScheduleResult::DeferredCapacity;
         }
 
@@ -552,6 +622,15 @@ impl TurnScheduler {
         }
         inner.slots.remove(session_key);
         None
+    }
+
+    /// Reports whether a turn was deferred for capacity since the last call.
+    ///
+    /// Called after capacity frees, so the dispatcher is woken only when a
+    /// deferred turn may now fit.
+    pub(crate) fn take_deferred(&self) -> bool {
+        let mut inner = self.inner.lock().expect("turn_scheduler lock");
+        std::mem::take(&mut inner.deferred)
     }
 }
 
@@ -590,6 +669,17 @@ mod tests {
                 .get(origin_id)
                 .map(|state| state.executed_turn_count)
                 .unwrap_or(0)
+        }
+
+        /// Runs one turn of `origin_id` to completion and returns the executed
+        /// count.
+        fn execute_turn(&self, origin_id: &str) -> Result<usize, StopReason> {
+            drop(self.begin(origin_id)?);
+            Ok(self.executed_count(origin_id))
+        }
+
+        fn begin(&self, origin_id: &str) -> Result<OriginExecution<'_>, StopReason> {
+            self.try_begin_execution(origin_id, 0, "agent_a", &["agent_a"])
         }
 
         fn new_with_clock(clock: Arc<dyn Clock>) -> Self {
@@ -791,7 +881,7 @@ mod tests {
 
     #[test]
     fn turn_scheduler_dedups_identical_turn_id_as_no_op() {
-        // The dispatcher re-scans the DB every 5s; without dedup the same
+        // The dispatcher re-scans the DB periodically; without dedup the same
         // turn would be enqueued repeatedly. The scheduler treats a repeat
         // submission as an idempotent no-op.
         let scheduler = TurnScheduler::new();
@@ -842,40 +932,22 @@ mod tests {
     fn turn_tracker_increments_per_origin() {
         let tracker = TurnTracker::new();
         tracker.reserve("orig-1").unwrap();
-        assert_eq!(
-            tracker.try_begin_execution("orig-1", 0, "agent_a", &["agent_a"]),
-            Ok(1)
-        );
+        assert_eq!(tracker.execute_turn("orig-1"), Ok(1));
         tracker.reserve("orig-1").unwrap();
-        assert_eq!(
-            tracker.try_begin_execution("orig-1", 0, "agent_a", &["agent_a"]),
-            Ok(2)
-        );
+        assert_eq!(tracker.execute_turn("orig-1"), Ok(2));
         tracker.reserve("orig-1").unwrap();
-        assert_eq!(
-            tracker.try_begin_execution("orig-1", 0, "agent_a", &["agent_a"]),
-            Ok(3)
-        );
+        assert_eq!(tracker.execute_turn("orig-1"), Ok(3));
     }
 
     #[test]
     fn turn_tracker_different_origins_independent() {
         let tracker = TurnTracker::new();
         tracker.reserve("orig-1").unwrap();
-        assert_eq!(
-            tracker.try_begin_execution("orig-1", 0, "agent_a", &["agent_a"]),
-            Ok(1)
-        );
+        assert_eq!(tracker.execute_turn("orig-1"), Ok(1));
         tracker.reserve("orig-1").unwrap();
-        assert_eq!(
-            tracker.try_begin_execution("orig-1", 0, "agent_a", &["agent_a"]),
-            Ok(2)
-        );
+        assert_eq!(tracker.execute_turn("orig-1"), Ok(2));
         tracker.reserve("orig-2").unwrap();
-        assert_eq!(
-            tracker.try_begin_execution("orig-2", 0, "agent_a", &["agent_a"]),
-            Ok(1)
-        );
+        assert_eq!(tracker.execute_turn("orig-2"), Ok(1));
     }
 
     #[test]
@@ -896,7 +968,7 @@ mod tests {
         tracker.reserve("orig-2").unwrap();
         tracker.set_terminal_reason("orig-2", StopReason::TurnCountExceeded);
         assert_eq!(
-            tracker.try_begin_execution("orig-2", 0, "agent_a", &["agent_a"]),
+            tracker.execute_turn("orig-2"),
             Err(StopReason::TurnCountExceeded)
         );
     }
@@ -906,16 +978,13 @@ mod tests {
         // Arrange
         let tracker = TurnTracker::new();
         tracker.reserve("orig-1").unwrap();
-        assert_eq!(
-            tracker.try_begin_execution("orig-1", 0, "agent_a", &["agent_a"]),
-            Ok(1)
-        );
+        assert_eq!(tracker.execute_turn("orig-1"), Ok(1));
 
         // Act
         let result = tracker.try_resume_execution("orig-1");
 
         // Assert
-        assert_eq!(result, Ok(()));
+        assert!(result.is_ok());
         assert_eq!(tracker.executed_count("orig-1"), 1);
     }
 
@@ -925,29 +994,20 @@ mod tests {
         let tracker = TurnTracker::new_with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
 
         assert_eq!(tracker.reserve("stale"), Ok(()));
-        assert_eq!(
-            tracker.try_begin_execution("stale", 0, "agent_a", &["agent_a"]),
-            Ok(1)
-        );
+        assert_eq!(tracker.execute_turn("stale"), Ok(1));
         assert_eq!(tracker.tracked_len(), 1);
 
         // Just under TTL: still retained.
         clock.advance(ORIGIN_TTL - Duration::from_secs(1));
         assert_eq!(tracker.reserve("fresh"), Ok(()));
-        assert_eq!(
-            tracker.try_begin_execution("fresh", 0, "agent_a", &["agent_a"]),
-            Ok(1)
-        );
+        assert_eq!(tracker.execute_turn("fresh"), Ok(1));
         assert_eq!(tracker.tracked_len(), 2);
 
         // Past TTL for "stale": pruned on the next operation. "fresh" is
         // retained and its count keeps climbing.
         clock.advance(Duration::from_secs(2));
         assert_eq!(tracker.reserve("fresh"), Ok(()));
-        assert_eq!(
-            tracker.try_begin_execution("fresh", 0, "agent_a", &["agent_a"]),
-            Ok(2)
-        );
+        assert_eq!(tracker.execute_turn("fresh"), Ok(2));
         assert_eq!(tracker.tracked_len(), 1);
         // "stale" was evicted, so re-reserving starts fresh.
         assert_eq!(tracker.reserve("stale"), Ok(()));
@@ -992,15 +1052,12 @@ mod tests {
         assert_eq!(tracker.executed_count("orig-1"), 0);
         // The first 12 turns begin executing without tripping the limit.
         for executed in 1..=12 {
-            assert_eq!(
-                tracker.try_begin_execution("orig-1", 0, "agent_a", &["agent_a"]),
-                Ok(executed)
-            );
+            assert_eq!(tracker.execute_turn("orig-1"), Ok(executed));
         }
         // The 13th is rejected before it executes, and the executed count stays
         // at 12 — the hard limit is never exceeded.
         assert_eq!(
-            tracker.try_begin_execution("orig-1", 0, "agent_a", &["agent_a"]),
+            tracker.execute_turn("orig-1"),
             Err(StopReason::TurnCountExceeded)
         );
         assert_eq!(tracker.executed_count("orig-1"), 12);
@@ -1012,9 +1069,7 @@ mod tests {
         // Reserve and execute 11 turns so the next is the 12th (last allowed).
         for _ in 0..11 {
             tracker.reserve("orig-1").unwrap();
-            tracker
-                .try_begin_execution("orig-1", 0, "agent_a", &["agent_a"])
-                .unwrap();
+            tracker.execute_turn("orig-1").unwrap();
         }
         // Two more turns reserved for the same origin; both contend for the
         // single remaining slot (the 12th).
@@ -1028,7 +1083,7 @@ mod tests {
             let barrier = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
-                tracker.try_begin_execution("orig-1", 0, "agent_a", &["agent_a"])
+                tracker.execute_turn("orig-1")
             }));
         }
         let h1 = handles.remove(0);
@@ -1104,11 +1159,15 @@ mod tests {
             RecoveredOrigin {
                 origin_id: "ORIG1".to_string(),
                 executed_turn_count: 3,
+                pending_turn_count: 0,
+                last_accepted_at: chrono::Utc::now(),
                 terminal_reason: None,
             },
             RecoveredOrigin {
                 origin_id: "ORIG2".to_string(),
                 executed_turn_count: 1,
+                pending_turn_count: 0,
+                last_accepted_at: chrono::Utc::now(),
                 terminal_reason: None,
             },
         ];
@@ -1126,6 +1185,8 @@ mod tests {
         let origins = vec![RecoveredOrigin {
             origin_id: "ORIG1".to_string(),
             executed_turn_count: 2,
+            pending_turn_count: 0,
+            last_accepted_at: chrono::Utc::now(),
             terminal_reason: Some("turn_count_exceeded".to_string()),
         }];
         tracker.rehydrate_executed(&origins);
@@ -1138,5 +1199,128 @@ mod tests {
             Some(StopReason::TurnCountExceeded),
             "terminal reason must be rehydrated from durable state"
         );
+    }
+
+    fn recovered_origin(
+        origin_id: &str,
+        pending_turn_count: usize,
+        idle_for: chrono::Duration,
+    ) -> RecoveredOrigin {
+        RecoveredOrigin {
+            origin_id: origin_id.to_string(),
+            executed_turn_count: 3,
+            pending_turn_count,
+            last_accepted_at: chrono::Utc::now() - idle_for,
+            terminal_reason: None,
+        }
+    }
+
+    #[test]
+    fn rehydrated_origin_expires_ttl_after_its_last_accepted_turn() {
+        // Arrange
+        let clock = MockClock::new();
+        let tracker = TurnTracker::new_with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        tracker.rehydrate_executed(&[
+            recovered_origin("old", 0, chrono::Duration::hours(23)),
+            recovered_origin("recent", 0, chrono::Duration::hours(1)),
+        ]);
+
+        // Act: pass the remaining hour of "old" only.
+        clock.advance(Duration::from_secs(2 * 60 * 60));
+        tracker.reserve("other").unwrap();
+
+        // Assert
+        assert_eq!(tracker.executed_count("old"), 0);
+        assert_eq!(tracker.executed_count("recent"), 3);
+    }
+
+    /// Fills the tracker up to `free` slots below capacity with origins that
+    /// hold a reservation.
+    fn fill_with_reserved_origins(tracker: &TurnTracker, free: usize) {
+        for i in 0..MAX_TRACKED_ORIGINS - free {
+            tracker.reserve(&format!("reserved-{i}")).expect("reserve");
+        }
+    }
+
+    #[test]
+    fn full_tracker_evicts_the_oldest_idle_origin() {
+        // Arrange
+        let clock = MockClock::new();
+        let tracker = TurnTracker::new_with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        for origin_id in ["oldest", "newer"] {
+            tracker.execute_turn(origin_id).expect("execute");
+            clock.advance(Duration::from_secs(1));
+        }
+        fill_with_reserved_origins(&tracker, 2);
+
+        // Act
+        let result = tracker.reserve("new");
+
+        // Assert
+        assert_eq!(result, Ok(()));
+        assert_eq!(tracker.executed_count("oldest"), 0);
+        assert_eq!(tracker.executed_count("newer"), 1);
+        assert_eq!(tracker.tracked_len(), MAX_TRACKED_ORIGINS);
+    }
+
+    #[test]
+    fn full_tracker_keeps_running_waiting_and_terminated_origins() {
+        // Arrange: a running origin, a terminated one, and one whose queued
+        // turn was restored after a restart; the rest hold live reservations.
+        let tracker = TurnTracker::new();
+        let execution = tracker.begin("running").expect("begin");
+        tracker.set_terminal_reason("terminated", StopReason::LlmFailure);
+        tracker.rehydrate_executed(&[recovered_origin("restored", 1, chrono::Duration::zero())]);
+        fill_with_reserved_origins(&tracker, 3);
+
+        // Act
+        let while_running = tracker.reserve("new");
+        drop(execution);
+        let after_completion = tracker.reserve("new");
+
+        // Assert
+        assert_eq!(while_running, Err(RejectReason::OriginTrackerFull));
+        assert_eq!(after_completion, Ok(()));
+        assert_eq!(tracker.executed_count("running"), 0);
+        assert_eq!(tracker.executed_count("restored"), 3);
+        assert_eq!(
+            tracker.terminal_reason("terminated"),
+            Some(StopReason::LlmFailure)
+        );
+    }
+
+    #[test]
+    fn resumed_turn_consumes_its_restored_reservation() {
+        // Arrange
+        let tracker = TurnTracker::new();
+        tracker.rehydrate_executed(&[recovered_origin("resumed", 1, chrono::Duration::zero())]);
+        fill_with_reserved_origins(&tracker, 1);
+
+        // Act
+        drop(tracker.try_resume_execution("resumed").expect("resume"));
+
+        // Assert: nothing holds the origin any more, so it can make room.
+        assert_eq!(tracker.reserve("new"), Ok(()));
+    }
+
+    #[test]
+    fn ttl_keeps_a_running_origin_and_restarts_when_it_finishes() {
+        // Arrange
+        let clock = MockClock::new();
+        let tracker = TurnTracker::new_with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+        let execution = tracker.begin("long").expect("begin");
+
+        // Act
+        clock.advance(ORIGIN_TTL * 2);
+        tracker.reserve("other").unwrap();
+        let count_while_running = tracker.executed_count("long");
+        drop(execution);
+        clock.advance(ORIGIN_TTL - Duration::from_secs(1));
+        tracker.reserve("other").unwrap();
+        let count_after_completion = tracker.executed_count("long");
+
+        // Assert
+        assert_eq!(count_while_running, 1);
+        assert_eq!(count_after_completion, 1);
     }
 }

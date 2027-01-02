@@ -4526,7 +4526,7 @@ fn speech_config_rejects_invalid_sections() {
             "plain file name",
         ),
         (
-            "speech:\n  tts:\n    max_chunk_chars: 2001\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string(),
+            "speech:\n  tts:\n    max_chunk_chars: 4097\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string(),
             "max_chunk_chars",
         ),
         (

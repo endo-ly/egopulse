@@ -348,11 +348,6 @@
   mask-image: linear-gradient(to bottom, black 70%, transparent);
 }
 
-.doc-card-fold {
-  justify-self: start;
-  font-size: var(--text-sm);
-}
-
 .doc-card-raw {
   margin: 0;
   padding: var(--space-md);

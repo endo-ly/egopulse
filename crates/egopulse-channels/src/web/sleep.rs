@@ -16,8 +16,8 @@ use egopulse_storage::storage::{
 
 use super::agents::resolved_agent_id;
 use super::{
-    ApiResult, DEFAULT_RUN_LIMIT, MAX_RUN_LIMIT, WebState, bad_request, internal_error, not_found,
-    parse_before, parse_statuses,
+    ApiResult, WebState, bad_request, clamp_run_limit, internal_error, not_found, parse_before,
+    parse_statuses,
 };
 
 #[derive(Deserialize)]
@@ -54,7 +54,7 @@ pub(super) async fn list_sleep_runs(
 ) -> ApiResult {
     let statuses = parse_statuses::<SleepRunStatus>(query.status.as_deref())?;
     let before = parse_before(query.before.as_deref())?;
-    let limit = query.limit.unwrap_or(DEFAULT_RUN_LIMIT).min(MAX_RUN_LIMIT);
+    let limit = clamp_run_limit(query.limit);
     let db = Arc::clone(&state.turn.db);
     let agent_id = query.agent_id;
 

@@ -167,7 +167,7 @@ POST /api/send_stream
 GET /api/stream?run_id=<uuid>&last_event_id=0
 ```
 
-`Content-Type: text/event-stream`。`run_id` は必須、`last_event_id` は再接続時に指定する（保持上限 512 イベント・5 分 TTL）。
+`Content-Type: text/event-stream`。`run_id` は必須、`last_event_id` は再接続時に指定する（保持上限 2048 イベント・5 分 TTL）。
 
 | イベント | 説明 |
 |---|---|
@@ -228,7 +228,7 @@ POST /api/sessions/{chat_id}/messages/{message_id}/speech
 }
 ```
 
-`ready` は合成済みかを示す。計画の有効期間は 15 分で、多数の計画を作ると古いものから早く失効する。
+`ready` は合成済みかを示す。計画の有効期間は 15 分で、チャンクを取得するたびに延長される。多数の計画を作ると、最後の利用が古いものから早く失効する。
 
 #### チャンクの取得
 
@@ -259,7 +259,7 @@ GET /api/speech/plans/{plan_id}/chunks/{index}
 
 ## 3. WebSocket
 
-`WS /ws`。最大接続数 `64`、最大メッセージサイズ `64KB`、Origin 検証あり。JSON-RPC 風の双方向メッセージングを行う。
+`WS /ws`。最大接続数 `64`、最大フレームサイズ `2 MiB`、本文（`message`）は最大 `512 KiB`。Origin 検証あり。JSON-RPC 風の双方向メッセージングを行う。
 
 ### ハンドシェイクと認証
 
@@ -326,7 +326,7 @@ GET /api/speech/plans/{plan_id}/chunks/{index}
 { "type": "req", "id": "3", "method": "run.subscribe", "params": { "runId": "uuid", "lastSeq": 12 } }
 ```
 
-成功応答は `{ "runId", "replayed", "replayTruncated", "done" }`。バッファは最大 512 イベント・完了後 5 分 TTL。
+成功応答は `{ "runId", "replayed", "replayTruncated", "done" }`。バッファは最大 2048 イベント・完了後 5 分 TTL。
 
 - 同一接続で既に配信中の run は二重転送を避けるため `replayed: 0`。
 - `replayTruncated: true`（バッファ退避による欠落あり）のときは、該当 run の live 表示を破棄して履歴から再構築しつつ live 購読を継続する。
@@ -429,7 +429,7 @@ Run 一覧（`GET /api/sleep/runs` / `GET /api/pulse/runs`）は共通のカー�
 | `agent_id` | 必須 | — | エージェント ID |
 | `status` | 任意 | すべて | カンマ区切り。未知値は `400`（`invalid_status`） |
 | `before` | 任意 | — | 前ページ末尾の `{started_at}\|{id}`。同時刻の run を取りこぼさずに遡れる。パース不可は `400`（`invalid_before`） |
-| `limit` | 任意 | `20` | 最大 `200` |
+| `limit` | 任意 | `20` | `1`〜`200` に丸める |
 
 `runs` は `started_at` 降順・`id` 降順、`has_more` は古いページの有無を示す。
 
@@ -510,7 +510,7 @@ GET /api/config
 | `general` | `object` | 既定 agent / provider / model、timezone、履歴・compaction、`log_level`、`state_root`、`defaults` |
 | `agents` | `array` | `id`, `label`, `is_default`, `provider`, `model`, `reasoning_effort`, `discord_bot`, `telegram_bot`, `effective`, `profiles`, `voice`, `available_voice_files` |
 | `providers` | `array` | `id`, `label`, `base_url`, `default_model`, `models`, `api_key`（秘密の状態）, `api_key_optional`, `header_names`, `used_by` |
-| `speech` | `object` | `tts`: `enabled`, `default_provider`, `max_concurrency`, `max_chunk_chars`, `cache_max_bytes`, `providers`（ID 昇順）, `defaults`, `audio_formats` |
+| `speech` | `object` | `tts`: `enabled`, `default_provider`, `max_concurrency`, `max_chunk_chars`, `cache_max_bytes`, `providers`（ID 昇順）, `defaults`, `audio_formats`, `limits`（設定できる値の上下限） |
 | `channels` | `object` | `web` / `discord` / `telegram` / `voice`（Bot と許可チャネルの各設定。token は秘密の状態） |
 | `sleep` | `object` | `sleep_batch` の各値と `effective`（解決後の provider / model） |
 | `pulse` | `object` | `tick_interval`, `default_tick_interval`（Duration 文字列） |
@@ -643,7 +643,7 @@ Authorization: Bearer <channels.web.auth_token>
 | フィールド | 型 | 説明 |
 |---|---|---|
 | `metrics` | `object` | メトリクス名 → `[{labels, value}]` |
-| `recent_turns` | `array` | 直近 100 件（新しい順）。要素: `trace_id`, `agent_id`, `channel`, `started_at`, `duration_secs`, `ok` |
+| `recent_turns` | `array` | 直近 100 件（古い順）。要素: `trace_id`, `agent_id`, `channel`, `started_at`, `duration_secs`, `ok` |
 | `recent_errors` | `array` | 直近 100 件。要素: `at`, `trace_id`, `error_kind`, `agent_id`, `channel`, `summary` |
 
 `metrics` に含まれる主要メトリクス:

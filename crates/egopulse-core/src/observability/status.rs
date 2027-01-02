@@ -12,10 +12,10 @@ use std::sync::RwLock;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-/// Default capacity for the recent-errors ring buffer.
-const DEFAULT_ERROR_CAPACITY: usize = 100;
-/// Default capacity for the recent-turns ring buffer.
-const DEFAULT_TURN_CAPACITY: usize = 100;
+/// Capacity of the recent-errors ring buffer.
+const RECENT_ERRORS_CAPACITY: usize = 100;
+/// Capacity of the recent-turns ring buffer.
+const RECENT_TURNS_CAPACITY: usize = 100;
 
 // ---------------------------------------------------------------------------
 // Public (crate) types
@@ -130,9 +130,7 @@ struct RuntimeStatusInner {
     owned_task_count: usize,
     channels: HashMap<String, ChannelHealth>,
     recent_errors: VecDeque<AuditError>,
-    error_capacity: usize,
     recent_turns: VecDeque<TurnRecord>,
-    turn_capacity: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -158,9 +156,7 @@ impl RuntimeStatus {
                 owned_task_count: 0,
                 channels: HashMap::new(),
                 recent_errors: VecDeque::new(),
-                error_capacity: DEFAULT_ERROR_CAPACITY,
                 recent_turns: VecDeque::new(),
-                turn_capacity: DEFAULT_TURN_CAPACITY,
             }),
         }
     }
@@ -254,7 +250,7 @@ impl RuntimeStatus {
             channel: channel.to_string(),
             summary: summary.to_string(),
         };
-        if guard.recent_errors.len() >= guard.error_capacity {
+        if guard.recent_errors.len() >= RECENT_ERRORS_CAPACITY {
             guard.recent_errors.pop_front();
         }
         guard.recent_errors.push_back(entry);
@@ -306,7 +302,7 @@ impl RuntimeStatus {
             duration_secs,
             ok,
         };
-        if guard.recent_turns.len() >= guard.turn_capacity {
+        if guard.recent_turns.len() >= RECENT_TURNS_CAPACITY {
             guard.recent_turns.pop_front();
         }
         guard.recent_turns.push_back(entry);

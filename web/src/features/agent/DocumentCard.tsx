@@ -95,7 +95,7 @@ export function DocumentCard({
           )}
           {foldable && (
             <TextLink
-              className="doc-card-fold"
+              className="fold-toggle"
               aria-expanded={expanded}
               onClick={() => setExpanded((value) => !value)}
             >

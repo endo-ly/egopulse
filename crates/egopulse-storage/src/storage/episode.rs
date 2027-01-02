@@ -12,6 +12,12 @@ use super::{
 
 use super::chat::row_to_stored_message;
 
+/// Weakest accepted ripple strength of an episode event.
+pub const MIN_RIPPLE: i64 = 1;
+
+/// Strongest accepted ripple strength of an episode event.
+pub const MAX_RIPPLE: i64 = 5;
+
 pub(super) const EPISODE_EVENT_COLUMNS: &str = "id, agent_id, experienced_at, encoded_at, kind, title, body_md, \
      ripple_strength, certainty, sleep_run_id, source_refs_json, created_at, updated_at, \
      recall_count, last_recalled_at";

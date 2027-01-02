@@ -29,13 +29,13 @@ const MAX_REQUEST_DURATION: Duration = crate::llm::REQUEST_TIMEOUT.saturating_mu
 /// the same limit again, so the request fails instead of sleeping and retrying
 /// too soon. The bound also keeps an unattended batch from being parked for an
 /// arbitrary span by a single header.
-const MAX_RETRY_AFTER_SECS: u64 = 120;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
 
 /// Sends one request and converts a shared retry failure for the step.
 ///
 /// Retryable failures are network errors/timeouts (before or during the
 /// response body) and 429/5xx responses (`LlmError::is_retryable`). A
-/// `Retry-After` longer than [`MAX_RETRY_AFTER_SECS`] ends the request instead
+/// `Retry-After` longer than [`MAX_RETRY_AFTER`] ends the request instead
 /// of retrying early. Every attempt and wait shares [`MAX_REQUEST_DURATION`],
 /// so a request that keeps failing cannot occupy the scheduler indefinitely.
 /// When the budget is exhausted, or the failure is deterministic, the error is
@@ -48,7 +48,7 @@ pub(super) async fn send(
     step: &'static str,
 ) -> Result<MessagesResponse, SleepBatchError> {
     let policy = RetryPolicy {
-        max_retry_after: Some(Duration::from_secs(MAX_RETRY_AFTER_SECS)),
+        max_retry_after: Some(MAX_RETRY_AFTER),
         ..RetryPolicy::new(tokio::time::Instant::now() + MAX_REQUEST_DURATION)
     };
     let provider_name = provider.provider_name();
@@ -88,7 +88,7 @@ pub(super) async fn send(
                 provider = provider_name,
                 max_attempts = MAX_ATTEMPTS,
                 retry_after_secs = error.retry_after_secs(),
-                max_retry_after_secs = MAX_RETRY_AFTER_SECS,
+                max_retry_after_secs = MAX_RETRY_AFTER.as_secs(),
                 error = %error,
                 "sleep LLM request asked to wait beyond the retry cap; giving up"
             );

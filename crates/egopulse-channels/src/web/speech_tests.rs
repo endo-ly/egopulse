@@ -407,15 +407,6 @@ async fn eventually<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
-/// Whether `pid` is still executing; a killed, unreaped process is not.
-#[cfg(target_os = "linux")]
-fn is_running(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-        stat.rsplit_once(") ")
-            .is_some_and(|(_, rest)| !rest.starts_with('Z'))
-    })
-}
-
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn disconnecting_the_client_stops_the_synthesis() {
@@ -443,14 +434,14 @@ async fn disconnecting_the_client_stops_the_synthesis() {
         std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok()
     })
     .await;
-    assert!(is_running(pid));
+    assert!(egopulse_runtime::test_support::process_running(pid));
 
     // Act
     drop(client);
 
     // Assert: well before the provider timeout.
     eventually("the engine to be killed", || {
-        (!is_running(pid)).then_some(())
+        (!egopulse_runtime::test_support::process_running(pid)).then_some(())
     })
     .await;
     server.abort();
@@ -835,6 +826,11 @@ async fn speech_can_be_turned_off_and_on_again() {
             "audio_formats": [
                 "wav", "mp3", "ogg", "oga", "opus", "m4a", "aac", "flac", "webm",
             ],
+            "limits": {
+                "max_concurrency": { "min": 1, "max": 32 },
+                "max_chunk_chars": { "min": 20, "max": 4096 },
+                "cache_max_bytes": { "min": 1_048_576 },
+            },
         })
     );
     assert_eq!(

@@ -22,6 +22,14 @@ pub(crate) use self::update::run_update;
 
 const SERVICE_NAME: &str = "egopulse.service";
 
+/// How long systemd waits before it starts a service that exited again.
+const RESTART_DELAY: Duration = Duration::from_secs(10);
+
+/// How long systemd lets the service stop before killing it, which would orphan
+/// its speech and MCP processes. It exceeds the worst case of about 57s: turns
+/// 30s, tasks 15s, speech 1s, MCP 6s, and blocking calls 5s.
+const STOP_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum GatewayAction {
     /// Install and enable the systemd service
@@ -159,6 +167,15 @@ async fn show_status(service: &UserService, json: bool) -> Result<(), GatewayErr
     Ok(())
 }
 
+// An observation shorter than one poll, or longer than the timeout, could never
+// be made.
+const _: () = {
+    assert!(
+        UserService::START_POLL_INTERVAL.as_millis() <= UserService::START_OBSERVATION.as_millis()
+    );
+    assert!(UserService::START_OBSERVATION.as_millis() <= UserService::START_TIMEOUT.as_millis());
+};
+
 // ---------------------------------------------------------------------------
 // systemd user service
 // ---------------------------------------------------------------------------
@@ -173,7 +190,8 @@ struct UserService {
 impl UserService {
     /// How long the service must stay active to count as started.
     const START_OBSERVATION: Duration = Duration::from_secs(2);
-    const START_TIMEOUT: Duration = Duration::from_secs(10);
+    /// A longer wait would judge the next attempt of a service that crashed.
+    const START_TIMEOUT: Duration = RESTART_DELAY;
     const START_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
     /// Reaches the user's systemd instance, enabling lingering when the user has
@@ -410,12 +428,15 @@ WorkingDirectory={working_dir}
 ExecStart={exe} run
 {rendered_env}\
 Restart=always
-RestartSec=10
+RestartSec={restart_delay}
+TimeoutStopSec={stop_timeout}
 KillMode=process
 
 [Install]
 WantedBy=default.target
-"
+",
+        restart_delay = RESTART_DELAY.as_secs(),
+        stop_timeout = STOP_TIMEOUT.as_secs(),
     )
 }
 
@@ -1074,6 +1095,7 @@ Environment=HOME=/home/user
 Environment=PATH="/home/my tools:/usr/bin"
 Restart=always
 RestartSec=10
+TimeoutStopSec=60
 KillMode=process
 
 [Install]

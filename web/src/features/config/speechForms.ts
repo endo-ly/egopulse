@@ -25,9 +25,11 @@ export function speechProviderCard(id: string): string {
 /** The global speech settings. Turning speech off removes the whole block. */
 export function speechTarget(config: RuntimeConfig): EditTarget {
   const tts = config.speech.tts;
+  const { limits } = tts;
   const users = tts.providers.filter((provider) => provider.used_by.length > 0);
   const enabled = (draft: FormValues) => draft.enabled === true;
   const count = tts.providers.length;
+  const minCacheMib = Math.ceil(limits.cache_max_bytes.min / MIB);
   return {
     target: { kind: "speech" },
     values: {
@@ -64,17 +66,24 @@ export function speechTarget(config: RuntimeConfig): EditTarget {
         options: () => tts.providers.map((provider) => ({ value: provider.id, label: provider.id })),
         hint: "Used by voices that do not name a provider.",
       },
-      { key: "max_concurrency", label: "Parallel syntheses", kind: "number", min: 1, max: 32, visible: enabled },
+      {
+        key: "max_concurrency",
+        label: "Parallel syntheses",
+        kind: "number",
+        min: limits.max_concurrency.min,
+        max: limits.max_concurrency.max,
+        visible: enabled,
+      },
       {
         key: "max_chunk_chars",
         label: "Chunk length",
         kind: "number",
-        min: 20,
-        max: 2000,
+        min: limits.max_chunk_chars.min,
+        max: limits.max_chunk_chars.max,
         visible: enabled,
         hint: "Characters synthesized at a time.",
       },
-      { key: "cache_max_mib", label: "Audio cache (MiB)", kind: "number", min: 1, visible: enabled },
+      { key: "cache_max_mib", label: "Audio cache (MiB)", kind: "number", min: minCacheMib, visible: enabled },
     ],
     toPatch: speechSettingsPatch,
   };

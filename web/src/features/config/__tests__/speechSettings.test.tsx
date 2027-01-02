@@ -132,7 +132,7 @@ describe("speech settings", () => {
 
   it.each([
     ["Chunk length", "19", "At least 20"],
-    ["Chunk length", "2001", "At most 2000"],
+    ["Chunk length", "4097", "At most 4096"],
     ["Parallel syntheses", "1.5", "Enter a whole number"],
   ])("rejects_%s_of_%s", async (label, value, message) => {
     // Arrange
@@ -144,6 +144,32 @@ describe("speech settings", () => {
 
     // Assert
     expect(form.getByText(message)).toBeTruthy();
+    expect(saveButton().disabled).toBe(true);
+  });
+
+  it("uses_the_limits_reported_by_the_api", async () => {
+    // Arrange
+    const config = speechConfig([]);
+    config.speech.tts.max_concurrency = 2;
+    config.speech.tts.max_chunk_chars = 10;
+    config.speech.tts.cache_max_bytes = 2 * 1024 * 1024;
+    config.speech.tts.limits = {
+      max_concurrency: { min: 2, max: 4 },
+      max_chunk_chars: { min: 10, max: 12 },
+      cache_max_bytes: { min: 2 * 1024 * 1024 },
+    };
+    await renderConfig(config);
+    const form = edit(/^Text to speech$/);
+
+    // Act
+    type(form.getByLabelText("Parallel syntheses"), "5");
+    type(form.getByLabelText("Chunk length"), "13");
+    type(form.getByLabelText("Audio cache (MiB)"), "1");
+
+    // Assert
+    expect(form.getByText("At most 4")).toBeTruthy();
+    expect(form.getByText("At most 12")).toBeTruthy();
+    expect(form.getByText("At least 2")).toBeTruthy();
     expect(saveButton().disabled).toBe(true);
   });
 

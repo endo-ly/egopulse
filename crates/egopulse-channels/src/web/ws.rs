@@ -58,7 +58,8 @@ const MAX_WS_FRAME_BYTES: usize = 2 * 1024 * 1024;
 /// Time an unauthenticated connection may stay open, counted from the upgrade.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Outbound frames queued per connection before senders wait for the client.
-/// Holds a full run replay (`RUN_HISTORY_LIMIT`).
+/// Sized independently of the run replay buffer so a slow client cannot make
+/// the queue grow with replay retention.
 const WS_OUTBOUND_CAPACITY: usize = 512;
 /// Time the client may take to accept one frame before it is disconnected.
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);

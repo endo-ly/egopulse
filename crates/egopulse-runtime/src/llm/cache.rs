@@ -6,57 +6,44 @@
 //! active conversations. The HTTP connection pool is shared between providers,
 //! so the cap bounds bookkeeping rather than sockets.
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use super::LlmProvider;
+use crate::lru::LruCache;
 
 /// Providers kept alive at once.
-pub const PROVIDER_CACHE_CAP: usize = 128;
+const PROVIDER_CACHE_CAP: usize = 128;
 
-/// Insertion-ordered cache that drops its oldest provider when full.
-#[derive(Default)]
+/// Bounded cache that evicts its least recently used provider when full.
 pub struct ProviderCache {
-    entries: HashMap<u64, Arc<dyn LlmProvider>>,
-    order: VecDeque<u64>,
-    cap: usize,
+    entries: LruCache<u64, Arc<dyn LlmProvider>>,
+}
+
+impl Default for ProviderCache {
+    fn default() -> Self {
+        Self::new(PROVIDER_CACHE_CAP)
+    }
 }
 
 impl ProviderCache {
-    pub fn new(cap: usize) -> Self {
+    fn new(cap: usize) -> Self {
         Self {
-            cap,
-            ..Self::default()
+            entries: LruCache::new(cap),
         }
     }
 
-    pub(crate) fn get(&self, key: u64) -> Option<Arc<dyn LlmProvider>> {
+    pub(crate) fn get(&mut self, key: u64) -> Option<Arc<dyn LlmProvider>> {
         self.entries.get(&key).cloned()
     }
 
     pub(crate) fn insert(&mut self, key: u64, provider: Arc<dyn LlmProvider>) {
-        if self.entries.insert(key, provider).is_none() {
-            self.order.push_back(key);
-        }
-        while self.entries.len() > self.cap {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
-            tracing::debug!(
-                providers = self.len(),
-                cap = self.cap,
-                "evicted cached llm provider"
-            );
+        if self.entries.insert(key, provider).is_some() {
+            tracing::debug!(providers = self.len(), "evicted cached llm provider");
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 }
 
@@ -122,19 +109,20 @@ mod tests {
     }
 
     #[test]
-    fn drops_the_oldest_provider_when_full() {
+    fn drops_the_least_recently_used_provider_when_full() {
         // Arrange
         let mut cache = ProviderCache::new(2);
-
-        // Act
         cache.insert(1, provider("one"));
         cache.insert(2, provider("two"));
+        assert!(cache.get(1).is_some());
+
+        // Act
         cache.insert(3, provider("three"));
 
-        // Assert
+        // Assert: the accessed provider survives while the untouched one is evicted.
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(1).is_none());
-        assert!(cache.get(2).is_some());
+        assert!(cache.get(1).is_some());
+        assert!(cache.get(2).is_none());
         assert!(cache.get(3).is_some());
     }
 

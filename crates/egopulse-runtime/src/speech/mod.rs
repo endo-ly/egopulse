@@ -8,5 +8,4 @@ mod service;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub(crate) use process::{STDERR_TAIL_BYTES, read_stderr_tail};
 pub use service::{SpeechPlan, SpeechPlanChunk, SpeechService};

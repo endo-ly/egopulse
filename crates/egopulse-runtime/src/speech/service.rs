@@ -37,6 +37,8 @@ use egopulse_core::ports::speech::{
 use egopulse_core::speech::text::{speakable_text, split_for_tts};
 use egopulse_core::speech::wav::concat_wav_chunks;
 
+use crate::lru::LruCache;
+
 use super::cache_key::{cache_key, provider_fingerprint};
 use super::plan::{PlanChunk, PlanTable, SpeechPlanRecord};
 use super::providers;
@@ -46,6 +48,8 @@ pub(crate) type SynthesizerFactory =
 
 /// Upper bound on remembered voice-file hashes.
 const VOICE_HASH_CACHE_LIMIT: usize = 64;
+/// Heap buffer size used to stream voice files into the hash function.
+const VOICE_HASH_BUFFER_BYTES: usize = 128 * 1024;
 
 /// One chunk of a speech plan as handed to clients.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,7 +331,7 @@ pub struct SpeechService {
     assets: Arc<AssetStore>,
     factory: SynthesizerFactory,
     state: Arc<Mutex<State>>,
-    voice_hashes: Arc<Mutex<HashMap<PathBuf, VoiceHash>>>,
+    voice_hashes: Arc<Mutex<LruCache<PathBuf, VoiceHash>>>,
     /// Flights and stale-generation shutdowns that `shutdown` must drain.
     /// Tasks are registered under the state lock, so none can slip in after
     /// `shutdown` has marked the state.
@@ -365,7 +369,7 @@ impl SpeechService {
                 flights: HashMap::new(),
                 plans: PlanTable::default(),
             })),
-            voice_hashes: Arc::new(Mutex::new(HashMap::new())),
+            voice_hashes: Arc::new(Mutex::new(LruCache::new(VOICE_HASH_CACHE_LIMIT))),
             tasks: TaskTracker::new(),
         }
     }
@@ -762,7 +766,7 @@ impl SpeechService {
 /// `(mtime, len)` is unchanged.
 fn hash_voice_file(
     path: &PathBuf,
-    cache: &Mutex<HashMap<PathBuf, VoiceHash>>,
+    cache: &Mutex<LruCache<PathBuf, VoiceHash>>,
 ) -> Result<String, SpeechError> {
     let map_io = |error: std::io::Error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -775,7 +779,7 @@ fn hash_voice_file(
     let metadata = file.metadata().map_err(map_io)?;
     let modified = metadata.modified().map_err(map_io)?;
     {
-        let cache = cache.lock().expect("voice hash cache lock");
+        let mut cache = cache.lock().expect("voice hash cache lock");
         if let Some(entry) = cache.get(path)
             && entry.modified == modified
             && entry.len == metadata.len()
@@ -784,7 +788,7 @@ fn hash_voice_file(
         }
     }
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 128 * 1024];
+    let mut buffer = vec![0u8; VOICE_HASH_BUFFER_BYTES];
     loop {
         let read = file.read(&mut buffer).map_err(map_io)?;
         if read == 0 {
@@ -798,9 +802,6 @@ fn hash_voice_file(
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     let mut cache = cache.lock().expect("voice hash cache lock");
-    if cache.len() >= VOICE_HASH_CACHE_LIMIT {
-        cache.clear();
-    }
     cache.insert(
         path.clone(),
         VoiceHash {

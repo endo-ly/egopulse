@@ -28,9 +28,9 @@ use std::sync::{Mutex, RwLock};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use super::{Config, MAX_CONFIG_FILE_BYTES};
+use super::Config;
+use super::source::ConfigSource;
 use crate::error::{ConfigError, EgoPulseError};
-use crate::util::fs::read_file_bounded;
 
 /// Notification payload sent after a configuration snapshot is exchanged.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -97,8 +97,11 @@ impl ConfigSnapshot {
 
 /// Computes a SHA-256 hex digest of arbitrary bytes.
 fn sha256_hex(bytes: &[u8]) -> String {
-    let hash = Sha256::digest(bytes);
-    hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    hex(&Sha256::digest(bytes))
+}
+
+pub(super) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Fallback fingerprint when the original file is unavailable.
@@ -129,36 +132,13 @@ fn fallback_fingerprint(config: &Config) -> String {
 }
 
 /// Returns the fingerprint of the persisted configuration source.
+///
+/// # Errors
+///
+/// Returns [`ConfigError`] when a source file cannot be read or when the YAML
+/// and `.env` were not written by the same save.
 pub fn source_fingerprint(path: &Path) -> Result<String, ConfigError> {
-    super::persist::validate_source_generation(path)?;
-    let yaml = read_file_bounded(path, MAX_CONFIG_FILE_BYTES).map_err(|source| {
-        ConfigError::ConfigReadFailed {
-            path: path.to_path_buf(),
-            source,
-        }
-    })?;
-    let dotenv = super::secret_ref::DotenvFile::for_config(Some(path))
-        .path()
-        .map(Path::to_path_buf)
-        .map(
-            |dotenv_path| match read_file_bounded(&dotenv_path, MAX_CONFIG_FILE_BYTES) {
-                Ok(content) => Ok(content),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-                Err(source) => Err(ConfigError::ConfigReadFailed {
-                    path: dotenv_path,
-                    source,
-                }),
-            },
-        )
-        .transpose()?
-        .unwrap_or_default();
-
-    let mut source = Vec::with_capacity(yaml.len() + dotenv.len() + 64);
-    source.extend_from_slice(b"egopulse-config-source-v1\0yaml\0");
-    source.extend_from_slice(&yaml);
-    source.extend_from_slice(b"\0dotenv\0");
-    source.extend_from_slice(&dotenv);
-    Ok(sha256_hex(&source))
+    Ok(ConfigSource::read(path)?.fingerprint())
 }
 
 /// Owns the current `ConfigSnapshot`.
@@ -332,21 +312,16 @@ impl ConfigManager {
         };
 
         let loaded = super::persist::with_config_lock(&path, || {
-            let fingerprint = source_fingerprint(&path)?;
+            let source = ConfigSource::read(&path)?;
+            let fingerprint = source.fingerprint();
             if fingerprint == current.fingerprint {
                 return Ok(None);
             }
 
-            let candidate = Config::load(Some(&path))?;
+            let candidate = super::loader::build_config(Some(&source), false)?;
             super::loader::validate_runtime_candidate(&candidate)?;
             ensure_reloadable(&current.config, &candidate)?;
-
-            let stable_fingerprint = source_fingerprint(&path)?;
-            if stable_fingerprint != fingerprint {
-                return Err(ConfigError::ConfigSourceChangedDuringReload.into());
-            }
-
-            Ok(Some((candidate, stable_fingerprint)))
+            Ok(Some((candidate, fingerprint)))
         })?;
         let Some((candidate, fingerprint)) = loaded else {
             return Ok(current);
@@ -845,6 +820,37 @@ mod tests {
 
         assert_eq!(after.revision, 2);
         assert_eq!(after.config.timezone, "Asia/Tokyo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_pairs_the_fingerprint_with_the_contents_it_parsed() {
+        // Arrange: resolving the secret edits the file that is being loaded.
+        let (_dir, manager, path) = file_manager();
+        let _log_level = crate::test_support::EnvVarGuard::set(
+            "LOG_LEVEL",
+            &manager.current_blocking().config.log_level,
+        );
+        let mut candidate = manager.current_blocking().config.clone();
+        candidate.timezone = "Asia/Tokyo".to_string();
+        candidate
+            .providers
+            .get_mut(&crate::config::ProviderId::new("openai"))
+            .expect("provider")
+            .api_key = Some(crate::config::secret_ref::ResolvedValue::ExecRef {
+            value: "secret".to_string(),
+            command: format!("echo '# edited' >> {} && echo secret", path.display()),
+        });
+        crate::config::persist::save_config_with_secrets(&candidate, &path).expect("edit config");
+        let parsed = source_fingerprint(&path).expect("fingerprint");
+
+        // Act
+        let after = manager.reload_from_file().expect("reload config");
+
+        // Assert: the later edit stays visible as a difference to apply next.
+        assert_eq!(after.config.timezone, "Asia/Tokyo");
+        assert_eq!(after.fingerprint, parsed);
+        assert_ne!(source_fingerprint(&path).expect("fingerprint"), parsed);
     }
 
     #[test]

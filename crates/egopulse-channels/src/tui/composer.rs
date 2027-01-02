@@ -6,8 +6,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-const MAX_VISIBLE_LINES: usize = 8;
-const MAX_HISTORY: usize = 50;
+pub(super) const MAX_VISIBLE_LINES: usize = 8;
+const MAX_HISTORY: usize = 500;
 
 /// A cursor position measured in Unicode scalar values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

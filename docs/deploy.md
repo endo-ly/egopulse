@@ -147,6 +147,7 @@ Type=simple
 ExecStart=%h/.local/bin/egopulse run
 Restart=always
 RestartSec=10
+TimeoutStopSec=60
 Environment=HOME=%h
 
 # Security hardening
@@ -160,6 +161,8 @@ WantedBy=default.target
 ```
 
 > ソースビルド時も `$HOME/.local/bin/egopulse` へ配置する。`~/.cargo/bin` への `cargo install` は配布版と競合しやすいため使わない。
+>
+> `TimeoutStopSec` は実行中 Turn の完了と子プロセスの回収に必要な時間を含む。登録済みの unit に反映するには `egopulse gateway install` を再実行する。
 
 ### 4.3 起動・確認
 

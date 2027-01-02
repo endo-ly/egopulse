@@ -8,11 +8,12 @@ use url::Url;
 use super::MAX_CONFIG_FILE_BYTES;
 use super::ModelConfig;
 use super::secret_ref::{
-    DotenvFile, ResolvedValue, SecretSource, StringOrRef, WEB_AUTH_TOKEN_ENV_NAME,
-    resolve_string_or_ref,
+    ResolvedValue, SecretSource, StringOrRef, WEB_AUTH_TOKEN_ENV_NAME, resolve_string_or_ref,
 };
+use super::source::ConfigSource;
 use super::types::{
     DEFAULT_TTS_IDLE_TIMEOUT_SECS, DEFAULT_TTS_RESPONSE_FORMAT, DEFAULT_TTS_TIMEOUT_SECS,
+    TTS_CACHE_MIN_BYTES, TTS_MAX_CHUNK_CHARS_RANGE, TTS_MAX_CONCURRENCY_RANGE,
 };
 use super::{
     AgentConfig, AgentId, AgentVoiceConfig, BotId, ChannelConfig, ChannelName, CompactionConfig,
@@ -306,21 +307,38 @@ struct FileConfig {
     speech: Option<FileSpeechConfig>,
 }
 
-pub(super) fn build_config(
+/// Loads the configuration at `config_path`, or at the default location.
+pub(super) fn load_config(
     config_path: Option<&Path>,
     allow_missing_api_key: bool,
 ) -> Result<Config, ConfigError> {
-    let resolved_config_path = match config_path {
+    let path = match config_path {
         Some(path) => Some(PathBuf::from(path)),
         None => Config::resolve_config_path()?,
     };
+    let source = path.as_deref().map(read_source).transpose()?;
+    build_config(source.as_ref(), allow_missing_api_key)
+}
 
-    let dotenv = DotenvFile::for_config(resolved_config_path.as_deref()).read();
-
-    let file_config = read_file_config(resolved_config_path.as_deref())?;
-    if let Some(path) = resolved_config_path.as_deref() {
-        super::persist::validate_source_generation(path)?;
+fn read_source(path: &Path) -> Result<ConfigSource, ConfigError> {
+    if !path.exists() {
+        return Err(ConfigError::ConfigNotFound {
+            path: path.to_path_buf(),
+        });
     }
+    ConfigSource::read(path)
+}
+
+/// Builds the configuration that `source` describes.
+pub(super) fn build_config(
+    source: Option<&ConfigSource>,
+    allow_missing_api_key: bool,
+) -> Result<Config, ConfigError> {
+    let dotenv = source.map(ConfigSource::dotenv_values).unwrap_or_default();
+    let file_config = source
+        .map(parse_file_config)
+        .transpose()?
+        .unwrap_or_default();
 
     let FileConfig {
         state_root: file_state_root,
@@ -574,26 +592,10 @@ pub(super) fn validate_runtime_candidate(config: &Config) -> Result<(), ConfigEr
     Ok(())
 }
 
-fn read_file_config(path: Option<&Path>) -> Result<FileConfig, ConfigError> {
-    let Some(path) = path else {
-        return Ok(FileConfig::default());
-    };
-
-    if !path.exists() {
-        return Err(ConfigError::ConfigNotFound {
-            path: PathBuf::from(path),
-        });
-    }
-
-    let contents = read_to_string_bounded(path, MAX_CONFIG_FILE_BYTES).map_err(|source| {
-        ConfigError::ConfigReadFailed {
-            path: PathBuf::from(path),
-            source,
-        }
-    })?;
-    yaml_serde::from_str(&contents).map_err(|source| ConfigError::ConfigParseFailed {
-        path: PathBuf::from(path),
-        detail: source.to_string(),
+fn parse_file_config(source: &ConfigSource) -> Result<FileConfig, ConfigError> {
+    yaml_serde::from_str(source.yaml()).map_err(|error| ConfigError::ConfigParseFailed {
+        path: source.path().to_path_buf(),
+        detail: error.to_string(),
     })
 }
 
@@ -1083,10 +1085,11 @@ fn normalize_pulse(file: Option<FilePulseConfig>) -> Result<PulseConfig, ConfigE
         return Ok(PulseConfig::default());
     };
 
+    let defaults = PulseConfig::default();
     let tick_interval_secs = match fp.tick_interval {
         Some(ref s) => super::types::parse_duration(s)
             .map_err(|e| ConfigError::PulseInvalidTickInterval { reason: e })?,
-        None => 60,
+        None => defaults.tick_interval_secs,
     };
 
     Ok(PulseConfig { tick_interval_secs })
@@ -1783,20 +1786,24 @@ fn env_var_name(literal: &str) -> Option<&str> {
 
 fn validate_speech_config(config: &Config) -> Result<(), ConfigError> {
     if let Some(tts) = &config.speech.tts {
-        if !(1..=32).contains(&tts.max_concurrency) {
-            return Err(invalid_speech(
-                "speech.tts.max_concurrency must be between 1 and 32",
-            ));
+        if !TTS_MAX_CONCURRENCY_RANGE.contains(&tts.max_concurrency) {
+            return Err(invalid_speech(&format!(
+                "speech.tts.max_concurrency must be between {} and {}",
+                TTS_MAX_CONCURRENCY_RANGE.start(),
+                TTS_MAX_CONCURRENCY_RANGE.end()
+            )));
         }
-        if !(20..=2000).contains(&tts.max_chunk_chars) {
-            return Err(invalid_speech(
-                "speech.tts.max_chunk_chars must be between 20 and 2000",
-            ));
+        if !TTS_MAX_CHUNK_CHARS_RANGE.contains(&tts.max_chunk_chars) {
+            return Err(invalid_speech(&format!(
+                "speech.tts.max_chunk_chars must be between {} and {}",
+                TTS_MAX_CHUNK_CHARS_RANGE.start(),
+                TTS_MAX_CHUNK_CHARS_RANGE.end()
+            )));
         }
-        if tts.cache_max_bytes < 1_048_576 {
-            return Err(invalid_speech(
-                "speech.tts.cache_max_bytes must be at least 1048576",
-            ));
+        if tts.cache_max_bytes < TTS_CACHE_MIN_BYTES {
+            return Err(invalid_speech(&format!(
+                "speech.tts.cache_max_bytes must be at least {TTS_CACHE_MIN_BYTES}"
+            )));
         }
         if let Some(default_provider) = &tts.default_provider
             && !tts.providers.contains_key(default_provider)

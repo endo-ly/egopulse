@@ -6,12 +6,22 @@
 use std::path::Path;
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use std::path::PathBuf;
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
+use std::time::Duration;
 
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use chrono::Utc;
 use egopulse_core::speech::media::{audio_format_for_extension, audio_mime_for_extension};
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use thiserror::Error;
+
+/// Time allowed for transferring an attachment to or from a chat service.
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
+pub(crate) const MEDIA_TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Time allowed to establish a connection for an attachment transfer.
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
+pub(crate) const MEDIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// メディア処理に関するエラー型。
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]

@@ -457,7 +457,7 @@ agents:
 |---|---|---|---|---|
 | `default_provider` | `string \| null` | `null` | `providers` に存在する ID | `voice.provider` を持たない声が使うプロバイダー |
 | `max_concurrency` | `usize` | `1` | 1〜32 | 全プロバイダー合計の同時合成数 |
-| `max_chunk_chars` | `usize` | `220` | 20〜2000 | 1 回に合成する最大文字数 |
+| `max_chunk_chars` | `usize` | `220` | 20〜4096 | 1 回に合成する最大文字数 |
 | `cache_max_bytes` | `u64` | `536870912`（512 MiB） | 1048576（1 MiB）以上 | 音声キャッシュの上限 |
 | `providers` | `map<id, Provider>` | `{}` | — | プロバイダー定義。ID は小文字へ正規化 |
 
@@ -567,7 +567,7 @@ agents:
 | `source` | フィールド | 解決順序 / 挙動 |
 |---|---|---|
 | `env` | `id: VAR_NAME` | プロセス環境変数 → `~/.egopulse/.env` |
-| `exec` | `command: "cmd"` | コマンドを実行し stdout を取得（10 秒タイムアウト） |
+| `exec` | `command: "cmd"` | コマンドを実行し stdout を取得（30 秒タイムアウト） |
 
 ```yaml
 providers:

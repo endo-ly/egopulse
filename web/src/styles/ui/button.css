@@ -105,6 +105,12 @@
   text-decoration: underline;
 }
 
+/* Expands or collapses a truncated block below its content. */
+.fold-toggle {
+  justify-self: start;
+  font-size: var(--text-sm);
+}
+
 .segmented {
   display: inline-flex;
   flex-shrink: 0;

@@ -4,11 +4,13 @@
 //! This module is intentionally free of DB/LLM dependencies so that every
 //! detection rule can be unit-tested with plain data.
 
-use chrono::{DateTime, Datelike, Duration, FixedOffset, LocalResult, NaiveDate, Offset, TimeZone};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Offset};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use tracing::warn;
+
+use egopulse_storage::storage::{MAX_RIPPLE, MIN_RIPPLE, RollupGranularity};
 
 fn to_fixed(dt: DateTime<chrono_tz::Tz>) -> DateTime<FixedOffset> {
     dt.with_timezone(&dt.offset().fix())
@@ -18,21 +20,10 @@ fn to_fixed(dt: DateTime<chrono_tz::Tz>) -> DateTime<FixedOffset> {
 ///
 /// A DST transition can make midnight nonexistent (spring-forward) or
 /// ambiguous (fall-back). Ambiguous midnights use the earliest instant and
-/// nonexistent midnights advance to the first valid local time of that day.
-fn resolve_local_midnight(date: NaiveDate, tz: chrono_tz::Tz) -> DateTime<chrono_tz::Tz> {
-    let naive = date.and_hms_opt(0, 0, 0).expect("midnight is valid");
-    let mut candidate = naive;
-    for _ in 0..=24 * 60 {
-        match candidate.and_local_timezone(tz) {
-            LocalResult::Single(dt) => return dt,
-            LocalResult::Ambiguous(earliest, _) => return earliest,
-            LocalResult::None => candidate += Duration::minutes(1),
-        }
-    }
-    tz.from_utc_datetime(&naive)
+/// nonexistent midnights advance to the first valid local time.
+fn resolve_local_midnight(date: NaiveDate, tz: chrono_tz::Tz) -> Option<DateTime<chrono_tz::Tz>> {
+    egopulse_core::util::resolve_local_or_next_valid(tz, date.and_time(chrono::NaiveTime::MIN))
 }
-
-use egopulse_storage::storage::RollupGranularity;
 
 // ---------------------------------------------------------------------------
 // Data structures
@@ -92,7 +83,7 @@ pub(crate) struct RollupPlannerInput {
 // Helper functions
 // ---------------------------------------------------------------------------
 
-pub(crate) fn current_week(now: DateTime<FixedOffset>, tz: chrono_tz::Tz) -> WeekPeriod {
+pub(crate) fn current_week(now: DateTime<FixedOffset>, tz: chrono_tz::Tz) -> Option<WeekPeriod> {
     let monday = monday_of(now.date_naive());
     week_for_date_inner(monday, tz)
 }
@@ -103,12 +94,13 @@ pub(crate) fn recent_weeks(
     count: usize,
     tz: chrono_tz::Tz,
 ) -> Vec<WeekPeriod> {
-    let cur = current_week(now, tz);
+    let mut monday = monday_of(now.date_naive());
     let mut weeks = Vec::with_capacity(count);
-    let mut monday = cur.period_start.date_naive();
     for _ in 0..count {
         monday -= Duration::days(7);
-        weeks.push(week_for_date_inner(monday, tz));
+        if let Some(week) = week_for_date_inner(monday, tz) {
+            weeks.push(week);
+        }
     }
     weeks
 }
@@ -130,7 +122,9 @@ pub(crate) fn complete_months_recent(
     let mut y = prev_y;
     let mut m = prev_m;
     for _ in 0..count {
-        months.push(month_for_ym(y, m, tz));
+        if let Some(month) = month_for_ym(y, m, tz) {
+            months.push(month);
+        }
         m = m.saturating_sub(1);
         if m == 0 {
             m = 12;
@@ -140,11 +134,11 @@ pub(crate) fn complete_months_recent(
     months
 }
 
-fn week_for_date_inner(monday: NaiveDate, tz: chrono_tz::Tz) -> WeekPeriod {
-    let ps = resolve_local_midnight(monday, tz);
+fn week_for_date_inner(monday: NaiveDate, tz: chrono_tz::Tz) -> Option<WeekPeriod> {
+    let ps = resolve_local_midnight(monday, tz)?;
     let next_monday = monday + Duration::days(7);
-    let pe = resolve_local_midnight(next_monday, tz);
-    WeekPeriod {
+    let pe = resolve_local_midnight(next_monday, tz)?;
+    Some(WeekPeriod {
         week_key: format!(
             "{}-W{:02}",
             monday.iso_week().year(),
@@ -152,30 +146,30 @@ fn week_for_date_inner(monday: NaiveDate, tz: chrono_tz::Tz) -> WeekPeriod {
         ),
         period_start: to_fixed(ps),
         period_end_exclusive: to_fixed(pe),
-    }
+    })
 }
 
-fn month_for_ym(year: i32, month: u32, tz: chrono_tz::Tz) -> MonthPeriod {
+fn month_for_ym(year: i32, month: u32, tz: chrono_tz::Tz) -> Option<MonthPeriod> {
     let month_key = format!("{year}-{month:02}");
-    let first = NaiveDate::from_ymd_opt(year, month, 1).expect("valid year/month");
-    let ps = resolve_local_midnight(first, tz);
+    let first = NaiveDate::from_ymd_opt(year, month, 1)?;
+    let ps = resolve_local_midnight(first, tz)?;
     let (ny, nm) = if month == 12 {
         (year + 1, 1)
     } else {
         (year, month + 1)
     };
-    let next_first = NaiveDate::from_ymd_opt(ny, nm, 1).expect("valid year/month");
-    let pe = resolve_local_midnight(next_first, tz);
-    MonthPeriod {
+    let next_first = NaiveDate::from_ymd_opt(ny, nm, 1)?;
+    let pe = resolve_local_midnight(next_first, tz)?;
+    Some(MonthPeriod {
         month_key,
         period_start: to_fixed(ps),
         period_end_exclusive: to_fixed(pe),
-    }
+    })
 }
 
 pub(crate) fn month_period_from_key(key: &str, tz: chrono_tz::Tz) -> Option<MonthPeriod> {
     let (year, month) = parse_ym_key(key)?;
-    Some(month_for_ym(year, month, tz))
+    month_for_ym(year, month, tz)
 }
 
 fn parse_ym_key(key: &str) -> Option<(i32, u32)> {
@@ -300,6 +294,10 @@ pub(crate) fn month_source_fingerprint(weeks: &[WeekRollupSummary]) -> String {
         .collect::<String>()
 }
 
+/// Character cap for the previous month's summary reference.
+///
+/// Typical month summaries run 600-1,300 characters and pass through whole;
+/// the cap only bounds a bloated month so it cannot crowd out current input.
 const PREVIOUS_MONTH_REFERENCE_CHARS: usize = 2_000;
 
 fn previous_month_key(month_key: &str, tz: chrono_tz::Tz) -> Option<String> {
@@ -345,7 +343,9 @@ pub(crate) fn plan_week_rollup_updates(
     let mut requests: Vec<RollupRequest> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
 
-    let cur_week = current_week(now, tz);
+    let Some(cur_week) = current_week(now, tz) else {
+        return requests;
+    };
     let recent = recent_weeks(now, 4, tz);
 
     let existing_week_keys: HashSet<&str> = input
@@ -472,8 +472,10 @@ fn weeks_in_month(month_key: &str, tz: chrono_tz::Tz) -> Vec<WeekPeriod> {
     let end = mp.period_end_exclusive.date_naive();
     let mut weeks = Vec::new();
     while date < end {
-        if date.weekday() == chrono::Weekday::Mon {
-            weeks.push(week_for_date_inner(date, tz));
+        if date.weekday() == chrono::Weekday::Mon
+            && let Some(week) = week_for_date_inner(date, tz)
+        {
+            weeks.push(week);
         }
         date += Duration::days(1);
     }
@@ -588,7 +590,10 @@ pub(crate) fn week_in_month(week_key: &str, month_key: &str, tz: chrono_tz::Tz) 
     let Some(monday) = NaiveDate::from_isoywd_opt(year, week_num, chrono::Weekday::Mon) else {
         return false;
     };
-    let week_start: DateTime<FixedOffset> = to_fixed(resolve_local_midnight(monday, tz));
+    let Some(week_start) = resolve_local_midnight(monday, tz) else {
+        return false;
+    };
+    let week_start: DateTime<FixedOffset> = to_fixed(week_start);
     week_start >= mp.period_start && week_start < mp.period_end_exclusive
 }
 
@@ -644,8 +649,11 @@ fn make_month_request(
 // Rollup LLM Integration — Input Builder, Output Parser, Validation, Security
 // ---------------------------------------------------------------------------
 
-/// Model-facing summary budget in characters.
-pub(crate) const SUMMARY_MD_TARGET_CHARS: usize = 8_000;
+/// Model-facing summary target in characters.
+pub(super) const SUMMARY_MD_TARGET_CHARS: usize = 8_000;
+
+/// Hard validation limit in characters for a rollup summary.
+pub(super) const SUMMARY_MD_MAX_CHARS: usize = 12_000;
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -923,12 +931,20 @@ fn skip_empty_summary(rollup: &RollupOutputItem) -> bool {
 fn validate_summary_length(summary: &str) -> Result<(), RollupOutputError> {
     let chars = summary.chars().count();
     let bytes = summary.len();
-    if chars > SUMMARY_MD_TARGET_CHARS {
+    if chars > SUMMARY_MD_MAX_CHARS {
         return Err(RollupOutputError::Length {
             actual_chars: chars,
             actual_bytes: bytes,
-            max_chars: SUMMARY_MD_TARGET_CHARS,
+            max_chars: SUMMARY_MD_MAX_CHARS,
         });
+    }
+    if chars > SUMMARY_MD_TARGET_CHARS {
+        warn!(
+            chars,
+            target_chars = SUMMARY_MD_TARGET_CHARS,
+            max_chars = SUMMARY_MD_MAX_CHARS,
+            "rollup summary_md exceeds target length; keeping it under the hard limit"
+        );
     }
     Ok(())
 }
@@ -943,9 +959,9 @@ fn validate_no_event_ids(summary: &str) -> Result<(), RollupOutputError> {
 }
 
 fn validate_max_ripple(v: i64) -> Result<(), RollupOutputError> {
-    if !(1..=5).contains(&v) {
+    if !(MIN_RIPPLE..=MAX_RIPPLE).contains(&v) {
         return Err(RollupOutputError::Validation(format!(
-            "max_ripple out of range: {v} (expected 1-5)"
+            "max_ripple out of range: {v} (expected {MIN_RIPPLE}-{MAX_RIPPLE})"
         )));
     }
     Ok(())
@@ -1021,14 +1037,21 @@ fn redact_prefixed_values(
 // Prompt builders
 // ---------------------------------------------------------------------------
 
+fn render_rollup_system_prompt(template: &str, agent_id: &str) -> String {
+    template.replace("{AGENT_NAME}", agent_id).replace(
+        "{SUMMARY_MD_TARGET_CHARS}",
+        &SUMMARY_MD_TARGET_CHARS.to_string(),
+    )
+}
+
 /// Builds the rollup system prompt for week rollups from the embedded week prompt template.
 pub(crate) fn build_week_rollup_system_prompt(agent_id: &str) -> String {
-    include_str!("prompts/rollup_week_prompt.md").replace("{AGENT_NAME}", agent_id)
+    render_rollup_system_prompt(include_str!("prompts/rollup_week_prompt.md"), agent_id)
 }
 
 /// Builds the rollup system prompt for month rollups from the embedded month prompt template.
 pub(crate) fn build_month_rollup_system_prompt(agent_id: &str) -> String {
-    include_str!("prompts/rollup_month_prompt.md").replace("{AGENT_NAME}", agent_id)
+    render_rollup_system_prompt(include_str!("prompts/rollup_month_prompt.md"), agent_id)
 }
 
 /// Builds the rollup user prompt with the input JSON.
@@ -1050,7 +1073,7 @@ pub(crate) fn build_rollup_user_prompt(input_json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Weekday;
+    use chrono::{LocalResult, Weekday};
 
     /// JST (UTC+9) — the timezone used throughout these tests.
     fn jst() -> chrono_tz::Tz {
@@ -1098,7 +1121,7 @@ mod tests {
 
         // Act / Assert
         for (date, tz, label) in cases {
-            let resolved = resolve_local_midnight(date, tz);
+            let resolved = resolve_local_midnight(date, tz).expect("valid midnight");
             assert_eq!(resolved.date_naive(), date, "{label}");
             assert_eq!(resolved.hour(), 1, "{label} must advance to 01:00");
             assert_eq!(resolved.minute(), 0, "{label}");
@@ -1119,7 +1142,7 @@ mod tests {
         assert_ne!(earliest, latest);
 
         // Act
-        let resolved = resolve_local_midnight(date, tz);
+        let resolved = resolve_local_midnight(date, tz).expect("valid midnight");
 
         // Assert
         assert_eq!(resolved, earliest);
@@ -1137,8 +1160,8 @@ mod tests {
 
         // Act / Assert
         for tz in zones {
-            let week = week_for_date_inner(monday, tz);
-            let month = month_for_ym(2024, 3, tz);
+            let week = week_for_date_inner(monday, tz).expect("valid week");
+            let month = month_for_ym(2024, 3, tz).expect("valid month");
             assert!(week.period_start < week.period_end_exclusive);
             assert!(month.period_start < month.period_end_exclusive);
             assert!(week_in_month(&week.week_key, &month.month_key, tz));
@@ -1149,7 +1172,7 @@ mod tests {
     fn test_current_week_monday_start() {
         // Wednesday 2026-05-27 10:00 JST
         let now = jst_dt(2026, 5, 27, 10, 0);
-        let cw = current_week(now, jst());
+        let cw = current_week(now, jst()).expect("current week");
 
         assert_eq!(cw.period_start.weekday(), Weekday::Mon);
         assert_eq!(cw.period_start.day(), 25); // Monday 2026-05-25
@@ -1161,7 +1184,7 @@ mod tests {
     #[test]
     fn test_current_week_starts_at_local_midnight() {
         let now = jst_dt(2026, 5, 27, 10, 0);
-        let cw = current_week(now, jst());
+        let cw = current_week(now, jst()).expect("current week");
 
         assert_eq!(
             cw.period_start,
@@ -1178,7 +1201,7 @@ mod tests {
     #[test]
     fn test_monday_morning_event_in_current_week() {
         let now = jst_dt(2026, 5, 27, 10, 0);
-        let cw = current_week(now, jst());
+        let cw = current_week(now, jst()).expect("current week");
 
         let monday_morning = jst_dt(2026, 5, 25, 8, 0);
         assert!(
@@ -1193,7 +1216,7 @@ mod tests {
 
     #[test]
     fn test_month_for_ym_starts_at_local_midnight() {
-        let mp = month_for_ym(2026, 5, jst());
+        let mp = month_for_ym(2026, 5, jst()).expect("valid month");
 
         assert_eq!(
             mp.period_start,
@@ -1218,7 +1241,7 @@ mod tests {
         // Most recent first.
         assert_eq!(
             weeks[0].period_end_exclusive,
-            current_week(now, jst()).period_start
+            current_week(now, jst()).expect("current week").period_start
         );
         // Each is 7 days long.
         for w in &weeks {
@@ -1746,7 +1769,7 @@ mod tests {
     #[test]
     fn test_excludes_current_week_events_from_month_rollup() {
         let now = jst_dt(2026, 5, 27, 10, 0);
-        let cur = current_week(now, jst());
+        let cur = current_week(now, jst()).expect("current week");
         let recent = recent_weeks(now, 4, jst());
 
         // All recent weeks have rollups with matching counts.
@@ -1922,17 +1945,27 @@ mod tests {
 
     #[test]
     fn test_validate_summary_md_too_long() {
-        let long_summary = "x".repeat(10_001);
+        // Arrange: one character beyond the validation limit.
+        let long_summary = "x".repeat(12_001);
         let json = format!(
             r#"{{"rollups":[{{"granularity":"week","period_key":"2026-W21","summary_md":"{long_summary}","max_ripple":3,"event_count":5}}]}}"#
         );
         let mut valid = HashSet::new();
         valid.insert("2026-W21".to_string());
+
+        // Act
         let result = parse_rollup_output(&json, &valid).expect("json should parse");
+
+        // Assert
         assert!(result.valid.is_empty());
         match &result.failures[0].error {
-            RollupOutputError::Length { actual_chars, .. } => {
-                assert!(*actual_chars > SUMMARY_MD_TARGET_CHARS)
+            RollupOutputError::Length {
+                actual_chars,
+                max_chars,
+                ..
+            } => {
+                assert_eq!(*actual_chars, 12_001);
+                assert_eq!(*max_chars, SUMMARY_MD_MAX_CHARS);
             }
             other => panic!("expected Length, got: {other:?}"),
         }
@@ -1940,7 +1973,7 @@ mod tests {
 
     #[test]
     fn test_parse_rollup_output_keeps_valid_items_when_one_fails() {
-        let long_summary = "x".repeat(8_001);
+        let long_summary = "x".repeat(12_001);
         let json = format!(
             r#"{{"rollups":[{{"granularity":"week","period_key":"2026-W21","summary_md":"- ok","max_ripple":3,"event_count":1}},{{"granularity":"week","period_key":"2026-W22","summary_md":"{long_summary}","max_ripple":3,"event_count":1}}]}}"#
         );
@@ -1957,16 +1990,27 @@ mod tests {
 
     #[test]
     fn test_summary_length_is_checked_in_chars_not_bytes() {
-        let ok_summary = "あ".repeat(8_000);
-        let json = format!(
-            r#"{{"rollups":[{{"granularity":"week","period_key":"2026-W21","summary_md":"{ok_summary}","max_ripple":3,"event_count":1}}]}}"#
-        );
         let mut valid = HashSet::new();
         valid.insert("2026-W21".to_string());
-        let result = parse_rollup_output(&json, &valid).expect("json should parse");
-        assert_eq!(result.valid.len(), 1, "8,000 Japanese chars should fit");
 
-        let too_long = "あ".repeat(8_001);
+        // Above the target but within the hard limit: kept.
+        let above_target = "あ".repeat(8_001);
+        let json = format!(
+            r#"{{"rollups":[{{"granularity":"week","period_key":"2026-W21","summary_md":"{above_target}","max_ripple":3,"event_count":1}}]}}"#
+        );
+        let result = parse_rollup_output(&json, &valid).expect("json should parse");
+        assert_eq!(result.valid.len(), 1, "8,001 Japanese chars should be kept");
+
+        // The hard limit itself is still accepted.
+        let at_limit = "あ".repeat(12_000);
+        let json = format!(
+            r#"{{"rollups":[{{"granularity":"week","period_key":"2026-W21","summary_md":"{at_limit}","max_ripple":3,"event_count":1}}]}}"#
+        );
+        let result = parse_rollup_output(&json, &valid).expect("json should parse");
+        assert_eq!(result.valid.len(), 1, "12,000 Japanese chars should fit");
+
+        // Beyond the hard limit: rejected by character count, not bytes.
+        let too_long = "あ".repeat(12_001);
         let json = format!(
             r#"{{"rollups":[{{"granularity":"week","period_key":"2026-W21","summary_md":"{too_long}","max_ripple":3,"event_count":1}}]}}"#
         );
@@ -1978,8 +2022,8 @@ mod tests {
                 actual_bytes,
                 ..
             } => {
-                assert_eq!(*actual_chars, 8_001);
-                assert_eq!(*actual_bytes, 24_003);
+                assert_eq!(*actual_chars, 12_001);
+                assert_eq!(*actual_bytes, 36_003);
             }
             other => panic!("expected Length, got: {other:?}"),
         }
@@ -2109,12 +2153,13 @@ mod tests {
         }
 
         let ro_monday = recent.last().unwrap().period_start.date_naive() - Duration::days(7);
-        let ro_week = week_for_date_inner(ro_monday, tz);
+        let ro_week = week_for_date_inner(ro_monday, tz).expect("valid week");
         let ro_month = month_for_ym(
             ro_week.period_start.year(),
             ro_week.period_start.month(),
             tz,
-        );
+        )
+        .expect("valid month");
 
         let existing_month = ExistingRollupInfo {
             period_key: ro_month.month_key.clone(),
@@ -2281,10 +2326,14 @@ mod tests {
             month_prompt.contains("week_rollups"),
             "month prompt should mention week_rollups in input schema"
         );
-        assert!(
-            month_prompt.contains("8,000"),
-            "month prompt should contain the summary budget"
-        );
+        for prompt in [&week_prompt, &month_prompt] {
+            assert!(prompt.contains("8000"), "{prompt}");
+            assert!(!prompt.contains("{AGENT_NAME}"), "{prompt}");
+            assert!(!prompt.contains("{SUMMARY_MD_TARGET_CHARS}"), "{prompt}");
+        }
+        let user_prompt = build_rollup_user_prompt("{}");
+        assert!(user_prompt.contains("8000"));
+        assert!(!user_prompt.contains("{chars}"));
     }
 
     #[test]

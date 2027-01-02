@@ -7,6 +7,7 @@ use egopulse_core::ports::speech::{
     MAX_AUDIO_BYTES, ResolvedVoice, SpeechSynthesizer, SynthesisRequest, SynthesizedAudio,
 };
 use egopulse_core::speech::media::{audio_format_for_bytes, audio_mime_for_extension};
+use egopulse_core::util::http::{BoundedReadError, read_response_bounded};
 use tokio_util::sync::CancellationToken;
 
 use super::super::process::with_deadline;
@@ -142,19 +143,16 @@ impl SpeechSynthesizer for OpenaiSpeechSynthesizer {
                     "speech provider returned a non-audio response ({content_type})"
                 )));
             }
-            let mut response = response;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|_| {
-                SpeechError::ProviderFailed("speech provider response was interrupted".to_string())
-            })? {
-                if bytes.len() + chunk.len() > MAX_AUDIO_BYTES {
-                    return Err(SpeechError::PayloadTooLarge {
+            read_response_bounded(response, MAX_AUDIO_BYTES as u64)
+                .await
+                .map_err(|error| match error {
+                    BoundedReadError::TooLarge { .. } => SpeechError::PayloadTooLarge {
                         max_bytes: MAX_AUDIO_BYTES,
-                    });
-                }
-                bytes.extend_from_slice(&chunk);
-            }
-            Ok(bytes)
+                    },
+                    BoundedReadError::Transport(_) => SpeechError::ProviderFailed(
+                        "speech provider response was interrupted".to_string(),
+                    ),
+                })
         };
         let bytes = with_deadline(work, &cancel, self.timeout_secs).await?;
         if bytes.is_empty() {

@@ -163,4 +163,28 @@ describe("Timeline", () => {
     // Assert
     expect(tl.scrollTop).toBe(600);
   });
+
+  it("timeline_clears_the_previous_highlight_when_the_jump_changes", () => {
+    // Arrange
+    const { container, rerender } = render(
+      <Timeline jumpRequest={{ index: 1, seq: 1 }}>
+        <div>first message</div>
+        <div>second message</div>
+      </Timeline>,
+    );
+    const messages = container.querySelector(".timeline-messages") as HTMLElement;
+    expect(messages.children[1].classList.contains("search-highlight")).toBe(true);
+
+    // Act
+    rerender(
+      <Timeline jumpRequest={{ index: 0, seq: 2 }}>
+        <div>first message</div>
+        <div>second message</div>
+      </Timeline>,
+    );
+
+    // Assert
+    expect(messages.children[1].classList.contains("search-highlight")).toBe(false);
+    expect(messages.children[0].classList.contains("search-highlight")).toBe(true);
+  });
 });

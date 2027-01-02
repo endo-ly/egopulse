@@ -23,6 +23,13 @@ pub(super) struct DrawState<'a> {
     pub(super) sessions: Option<&'a SessionsOverlay>,
 }
 
+pub(super) const CONVERSATION_MIN_HEIGHT: u16 = 1;
+pub(super) const STATUS_HEIGHT: u16 = 1;
+pub(super) const BORDER_HEIGHT: u16 = 2;
+const COMPOSER_MIN_HEIGHT: u16 = 3;
+const MAX_COMPLETION_VISIBLE: usize = 6;
+const COMPLETION_TITLE: &str = " Commands ";
+
 pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: DrawState<'_>) {
     let area = frame.area();
     if let Some(sessions) = state.sessions {
@@ -30,16 +37,11 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: DrawState<'_>) {
         return;
     }
 
-    let composer_height = state
-        .composer
-        .height()
-        .saturating_add(2)
-        .min(area.height.saturating_sub(3))
-        .max(3);
+    let composer_height = composer_height(state.composer, area.height);
     let [conversation_area, composer_area, status_area] = Layout::vertical([
-        Constraint::Min(1),
+        Constraint::Min(CONVERSATION_MIN_HEIGHT),
         Constraint::Length(composer_height),
-        Constraint::Length(2),
+        Constraint::Length(STATUS_HEIGHT),
     ])
     .areas(area);
 
@@ -54,25 +56,43 @@ pub(super) fn draw(frame: &mut ratatui::Frame<'_>, state: DrawState<'_>) {
         state.model,
     );
 
-    if let Some(completion) = state.composer.completion() {
-        let popup_height = completion.candidates().len().min(6) as u16 + 2;
-        let popup_y = composer_area.y.saturating_sub(popup_height);
-        let popup_width = completion
-            .candidates()
-            .iter()
-            .map(|candidate| candidate.width())
-            .max()
-            .unwrap_or(12)
-            .saturating_add(6)
-            .min(area.width as usize) as u16;
-        let popup = Rect {
-            x: composer_area.x,
-            y: popup_y,
-            width: popup_width,
-            height: popup_height.min(area.height),
-        };
+    if let Some(completion) = state.composer.completion()
+        && let Some(popup) = completion_popup_area(area, composer_area, completion.candidates())
+    {
         draw_completion(frame, popup, completion.candidates(), completion.selected());
     }
+}
+
+fn composer_height(composer: &Composer, area_height: u16) -> u16 {
+    let available = area_height.saturating_sub(CONVERSATION_MIN_HEIGHT + STATUS_HEIGHT);
+    let desired = composer.height().saturating_add(BORDER_HEIGHT);
+    desired
+        .min(available)
+        .max(COMPOSER_MIN_HEIGHT.min(available))
+}
+
+fn completion_popup_area(area: Rect, composer_area: Rect, candidates: &[String]) -> Option<Rect> {
+    let free_height = composer_area.y.saturating_sub(area.y);
+    if free_height < BORDER_HEIGHT + 1 {
+        return None;
+    }
+    let visible_candidates = candidates.len().min(MAX_COMPLETION_VISIBLE) as u16;
+    let height = (visible_candidates + BORDER_HEIGHT).min(free_height);
+    let minimum_width = COMPLETION_TITLE.width() + BORDER_HEIGHT as usize;
+    let width = candidates
+        .iter()
+        .map(|candidate| candidate.width())
+        .max()
+        .unwrap_or(0)
+        .saturating_add(6)
+        .max(minimum_width)
+        .min(area.width as usize) as u16;
+    Some(Rect {
+        x: composer_area.x,
+        y: composer_area.y.saturating_sub(height),
+        width,
+        height,
+    })
 }
 
 pub(super) fn render_block(block: &TranscriptBlock, width: usize) -> Vec<Line<'static>> {
@@ -237,8 +257,8 @@ fn draw_composer(frame: &mut ratatui::Frame<'_>, area: Rect, composer: &Composer
         .map(|line| Line::from(line.clone()))
         .collect();
     let cursor = composer.cursor();
-    let visible_lines = area.height.saturating_sub(2) as usize;
-    let scroll = cursor.line.saturating_sub(visible_lines.saturating_sub(1)) as u16;
+    let visible_lines = composer_visible_lines(area.height);
+    let scroll = composer_scroll(cursor.line, visible_lines);
     let content_width = area.width.saturating_sub(2).max(1) as usize;
     let line = composer.lines().get(cursor.line).map_or("", String::as_str);
     let cursor_width = line_width_until(line, cursor.column);
@@ -259,6 +279,16 @@ fn draw_composer(frame: &mut ratatui::Frame<'_>, area: Rect, composer: &Composer
         .saturating_add(1)
         .saturating_add(cursor.line.saturating_sub(scroll as usize) as u16);
     frame.set_cursor_position((cursor_x, cursor_y));
+}
+
+fn composer_visible_lines(area_height: u16) -> usize {
+    area_height.saturating_sub(BORDER_HEIGHT) as usize
+}
+
+fn composer_scroll(cursor_line: usize, visible_lines: usize) -> u16 {
+    cursor_line
+        .saturating_sub(visible_lines.saturating_sub(1))
+        .min(u16::MAX as usize) as u16
 }
 
 fn line_width_until(line: &str, column: usize) -> usize {
@@ -297,10 +327,13 @@ fn draw_completion(
     candidates: &[String],
     selected: usize,
 ) {
+    let visible = area.height.saturating_sub(BORDER_HEIGHT) as usize;
+    let scroll = completion_scroll(selected, candidates.len(), visible);
     let lines: Vec<Line<'static>> = candidates
         .iter()
         .enumerate()
-        .take(area.height.saturating_sub(2) as usize)
+        .skip(scroll)
+        .take(visible)
         .map(|(index, candidate)| {
             let style = if index == selected {
                 Style::default().fg(Color::Black).bg(Color::Cyan)
@@ -311,10 +344,20 @@ fn draw_completion(
         })
         .collect();
     frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .block(Block::default().borders(Borders::ALL).title(" Commands ")),
+        Paragraph::new(Text::from(lines)).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(COMPLETION_TITLE),
+        ),
         area,
     );
+}
+
+fn completion_scroll(selected: usize, total: usize, visible: usize) -> usize {
+    let max_start = total.saturating_sub(visible);
+    selected
+        .saturating_sub(visible.saturating_sub(1))
+        .min(max_start)
 }
 
 fn draw_sessions(frame: &mut ratatui::Frame<'_>, area: Rect, sessions: &SessionsOverlay) {
@@ -325,7 +368,7 @@ fn draw_sessions(frame: &mut ratatui::Frame<'_>, area: Rect, sessions: &Sessions
             Line::from("n: new  Esc: close"),
         ]
     } else {
-        let visible = sessions.visible_range(area.height.saturating_sub(2) as usize);
+        let visible = sessions.visible_range(area.height.saturating_sub(BORDER_HEIGHT) as usize);
         sessions
             .sessions()
             .iter()
@@ -385,6 +428,41 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    fn rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        buffer
+            .content
+            .chunks(width)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    fn draw_app(
+        terminal: &mut Terminal<TestBackend>,
+        transcript: &Transcript,
+        composer: &Composer,
+        status: &str,
+    ) {
+        terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    DrawState {
+                        chat_title: None,
+                        surface_thread: "session",
+                        agent_id: "default",
+                        transcript,
+                        composer,
+                        status,
+                        model: "test-model",
+                        sessions: None,
+                    },
+                );
+            })
+            .expect("draw succeeds");
     }
 
     #[test]
@@ -572,6 +650,146 @@ mod tests {
             .expect("draw succeeds");
 
         // Assert
-        terminal.backend_mut().assert_cursor_position((10, 6));
+        terminal.backend_mut().assert_cursor_position((10, 7));
+    }
+
+    #[test]
+    fn eight_line_input_is_fully_visible_in_twelve_line_viewport() {
+        // Arrange
+        let transcript = Transcript::new();
+        let mut composer = Composer::new();
+        let input = (1..=8)
+            .map(|line| format!("line{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        composer.handle(InputEvent::Paste(input));
+        let mut terminal = Terminal::new(TestBackend::new(80, 12)).expect("test terminal");
+
+        // Act
+        draw_app(&mut terminal, &transcript, &composer, "Ready");
+
+        // Assert
+        let rows = rows(&terminal);
+        assert_eq!(rows.len(), 12);
+        for (row_index, line_number) in (2..=9).zip(1..=8) {
+            assert!(
+                rows[row_index].contains(&format!("line{line_number}")),
+                "row {row_index}: {}",
+                rows[row_index]
+            );
+        }
+        assert!(rows[11].contains("Ready"));
+        terminal.backend_mut().assert_cursor_position((6, 9));
+    }
+
+    #[test]
+    fn short_terminals_keep_conversation_status_and_composer_inside_viewport() {
+        for height in [10, 11] {
+            // Arrange
+            let transcript = Transcript::new();
+            let mut composer = Composer::new();
+            composer.handle(InputEvent::Paste("1\n2\n3\n4\n5\n6\n7\n8".to_string()));
+            let mut terminal = Terminal::new(TestBackend::new(80, height)).expect("test terminal");
+
+            // Act
+            draw_app(&mut terminal, &transcript, &composer, "Ready");
+
+            // Assert
+            let rows = rows(&terminal);
+            assert_eq!(rows.len(), height as usize);
+            assert!(
+                rows[0].contains("Ready —"),
+                "conversation missing at height {height}: {}",
+                rows[0]
+            );
+            assert!(
+                rows[height as usize - 1].contains("Ready"),
+                "status missing at height {height}: {}",
+                rows[height as usize - 1]
+            );
+            assert!(rendered(&terminal).contains("Message"));
+        }
+    }
+
+    #[test]
+    fn completion_popup_scrolls_to_selected_candidate() {
+        // Arrange
+        let transcript = Transcript::new();
+        let mut composer = Composer::new();
+        composer.handle(InputEvent::Paste("/".to_string()));
+        composer.set_completion_candidates((0..10).map(|index| format!("/cmd{index}")));
+        composer.move_completion(7);
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).expect("test terminal");
+
+        // Act
+        draw_app(&mut terminal, &transcript, &composer, "Ready");
+
+        // Assert
+        let rendered = rendered(&terminal);
+        assert!(rendered.contains("Commands"));
+        for index in 2..=7 {
+            assert!(
+                rendered.contains(&format!("/cmd{index}")),
+                "selected window must show /cmd{index}"
+            );
+        }
+        for index in [0, 1, 8, 9] {
+            assert!(!rendered.contains(&format!("/cmd{index}")));
+        }
+    }
+
+    #[test]
+    fn completion_popup_is_skipped_without_room_above_composer() {
+        // Arrange
+        let transcript = Transcript::new();
+        let mut composer = Composer::new();
+        composer.handle(InputEvent::Paste("1\n2\n3\n4\n5\n6\n7\n8".to_string()));
+        composer.set_completion_candidates(["/model", "/models"]);
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).expect("test terminal");
+
+        // Act
+        draw_app(&mut terminal, &transcript, &composer, "Ready");
+
+        // Assert
+        let rendered = rendered(&terminal);
+        assert!(!rendered.contains("Commands"));
+        assert!(!rendered.contains("/model"));
+    }
+
+    #[test]
+    fn completion_popup_clips_to_available_height_and_keeps_selection_visible() {
+        // Arrange
+        let transcript = Transcript::new();
+        let mut composer = Composer::new();
+        composer.handle(InputEvent::Paste("1\n2\n3\n4".to_string()));
+        composer.set_completion_candidates((0..8).map(|index| format!("/cmd{index}")));
+        composer.move_completion(5);
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).expect("test terminal");
+
+        // Act
+        draw_app(&mut terminal, &transcript, &composer, "Ready");
+
+        // Assert
+        let rendered = rendered(&terminal);
+        assert!(rendered.contains("Commands"));
+        assert!(rendered.contains("/cmd5"));
+        for index in [0, 4, 6, 7] {
+            assert!(!rendered.contains(&format!("/cmd{index}")));
+        }
+    }
+
+    #[test]
+    fn completion_popup_width_covers_the_title() {
+        // Arrange: a short candidate still needs room for the full title.
+        let transcript = Transcript::new();
+        let mut composer = Composer::new();
+        composer.set_completion_candidates(["/a"]);
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).expect("test terminal");
+
+        // Act
+        draw_app(&mut terminal, &transcript, &composer, "Ready");
+
+        // Assert
+        assert!(rendered(&terminal).contains(" Commands "));
     }
 }

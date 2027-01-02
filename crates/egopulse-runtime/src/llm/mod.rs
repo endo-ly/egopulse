@@ -27,14 +27,14 @@ use egopulse_core::messages::{
     Message, MessageContent, MessageContentPart, ToolCall, ToolDefinition, TruncationReason,
 };
 
-pub use cache::{PROVIDER_CACHE_CAP, ProviderCache};
+pub use cache::ProviderCache;
 pub use headers::{HeaderContext, rendered_config};
+pub use openai::REQUEST_TIMEOUT;
 pub(crate) use openai::*;
 #[allow(unused_imports)]
 pub(crate) use responses::*;
-pub use retry::{
-    MAX_ATTEMPTS, RetryDecision, RetryFailure, RetryPolicy, RetryStop, complete_response, decide,
-};
+pub(crate) use retry::{MAX_ATTEMPTS, RetryDecision, RetryStop, decide};
+pub use retry::{RetryFailure, RetryPolicy, complete_response};
 #[allow(unused_imports)]
 pub(crate) use translation::*;
 
@@ -185,6 +185,15 @@ pub fn create_provider(
     context: &HeaderContext,
 ) -> Result<Box<dyn LlmProvider>, LlmError> {
     create_provider_rendered(&rendered_config(config, context))
+}
+
+/// Replaces the Codex access token after the provider rejected it, so the next
+/// request authenticates with a new one.
+pub(crate) async fn force_refresh_codex_token() {
+    match shared_http_client() {
+        Ok(http) => egopulse_core::config::codex_auth::force_refresh_codex_token(&http).await,
+        Err(error) => tracing::warn!(%error, "codex token refresh skipped: no http client"),
+    }
 }
 
 /// Creates the LLM provider for a configuration whose header values are final.

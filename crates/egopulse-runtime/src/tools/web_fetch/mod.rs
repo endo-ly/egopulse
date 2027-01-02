@@ -2,7 +2,9 @@ mod content_validation;
 mod html_processing;
 mod url_validation;
 
+use std::num::NonZeroU64;
 use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -49,7 +51,10 @@ fn http_client(allow_private_ips: bool) -> &'static reqwest::Client {
 /// htmd Markdown conversion).  Covers parsing, extraction, and conversion
 /// of the fetched body.  When exceeded the tool returns a timeout error
 /// instead of hanging the agent loop.
-const HTML_PROCESSING_TIMEOUT_SECS: u64 = 30;
+///
+/// This bounds only the wait: `spawn_blocking` work cannot be interrupted, so
+/// an abandoned conversion keeps its blocking thread until it finishes.
+const HTML_PROCESSING_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct WebFetchTool {
     config: Arc<Config>,
@@ -65,7 +70,7 @@ impl WebFetchTool {
 struct FetchParams {
     url: String,
     #[serde(default)]
-    timeout_secs: Option<u64>,
+    timeout_secs: Option<NonZeroU64>,
     #[serde(default)]
     max_output_bytes: Option<usize>,
 }
@@ -88,6 +93,7 @@ impl Tool for WebFetchTool {
                     },
                     "timeout_secs": {
                         "type": "integer",
+                        "minimum": 1,
                         "description": "Request timeout in seconds (default: from config)"
                     },
                     "max_output_bytes": {
@@ -141,15 +147,14 @@ impl Tool for WebFetchTool {
         // 4. HTTP request with manual redirect loop
         let timeout = params
             .timeout_secs
-            .map(|v| v.min(config.timeout_secs))
-            .unwrap_or(config.timeout_secs);
+            .map_or(config.timeout_secs, |v| v.get().min(config.timeout_secs));
 
         let client = http_client(config.allow_private_ips);
         let mut redirect_count: u8 = 0;
         let mut response = loop {
             let request = client
                 .get(current_url.as_str())
-                .timeout(std::time::Duration::from_secs(timeout));
+                .timeout(Duration::from_secs(timeout));
 
             let resp = match request.send().await {
                 Ok(r) => r,
@@ -275,13 +280,12 @@ impl Tool for WebFetchTool {
         //    Isolated in a blocking thread with a hard timeout so that
         //    pathological HTML (huge DOM, JS-heavy pages, etc.) cannot stall
         //    the async executor or hang the agent loop indefinitely.
-        let processing_timeout = std::time::Duration::from_secs(HTML_PROCESSING_TIMEOUT_SECS);
         let body_for_processing = body_text;
         let ct_for_processing = content_type.clone();
         let url_for_processing = final_url.clone();
 
         let processed = match tokio::time::timeout(
-            processing_timeout,
+            HTML_PROCESSING_TIMEOUT,
             tokio::task::spawn_blocking(move || {
                 html_processing::process_response_body_with_metadata(
                     &body_for_processing,
@@ -302,7 +306,10 @@ impl Tool for WebFetchTool {
             Err(_) => {
                 return ToolResult::error_with_kind(
                     ToolErrorKind::Timeout,
-                    format!("html processing timed out after {HTML_PROCESSING_TIMEOUT_SECS}s"),
+                    format!(
+                        "html processing timed out after {}s",
+                        HTML_PROCESSING_TIMEOUT.as_secs()
+                    ),
                 );
             }
         };

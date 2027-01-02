@@ -1,15 +1,16 @@
 //! Bounded in-memory table of speech plans awaiting per-chunk synthesis.
 
-use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use egopulse_core::conversation::ConversationScope;
 use egopulse_core::error::SpeechError;
 use tokio::time::Instant;
 
+use crate::lru::LruCache;
+
 /// Maximum number of live speech plans retained at once.
 const MAX_PLANS: usize = 256;
-/// How long a speech plan stays resolvable after creation.
+/// How long a speech plan stays resolvable after its last use.
 const PLAN_TTL: Duration = Duration::from_secs(15 * 60);
 /// Maximum total chunk text (in bytes) retained across all plans.
 const MAX_PLAN_TEXT_BYTES: usize = 4 * 1024 * 1024;
@@ -40,7 +41,7 @@ pub(crate) struct SpeechPlanRecord {
     agent_id: String,
     scope: ConversationScope,
     chunks: Vec<PlanChunk>,
-    created_at: Instant,
+    last_used_at: Instant,
 }
 
 impl SpeechPlanRecord {
@@ -49,7 +50,7 @@ impl SpeechPlanRecord {
             agent_id,
             scope,
             chunks,
-            created_at: Instant::now(),
+            last_used_at: Instant::now(),
         }
     }
 
@@ -58,24 +59,28 @@ impl SpeechPlanRecord {
     }
 
     fn expired(&self, now: Instant) -> bool {
-        now.duration_since(self.created_at) >= PLAN_TTL
+        now.duration_since(self.last_used_at) >= PLAN_TTL
     }
 }
 
-/// Insertion-ordered plan store with size bounds.
-///
-/// Insertion order is also expiry order, so expired plans always sit at the
-/// front of the queue and are dropped from there; no scan is needed.
-#[derive(Default)]
+/// Least-recently-used plan store with count, total-text, and TTL bounds.
 pub(crate) struct PlanTable {
-    plans: HashMap<String, SpeechPlanRecord>,
-    order: VecDeque<String>,
+    plans: LruCache<String, SpeechPlanRecord>,
     total_text_bytes: usize,
 }
 
+impl Default for PlanTable {
+    fn default() -> Self {
+        Self {
+            plans: LruCache::new(MAX_PLANS),
+            total_text_bytes: 0,
+        }
+    }
+}
+
 impl PlanTable {
-    /// Stores `record` under `plan_id`, evicting oldest plans until both the
-    /// count and total-text bounds hold.
+    /// Stores `record` under `plan_id`, evicting least recently used plans
+    /// until both the count and total-text bounds hold.
     ///
     /// # Errors
     ///
@@ -97,15 +102,18 @@ impl PlanTable {
         while self.plans.len() >= MAX_PLANS
             || self.total_text_bytes + text_bytes > MAX_PLAN_TEXT_BYTES
         {
-            self.drop_oldest();
+            let Some((_, evicted)) = self.plans.evict_least_recently_used() else {
+                break;
+            };
+            self.total_text_bytes -= evicted.text_bytes();
         }
-        self.order.push_back(plan_id.clone());
         self.plans.insert(plan_id, record);
         self.total_text_bytes += text_bytes;
         Ok(())
     }
 
-    /// Returns the requested chunk of a live plan without copying the plan.
+    /// Returns the requested chunk of a live plan, extending its TTL and
+    /// recency.
     ///
     /// # Errors
     ///
@@ -120,7 +128,7 @@ impl PlanTable {
         self.purge_expired();
         let record = self
             .plans
-            .get(plan_id)
+            .get_mut(plan_id)
             .ok_or_else(|| SpeechError::PlanNotFound {
                 plan_id: plan_id.to_string(),
             })?;
@@ -129,6 +137,7 @@ impl PlanTable {
             .get(index)
             .ok_or(SpeechError::ChunkOutOfRange { index })?
             .clone();
+        record.last_used_at = Instant::now();
         Ok(PlanChunkRequest {
             agent_id: record.agent_id.clone(),
             scope: record.scope,
@@ -137,26 +146,19 @@ impl PlanTable {
         })
     }
 
-    /// Drops expired plans from the front of the insertion queue.
+    /// Drops every plan whose TTL has elapsed since its last use.
     fn purge_expired(&mut self) {
         let now = Instant::now();
-        while self
-            .order
-            .front()
-            .and_then(|oldest| self.plans.get(oldest))
-            .is_some_and(|record| record.expired(now))
-        {
-            self.drop_oldest();
-        }
-    }
-
-    fn drop_oldest(&mut self) {
-        if let Some(record) = self
-            .order
-            .pop_front()
-            .and_then(|oldest| self.plans.remove(&oldest))
-        {
-            self.total_text_bytes -= record.text_bytes();
+        let expired: Vec<String> = self
+            .plans
+            .iter()
+            .filter(|(_, record)| record.expired(now))
+            .map(|(plan_id, _)| plan_id.clone())
+            .collect();
+        for plan_id in expired {
+            if let Some(record) = self.plans.remove(&plan_id) {
+                self.total_text_bytes -= record.text_bytes();
+            }
         }
     }
 }
@@ -269,6 +271,35 @@ mod tests {
         ));
         let request = table.get_chunk("sp_two", 0).expect("newer plan retained");
         assert_eq!(request.chunk.text.len(), 2 * 1024 * 1024);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn get_chunk_extends_the_ttl() {
+        // Arrange
+        let mut table = PlanTable::default();
+        table
+            .insert("sp_long".to_string(), record("long"))
+            .expect("insert");
+        tokio::time::advance(PLAN_TTL - Duration::from_secs(1)).await;
+
+        // Act: read just before the original deadline, then wait past it.
+        table.get_chunk("sp_long", 0).expect("live before renewal");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let renewed = table.get_chunk("sp_long", 0);
+
+        // Assert
+        assert_eq!(
+            renewed
+                .expect("renewed plan resolves past its creation TTL")
+                .chunk
+                .text,
+            "long"
+        );
+        tokio::time::advance(PLAN_TTL).await;
+        assert!(matches!(
+            table.get_chunk("sp_long", 0),
+            Err(SpeechError::PlanNotFound { .. })
+        ));
     }
 
     #[test]

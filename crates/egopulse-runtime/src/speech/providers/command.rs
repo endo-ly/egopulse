@@ -10,10 +10,10 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use super::super::process::{
-    STDERR_TAIL_BYTES, drain_to_end, read_limited, read_output_file_limited, read_stderr_tail,
-    spawn_group, with_deadline,
+    drain_to_end, read_limited, read_output_file_limited, spawn_group, with_deadline,
 };
 use super::voice_argument;
+use crate::process_io::read_stderr_tail;
 
 /// Placeholder naming a voice model file argument.
 const VOICE_FILE_PLACEHOLDER: &str = "{voice_file}";
@@ -215,7 +215,7 @@ impl SpeechSynthesizer for CommandSynthesizer {
             };
             let stderr_fut = async move {
                 match stderr_pipe.take() {
-                    Some(stderr) => read_stderr_tail(stderr, STDERR_TAIL_BYTES).await,
+                    Some(stderr) => read_stderr_tail(stderr).await,
                     None => Vec::new(),
                 }
             };

@@ -1,7 +1,7 @@
-use chrono::{DateTime, Days, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Days, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 
-use crate::storage::SearchTokens;
+use crate::storage::{MAX_RIPPLE, MIN_RIPPLE, SearchTokens};
 
 use super::{RecallError, RecallSort};
 
@@ -13,11 +13,6 @@ const TRIGRAM_MIN_CHARS: usize = 3;
 pub const DEFAULT_LIMIT: usize = 10;
 /// Largest accepted number of search hits.
 pub const MAX_LIMIT: usize = 30;
-/// Weakest ripple strength of an episode event.
-pub const MIN_RIPPLE: i64 = 1;
-/// Strongest ripple strength of an episode event.
-pub const MAX_RIPPLE: i64 = 5;
-const GAP_SCAN_LIMIT_MINUTES: i64 = 7 * 24 * 60;
 
 type ResolvedRange = (Option<DateTime<Utc>>, Option<DateTime<Utc>>);
 
@@ -160,21 +155,17 @@ fn resolve_endpoint(
 }
 
 fn local_day_start(date: NaiveDate, tz: Tz) -> Result<DateTime<Utc>, RecallError> {
-    let mut candidate = date.and_time(NaiveTime::MIN);
-    for _ in 0..=GAP_SCAN_LIMIT_MINUTES {
-        match tz.from_local_datetime(&candidate) {
-            LocalResult::Single(dt) => return Ok(dt.with_timezone(&Utc)),
-            LocalResult::Ambiguous(earliest, _) => return Ok(earliest.with_timezone(&Utc)),
-            LocalResult::None => candidate += chrono::Duration::minutes(1),
-        }
-    }
-    Err(RecallError::InvalidInput(format!(
-        "{date} has no valid local start time in {tz}"
-    )))
+    egopulse_core::util::resolve_local_or_next_valid(tz, date.and_time(NaiveTime::MIN))
+        .map(|dt| dt.with_timezone(&Utc))
+        .ok_or_else(|| {
+            RecallError::InvalidInput(format!("{date} has no valid local start time in {tz}"))
+        })
 }
 
 #[cfg(test)]
 mod tests {
+    use chrono::TimeZone;
+
     use super::*;
 
     #[test]

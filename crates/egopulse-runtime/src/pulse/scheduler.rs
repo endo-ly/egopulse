@@ -15,7 +15,15 @@ use egopulse_core::error::EgoPulseError;
 use egopulse_storage::pulse_core::definition::TemporalIntention;
 use egopulse_storage::storage::{Database, PulseRun, Recovery};
 
+/// Wall-clock limit for one pulse activation.
+///
+/// Allows the full tool-iteration budget while bounding how long one stuck
+/// activation can hold up the serial scan across intentions.
 const PULSE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+
+/// Smallest delay between pulse scans, so a boundary due instant cannot spin
+/// the scheduler loop.
+const MIN_SCAN_DELAY: Duration = Duration::from_secs(1);
 
 async fn guard_activation<Fut>(
     fut: Fut,
@@ -768,19 +776,18 @@ fn earliest_once_due(
 }
 
 /// Delay until the next scan: the exact `once` due instant when it falls inside
-/// the tick window, otherwise the tick interval. Clamped to at least one second
-/// so boundary instants cannot spin the loop.
+/// the tick window, otherwise the tick interval, clamped to [`MIN_SCAN_DELAY`].
 fn next_scan_delay(
     now: DateTime<Utc>,
     tick_interval: Duration,
     earliest_once: Option<DateTime<Utc>>,
 ) -> Duration {
-    let fallback = tick_interval.max(Duration::from_secs(1));
+    let fallback = tick_interval.max(MIN_SCAN_DELAY);
     match earliest_once {
         Some(due) if due > now => (due - now)
             .to_std()
             .unwrap_or(fallback)
-            .clamp(Duration::from_secs(1), fallback),
+            .clamp(MIN_SCAN_DELAY, fallback),
         _ => fallback,
     }
 }

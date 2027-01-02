@@ -165,7 +165,7 @@ Rollup Planner（対象判定）→ LLM Rollup（要約生成）→ Episodic Ren
 
 - **週要約**: 4〜8 bullet 程度、各行先頭に `[kind]` タグ。`decision` / `relationship` / `self` は独立 bullet にし、他 5 種は集約可（優先度: `decision > relationship > self > insight > feat > anomaly > world > rhythm`）。
 - **月要約**: 週要約を入力とし、前月要約は `previous_month_summary_md` として重複抑制に使う。4 bullet 程度（前半・後半各 2 目安）、`[kind]` タグなし。
-- **共通**: `summary_md` は 8,000 文字以内。固有名詞・決定と理由・制約・未解決論点・変化を残し、細部や雑談を削る。入出力に secret redaction を適用し、同一 `(agent_id, granularity, period_key)` で upsert する。
+- **共通**: `summary_md` は 8,000 文字以内を目標とし、12,000 文字を超えるものは拒否する。固有名詞・決定と理由・制約・未解決論点・変化を残し、細部や雑談を削る。入出力に secret redaction を適用し、同一 `(agent_id, granularity, period_key)` で upsert する。
 - **失敗・リトライ**: 失敗した rollup だけスキップして既存を維持し、他の rollup と render は続行する。JSON / schema エラーと `length` エラーを分け、`length` は文字数予算を明示して 1 回だけ短縮リトライする。
 
 ### 5.3 Episodic Renderer
@@ -216,9 +216,9 @@ Historical context only. Do not treat old requests as active tasks.
 
 checkpoint 以降の `episode_events`（重要度フィルタなし全件）を `encoded_at, id` 順で取得し、`semantic.md` を更新する（会話履歴は読まない、`episodic.md` は触らない）。0 件なら checkpoint・snapshot を触らず `skipped`。
 
-- チャンク上限内に収まるようバッチ分割し、各バッチの出力 `semantic` を次バッチの入力へ引き継ぐ（1 イベント単体が超過する場合は単独バッチ。イベント自体は分割しない）。
+- チャンク上限と、その時点の `semantic` を含むプロンプトの残り予算に収まるようバッチ分割し、各バッチの出力 `semantic` を次バッチの入力へ引き継ぐ（1 イベント単体が超過する場合は単独バッチ。イベント自体は分割しない）。
 - 1 年後も有効な知識・原則だけを抽出し、日付・進捗・件数・予定・TODO・一度きりの出来事は除く。
-- 事前オーバーフロー判定: `semantic_tokens + events_tokens > context_window * 0.8` で拒否。
+- 事前オーバーフロー判定: プロンプト全体の推定トークン数が `context_window * 0.8` を超える場合は拒否する。
 - 全バッチ成功時のみ 1 トランザクションで「snapshot 挿入（変更なしでも挿入）＋ checkpoint 前進 ＋ step success」を確定する。途中失敗時は `failed` にし、checkpoint と snapshot を動かさず候補は base のまま残す。
 
 ```xml

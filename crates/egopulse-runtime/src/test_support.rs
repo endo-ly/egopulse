@@ -12,8 +12,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_loop::prompt::SoulAgentsLoader;
+use crate::llm::ProviderCache;
 use crate::llm::calibration::UsageCalibrator;
-use crate::llm::{PROVIDER_CACHE_CAP, ProviderCache};
 use crate::tools::ToolRegistry;
 use crate::turn::TurnContext;
 use crate::turn::observer::TurnObserverRegistry;
@@ -28,6 +28,15 @@ use egopulse_core::skills::SkillManager;
 use egopulse_core::turn_contract::{ScheduledTurn, SubmitOutcome, TurnSubmitter};
 use egopulse_storage::memory::MemoryLoader;
 use egopulse_storage::storage::Database;
+
+/// Whether `pid` is still executing; a killed, unreaped process is not.
+#[cfg(target_os = "linux")]
+pub fn process_running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+    })
+}
 
 /// Lightweight channel directory used by runtime unit tests.
 #[derive(Default)]
@@ -237,7 +246,7 @@ pub fn build_state_with_config(
         config_manager,
         config_path,
         llm_override,
-        llm_cache: Arc::new(Mutex::new(ProviderCache::new(PROVIDER_CACHE_CAP))),
+        llm_cache: Arc::new(Mutex::new(ProviderCache::default())),
         tools: Arc::new(ToolRegistry::new(
             &config,
             Arc::clone(&skills),
@@ -256,6 +265,7 @@ pub fn build_state_with_config(
         conversation_events: Arc::new(ConversationEventBus::default()),
         notification_events: Arc::new(NotificationEventBus::default()),
         turn_scheduler: Arc::new(TurnScheduler::new()),
+        dispatcher_wake: Arc::new(tokio::sync::Notify::new()),
         turn_tracker: Arc::new(TurnTracker::new()),
         turn_observers: Arc::new(TurnObserverRegistry::new()),
         runtime_status,

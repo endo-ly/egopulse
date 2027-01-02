@@ -6,7 +6,6 @@ mod supervisor;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
 
 use egopulse_channels::ChannelRegistry;
 use egopulse_channels::voice::VoiceAdapter;
@@ -25,8 +24,8 @@ use egopulse_core::ports::{CalibrationObservation, TurnSupervisor};
 use egopulse_core::skills::SkillManager;
 use egopulse_core::turn_contract::{RejectReason, ScheduledTurn, SubmitOutcome, TurnSubmitter};
 use egopulse_runtime::agent_loop::prompt::SoulAgentsLoader;
-use egopulse_runtime::llm::calibration::{CalibrationKey, UsageCalibrator};
-use egopulse_runtime::llm::{PROVIDER_CACHE_CAP, ProviderCache};
+use egopulse_runtime::llm::ProviderCache;
+use egopulse_runtime::llm::calibration::{CalibrationKey, REPLAY_LIMIT_PER_KEY, UsageCalibrator};
 use egopulse_runtime::speech::SpeechService;
 use egopulse_runtime::tools::mcp::{self, McpManager};
 use egopulse_runtime::tools::{
@@ -205,7 +204,7 @@ impl Foundation {
             config_manager: self.config_manager,
             config_path: self.config_path,
             llm_override: None,
-            llm_cache: Arc::new(Mutex::new(ProviderCache::new(PROVIDER_CACHE_CAP))),
+            llm_cache: Arc::new(Mutex::new(ProviderCache::default())),
             skills: self.skills,
             soul_agents: self.soul_agents,
             memory_loader: self.memory_loader,
@@ -216,6 +215,7 @@ impl Foundation {
             conversation_events: Arc::new(ConversationEventBus::default()),
             notification_events: Arc::new(NotificationEventBus::default()),
             turn_scheduler: Arc::new(TurnScheduler::new()),
+            dispatcher_wake: Arc::new(tokio::sync::Notify::new()),
             turn_tracker: Arc::new(TurnTracker::new()),
             turn_observers: Arc::new(TurnObserverRegistry::new()),
             runtime_status: self.runtime_status,
@@ -358,16 +358,18 @@ impl AppState {
 /// A database that cannot be read is skipped; its keys start from the default
 /// factor.
 async fn warm_up_calibrator(turn: &TurnContext) {
-    const LIMIT_PER_KEY: usize = 30;
-
     let mut observations = Vec::new();
     for (scope, db) in turn.scoped_databases() {
-        match call_blocking(db, |db| db.load_calibration_observations(LIMIT_PER_KEY)).await {
+        match call_blocking(db, |db| {
+            db.load_calibration_observations(REPLAY_LIMIT_PER_KEY)
+        })
+        .await
+        {
             Ok(loaded) => observations.extend(loaded),
             Err(error) => warn!(%scope, %error, "calibration load failed; using defaults"),
         }
     }
-    let observations = newest_per_key(observations, LIMIT_PER_KEY);
+    let observations = newest_per_key(observations, REPLAY_LIMIT_PER_KEY);
     turn.usage_calibrator.replay(&observations).await;
 }
 
@@ -419,34 +421,27 @@ impl AppState {
     /// Channels never listen for OS signals themselves, so their exit during
     /// shutdown is never mistaken for a failure.
     async fn supervise(&self) -> Result<(), EgoPulseError> {
-        const POLL_INTERVAL: Duration = Duration::from_millis(500);
-
         self.supervisor.start_accepting();
         info!("Runtime active; waiting for a shutdown signal or channel failure");
-        let shutdown_signal = os_shutdown_signal();
-        tokio::pin!(shutdown_signal);
-
-        loop {
-            if let Some(exit) = self.supervisor.reap_critical_exit() {
-                let summary = exit.to_string();
-                self.turn
-                    .runtime_status
-                    .record_critical_task_failure(&summary);
-                warn!(%summary, "critical task exited; initiating shutdown");
+        let exit = tokio::select! {
+            // A failure that is already known outranks a simultaneous signal.
+            biased;
+            exit = self.supervisor.wait_critical_exit() => exit,
+            () = os_shutdown_signal() => {
+                info!("shutdown signal received");
                 self.shutdown().await;
-                let detail = format!("critical task '{}' exited unexpectedly", exit.name());
-                return Err(ChannelError::SendFailed(detail).into());
+                return Ok(());
             }
+        };
 
-            tokio::select! {
-                () = &mut shutdown_signal => {
-                    info!("shutdown signal received");
-                    self.shutdown().await;
-                    return Ok(());
-                }
-                () = tokio::time::sleep(POLL_INTERVAL) => {}
-            }
-        }
+        let summary = exit.to_string();
+        self.turn
+            .runtime_status
+            .record_critical_task_failure(&summary);
+        warn!(%summary, "critical task exited; initiating shutdown");
+        self.shutdown().await;
+        let detail = format!("critical task '{}' exited unexpectedly", exit.name());
+        Err(ChannelError::SendFailed(detail).into())
     }
 
     /// MCP servers close last because draining turns may still call their tools.
@@ -734,6 +729,8 @@ impl AppState {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use egopulse_core::config::{AgentConfig, AgentId, ChannelName};
     use egopulse_core::test_support::test_config;
     use egopulse_runtime::tools::mcp::McpScope;

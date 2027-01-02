@@ -7,6 +7,7 @@ pub mod persist;
 pub mod resolve;
 pub mod secret_ref;
 pub mod secrets;
+mod source;
 pub mod types;
 pub mod web_fetch;
 

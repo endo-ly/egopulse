@@ -14,24 +14,13 @@ use crate::agent_loop::response_guard::{EMPTY_REPLY_RUNTIME_GUARD, runtime_guard
 use crate::llm::calibration::{CalibrationKey, calibrated_tokens};
 use crate::llm::tokens::estimate_prompt_tokens;
 use crate::llm::{
-    LlmProvider, LlmUsage, MAX_ATTEMPTS, MessagesResponse, RetryDecision, RetryPolicy, RetryStop,
-    decide,
+    LlmProvider, LlmUsage, MessagesResponse, REQUEST_TIMEOUT, RetryDecision, RetryPolicy,
+    RetryStop, decide,
 };
 use egopulse_core::conversation::ConversationScope;
 use egopulse_core::error::{EgoPulseError, LlmError};
 use egopulse_core::messages::{Message, ToolCall, ToolDefinition};
 use egopulse_storage::storage::call_blocking;
-
-/// Wall-clock ceiling for one model iteration across every transport attempt.
-///
-/// A single attempt may use the whole window (a legitimate generation can take
-/// minutes); a retry only gets what is left. This is what bounds how long a
-/// Turn can sit without producing anything, regardless of how the provider
-/// fails.
-const MODEL_ITERATION_DEADLINE: Duration = Duration::from_secs(300);
-
-// The transport cap must not cut an attempt short of the iteration deadline.
-const _: () = assert!(MODEL_ITERATION_DEADLINE.as_secs() <= crate::llm::REQUEST_TIMEOUT.as_secs());
 
 pub(crate) struct AssistantToolPhase {
     pub(crate) assistant_message: Message,
@@ -183,7 +172,8 @@ impl<'a> ModelRunner<'a> {
 
     async fn run_attempts(&self, turn_id: &str) -> Result<ModelStepOutcome, ModelRequestError> {
         let db = self.request.state.db_for(self.request.scope);
-        self.retry_transient_failures(DeltaPublication::Published, None, || {
+        let policy = RetryPolicy::interactive(Instant::now() + REQUEST_TIMEOUT);
+        self.retry_transient_failures(DeltaPublication::Published, policy, || {
             let db = Arc::clone(&db);
             let turn_id = turn_id.to_string();
             async move {
@@ -206,23 +196,28 @@ impl<'a> ModelRunner<'a> {
         &self,
         max_backoff: Duration,
     ) -> Result<ModelStepOutcome, ModelRequestError> {
-        self.retry_transient_failures(DeltaPublication::Discarded, Some(max_backoff), || async {})
+        let policy = RetryPolicy {
+            max_backoff: Some(max_backoff),
+            ..RetryPolicy::new(Instant::now() + REQUEST_TIMEOUT)
+        };
+        self.retry_transient_failures(DeltaPublication::Discarded, policy, || async {})
             .await
     }
 
-    /// Shared retry loop: retries retryable LLM errors up to [`MAX_ATTEMPTS`]
-    /// attempts unless output was already published. `before_retry` runs before
-    /// each backoff so callers can record the attempt.
+    /// Shared retry loop: retries retryable LLM errors under `policy` unless
+    /// output was already published. `before_retry` runs before each backoff so
+    /// callers can record the attempt.
     ///
-    /// Every attempt is capped by what remains of
-    /// [`MODEL_ITERATION_DEADLINE`], so the retries can never extend one model
-    /// iteration past that bound. Capping only the *start* of an attempt would
-    /// not be enough: a request that begins with one second left could still
-    /// run for the full transport timeout.
+    /// Every attempt is capped by what remains until the policy deadline, so a
+    /// Turn cannot sit silent past that bound however the provider fails. One
+    /// attempt may use the whole window, because a legitimate generation can
+    /// take minutes. Capping only the *start* of an attempt would not be enough:
+    /// a request that begins with one second left could still run for the full
+    /// transport timeout.
     async fn retry_transient_failures<F, Fut>(
         &self,
         delta_publication: DeltaPublication,
-        max_backoff: Option<Duration>,
+        mut policy: RetryPolicy,
         mut before_retry: F,
     ) -> Result<ModelStepOutcome, ModelRequestError>
     where
@@ -233,8 +228,8 @@ impl<'a> ModelRunner<'a> {
         let mut empty_reply_retry_attempted = false;
         let mut retry_messages = Arc::clone(&self.request.messages);
         let started = Instant::now();
-        let deadline = started + MODEL_ITERATION_DEADLINE;
-        for attempt in 1..=MAX_ATTEMPTS {
+        let deadline = policy.deadline;
+        for attempt in 1..=policy.max_attempts {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let published_flag = Arc::clone(&output_published);
             let caller_on_delta = self.request.on_delta;
@@ -259,7 +254,7 @@ impl<'a> ModelRunner<'a> {
                 Err(_elapsed) => {
                     warn!(
                         attempt,
-                        max = MAX_ATTEMPTS,
+                        max = policy.max_attempts,
                         elapsed_ms = started.elapsed().as_millis() as u64,
                         "llm iteration deadline exhausted"
                     );
@@ -289,13 +284,7 @@ impl<'a> ModelRunner<'a> {
                     let (error, next_retry_messages) = step_error.into_parts();
                     retry_messages = next_retry_messages;
                     let published = output_published.load(Ordering::SeqCst);
-                    let policy = RetryPolicy {
-                        deadline,
-                        max_attempts: MAX_ATTEMPTS,
-                        output_published: published,
-                        max_backoff,
-                        max_retry_after: None,
-                    };
+                    policy.output_published = published;
                     let decision = match &error {
                         EgoPulseError::Llm(error) => decide(error, attempt, &policy),
                         _ => RetryDecision::Stop(RetryStop::NotRetryable),
@@ -313,7 +302,7 @@ impl<'a> ModelRunner<'a> {
                         if waited.is_err() {
                             warn!(
                                 attempt,
-                                max = MAX_ATTEMPTS,
+                                max = policy.max_attempts,
                                 backoff_ms = backoff.as_millis() as u64,
                                 elapsed_ms = started.elapsed().as_millis() as u64,
                                 error = %error,
@@ -326,7 +315,7 @@ impl<'a> ModelRunner<'a> {
                         }
                         warn!(
                             attempt,
-                            max = MAX_ATTEMPTS,
+                            max = policy.max_attempts,
                             backoff_ms = backoff.as_millis() as u64,
                             elapsed_ms = started.elapsed().as_millis() as u64,
                             error = %error,
@@ -718,8 +707,8 @@ mod tests {
         DeltaThenFailProvider, DeltaThenThinkingProvider, RecordingProvider,
         build_state_with_provider, cli_context,
     };
-    use crate::llm::MessagesResponse;
     use crate::llm::calibration::{CalibrationKey, DEFAULT_FACTOR};
+    use crate::llm::{MAX_ATTEMPTS, MessagesResponse};
     use egopulse_core::conversation::SurfaceContext;
     use egopulse_core::error::EgoPulseError;
     use egopulse_core::messages::{Message, ToolCall, ToolDefinition};
@@ -915,7 +904,7 @@ mod tests {
                     })
                 })
                 .collect(),
-            vec![MODEL_ITERATION_DEADLINE.as_millis() as u64 * 2; MAX_ATTEMPTS],
+            vec![REQUEST_TIMEOUT.as_millis() as u64 * 2; MAX_ATTEMPTS],
         );
         let observer = provider.clone();
         let (state, llm) = state_with_provider(&dir, provider, "iteration-deadline-hang");
@@ -940,8 +929,7 @@ mod tests {
         assert_eq!(observer.seen_messages().len(), 1);
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= MODEL_ITERATION_DEADLINE
-                && elapsed < MODEL_ITERATION_DEADLINE + Duration::from_secs(1),
+            elapsed >= REQUEST_TIMEOUT && elapsed < REQUEST_TIMEOUT + Duration::from_secs(1),
             "attempt must be cut at the iteration deadline, elapsed={elapsed:?}"
         );
     }
@@ -975,9 +963,11 @@ mod tests {
         // Act
         let started = tokio::time::Instant::now();
         let result = runner
-            .retry_transient_failures(DeltaPublication::Published, None, || async {
-                tokio::time::sleep(Duration::from_secs(200)).await;
-            })
+            .retry_transient_failures(
+                DeltaPublication::Published,
+                RetryPolicy::interactive(started + REQUEST_TIMEOUT),
+                || async { tokio::time::sleep(REQUEST_TIMEOUT - Duration::from_secs(100)).await },
+            )
             .await;
 
         // Assert: the wait stops at the deadline, and the caller keeps the
@@ -994,8 +984,7 @@ mod tests {
         assert_eq!(observer.seen_messages().len(), 1);
         let elapsed = started.elapsed();
         assert!(
-            elapsed >= MODEL_ITERATION_DEADLINE
-                && elapsed < MODEL_ITERATION_DEADLINE + Duration::from_secs(1),
+            elapsed >= REQUEST_TIMEOUT && elapsed < REQUEST_TIMEOUT + Duration::from_secs(1),
             "wait must stop at the iteration deadline, elapsed={elapsed:?}"
         );
     }
@@ -1003,7 +992,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn retry_is_skipped_when_the_backoff_would_pass_the_deadline() {
-        // Arrange: the first attempt uses 200s of the 300s window and asks for a
+        // Arrange: the first attempt leaves 100s of the window and asks for a
         // 150s retry delay, which cannot fit in what is left.
         tokio::time::pause();
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1017,7 +1006,7 @@ mod tests {
                     })
                 })
                 .collect(),
-            vec![200_000; MAX_ATTEMPTS],
+            vec![(REQUEST_TIMEOUT - Duration::from_secs(100)).as_millis() as u64; MAX_ATTEMPTS],
         );
         let observer = provider.clone();
         let (state, llm) = state_with_provider(&dir, provider, "iteration-deadline-backoff");
@@ -1032,6 +1021,38 @@ mod tests {
         // Assert
         assert!(result.is_err());
         assert_eq!(observer.seen_messages().len(), 1);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn turn_reports_a_long_provider_quota_wait_instead_of_sleeping_through_it() {
+        // Arrange: the wait would fit in the request window.
+        tokio::time::pause();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let retry_after = REQUEST_TIMEOUT - Duration::from_secs(60);
+        let provider = RecordingProvider::new(
+            (0..MAX_ATTEMPTS)
+                .map(|_| {
+                    Err(egopulse_core::error::LlmError::ApiError {
+                        status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                        body_preview: "quota exceeded".to_string(),
+                        retry_after_secs: Some(retry_after.as_secs()),
+                    })
+                })
+                .collect(),
+            vec![0; MAX_ATTEMPTS],
+        );
+        let state = build_state_with_provider(
+            dir.path().to_str().expect("utf8").to_string(),
+            Box::new(provider.clone()),
+        );
+
+        // Act
+        let result = process_turn(&state.turn_services(), &cli_context("quota-wait"), "hi").await;
+
+        // Assert
+        assert!(result.is_err());
+        assert_eq!(provider.seen_messages().len(), 1);
     }
 
     #[tokio::test]

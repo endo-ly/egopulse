@@ -85,7 +85,7 @@ Markdown、コードブロック、説明文、余計なキーは一切出力し
 
 summary_md は Markdown bullet のみ。
 
-**summary_md は全体で 8,000 文字以内。**
+**summary_md は全体で {SUMMARY_MD_TARGET_CHARS} 文字以内。**
 
 ### 月要約
 

@@ -25,9 +25,9 @@ use ratatui::text::Text;
 use ratatui::widgets::{Paragraph, Widget};
 use ratatui::{Terminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio::time::Duration;
+use tokio::time::{Duration, MissedTickBehavior};
 
-use egopulse_core::error::{EgoPulseError, TuiError};
+use egopulse_core::error::{EgoPulseError, LocalApiError, TuiError};
 use egopulse_runtime::local_api::LocalRuntimeClient;
 use egopulse_runtime::local_api::client::CommandResult;
 use egopulse_runtime::local_api::protocol::{
@@ -60,8 +60,15 @@ impl UiEvent {
 }
 
 const MIN_TERMINAL_HEIGHT: u16 = 10;
-const INLINE_VIEWPORT_HEIGHT: u16 = 10;
+const INLINE_VIEWPORT_HEIGHT: u16 = draw::CONVERSATION_MIN_HEIGHT
+    + (composer::MAX_VISIBLE_LINES as u16 + draw::BORDER_HEIGHT)
+    + draw::STATUS_HEIGHT;
 const MAX_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+fn inline_viewport_height(terminal_height: u16) -> u16 {
+    terminal_height.min(INLINE_VIEWPORT_HEIGHT)
+}
 
 type Backend = CrosstermBackend<Stdout>;
 
@@ -90,7 +97,7 @@ impl TuiSession {
         let terminal = Terminal::with_options(
             CrosstermBackend::new(io::stdout()),
             TerminalOptions {
-                viewport: Viewport::Inline(INLINE_VIEWPORT_HEIGHT),
+                viewport: Viewport::Inline(inline_viewport_height(height)),
             },
         )
         .map_err(|error| {
@@ -301,7 +308,7 @@ impl TuiApp {
                     }
                     Ok(egopulse_runtime::local_api::protocol::FollowupOutcome::NoToolPhase) => {}
                     Err(error) => {
-                        self.status = format!("Follow-up rejected: {error}");
+                        self.status = report_followup_error(&mut self.transcript, &error);
                         return false;
                     }
                 }
@@ -515,6 +522,21 @@ fn queue_prompt(pending_prompt: &mut Option<String>, prompt: String) -> bool {
     true
 }
 
+/// Returns the status for a follow-up that was not confirmed.
+///
+/// After a timeout the daemon may still have accepted it, so the warning against
+/// a blind resend goes to the transcript, where later events cannot replace it.
+fn report_followup_error(transcript: &mut Transcript, error: &EgoPulseError) -> String {
+    match error {
+        EgoPulseError::LocalApi(LocalApiError::RequestTimedOut { .. }) => {
+            transcript
+                .add_notice("Follow-up may have been delivered; check the chat before resending.");
+            "Follow-up delivery unknown".to_string()
+        }
+        error => format!("Follow-up rejected: {error}"),
+    }
+}
+
 /// Starts the inline TUI as a client of the already-running runtime.
 pub(crate) async fn run(
     socket_path: PathBuf,
@@ -531,17 +553,16 @@ pub(crate) async fn run(
 
     let mut event_stream = crossterm::event::EventStream::new();
     let mut redraw_tick = tokio::time::interval(MAX_FRAME_INTERVAL);
+    redraw_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let health_task = spawn_health_check(app.client.clone(), app.runtime_tx.clone());
     let mut dirty = true;
     let mut disconnect_error = None;
 
     loop {
         tokio::select! {
-            _ = redraw_tick.tick() => {
-                if dirty {
-                    app.draw(&mut terminal)?;
-                    dirty = false;
-                }
+            _ = redraw_tick.tick(), if dirty => {
+                app.draw(&mut terminal)?;
+                dirty = false;
             }
             maybe_event = event_stream.next() => {
                 let Some(event) = maybe_event else { break; };
@@ -577,7 +598,9 @@ fn spawn_health_check(
     tx: UnboundedSender<RuntimeEvent>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut tick = tokio::time::interval(HEALTH_CHECK_INTERVAL);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        tick.tick().await;
         loop {
             tick.tick().await;
             let result = client.runtime_info().await.map(|_| ());
@@ -639,7 +662,29 @@ fn agent_status(event: &TurnEvent) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{completion_candidates, queue_prompt};
+    use super::transcript::{Block, Transcript};
+    use super::{completion_candidates, queue_prompt, report_followup_error};
+    use egopulse_core::error::{EgoPulseError, LocalApiError};
+
+    #[test]
+    fn followup_timeout_warns_in_the_transcript_instead_of_reporting_a_rejection() {
+        // Arrange
+        let mut transcript = Transcript::new();
+        let timeout = EgoPulseError::LocalApi(LocalApiError::RequestTimedOut {
+            operation: "stage_followup",
+        });
+
+        // Act
+        let status = report_followup_error(&mut transcript, &timeout);
+
+        // Assert
+        assert!(!status.contains("rejected"));
+        let blocks = transcript.drain_pending();
+        assert!(matches!(
+            blocks.as_slice(),
+            [Block::Notice(text)] if text.contains("check the chat before resending")
+        ));
+    }
 
     #[test]
     fn completion_includes_tui_only_sessions_command() {

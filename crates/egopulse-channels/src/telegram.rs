@@ -23,6 +23,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::bot_chain::BotChainState;
 use crate::http_retry::send_with_rate_limit_retry;
+use crate::media::{MEDIA_CONNECT_TIMEOUT, MEDIA_TRANSFER_TIMEOUT};
 use egopulse_core::attachment::{MAX_ATTACHMENT_BYTES, format_attachment_size_limit_error};
 use egopulse_core::config::TelegramChatConfig;
 use egopulse_core::config::manager::ConfigSnapshot;
@@ -37,6 +38,9 @@ use egopulse_runtime::turn::intake::{ChannelLogKey, HumanChannelLogMessage};
 
 /// Telegram メッセージ長制限 (文字数)。
 const TELEGRAM_MAX_MESSAGE_LEN: usize = 4096;
+
+/// Timeout for Telegram Bot API JSON requests.
+const TELEGRAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Telegram 添付キャプションの最大長 (UTF-16 コードユニット数)。
 const TELEGRAM_MAX_ATTACHMENT_TEXT_UNITS: usize = 1024;
@@ -386,7 +390,10 @@ impl TelegramAdapter {
     }
 
     fn from_tokens(tokens: Arc<TelegramTokenResolver>) -> Self {
-        let http_client = reqwest::Client::new();
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(MEDIA_CONNECT_TIMEOUT)
+            .build()
+            .expect("valid Telegram HTTP client configuration");
         let sink: Arc<dyn ToolProgressSink> = Arc::new(TelegramToolProgressSink::new(
             Arc::clone(&tokens),
             http_client.clone(),
@@ -519,7 +526,7 @@ async fn telegram_request(
     send_with_rate_limit_retry("Telegram", client, |client| {
         client
             .post(&url)
-            .timeout(Duration::from_secs(30))
+            .timeout(TELEGRAM_REQUEST_TIMEOUT)
             .json(&body)
     })
     .await
@@ -654,7 +661,7 @@ async fn send_telegram_multipart(
 
         client
             .post(&url)
-            .timeout(Duration::from_secs(60))
+            .timeout(MEDIA_TRANSFER_TIMEOUT)
             .multipart(form)
     })
     .await?;

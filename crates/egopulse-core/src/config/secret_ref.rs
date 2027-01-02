@@ -5,9 +5,12 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+#[cfg(unix)]
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -234,118 +237,36 @@ fn resolve_secret_ref(
     }
 }
 
-/// exec コマンドのデフォルトタイムアウト（秒）。
-const EXEC_TIMEOUT_SECS: u64 = 10;
+/// exec コマンドの期限。外部サービスへの認証や物理キーの操作を待てる長さにする。
+const EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// リーダースレッドが保持する stdout / stderr の最大バイト数。
+/// stdout / stderr それぞれについて保持する最大バイト数。
 const EXEC_OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
+
+/// 期限付きで待つ手段がない非 Unix 環境で、終了を確認する間隔。
+const EXEC_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 struct CapturedOutput {
     bytes: Vec<u8>,
     truncated: bool,
 }
 
-type CapturedOutputResult = std::io::Result<CapturedOutput>;
-
-fn spawn_output_reader<R: Read + Send + 'static>(
-    mut reader: R,
-    limit: usize,
-    sender: mpsc::Sender<CapturedOutputResult>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut truncated = false;
-        let mut buffer = [0u8; 8192];
-        let result = loop {
-            let read = match reader.read(&mut buffer) {
-                Ok(0) => break Ok(CapturedOutput { bytes, truncated }),
-                Ok(read) => read,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) => break Err(error),
-            };
-            let remaining = limit.saturating_sub(bytes.len());
-            let keep = remaining.min(read);
-            if keep > 0 {
-                bytes.extend_from_slice(&buffer[..keep]);
-            }
-            if keep < read {
-                truncated = true;
-            }
-        };
-        let _ = sender.send(result);
-    })
-}
-
-fn collect_output_reader(
-    receiver: &mpsc::Receiver<CapturedOutputResult>,
-    command: &str,
-    deadline: Instant,
-    timeout: Duration,
-) -> Result<CapturedOutput, ConfigError> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    match receiver.recv_timeout(remaining) {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(error)) => Err(ConfigError::SecretRefExecFailed {
-            command: command.to_string(),
-            detail: error.to_string(),
-        }),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err(output_timeout_error(command, timeout)),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(ConfigError::SecretRefExecFailed {
-            command: command.to_string(),
-            detail: "output reader thread panicked".to_string(),
-        }),
-    }
-}
-
-fn timeout_error(command: &str, timeout: Duration) -> ConfigError {
-    ConfigError::SecretRefExecFailed {
-        command: command.to_string(),
-        detail: format!("timed out after {}", format_timeout(timeout)),
-    }
-}
-
-fn output_timeout_error(command: &str, timeout: Duration) -> ConfigError {
-    ConfigError::SecretRefExecFailed {
-        command: command.to_string(),
-        detail: format!(
-            "timed out waiting for command output after {}",
-            format_timeout(timeout)
-        ),
-    }
-}
-
-fn format_timeout(timeout: Duration) -> String {
-    if timeout.subsec_millis() == 0 {
-        format!("{} seconds", timeout.as_secs())
-    } else {
-        format!("{} ms", timeout.as_millis())
-    }
-}
+type OutputReader = thread::JoinHandle<io::Result<CapturedOutput>>;
 
 fn run_exec_command(command: &str) -> Result<ResolvedValue, ConfigError> {
-    run_exec_command_with_timeout(command, Duration::from_secs(EXEC_TIMEOUT_SECS))
-}
-
-#[cfg(unix)]
-fn kill_process_group_by_pid(pid: u32) {
-    if let Ok(pgid) = libc::pid_t::try_from(pid) {
-        let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_group_by_pid(_pid: u32) {}
-
-fn kill_child_process_group(child: &mut std::process::Child, pid: u32) {
-    kill_process_group_by_pid(pid);
-    let _ = child.kill();
-    let _ = child.wait();
+    run_exec_command_with_timeout(command, EXEC_TIMEOUT)
 }
 
 fn run_exec_command_with_timeout(
     command: &str,
     timeout: Duration,
 ) -> Result<ResolvedValue, ConfigError> {
+    let failed = |detail: String| ConfigError::SecretRefExecFailed {
+        command: command.to_string(),
+        detail,
+    };
+    let io_failed = |error: io::Error| failed(error.to_string());
+
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(command)
@@ -356,107 +277,214 @@ fn run_exec_command_with_timeout(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|e| ConfigError::SecretRefExecFailed {
-        command: command.to_string(),
-        detail: e.to_string(),
-    })?;
-    let child_pid = child.id();
+    let mut child = cmd.spawn().map_err(io_failed)?;
     let deadline = Instant::now() + timeout;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let stderr = child.stderr.take().expect("stderr is piped");
+    let stdout: OutputReader = thread::spawn(move || read_output(stdout, deadline));
+    let stderr: OutputReader = thread::spawn(move || read_output(stderr, deadline));
 
-    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-        kill_child_process_group(&mut child, child_pid);
-        return Err(ConfigError::SecretRefExecFailed {
-            command: command.to_string(),
-            detail: "failed to capture command output pipes".to_string(),
-        });
+    let exited = exited_by(&mut child, deadline);
+    let stdout = join_output_reader(stdout, deadline);
+    let stderr = join_output_reader(stderr, deadline);
+    if stdout.is_err() || stderr.is_err() {
+        kill_process_group(&mut child);
+    }
+    // Reaped last: until then no other process can take over the group ID.
+    let status = child.wait().map_err(io_failed)?;
+
+    if !exited.map_err(io_failed)? {
+        return Err(failed(format!(
+            "timed out after {}",
+            format_timeout(timeout)
+        )));
+    }
+    let output_failed = |error: io::Error| match error.kind() {
+        io::ErrorKind::TimedOut => failed(format!(
+            "timed out waiting for command output after {}",
+            format_timeout(timeout)
+        )),
+        _ => io_failed(error),
     };
-    let (stdout_sender, stdout_receiver) = mpsc::channel();
-    let (stderr_sender, stderr_receiver) = mpsc::channel();
-    let stdout_reader = spawn_output_reader(stdout, EXEC_OUTPUT_LIMIT_BYTES, stdout_sender);
-    let stderr_reader = spawn_output_reader(stderr, EXEC_OUTPUT_LIMIT_BYTES, stderr_sender);
+    let stdout = stdout.map_err(output_failed)?;
+    let stderr = stderr.map_err(output_failed)?;
 
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr.bytes);
+        let truncated_suffix = if stderr.truncated { " [truncated]" } else { "" };
+        return Err(failed(format!(
+            "exit {status}: {stderr_text}{truncated_suffix}"
+        )));
+    }
+    if stdout.truncated {
+        return Err(failed(format!(
+            "stdout exceeded {EXEC_OUTPUT_LIMIT_BYTES} bytes"
+        )));
+    }
+    let value = String::from_utf8(stdout.bytes)
+        .map_err(|error| failed(error.to_string()))?
+        .trim()
+        .to_string();
+    if value.is_empty() {
+        return Err(failed("command produced empty output".to_string()));
+    }
+    Ok(ResolvedValue::ExecRef {
+        value,
+        command: command.to_string(),
+    })
+}
+
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.subsec_millis() == 0 {
+        format!("{} seconds", timeout.as_secs())
+    } else {
+        format!("{} ms", timeout.as_millis())
+    }
+}
+
+/// Waits for `child` to exit without reaping it. Unless it exits by `deadline`,
+/// its process group is killed.
+#[cfg(unix)]
+fn exited_by(child: &mut Child, deadline: Instant) -> io::Result<bool> {
+    let pid = child.id();
+    let (sender, receiver) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let _ = sender.send(wait_without_reaping(pid));
+    });
+    let exited = match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(waited) => waited.map(|()| true),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(false),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other("exit waiter panicked")),
+    };
+    if !matches!(exited, Ok(true)) {
+        kill_process_group(child);
+    }
+    let _ = waiter.join();
+    exited
+}
+
+#[cfg(not(unix))]
+fn exited_by(child: &mut Child, deadline: Instant) -> io::Result<bool> {
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout =
-                    match collect_output_reader(&stdout_receiver, command, deadline, timeout) {
-                        Ok(output) => output,
-                        Err(error) => {
-                            kill_process_group_by_pid(child_pid);
-                            drop(stdout_reader);
-                            drop(stderr_reader);
-                            return Err(error);
-                        }
-                    };
-                let stderr =
-                    match collect_output_reader(&stderr_receiver, command, deadline, timeout) {
-                        Ok(output) => output,
-                        Err(error) => {
-                            kill_process_group_by_pid(child_pid);
-                            drop(stdout_reader);
-                            drop(stderr_reader);
-                            return Err(error);
-                        }
-                    };
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+        if child.try_wait()?.is_some() {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            kill_process_group(child);
+            return Ok(false);
+        }
+        thread::sleep(EXEC_POLL_INTERVAL);
+    }
+}
 
-                if !status.success() {
-                    let stderr_text = String::from_utf8_lossy(&stderr.bytes);
-                    let truncated_suffix = if stderr.truncated { " [truncated]" } else { "" };
-                    return Err(ConfigError::SecretRefExecFailed {
-                        command: command.to_string(),
-                        detail: format!("exit {status}: {stderr_text}{truncated_suffix}"),
-                    });
-                }
-
-                if stdout.truncated {
-                    return Err(ConfigError::SecretRefExecFailed {
-                        command: command.to_string(),
-                        detail: format!("stdout exceeded {EXEC_OUTPUT_LIMIT_BYTES} bytes"),
-                    });
-                }
-
-                let value = String::from_utf8(stdout.bytes)
-                    .map_err(|e| ConfigError::SecretRefExecFailed {
-                        command: command.to_string(),
-                        detail: e.to_string(),
-                    })?
-                    .trim()
-                    .to_string();
-
-                if value.is_empty() {
-                    return Err(ConfigError::SecretRefExecFailed {
-                        command: command.to_string(),
-                        detail: "command produced empty output".into(),
-                    });
-                }
-
-                return Ok(ResolvedValue::ExecRef {
-                    value,
-                    command: command.to_string(),
-                });
-            }
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(10));
-            }
-            Ok(None) => {
-                kill_child_process_group(&mut child, child_pid);
-                drop(stdout_reader);
-                drop(stderr_reader);
-                return Err(timeout_error(command, timeout));
-            }
-            Err(e) => {
-                kill_child_process_group(&mut child, child_pid);
-                drop(stdout_reader);
-                drop(stderr_reader);
-                return Err(ConfigError::SecretRefExecFailed {
-                    command: command.to_string(),
-                    detail: e.to_string(),
-                });
-            }
+/// Blocks until the child exits and leaves it a zombie, so its PID stays valid
+/// for the thread that may kill it.
+#[cfg(unix)]
+fn wait_without_reaping(pid: u32) -> io::Result<()> {
+    loop {
+        // SAFETY: `siginfo_t` is plain data that `waitid` only writes to.
+        let waited = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        if waited == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
         }
     }
+}
+
+/// Must not be called after `child` was reaped.
+fn kill_process_group(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: the unreaped child still owns this process group ID.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+}
+
+/// Reads `pipe` to its end, keeping the first [`EXEC_OUTPUT_LIMIT_BYTES`].
+///
+/// On Unix it gives up at `deadline`, because a descendant that left the process
+/// group survives the kill and can hold the pipe open forever.
+fn read_output(
+    #[cfg(unix)] mut pipe: impl Read + AsFd,
+    #[cfg(not(unix))] mut pipe: impl Read,
+    deadline: Instant,
+) -> io::Result<CapturedOutput> {
+    let mut output = CapturedOutput {
+        bytes: Vec::new(),
+        truncated: false,
+    };
+    let mut buffer = [0u8; 8192];
+    loop {
+        #[cfg(unix)]
+        wait_readable(&pipe, deadline)?;
+        #[cfg(not(unix))]
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let read = match pipe.read(&mut buffer) {
+            Ok(0) => return Ok(output),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let keep = read.min(EXEC_OUTPUT_LIMIT_BYTES - output.bytes.len());
+        output.bytes.extend_from_slice(&buffer[..keep]);
+        output.truncated |= keep < read;
+    }
+}
+
+/// Blocks until `pipe` has data or reached its end.
+#[cfg(unix)]
+fn wait_readable(pipe: &impl AsFd, deadline: Instant) -> io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let mut pollfd = libc::pollfd {
+            fd: pipe.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = i32::try_from(remaining.as_millis() + 1).unwrap_or(i32::MAX);
+        // SAFETY: `pollfd` is one valid entry for a descriptor borrowed by `pipe`.
+        match unsafe { libc::poll(&mut pollfd, 1, timeout_ms) } {
+            0 => {}
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// Collects a reader. Where a blocked pipe read cannot be interrupted, a reader
+/// that is still busy at `deadline` is left behind instead of waited for.
+fn join_output_reader(reader: OutputReader, deadline: Instant) -> io::Result<CapturedOutput> {
+    while cfg!(not(unix)) && !reader.is_finished() {
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(EXEC_POLL_INTERVAL);
+    }
+    reader
+        .join()
+        .unwrap_or_else(|_| Err(io::Error::other("output reader thread panicked")))
 }
 
 fn read_dotenv_checked(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
@@ -480,7 +508,7 @@ fn read_dotenv(path: &Path) -> HashMap<String, String> {
     })
 }
 
-fn parse_dotenv_contents(contents: &str) -> HashMap<String, String> {
+pub(super) fn parse_dotenv_contents(contents: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for line in contents.lines() {
         let trimmed = line.trim();
@@ -722,13 +750,10 @@ mod tests {
     #[test]
     #[serial]
     fn secret_ref_exec_times_out() {
-        let dotenv = HashMap::new();
-        let source = SecretSource::Exec {
-            command: Some("sleep 11".into()),
-        };
-        let err = resolve_secret_ref(source, &dotenv).expect_err("should timeout");
+        let err = run_exec_command_with_timeout("sleep 11", Duration::from_millis(50))
+            .expect_err("should timeout");
         assert!(
-            matches!(err, ConfigError::SecretRefExecFailed { ref detail, .. } if detail.contains("timed out after 10 seconds")),
+            matches!(err, ConfigError::SecretRefExecFailed { ref detail, .. } if detail.contains("timed out after 50 ms")),
             "expected timeout error, got {err:?}"
         );
     }
@@ -777,6 +802,44 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("grandchild process {grandchild_pid} survived timeout cleanup");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial]
+    fn timed_out_exec_closes_pipes_held_by_a_detached_descendant() {
+        // Arrange: a new session escapes the process group kill. Once the
+        // timeout has passed it reports whether anyone still reads its stdout.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let report = dir.path().join("report");
+        let script = dir.path().join("detached.sh");
+        fs::write(
+            &script,
+            format!(
+                "trap '' PIPE\nsleep 0.6\n\
+                 if echo late; then result=open; else result=closed; fi 2>/dev/null\n\
+                 echo $result > {0}.tmp && mv {0}.tmp {0}\n",
+                report.display()
+            ),
+        )
+        .expect("write script");
+        let command = format!("setsid sh {} &", script.display());
+
+        // Act
+        let error = run_exec_command_with_timeout(&command, Duration::from_millis(300))
+            .expect_err("must not wait for the descendant");
+
+        // Assert
+        assert!(
+            matches!(error, ConfigError::SecretRefExecFailed { ref detail, .. } if detail.contains("waiting for command output")),
+            "expected output-collection timeout error, got {error:?}"
+        );
+        let check_deadline = Instant::now() + Duration::from_secs(5);
+        while !report.exists() && Instant::now() < check_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let pipe = fs::read_to_string(&report).expect("descendant report");
+        assert_eq!(pipe.trim(), "closed", "a reader outlived the command");
     }
 
     #[test]

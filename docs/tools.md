@@ -112,7 +112,7 @@ workspace を cwd にして `bash --noprofile --norc -c` でコマンドを実�
 | 引数 | 型 | 必須 | 説明 |
 |---|---|:---:|---|
 | `command` | `string` | ○ | 実行コマンド |
-| `timeout` | `integer` | — | タイムアウト秒 |
+| `timeout` | `integer` | — | タイムアウト秒（1 以上、既定 `120`） |
 
 - workspace を cwd にしてコマンド文字列を加工せず `bash --noprofile --norc -c` に渡す。Linux では bubblewrap 内で起動し、`.env` と `<state_root>/runtime/` を隠す（不可時は隔離なし）。
 - 親環境からは `PATH` / `HOME` / `LANG` / `TERM` のみ引き継ぎ、skill の `required_env` を同名継承キーより優先して追加する（`BASH_ENV` / `ENV` / `SHELLOPTS` / `BASHOPTS` は常に除外）。
@@ -151,7 +151,7 @@ workspace を cwd にして `bash --noprofile --norc -c` でコマンドを実�
 | `path` | `string` | — | `.` | 検索先 |
 | `limit` | `integer` | — | `1000` | 最大件数 |
 
-- nested `.gitignore` も `--ignore-file` で反映する。結果は検索ルート相対・`/` 区切り・先頭 `100KB` で切り詰め。
+- nested `.gitignore` も `--ignore-file` で反映する。結果は検索ルート相対・`/` 区切り・先頭 `100KB` で切り詰め。検索は 30 秒で打ち切る。
 - `details`: `truncation`, `resultLimitReached`。
 - 主な失敗: `Missing required parameter: pattern` / `Path not found: ...` / `fd is not available and could not be downloaded` / `fd exited with code N`
 
@@ -300,7 +300,7 @@ URL のコンテンツを取得し、HTML を Markdown へ変換して返す読�
 | 引数 | 型 | 必須 | 説明 |
 |---|---|:---:|---|
 | `url` | `string` | ○ | 取得対象 URL |
-| `timeout_secs` | `integer` | — | タイムアウト秒（既定は設定値） |
+| `timeout_secs` | `integer` | — | タイムアウト秒（1 以上、既定は設定値。設定値を超える指定は設定値に丸める） |
 | `max_output_bytes` | `integer` | — | 本文最大バイト数（warning は上限外、既定 64KB） |
 
 - scheme 検証（既定 HTTPS のみ）・host denylist/allowlist・DNS 解決後の SSRF 検証（プライベート/ループバック拒否）・リダイレクト毎ホップでの SSRF 再検証（上限あり）。
@@ -347,7 +347,8 @@ MCP（Model Context Protocol）サーバーを接続し、動的に取得した�
 | 項目 | 型 | 説明 |
 |---|---|---|
 | `transport` | `"stdio" \| "streamable_http"` | 接続方式 |
-| `request_timeout_secs` | `number` | リクエストタイムアウト |
+| `request_timeout_secs` | `number` | リクエストのタイムアウト秒（1 以上、既定 `60`） |
+| `connection_timeout_secs` | `number` | 接続とツール一覧の取得を合わせたタイムアウト秒（1 以上、既定 `30`） |
 | `protocol_version` | `string` | MCP プロトコルバージョン（未実装制限参照） |
 
 - `stdio`: `command`, `args`, `env`
@@ -385,7 +386,7 @@ MCP（Model Context Protocol）サーバーを接続し、動的に取得した�
 
 | 方式 | 挙動 |
 |---|---|
-| `stdio` | `cwd` を workspace ルートに固定し、専用プロセスグループで起動する。停止時は stdin を閉じて最大 3 秒待ち、残存する子孫プロセスを含めてグループごと強制終了する（ランチャーが先に終了した場合や接続失敗時も同様に回収） |
+| `stdio` | `cwd` を workspace ルートに固定し、専用プロセスグループで起動する。停止時は stdin を閉じて最大 3 秒待ち、残存する子孫プロセスを含めてグループごと終了させる。応じないものは強制終了する（ランチャーが先に終了した場合や接続失敗時も同様に回収） |
 | `streamable_http` | HTTP で `endpoint` へ接続し `headers` を付与する（`Authorization` は専用処理）。サーバーセッションの期限切れ時は自動で再初期化する |
 
 ### Tool の公開と実行
@@ -415,8 +416,8 @@ MCP（Model Context Protocol）サーバーを接続し、動的に取得した�
 
 エラー種別: `mcp_config_read_failed` / `mcp_config_parse_failed` / `mcp_connection_failed` / `mcp_tool_list_failed` / `mcp_tool_call_failed`。
 
-- 設定ファイル単位の失敗はスキップし、server 単位の接続失敗は警告を出して継続する（一部 server の失敗で Runtime 全体は停止しない）。ツール実行時の失敗は tool error として LLM に返す。
-- **自動再接続**: バックグラウンドタスクが失敗済み server への再接続を繰り返す。初回間隔は `5` 秒、失敗ごとに指数バックオフ（×2）で上限 `300` 秒（5 分）まで延長し、成功するとツールを再登録して間隔をリセットする（失敗 server がない間は `300` 秒ごとに再確認）。
+- 起動時は全 server へ並列に接続する。設定ファイル単位の失敗はスキップし、server 単位の接続失敗は警告を出して継続する（一部 server の失敗で Runtime 全体は停止しない）。ツール実行時の失敗は tool error として LLM に返す。
+- **自動再接続**: バックグラウンドタスクが失敗済み server への再接続を繰り返す。初回間隔は `5` 秒、失敗ごとに指数バックオフ（×2）で上限 `300` 秒（5 分）まで延長し、成功するとツールを再登録して間隔をリセットする。全 server の接続が完了した時点で終了する。
 - **未実装の機能**:
   - **定期死活監視（health probe）**: 接続済み server の障害はツール呼び出し失敗時に初めて検知する。
   - **ツール一覧の TTL キャッシュ**: 接続時に 1 回取得した結果を再利用するため、server 側のツール追加・削除は再起動まで反映されない。
