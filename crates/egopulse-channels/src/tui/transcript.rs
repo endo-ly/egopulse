@@ -104,6 +104,11 @@ impl Transcript {
         });
     }
 
+    /// Commits a notice that must outlive the transient status line.
+    pub(crate) fn add_notice(&mut self, text: impl Into<String>) {
+        self.commit(Block::Notice(text.into()));
+    }
+
     pub(crate) fn clear(&mut self) {
         self.committed.clear();
         self.pending_commit.clear();

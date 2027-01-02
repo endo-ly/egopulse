@@ -6,8 +6,8 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-const MAX_VISIBLE_LINES: usize = 8;
-const MAX_HISTORY: usize = 50;
+pub(super) const MAX_VISIBLE_LINES: usize = 8;
+const MAX_HISTORY: usize = 500;
 
 /// A cursor position measured in Unicode scalar values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -784,6 +784,23 @@ mod tests {
         assert_eq!(quit, Effect::Quit);
         assert_eq!(clear, Effect::None);
         assert!(non_empty.is_empty());
+    }
+
+    #[test]
+    fn history_retains_five_hundred_entries() {
+        // Arrange
+        let mut composer = Composer::new();
+        for index in 1..=501 {
+            composer.push_history(format!("prompt-{index}"));
+        }
+
+        // Act
+        for _ in 0..500 {
+            composer.handle(key(KeyCode::Up, KeyModifiers::NONE));
+        }
+
+        // Assert
+        assert_eq!(composer.text(), "prompt-2");
     }
 
     #[test]

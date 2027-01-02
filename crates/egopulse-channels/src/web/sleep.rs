@@ -16,8 +16,8 @@ use egopulse_storage::storage::{
 
 use super::agents::resolved_agent_id;
 use super::{
-    ApiResult, DEFAULT_RUN_LIMIT, MAX_RUN_LIMIT, WebState, bad_request, internal_error, not_found,
-    parse_before, parse_statuses,
+    ApiResult, WebState, bad_request, clamp_run_limit, internal_error, not_found, parse_before,
+    parse_statuses,
 };
 
 #[derive(Deserialize)]
@@ -54,7 +54,7 @@ pub(super) async fn list_sleep_runs(
 ) -> ApiResult {
     let statuses = parse_statuses::<SleepRunStatus>(query.status.as_deref())?;
     let before = parse_before(query.before.as_deref())?;
-    let limit = query.limit.unwrap_or(DEFAULT_RUN_LIMIT).min(MAX_RUN_LIMIT);
+    let limit = clamp_run_limit(query.limit);
     let db = Arc::clone(&state.turn.db);
     let agent_id = query.agent_id;
 
@@ -468,6 +468,25 @@ mod tests {
 
         // Assert
         assert_eq!(body["runs"].as_array().expect("runs array").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn api_sleep_runs_clamps_zero_limit_to_one() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let web_state = test_web_state(&dir);
+        insert_sleep_run(&web_state.turn.db, "run-1", "agent-a", "[]");
+        insert_sleep_run(&web_state.turn.db, "run-2", "agent-a", "[]");
+
+        // Act
+        let body = list_sleep_runs(State(web_state), runs_query("agent-a", None, Some(0)))
+            .await
+            .expect("ok")
+            .0;
+
+        // Assert
+        assert_eq!(body["runs"].as_array().expect("runs array").len(), 1);
+        assert_eq!(body["has_more"], serde_json::json!(true));
     }
 
     #[tokio::test]

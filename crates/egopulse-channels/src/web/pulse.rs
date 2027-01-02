@@ -11,8 +11,8 @@ use serde::Deserialize;
 
 use super::agents::resolved_agent_id;
 use super::{
-    ApiError, ApiResult, DEFAULT_RUN_LIMIT, MAX_RUN_LIMIT, WebState, internal_error, not_found,
-    parse_before, parse_statuses,
+    ApiError, ApiResult, WebState, clamp_run_limit, internal_error, not_found, parse_before,
+    parse_statuses,
 };
 use egopulse_runtime::pulse::capsule::{HomeSurface, resolve_home_surface};
 use egopulse_storage::pulse_core::definition::{
@@ -186,7 +186,7 @@ pub(super) async fn list_pulse_runs(
 ) -> ApiResult {
     let statuses = parse_statuses::<PulseRunStatus>(query.status.as_deref())?;
     let before = parse_before(query.before.as_deref())?;
-    let limit = query.limit.unwrap_or(DEFAULT_RUN_LIMIT).min(MAX_RUN_LIMIT);
+    let limit = clamp_run_limit(query.limit);
     let agent_id = query.agent_id;
     let (runs, has_more) = call_blocking(Arc::clone(&state.turn.db), move |db| {
         // One row past the page tells us whether older runs exist.
@@ -606,6 +606,36 @@ intentions:
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0]["id"], "run-skip");
         assert_eq!(runs[0]["error_message"], "no sendable home surface");
+    }
+
+    #[tokio::test]
+    async fn pulse_runs_clamp_zero_limit_to_one() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = web_state(&dir);
+        let db = &state.turn.db;
+        db.try_create_pulse_run("run-1", "default", "morning", "k1", "x")
+            .expect("run");
+        db.try_create_pulse_run("run-2", "default", "morning", "k2", "x")
+            .expect("run");
+
+        // Act
+        let body = list_pulse_runs(
+            State(state),
+            Query(PulseRunsQuery {
+                agent_id: "default".to_string(),
+                status: None,
+                before: None,
+                limit: Some(0),
+            }),
+        )
+        .await
+        .expect("ok")
+        .0;
+
+        // Assert
+        assert_eq!(body["runs"].as_array().expect("runs").len(), 1);
+        assert_eq!(body["has_more"], serde_json::json!(true));
     }
 
     #[tokio::test]

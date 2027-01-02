@@ -48,16 +48,21 @@ include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 /// Identifies messages initiated from the web surface.
 pub(crate) const WEB_ACTOR: &str = "web-user";
 /// Caps the number of events retained per streaming run.
-pub(crate) const RUN_HISTORY_LIMIT: usize = 512;
+pub(crate) const RUN_HISTORY_LIMIT: usize = 2048;
 /// Caps the number of live events buffered for a slow run subscriber before
-/// it starts missing them.
-const RUN_BROADCAST_CAPACITY: usize = 512;
+/// it starts missing them. Matches the replay retention window.
+const RUN_BROADCAST_CAPACITY: usize = RUN_HISTORY_LIMIT;
 /// Defines how long completed runs remain replayable.
 pub(crate) const RUN_TTL_SECONDS: u64 = 300;
 /// Run listings return this many rows when the request does not say otherwise.
-pub(super) const DEFAULT_RUN_LIMIT: usize = 20;
+const DEFAULT_RUN_LIMIT: usize = 20;
 /// Upper bound on rows a run listing returns, whatever the request asks for.
-pub(super) const MAX_RUN_LIMIT: usize = 200;
+const MAX_RUN_LIMIT: usize = 200;
+
+/// Clamps a requested run listing page size to the supported range.
+pub(super) fn clamp_run_limit(limit: Option<usize>) -> usize {
+    limit.unwrap_or(DEFAULT_RUN_LIMIT).clamp(1, MAX_RUN_LIMIT)
+}
 
 /// JSON error body of a Web API handler.
 pub(super) type ApiError = (StatusCode, Json<serde_json::Value>);
@@ -690,6 +695,16 @@ mod tests {
     use egopulse_runtime::agent_loop::test_support::FakeProvider;
     use egopulse_runtime::llm::MessagesResponse;
     use egopulse_runtime::test_support::build_state_with_config;
+
+    #[test]
+    fn run_limit_defaults_to_twenty_and_clamps_to_one_through_two_hundred() {
+        // Arrange / Act / Assert
+        assert_eq!(clamp_run_limit(None), 20);
+        assert_eq!(clamp_run_limit(Some(0)), 1);
+        assert_eq!(clamp_run_limit(Some(1)), 1);
+        assert_eq!(clamp_run_limit(Some(200)), 200);
+        assert_eq!(clamp_run_limit(Some(201)), 200);
+    }
 
     #[test]
     fn parse_before_reads_the_run_the_cursor_points_at() {
