@@ -49,6 +49,9 @@ include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 pub(crate) const WEB_ACTOR: &str = "web-user";
 /// Caps the number of events retained per streaming run.
 pub(crate) const RUN_HISTORY_LIMIT: usize = 512;
+/// Caps the number of live events buffered for a slow run subscriber before
+/// it starts missing them.
+const RUN_BROADCAST_CAPACITY: usize = 512;
 /// Defines how long completed runs remain replayable.
 pub(crate) const RUN_TTL_SECONDS: u64 = 300;
 /// Run listings return this many rows when the request does not say otherwise.
@@ -199,6 +202,20 @@ struct RunChannel {
     session_key: String,
 }
 
+impl RunChannel {
+    fn new(owner_actor: String, session_key: String) -> Self {
+        let (sender, _) = broadcast::channel(RUN_BROADCAST_CAPACITY);
+        Self {
+            sender,
+            history: VecDeque::new(),
+            next_id: 1,
+            done: false,
+            owner_actor,
+            session_key,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Describes why a run subscription lookup failed.
 pub(crate) enum RunLookupError {
@@ -208,18 +225,10 @@ pub(crate) enum RunLookupError {
 
 impl RunHub {
     pub(crate) async fn create(&self, run_id: &str, owner_actor: String, session_key: String) {
-        let (tx, _) = broadcast::channel(512);
         let mut guard = self.channels.lock().await;
         guard.insert(
             run_id.to_string(),
-            RunChannel {
-                sender: tx,
-                history: VecDeque::new(),
-                next_id: 1,
-                done: false,
-                owner_actor,
-                session_key,
-            },
+            RunChannel::new(owner_actor, session_key),
         );
     }
 
@@ -232,18 +241,10 @@ impl RunHub {
         owner_actor: String,
         session_key: String,
     ) {
-        let (tx, _) = broadcast::channel(512);
         let mut guard = self.channels.lock().await;
         guard
             .entry(run_id.to_string())
-            .or_insert_with(|| RunChannel {
-                sender: tx,
-                history: VecDeque::new(),
-                next_id: 1,
-                done: false,
-                owner_actor,
-                session_key,
-            });
+            .or_insert_with(|| RunChannel::new(owner_actor, session_key));
     }
 
     pub(crate) async fn publish(&self, run_id: &str, event: &str, data: String) {
@@ -299,18 +300,10 @@ impl RunHub {
         event: &str,
         data: String,
     ) {
-        let (tx, _) = broadcast::channel(512);
         let mut guard = self.channels.lock().await;
         let channel = guard
             .entry(run_id.to_string())
-            .or_insert_with(|| RunChannel {
-                sender: tx,
-                history: VecDeque::new(),
-                next_id: 1,
-                done: false,
-                owner_actor,
-                session_key,
-            });
+            .or_insert_with(|| RunChannel::new(owner_actor, session_key));
         if !channel.done {
             publish_locked(channel, event, data, true);
         }

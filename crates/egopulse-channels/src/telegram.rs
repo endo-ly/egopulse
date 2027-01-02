@@ -12,9 +12,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Duration;
-use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -23,6 +21,8 @@ use teloxide::prelude::*;
 use teloxide::types::{FileId, MessageEntityKind};
 use tracing::{debug, error, info, warn};
 
+use crate::bot_chain::BotChainState;
+use crate::http_retry::send_with_rate_limit_retry;
 use egopulse_core::attachment::{MAX_ATTACHMENT_BYTES, format_attachment_size_limit_error};
 use egopulse_core::config::TelegramChatConfig;
 use egopulse_core::config::manager::ConfigSnapshot;
@@ -51,82 +51,6 @@ fn truncate_attachment_text(text: &str) -> &str {
         units = next;
     }
     text
-}
-
-/// Bot-to-bot 連鎖の最大深さ（チャット単位）。
-const BOT_CHAIN_MAX_DEPTH: u32 = 5;
-
-/// Bot-to-bot 連鎖状態の TTL（秒）。
-const BOT_CHAIN_TTL_SECS: u64 = 300;
-
-// ---------------------------------------------------------------------------
-// Bot-to-bot 連鎖ガード (Discord の BotChainState と同一ロジック)
-// ---------------------------------------------------------------------------
-
-/// 連鎖の現在の深さと最終更新時刻。
-struct ChainEntry {
-    depth: u32,
-    last_updated: Instant,
-}
-
-/// Bot-to-bot 連鎖の深さをチャット単位で追跡し、制限を超えたメッセージを拒否する。
-pub struct BotChainState {
-    ttl: Duration,
-    chains: Mutex<HashMap<i64, ChainEntry>>,
-}
-
-impl Default for BotChainState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl BotChainState {
-    pub fn new() -> Self {
-        Self::with_ttl(Duration::from_secs(BOT_CHAIN_TTL_SECS))
-    }
-
-    pub(crate) fn with_ttl(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            chains: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// 連鎖深さをインクリメントし、制限内なら `true` を返す。
-    pub(crate) fn check_and_increment(&self, chat_id: i64) -> bool {
-        let mut chains = self.chains.lock().expect("bot chain state lock poisoned");
-        let now = Instant::now();
-        chains.retain(|_, e| now.duration_since(e.last_updated) < self.ttl);
-
-        match chains.get_mut(&chat_id) {
-            Some(e) => {
-                if e.depth >= BOT_CHAIN_MAX_DEPTH {
-                    false
-                } else {
-                    e.depth += 1;
-                    e.last_updated = now;
-                    true
-                }
-            }
-            None => {
-                chains.insert(
-                    chat_id,
-                    ChainEntry {
-                        depth: 1,
-                        last_updated: now,
-                    },
-                );
-                true
-            }
-        }
-    }
-
-    /// チャットの連鎖状態をリセットする（人間のメッセージ受信時に呼ぶ）。
-    pub(crate) fn reset(&self, chat_id: i64) {
-        let mut chains = self.chains.lock().expect("bot chain state lock poisoned");
-        chains.remove(&chat_id);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -187,7 +111,7 @@ struct TelegramHandler {
     turn: Arc<TurnContext>,
     bot_id: String,
     bot_username: String,
-    chain_state: Arc<BotChainState>,
+    chain_state: Arc<BotChainState<i64>>,
 }
 
 impl TelegramHandler {
@@ -569,25 +493,22 @@ impl ChannelAdapter for TelegramAdapter {
 // ヘルパー関数
 // ---------------------------------------------------------------------------
 
-/// Telegram Bot API の JSON エンドポイントにリクエストを送信する。
-/// 429 レート制限時は自動リトライする。
-const MAX_RETRIES: u32 = 3;
-
 /// Telegram Bot API のベース URL。
 const TELEGRAM_API_BASE_URL: &str = "https://api.telegram.org";
 
+/// Telegram Bot API の JSON エンドポイントに送信し、成功時のレスポンス本文を破棄する。
 async fn send_telegram_api(
     client: &reqwest::Client,
     token: &str,
     method: &str,
     body: serde_json::Value,
 ) -> Result<(), String> {
-    telegram_request_with_retry(client, TELEGRAM_API_BASE_URL, token, method, body).await?;
+    telegram_request(client, TELEGRAM_API_BASE_URL, token, method, body).await?;
     Ok(())
 }
 
-/// Telegram Bot API にリクエストを送信し、429 を自動リトライして成功時のレスポンスを返す。
-async fn telegram_request_with_retry(
+/// Telegram Bot API の JSON エンドポイントに送信し、成功時のレスポンスを返す。
+async fn telegram_request(
     client: &reqwest::Client,
     base_url: &str,
     token: &str,
@@ -595,44 +516,13 @@ async fn telegram_request_with_retry(
     body: serde_json::Value,
 ) -> Result<reqwest::Response, String> {
     let url = format!("{base_url}/bot{token}/{method}");
-    let mut attempt = 0;
-    loop {
-        let resp = client
+    send_with_rate_limit_retry("Telegram", client, |client| {
+        client
             .post(&url)
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(Duration::from_secs(30))
             .json(&body)
-            .send()
-            .await
-            .map_err(|_| "Telegram API request failed".to_string())?;
-
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(resp);
-        }
-
-        if status.as_u16() == 429 && attempt < MAX_RETRIES {
-            let retry_after = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(2);
-            debug!(
-                attempt = attempt + 1,
-                retry_after, "Telegram rate limited, retrying"
-            );
-            tokio::time::sleep(std::time::Duration::from_secs(retry_after)).await;
-            attempt += 1;
-            continue;
-        }
-
-        let response_body =
-            egopulse_core::util::http::read_response_text_lossy_prefix(resp, 8 * 1024).await;
-        return Err(format!(
-            "Telegram API error: HTTP {status} {}",
-            response_body.chars().take(300).collect::<String>()
-        ));
-    }
+    })
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -676,7 +566,7 @@ impl ToolProgressSink for TelegramToolProgressSink {
         let token = self.tokens.select_token(external_chat_id)?.to_string();
         let text = keep_tail(body, TELEGRAM_MAX_MESSAGE_LEN);
         let payload = serde_json::json!({ "chat_id": chat_id, "text": text });
-        let response = telegram_request_with_retry(
+        let response = telegram_request(
             &self.http_client,
             &self.base_url,
             &token,
@@ -684,10 +574,11 @@ impl ToolProgressSink for TelegramToolProgressSink {
             payload,
         )
         .await?;
-        let body: serde_json::Value = response
-            .json()
-            .await
-            .map_err(|e| format!("Telegram create progress message: invalid JSON: {e}"))?;
+        let body: serde_json::Value = response.json().await.map_err(|e| {
+            // URL のパスが Bot トークンを含むため、エラー文言から除く。
+            let e = e.without_url();
+            format!("Telegram create progress message: invalid JSON: {e}")
+        })?;
         let message_id = body
             .get("result")
             .and_then(|r| r.get("message_id"))
@@ -722,7 +613,7 @@ impl ToolProgressHandle for TelegramToolProgressHandle {
             "message_id": self.message_id,
             "text": text,
         });
-        telegram_request_with_retry(
+        telegram_request(
             &self.http_client,
             &self.base_url,
             &self.token,
@@ -749,57 +640,25 @@ async fn send_telegram_multipart(
     file_bytes: &[u8],
     fields: &[(&str, &str)],
 ) -> Result<(), String> {
-    let url = format!("https://api.telegram.org/bot{token}/{method}");
-    let file_part_name_owned = file_part_name.to_string();
-    let filename_owned = filename.to_string();
-    let mut attempt = 0;
-    loop {
+    let url = format!("{TELEGRAM_API_BASE_URL}/bot{token}/{method}");
+    send_with_rate_limit_retry("Telegram", client, |client| {
         let part = reqwest::multipart::Part::bytes(file_bytes.to_vec())
-            .file_name(filename_owned.clone())
+            .file_name(filename.to_string())
             .mime_str("application/octet-stream")
             .expect("'application/octet-stream' is a valid MIME type");
 
-        let mut form = reqwest::multipart::Form::new().part(file_part_name_owned.clone(), part);
+        let mut form = reqwest::multipart::Form::new().part(file_part_name.to_string(), part);
         for (key, value) in fields {
             form = form.text(key.to_string(), value.to_string());
         }
 
-        let resp = client
+        client
             .post(&url)
-            .timeout(std::time::Duration::from_secs(60))
+            .timeout(Duration::from_secs(60))
             .multipart(form)
-            .send()
-            .await
-            .map_err(|e| format!("Telegram API multipart request failed: {e}"))?;
-
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(());
-        }
-
-        if status.as_u16() == 429 && attempt < MAX_RETRIES {
-            let retry_after = resp
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(2);
-            debug!(
-                attempt = attempt + 1,
-                retry_after, "Telegram multipart rate limited, retrying"
-            );
-            tokio::time::sleep(std::time::Duration::from_secs(retry_after)).await;
-            attempt += 1;
-            continue;
-        }
-
-        let response_body =
-            egopulse_core::util::http::read_response_text_lossy_prefix(resp, 8 * 1024).await;
-        return Err(format!(
-            "Telegram API error: HTTP {status} {}",
-            response_body.chars().take(300).collect::<String>()
-        ));
-    }
+    })
+    .await?;
+    Ok(())
 }
 
 /// Telegram から受信したファイルを上限付きのメモリバッファに書き込む。
@@ -1174,7 +1033,7 @@ pub async fn start_telegram_bot_for_bot(
     state: Arc<TurnContext>,
     token: &str,
     bot_id: &egopulse_core::config::BotId,
-    chain_state: Arc<BotChainState>,
+    chain_state: Arc<BotChainState<i64>>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let bot = Bot::new(token);
@@ -1715,12 +1574,11 @@ mod tests {
     #[test]
     fn should_process_message_bot_exceeds_depth() {
         let handler = test_handler(HashMap::new());
-        for _ in 0..BOT_CHAIN_MAX_DEPTH {
-            assert_eq!(
-                should_process(&handler, true, false, -200, true),
-                ReceiveDecision::Accept { reset_chain: false }
-            );
-        }
+        assert_eq!(
+            should_process(&handler, true, false, -200, true),
+            ReceiveDecision::Accept { reset_chain: false }
+        );
+        handler.chain_state.exhaust(-200);
         assert_eq!(
             should_process(&handler, true, false, -200, true),
             ReceiveDecision::Reject
@@ -1752,9 +1610,7 @@ mod tests {
             "developer",
             agents(&[("lyre", Some("main"))]),
         );
-        for _ in 0..BOT_CHAIN_MAX_DEPTH {
-            assert!(handler.chain_state.check_and_increment(-100));
-        }
+        handler.chain_state.exhaust(-100);
         let message: teloxide::types::Message = serde_json::from_value(serde_json::json!({
             "message_id": 1,
             "date": 1,
@@ -1868,36 +1724,6 @@ mod tests {
         let requests = server.received_requests().await.expect("requests");
         assert_eq!(requests.len(), 2, "must have fetched both GetFile and file");
         assert!(!workspace.path().join("media").exists());
-    }
-
-    // --- BotChainState tests ---
-
-    #[test]
-    fn bot_chain_enforces_depth_reset_expiry_and_chat_scope() {
-        let state = BotChainState::with_ttl(Duration::from_secs(BOT_CHAIN_TTL_SECS));
-        assert!(state.check_and_increment(-100));
-        for _ in 1..BOT_CHAIN_MAX_DEPTH {
-            assert!(state.check_and_increment(-100));
-        }
-        assert!(
-            !state.check_and_increment(-100),
-            "the same chat must be rejected after the maximum depth"
-        );
-        assert!(
-            state.check_and_increment(-200),
-            "different chat_id is independent"
-        );
-
-        state.reset(-100);
-        assert!(
-            state.check_and_increment(-100),
-            "reset should start a new chain"
-        );
-
-        let expiring = BotChainState::with_ttl(Duration::from_millis(1));
-        assert!(expiring.check_and_increment(-300));
-        std::thread::sleep(Duration::from_millis(5));
-        assert!(expiring.check_and_increment(-300), "expired chains restart");
     }
 
     // --- Mention detection ---
@@ -2161,5 +1987,29 @@ mod tests {
         handle.close().await.expect("close");
 
         // Assert: the edit was applied exactly once (verified at server drop via expect(1))
+    }
+
+    #[tokio::test]
+    async fn telegram_sink_invalid_json_error_does_not_expose_token() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Arrange
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+            .mount(&server)
+            .await;
+        let sink = telegram_progress_sink(server.uri());
+
+        // Act
+        let result = sink
+            .begin("telegram:-100:agent:lyre", "tools running...")
+            .await;
+
+        // Assert
+        let error = result.err().expect("invalid JSON must fail");
+        assert!(error.contains("invalid JSON"), "{error}");
+        assert!(!error.contains("tg-token"), "{error}");
     }
 }

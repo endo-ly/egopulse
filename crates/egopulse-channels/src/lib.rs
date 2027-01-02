@@ -8,8 +8,12 @@ use std::sync::Arc;
 
 use egopulse_core::ports::channel::{ChannelAdapter, ChannelDirectory};
 
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
+pub mod bot_chain;
 #[cfg(feature = "channel-discord")]
 pub mod discord;
+#[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
+mod http_retry;
 pub mod media;
 #[cfg(feature = "channel-telegram")]
 pub mod telegram;

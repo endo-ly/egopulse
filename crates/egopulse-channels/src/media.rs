@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use chrono::Utc;
-use egopulse_core::speech::media::{audio_format_for_extension, audio_mime_for_extension};
+use egopulse_core::speech::media::audio_format_for_extension;
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use thiserror::Error;
 
@@ -113,33 +113,27 @@ const FALLBACK_MEDIA_CONTENT_TYPE: &str = "application/octet-stream";
 
 /// 元ファイル名から、保存用拡張子と Content-Type を決める。
 ///
-/// 大文字小文字は正規化し、英数字以外を含む拡張子や長すぎる拡張子は
-/// `bin` として扱う。返す拡張子は必ず登録済みの音声形式または
+/// 大文字小文字は区別せず、返す拡張子は必ず登録済みの音声形式または
 /// [`FALLBACK_MEDIA_EXTENSION`] のいずれかになる。
 pub(crate) fn outbound_media_kind(filename: &str) -> (&'static str, &'static str) {
-    let Some(extension) = Path::new(filename)
+    Path::new(filename)
         .extension()
         .and_then(|extension| extension.to_str())
-    else {
-        return (FALLBACK_MEDIA_EXTENSION, FALLBACK_MEDIA_CONTENT_TYPE);
-    };
-    let normalized = extension.to_ascii_lowercase();
-    if normalized.len() > 8 || !normalized.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-        return (FALLBACK_MEDIA_EXTENSION, FALLBACK_MEDIA_CONTENT_TYPE);
-    }
-    audio_format_for_extension(&normalized)
+        .and_then(audio_format_for_extension)
         .unwrap_or((FALLBACK_MEDIA_EXTENSION, FALLBACK_MEDIA_CONTENT_TYPE))
 }
 
 /// 保存済み添付の拡張子から Content-Type を返す。
 ///
-/// `bin` はダウンロード用の `application/octet-stream`、それ以外は
-/// 登録済みの音声形式だけを受け付ける。
+/// [`outbound_media_kind`] が返す正規形の拡張子だけを受け付け、大文字などの
+/// 表記揺れは拒否する。
 pub(crate) fn attachment_content_type(extension: &str) -> Option<&'static str> {
-    if extension.eq_ignore_ascii_case(FALLBACK_MEDIA_EXTENSION) {
+    if extension == FALLBACK_MEDIA_EXTENSION {
         return Some(FALLBACK_MEDIA_CONTENT_TYPE);
     }
-    audio_mime_for_extension(extension)
+    audio_format_for_extension(extension)
+        .filter(|(canonical, _)| *canonical == extension)
+        .map(|(_, content_type)| content_type)
 }
 
 /// ファイル名を検証・サニタイズする。
@@ -366,5 +360,13 @@ mod media_kind_tests {
         );
         assert_eq!(attachment_content_type("html"), None);
         assert_eq!(attachment_content_type(""), None);
+    }
+
+    #[test]
+    fn attachment_content_type_rejects_non_canonical_case() {
+        // Arrange / Act / Assert
+        assert_eq!(attachment_content_type("MP3"), None);
+        assert_eq!(attachment_content_type("Mp3"), None);
+        assert_eq!(attachment_content_type("BIN"), None);
     }
 }
