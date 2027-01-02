@@ -45,7 +45,7 @@ const READ_TIMEOUT_SECS: u64 = 90;
 /// connection pool.
 static SHARED_HTTP: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 
-fn shared_http_client() -> Result<reqwest::Client, LlmError> {
+pub(super) fn shared_http_client() -> Result<reqwest::Client, LlmError> {
     SHARED_HTTP
         .get_or_init(|| {
             reqwest::Client::builder()

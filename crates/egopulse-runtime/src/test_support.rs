@@ -256,6 +256,7 @@ pub fn build_state_with_config(
         conversation_events: Arc::new(ConversationEventBus::default()),
         notification_events: Arc::new(NotificationEventBus::default()),
         turn_scheduler: Arc::new(TurnScheduler::new()),
+        dispatcher_wake: Arc::new(tokio::sync::Notify::new()),
         turn_tracker: Arc::new(TurnTracker::new()),
         turn_observers: Arc::new(TurnObserverRegistry::new()),
         runtime_status,

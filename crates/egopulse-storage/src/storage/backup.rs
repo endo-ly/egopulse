@@ -138,6 +138,7 @@ pub fn run_startup_backup(
 
     {
         let conn = Connection::open(db_path)?;
+        conn.busy_timeout(super::SQLITE_BUSY_TIMEOUT)?;
         vacuum_into(&conn, &dest_path)?;
     }
 

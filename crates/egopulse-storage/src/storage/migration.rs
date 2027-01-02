@@ -2293,7 +2293,7 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
-            conn.busy_timeout(std::time::Duration::from_secs(5))
+            conn.busy_timeout(super::super::SQLITE_BUSY_TIMEOUT)
                 .unwrap();
 
             conn.execute_batch(
@@ -2435,7 +2435,7 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
-            conn.busy_timeout(std::time::Duration::from_secs(5))
+            conn.busy_timeout(super::super::SQLITE_BUSY_TIMEOUT)
                 .unwrap();
 
             conn.execute_batch(
@@ -2791,7 +2791,7 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
-            conn.busy_timeout(std::time::Duration::from_secs(5))
+            conn.busy_timeout(super::super::SQLITE_BUSY_TIMEOUT)
                 .unwrap();
 
             conn.execute_batch(
@@ -3247,7 +3247,7 @@ mod tests {
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
-            conn.busy_timeout(std::time::Duration::from_secs(5))
+            conn.busy_timeout(super::super::SQLITE_BUSY_TIMEOUT)
                 .unwrap();
 
             conn.execute_batch(

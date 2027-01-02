@@ -223,6 +223,10 @@ pub fn deserialize_scheduled_turn(json: &str) -> Result<ScheduledTurn, TurnContr
 }
 
 /// Maximum chain depth for `agent_send` cascading (A→B→C…).
+///
+/// The root turn has depth 0, so a chain makes at most 4 hops and runs 5
+/// consecutive turns. That covers a delegation that is handed on and reported
+/// back, while two agents answering each other stop after a few turns.
 const MAX_AGENT_CHAIN_DEPTH: usize = 4;
 
 /// Maximum turns allowed per human-originated input chain.
@@ -244,16 +248,17 @@ pub const MAX_QUEUED_TURNS_PER_SESSION: usize = 32;
 /// independently.
 pub const MAX_GLOBAL_QUEUED_TURNS: usize = 512;
 
-/// Maximum distinct origin IDs tracked by `TurnTracker` before new origins
-/// are rejected. Each active human input chain has its own origin; this bounds
-/// tracker memory during prolonged high cardinality.
+/// Maximum distinct origin IDs tracked by `TurnTracker`.
+///
+/// Each human input chain has its own origin; this bounds tracker memory during
+/// prolonged high cardinality. At the limit a new origin takes the place of the
+/// oldest idle one, and is rejected when every origin is still needed.
 pub const MAX_TRACKED_ORIGINS: usize = 4096;
 
-/// How long a completed or terminal origin is retained before TTL eviction.
+/// How long an origin is retained after its last activity.
 ///
 /// Lets the chain guard reject late follow-up turns for the same origin while
-/// keeping the tracker bounded. Active chains refresh `last_touched` on every
-/// operation and are never evicted while progressing.
+/// keeping the tracker bounded. Origins with a running turn never expire.
 pub const ORIGIN_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Reasons a scheduled turn may be rejected or stopped.
@@ -301,9 +306,10 @@ pub enum RejectReason {
     GlobalQueueFull,
     /// The request key was already used for a different payload.
     RequestConflict,
-    /// The origin tracker reached [`MAX_TRACKED_ORIGINS`] capacity for a new
-    /// origin. The turn is refused at acceptance so it is never silently
-    /// dropped after a `202 Accepted` was already returned.
+    /// The origin tracker holds [`MAX_TRACKED_ORIGINS`] origins and none of them
+    /// is idle enough to make room for a new one. The turn is refused at
+    /// acceptance so it is never silently dropped after a `202 Accepted` was
+    /// already returned.
     OriginTrackerFull,
     /// The origin already recorded a terminal stop reason (its chain
     /// terminated earlier). Refused at acceptance rather than accepted and

@@ -14,10 +14,30 @@ use rusqlite::{OptionalExtension, params};
 use egopulse_core::conversation::SystemEventKind;
 use egopulse_core::error::{FailureClass, StorageError};
 
-use super::{Database, MessageKind, RecoverySource, RecoveryState, StoredMessage};
+use super::{Database, MessageKind, RecoverySource, RecoveryState, StoredMessage, rfc3339_column};
 
 /// Delay before each recovery attempt, indexed by the attempt that failed.
+///
+/// A provider outage or rate limit usually outlasts the retries inside a run,
+/// so the first delay leaves it minutes to clear and the second a longer one.
 const BACKOFF: [Duration; 2] = [Duration::from_secs(5 * 60), Duration::from_secs(15 * 60)];
+
+/// Total runs of a chain that fails for a transient reason. Waiting can clear
+/// the cause, so it is worth more than one recovery.
+const TRANSIENT_MAX_ATTEMPTS: u32 = 3;
+
+/// Total runs of a chain that fails on a malformed response or an interruption.
+/// A second failure suggests the run itself triggers it, which waiting does not
+/// cure.
+const NON_TRANSIENT_MAX_ATTEMPTS: u32 = 2;
+
+const _: () = {
+    assert!(
+        BACKOFF.len() == TRANSIENT_MAX_ATTEMPTS as usize - 1,
+        "every recovery attempt needs its own backoff"
+    );
+    assert!(NON_TRANSIENT_MAX_ATTEMPTS <= TRANSIENT_MAX_ATTEMPTS);
+};
 
 /// Column list matching the positions [`row_to_recovery`] reads.
 const RECOVERY_COLUMNS: &str = "recovery_id, failed_run_id, attempt, failure_class, due_at";
@@ -75,8 +95,8 @@ pub(super) struct RecordedFailure {
 /// run. `None` means the failure is not recovered.
 fn max_attempts(class: FailureClass) -> Option<u32> {
     match class {
-        FailureClass::Transient => Some(3),
-        FailureClass::Malformed | FailureClass::Interrupted => Some(2),
+        FailureClass::Transient => Some(TRANSIENT_MAX_ATTEMPTS),
+        FailureClass::Malformed | FailureClass::Interrupted => Some(NON_TRANSIENT_MAX_ATTEMPTS),
         FailureClass::Permanent => None,
     }
 }
@@ -87,10 +107,7 @@ fn plan(class: FailureClass, failed_attempt: u32, now: DateTime<Utc>) -> Option<
     if failed_attempt >= max_attempts(class)? {
         return None;
     }
-    let backoff_index = usize::try_from(failed_attempt.saturating_sub(1))
-        .unwrap_or(usize::MAX)
-        .min(BACKOFF.len() - 1);
-    let backoff = chrono::Duration::from_std(BACKOFF[backoff_index]).ok()?;
+    let backoff = BACKOFF[failed_attempt.saturating_sub(1) as usize];
     Some(RecoveryPlan {
         attempt: failed_attempt + 1,
         due_at: now + backoff,
@@ -107,22 +124,12 @@ fn scheduled_notice(plan: &RecoveryPlan, now: DateTime<Utc>) -> String {
 fn row_to_recovery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Recovery> {
     use std::str::FromStr;
 
-    let due_at: String = row.get(4)?;
-    let due_at = DateTime::parse_from_rfc3339(&due_at)
-        .map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                4,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })?
-        .with_timezone(&Utc);
     Ok(Recovery {
         recovery_id: row.get(0)?,
         failed_run_id: row.get(1)?,
         attempt: row.get(2)?,
         failure_class: parse_row_enum!(row, 3, FailureClass)?,
-        due_at,
+        due_at: rfc3339_column(row, 4)?,
     })
 }
 

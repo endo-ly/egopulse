@@ -3,6 +3,8 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::Notify;
+
 use crate::agent_loop::TurnServices;
 use crate::agent_loop::prompt::SoulAgentsLoader;
 use crate::llm::LlmProvider;
@@ -44,6 +46,8 @@ pub struct TurnContext {
     pub conversation_events: Arc<ConversationEventBus>,
     pub notification_events: Arc<NotificationEventBus>,
     pub turn_scheduler: Arc<TurnScheduler>,
+    /// Wakes the turn dispatcher before its next periodic scan.
+    pub dispatcher_wake: Arc<Notify>,
     pub turn_tracker: Arc<TurnTracker>,
     pub turn_observers: Arc<TurnObserverRegistry>,
     pub runtime_status: Arc<RuntimeStatus>,

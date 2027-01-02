@@ -11,6 +11,7 @@ use super::intake::{AcceptedScheduledTurn, accept_scheduled_turn};
 use super::notification::publish_notification;
 use super::observer::{TurnObserver, TurnOutcome};
 use super::progress::ToolProgressCoordinator;
+use super::scheduler::OriginExecution;
 use crate::agent_loop::{resume_input_committed_turn, resume_tools_completed_turn};
 use egopulse_core::config::manager::ConfigSnapshot;
 use egopulse_core::conversation::{ConversationScope, SurfaceContext};
@@ -18,17 +19,53 @@ use egopulse_core::error::EgoPulseError;
 use egopulse_core::observability::metrics;
 use egopulse_core::observability::status::RuntimeStatus;
 use egopulse_core::turn_contract::{
-    ORIGIN_TTL, RejectReason, ResponseDelivery, ScheduleResult, ScheduledTurn, StopReason,
-    SubmitOutcome, TurnInputKind, deserialize_scheduled_turn,
+    MAX_GLOBAL_QUEUED_TURNS, ORIGIN_TTL, RejectReason, ResponseDelivery, ScheduleResult,
+    ScheduledTurn, StopReason, SubmitOutcome, TurnInputKind, deserialize_scheduled_turn,
 };
 use egopulse_storage::storage::{
-    DISPATCHER_BATCH_LIMIT, DURABLE_PAYLOAD_INVALID_ERROR_KIND, Database, Recovery, RecoverySource,
-    RecoveryState, TurnFailure, TurnRunState, call_blocking,
+    DURABLE_PAYLOAD_INVALID_ERROR_KIND, Database, Recovery, RecoverySource, RecoveryState,
+    TurnFailure, TurnRunState, call_blocking,
 };
 
 // ---------------------------------------------------------------------------
 // Durable turn dispatcher
 // ---------------------------------------------------------------------------
+
+/// Interval of the periodic scan. It starts recoveries as they become due and
+/// picks up durable work that no wake-up announced, such as turns whose earlier
+/// scan hit a database error.
+const DISPATCHER_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Durable turns read per page, so that no single query holds a connection or
+/// its result set for a large backlog.
+const DISPATCHER_BATCH_LIMIT: i64 = 256;
+
+/// Pages read per tick and database, so that a huge backlog cannot monopolise a
+/// tick.
+const MAX_PAGES_PER_TICK: i64 = 8;
+
+const _: () = assert!(
+    DISPATCHER_BATCH_LIMIT * MAX_PAGES_PER_TICK >= MAX_GLOBAL_QUEUED_TURNS as i64,
+    "one tick must reach every turn the durable queue accepts"
+);
+
+/// Upper bound of recoveries started per database in one scan.
+///
+/// An outage can leave many recoveries due at the same moment. Starting them in
+/// portions keeps them from hitting a provider that has just come back all at
+/// once and from crowding out new input.
+const RECOVERIES_PER_SCAN: usize = 32;
+
+/// First and longest wait between attempts of a durable storage operation. Lock
+/// contention clears within milliseconds; a longer outage is probed every few
+/// seconds so the session resumes soon after the database does.
+const STORAGE_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+const STORAGE_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+/// How long a finished turn waits for its last progress edit to reach the
+/// channel. Generous enough for a rate-limited edit, and a small part of the
+/// turn drain deadline at shutdown.
+const TOOL_PROGRESS_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct PreparedScheduledTurn {
     turn: ScheduledTurn,
@@ -36,8 +73,9 @@ struct PreparedScheduledTurn {
     origin_id: String,
 }
 
-/// Long-lived turn dispatcher loop: periodically scans both databases for
-/// durably accepted turns and due recoveries until shutdown.
+/// Long-lived turn dispatcher loop: scans both databases for durably accepted
+/// turns and due recoveries until shutdown, whenever it is woken and at least
+/// every [`DISPATCHER_POLL_INTERVAL`].
 pub async fn run_turn_dispatcher(
     state: Arc<TurnContext>,
     shutdown: CancellationToken,
@@ -52,7 +90,8 @@ pub async fn run_turn_dispatcher(
         recover_failed_turns(&state).await;
         tokio::select! {
             _ = shutdown.cancelled() => break,
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            _ = state.dispatcher_wake.notified() => {}
+            _ = tokio::time::sleep(DISPATCHER_POLL_INTERVAL) => {}
         }
     }
     Ok(())
@@ -263,9 +302,6 @@ fn root_turn_in_conversation_of(
     turn
 }
 
-/// Upper bound of recoveries started per database in one scan.
-const RECOVERIES_PER_SCAN: usize = 32;
-
 /// Starts every due recovery of a failed Turn in both databases.
 ///
 /// A recovery becomes a new durable Turn in the failed Turn's conversation,
@@ -435,11 +471,9 @@ async fn dispatch_durable_turns_for_scope(
         }
     };
 
-    const MAX_PAGES_PER_TICK: u32 = 8;
-    let mut pages = 0u32;
     let mut after_at = String::new();
     let mut after_id = String::new();
-    loop {
+    for _ in 0..MAX_PAGES_PER_TICK {
         let batch = call_blocking(Arc::clone(&db), {
             let after_at = after_at.clone();
             let after_id = after_id.clone();
@@ -476,8 +510,7 @@ async fn dispatch_durable_turns_for_scope(
             let _ = enqueue_durable_turn(state, turn);
         }
 
-        pages += 1;
-        if (batch_len as i64) < DISPATCHER_BATCH_LIMIT || pages >= MAX_PAGES_PER_TICK {
+        if (batch_len as i64) < DISPATCHER_BATCH_LIMIT {
             break;
         }
     }
@@ -517,34 +550,37 @@ async fn terminalize_invalid_durable_turn(
     Ok(())
 }
 
-/// Runs a durable storage write until it succeeds or is already complete.
+/// Runs a durable storage operation until it succeeds or fails conclusively.
 ///
-/// Returns `Some` with the successful attempt's value, or `None` when an error
-/// was classified as already complete by `is_already_done`.
-async fn retry_durable_storage_write<Attempt, WriteFuture, T, IsAlreadyDone>(
+/// Returns `Some` with the successful attempt's value, or `None` when
+/// `is_conclusive` classified an error as an answer that retrying cannot change.
+///
+/// # Errors
+///
+/// Returns [`EgoPulseError`] only when shutdown begins mid-retry.
+async fn retry_durable_storage<Attempt, AttemptFuture, T, IsConclusive>(
     state: &TurnContext,
     identifier: &str,
     operation: &str,
     mut attempt: Attempt,
-    is_already_done: IsAlreadyDone,
+    is_conclusive: IsConclusive,
 ) -> Result<Option<T>, EgoPulseError>
 where
-    Attempt: FnMut() -> WriteFuture,
-    WriteFuture: std::future::Future<Output = Result<T, egopulse_core::error::StorageError>>,
-    IsAlreadyDone: Fn(&egopulse_core::error::StorageError) -> bool,
+    Attempt: FnMut() -> AttemptFuture,
+    AttemptFuture: std::future::Future<Output = Result<T, egopulse_core::error::StorageError>>,
+    IsConclusive: Fn(&egopulse_core::error::StorageError) -> bool,
 {
-    let mut backoff = Duration::from_millis(50);
-    const MAX_BACKOFF: Duration = Duration::from_secs(5);
+    let mut backoff = STORAGE_RETRY_INITIAL_BACKOFF;
 
     loop {
         match attempt().await {
             Ok(result) => return Ok(Some(result)),
-            Err(error) if is_already_done(&error) => {
+            Err(error) if is_conclusive(&error) => {
                 tracing::debug!(
                     operation,
                     identifier,
                     error = %error,
-                    "durable write already completed; treating as success"
+                    "durable storage operation has a conclusive error; not retrying"
                 );
                 return Ok(None);
             }
@@ -554,7 +590,7 @@ where
                         operation,
                         identifier,
                         error = %error,
-                        "shutdown during durable write retry; leaving state blocked"
+                        "shutdown during durable storage retry; leaving state blocked"
                     );
                     return Err(EgoPulseError::from(error));
                 }
@@ -563,10 +599,10 @@ where
                     identifier,
                     backoff_ms = backoff.as_millis(),
                     error = %error,
-                    "durable write transient failure; retrying with backoff"
+                    "durable storage operation failed; retrying with backoff"
                 );
                 tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
+                backoff = (backoff * 2).min(STORAGE_RETRY_MAX_BACKOFF);
             }
         }
     }
@@ -584,7 +620,7 @@ where
 /// and the caller must NOT mark the turn complete or start the next queued turn
 /// for the same session (see [`execute_scheduled_turn`]).
 ///
-/// Retries indefinitely with exponential backoff (capped at 5 s) so a transient
+/// Retries indefinitely with exponential backoff so a transient
 /// DB outage does not wedge the session permanently — once the DB recovers the
 /// rejection lands and the session advances. A `Conflict` (the turn already
 /// moved past the stoppable point, e.g. another executor raced ahead) is
@@ -607,7 +643,7 @@ async fn persist_turn_rejection(
     let reason = reason.to_owned();
     let note = note.to_owned();
 
-    let transition = retry_durable_storage_write(
+    let transition = retry_durable_storage(
         state,
         &identifier,
         "reject_turn",
@@ -679,7 +715,7 @@ async fn persist_origin_terminal_reason(
     let identifier = origin_id.clone();
     let reason = reason.to_string();
 
-    retry_durable_storage_write(
+    retry_durable_storage(
         state,
         &identifier,
         "upsert_turn_origin",
@@ -993,16 +1029,25 @@ pub(crate) fn execute_scheduled_turn(
             .clone()
             .unwrap_or_else(|| state.config_manager.current_blocking());
 
-        if !begin_scheduled_turn(state, &prepared, current_state, &config_snapshot).await {
+        let Some(execution) =
+            begin_scheduled_turn(state, &prepared, current_state, &config_snapshot).await
+        else {
             finish_observer(
                 state,
                 &prepared.turn,
                 "turn rejected by runtime stop condition".to_string(),
             );
             return;
-        }
+        };
 
-        execute_and_publish_scheduled_turn(state, &prepared, current_state, config_snapshot).await;
+        let settled =
+            execute_and_publish_scheduled_turn(state, &prepared, current_state, config_snapshot)
+                .await;
+        // The next turn of the session may belong to another origin.
+        drop(execution);
+        if settled {
+            drain_next_queued_turn(state, &prepared.session_key).await;
+        }
     })
 }
 
@@ -1091,48 +1136,34 @@ async fn load_durable_turn_state(
     state: &TurnContext,
     turn: &ScheduledTurn,
 ) -> DurableTurnStateLookup {
-    let mut backoff = Duration::from_millis(20);
-    const MAX_TURN_DB_BACKOFF: Duration = Duration::from_secs(5);
-
-    loop {
-        match call_blocking(state.db_for(turn.context.scope), {
+    let lookup = retry_durable_storage(
+        state,
+        &turn.turn_id,
+        "get_turn_run",
+        || {
             let turn_id = turn.turn_id.clone();
-            move |db| db.get_turn_run(&turn_id).map(|run| run.state)
-        })
-        .await
-        {
-            Ok(state) => return DurableTurnStateLookup::Found(state),
-            Err(egopulse_core::error::StorageError::NotFound(_)) => {
-                return DurableTurnStateLookup::Missing;
-            }
-            Err(error) => {
-                if state.supervisor.is_shutting_down() {
-                    tracing::info!(
-                        error = %error,
-                        turn_id = %turn.turn_id,
-                        "shutdown during turn state lookup; leaving turn blocked"
-                    );
-                    return DurableTurnStateLookup::Shutdown;
-                }
-                tracing::warn!(
-                    backoff_ms = backoff.as_millis(),
-                    error = %error,
-                    turn_id = %turn.turn_id,
-                    "dispatcher: turn state lookup failed; retrying with backoff"
-                );
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(MAX_TURN_DB_BACKOFF);
-            }
-        }
+            call_blocking(state.db_for(turn.context.scope), move |db| {
+                db.get_turn_run(&turn_id).map(|run| run.state)
+            })
+        },
+        |error| matches!(error, egopulse_core::error::StorageError::NotFound(_)),
+    )
+    .await;
+    match lookup {
+        Ok(Some(state)) => DurableTurnStateLookup::Found(state),
+        Ok(None) => DurableTurnStateLookup::Missing,
+        Err(_) => DurableTurnStateLookup::Shutdown,
     }
 }
 
-async fn begin_scheduled_turn(
-    state: &TurnContext,
+/// Commits the turn to execution. Returns the guard that marks its origin as
+/// running, or `None` when a stop condition refused the turn.
+async fn begin_scheduled_turn<'a>(
+    state: &'a TurnContext,
     prepared: &PreparedScheduledTurn,
     current_state: Option<TurnRunState>,
     config_snapshot: &ConfigSnapshot,
-) -> bool {
+) -> Option<OriginExecution<'a>> {
     let turn = &prepared.turn;
     let valid_ids: Vec<&str> = config_snapshot
         .config
@@ -1146,14 +1177,16 @@ async fn begin_scheduled_turn(
     let execution = if current_state == Some(TurnRunState::ToolsCompleted) {
         state.turn_tracker.try_resume_execution(&prepared.origin_id)
     } else {
-        state
-            .turn_tracker
-            .try_begin_execution(&prepared.origin_id, chain_depth, agent_id, &valid_ids)
-            .map(|_| ())
+        state.turn_tracker.try_begin_execution(
+            &prepared.origin_id,
+            chain_depth,
+            agent_id,
+            &valid_ids,
+        )
     };
 
     match execution {
-        Ok(_) => true,
+        Ok(execution) => Some(execution),
         Err(reason) => {
             tracing::warn!(
                 agent_id = %agent_id,
@@ -1175,7 +1208,7 @@ async fn begin_scheduled_turn(
                     turn_id = %turn.turn_id,
                     "durable terminal reason persist failed; leaving turn blocked"
                 );
-                return false;
+                return None;
             }
             if let Err(error) = persist_turn_rejection(
                 state,
@@ -1191,7 +1224,7 @@ async fn begin_scheduled_turn(
                     turn_id = %turn.turn_id,
                     "durable stop rejection failed; leaving turn blocked"
                 );
-                return false;
+                return None;
             }
 
             let reason_text = format!("{reason:?}");
@@ -1214,7 +1247,7 @@ async fn begin_scheduled_turn(
                 }
             }
             drain_next_queued_turn(state, &prepared.session_key).await;
-            false
+            None
         }
     }
 }
@@ -1260,15 +1293,16 @@ async fn retain_observer_for_staged_follow_up(
     Ok(!messages.is_empty())
 }
 
+/// Runs the turn and delivers its outcome. Returns `false` when the outcome
+/// could not be recorded durably, in which case the session must stay blocked.
 async fn execute_and_publish_scheduled_turn(
     state: &TurnContext,
     prepared: &PreparedScheduledTurn,
     current_state: Option<TurnRunState>,
     config_snapshot: Arc<ConfigSnapshot>,
-) {
+) -> bool {
     let turn = &prepared.turn;
     let origin_id = &prepared.origin_id;
-    let session_key = &prepared.session_key;
     let observer_key = observer_key(turn);
     let adapter = if observer_key.is_none() {
         state.channels.get(&turn.context.channel)
@@ -1375,8 +1409,7 @@ async fn execute_and_publish_scheduled_turn(
         }
         Err(error) => {
             if is_concurrency_conflict {
-                drain_next_queued_turn(state, session_key).await;
-                return;
+                return true;
             }
             tracing::warn!(
                 agent_id = %turn.context.agent_id,
@@ -1400,7 +1433,7 @@ async fn execute_and_publish_scheduled_turn(
                     turn_id = %turn.turn_id,
                     "durable terminal reason persist failed; leaving turn blocked"
                 );
-                return;
+                return false;
             }
             if let Some(log_chat_id) = turn.context.channel_log_chat_id {
                 let reason = StopReason::LlmFailure;
@@ -1452,10 +1485,12 @@ async fn execute_and_publish_scheduled_turn(
                 send_turn_failure_to_channel(adapter.as_deref(), &external_chat_id, &failure_text)
                     .await;
             }
+            // Input staged during this turn's Tool phase can no longer join it
+            // and waits for the dispatcher to promote it.
+            state.dispatcher_wake.notify_one();
         }
     }
-
-    drain_next_queued_turn(state, session_key).await;
+    true
 }
 
 fn record_turn_observation(
@@ -1513,7 +1548,11 @@ async fn store_scheduled_turn_response(state: &TurnContext, turn: &ScheduledTurn
 /// This is the single point that enforces "no new turn starts after shutdown
 /// begins" for turns already buffered in the in-memory scheduler.
 async fn drain_next_queued_turn(state: &TurnContext, session_key: &str) {
-    if let Some(next) = state.turn_scheduler.on_turn_completed(session_key) {
+    let next = state.turn_scheduler.on_turn_completed(session_key);
+    if state.turn_scheduler.take_deferred() {
+        state.dispatcher_wake.notify_one();
+    }
+    if let Some(next) = next {
         if state.supervisor.is_shutting_down() {
             state.turn_tracker.release(&next.origin_id);
             tracing::info!(
@@ -1612,16 +1651,12 @@ async fn execute_turn_with_progress_and_snapshot(
         .is_err_and(|error| error.is_codex_auth_error())
     {
         tracing::warn!("codex 401 detected, refreshing token for a later turn");
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_default();
-        egopulse_core::config::codex_auth::force_refresh_codex_token(&http).await;
+        crate::llm::force_refresh_codex_token().await;
     }
 
     // `evt_tx` を全て drop してから await する（さもないと coordinator が EOF を検出できずハングする）。
     drop(evt_tx);
-    match tokio::time::timeout(Duration::from_secs(2), coordinator_handle).await {
+    match tokio::time::timeout(TOOL_PROGRESS_FLUSH_TIMEOUT, coordinator_handle).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(
             error = %error,
@@ -2951,6 +2986,126 @@ mod tests {
             count, 0,
             "turn A must have been dispatched and executed on tick 2"
         );
+    }
+
+    fn cli_turn(session: &str, id: &str) -> ScheduledTurn {
+        let mut context = egopulse_core::test_support::cli_context(session);
+        context.origin_id = format!("origin-{id}");
+        ScheduledTurn {
+            turn_id: id.to_string(),
+            origin_id: context.origin_id.clone(),
+            context,
+            input: id.to_string(),
+            input_kind: TurnInputKind::Direct,
+            config_snapshot: None,
+            received_at: None,
+            response_delivery: ResponseDelivery::Channel,
+        }
+    }
+
+    /// Consumes a pending dispatcher wake-up, if there is one.
+    fn take_dispatcher_wake(state: &TurnContext) -> bool {
+        use futures_util::FutureExt;
+
+        state.dispatcher_wake.notified().now_or_never().is_some()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn woken_dispatcher_starts_durable_turns_before_the_next_poll() {
+        // Arrange: the first turn completing shows that the startup scan ran.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = final_provider_for(2);
+        let state = Arc::new(crate::test_support::build_state_with_provider(
+            dir.path().to_str().expect("utf8"),
+            Box::new(provider.clone()),
+        ));
+        state.supervisor.start_accepting();
+        let accept = async |id: &str| {
+            accept_scheduled_turn(&state, cli_turn(id, id))
+                .await
+                .unwrap_or_else(|reason| panic!("accept {id}: {reason}"));
+        };
+        let wait_for_requests = async |count: usize| {
+            while provider.seen_messages().len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        accept("first").await;
+        let shutdown = CancellationToken::new();
+        let dispatcher = tokio::spawn(run_turn_dispatcher(Arc::clone(&state), shutdown.clone()));
+        wait_for_requests(1).await;
+
+        // Act
+        accept("second").await;
+        state.dispatcher_wake.notify_one();
+        let started =
+            tokio::time::timeout(DISPATCHER_POLL_INTERVAL / 2, wait_for_requests(2)).await;
+
+        // Assert
+        shutdown.cancel();
+        dispatcher.await.expect("join").expect("dispatcher");
+        assert!(started.is_ok(), "the wake-up must not wait for the poll");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn freed_capacity_wakes_the_dispatcher_only_for_deferred_turns() {
+        // Arrange: one busy session per agent fills the global queue, and two
+        // more sessions are busy without a queue.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = crate::test_support::build_state_with_provider(
+            dir.path().to_str().expect("utf8"),
+            Box::new(final_provider()),
+        );
+        let per_session = egopulse_core::turn_contract::MAX_QUEUED_TURNS_PER_SESSION;
+        for session in 0..MAX_GLOBAL_QUEUED_TURNS / per_session {
+            for i in 0..=per_session {
+                let _ = state.turn_scheduler.submit(cli_turn(
+                    &format!("full-{session}"),
+                    &format!("{session}-{i}"),
+                ));
+            }
+        }
+        let quiet = cli_turn("quiet", "quiet");
+        let blocked = cli_turn("blocked", "blocked");
+        let _ = state.turn_scheduler.submit(quiet.clone());
+        let _ = state.turn_scheduler.submit(blocked.clone());
+
+        // Act
+        drain_next_queued_turn(&state, &quiet.session_key()).await;
+        let woken_without_deferral = take_dispatcher_wake(&state);
+        let deferred = state.turn_scheduler.submit(cli_turn("blocked", "deferred"));
+        drain_next_queued_turn(&state, &blocked.session_key()).await;
+        let woken_after_deferral = take_dispatcher_wake(&state);
+
+        // Assert
+        assert!(matches!(deferred, ScheduleResult::DeferredCapacity));
+        assert!(!woken_without_deferral);
+        assert!(woken_after_deferral);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn failed_turn_wakes_the_dispatcher_for_staged_follow_ups() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let provider = RecordingProvider::new(
+            vec![Err(egopulse_core::error::LlmError::InvalidResponse(
+                "test failure".to_string(),
+            ))],
+            vec![0],
+        );
+        let state = crate::test_support::build_state_with_provider(
+            dir.path().to_str().expect("utf8"),
+            Box::new(provider),
+        );
+
+        // Act
+        execute_scheduled_turn(&state, cli_turn("failing", "failing")).await;
+
+        // Assert
+        assert!(take_dispatcher_wake(&state));
     }
 
     #[tokio::test]

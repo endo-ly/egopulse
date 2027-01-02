@@ -7,12 +7,14 @@
 //! - 単一の長時間ツールが `DELAY` を跨いだ時点で遅延タイマーが `begin` を発火する。
 //! - 進捗本文にはツール名・状態・所要時間のみを含め、`input` / `preview` は絶対に
 //!   含めない（公開チャネルへの情報漏洩防止）。
+//! - 編集は最小間隔で間引き、保留した変更は間隔が明けた時点で反映する。
 //! - `recv() = None`（イベントストリーム EOF）または `FinalResponse` で確実に close する。
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::Instant;
 use tracing::warn;
 
 use crate::agent_loop::event::AgentEvent;
@@ -70,11 +72,11 @@ impl ToolProgressCoordinator {
             self.delay,
             self.min_edit_interval,
         );
-        let delay_deadline = state.started + state.delay;
-        let delay_timer = tokio::time::sleep_until(tokio::time::Instant::from_std(delay_deadline));
+        let delay_timer = tokio::time::sleep_until(state.started + state.delay);
         tokio::pin!(delay_timer);
 
         loop {
+            let deferred_edit_at = state.deferred_edit_at();
             tokio::select! {
                 biased;
                 evt = evt_rx.recv() => match evt {
@@ -88,8 +90,17 @@ impl ToolProgressCoordinator {
                     state.delay_elapsed = true;
                     state.begin_if_pending().await;
                 }
+                () = sleep_until_deadline(deferred_edit_at) => state.update_if_due().await,
             }
         }
+    }
+}
+
+/// `deadline` まで待つ。`None` なら完了しない。
+async fn sleep_until_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -190,26 +201,34 @@ impl CoordinatorState {
         }
     }
 
-    /// 最小編集間隔を超えていれば本文を編集し、超えていなければ遅延（dirty）扱いにする。
+    /// 保留した編集を反映する時刻。保留がなければ `None`。
+    fn deferred_edit_at(&self) -> Option<Instant> {
+        self.display
+            .as_ref()
+            .and_then(|display| display.deferred_until)
+    }
+
+    /// 最小編集間隔を超えていれば本文を編集し、超えていなければ間隔が明けるまで保留する。
     async fn update_if_due(&mut self) {
         let Some(display) = self.display.as_mut() else {
             return;
         };
         let now = Instant::now();
-        let due = display
-            .last_edit
-            .is_none_or(|last| now.duration_since(last) >= self.min_edit_interval);
-        if due {
+        let due_at = display.last_edit + self.min_edit_interval;
+        if now >= due_at {
             let body = self.log.render();
             let succeeded = display.handle.update(&body).await.is_ok();
             if !succeeded {
                 warn!("tool progress: update failed");
             }
-            display.last_edit = Some(now);
-            // 失敗時は dirty を保持したまま次回（または close）で再送できるようにする。
+            display.last_edit = now;
+            // 失敗時は dirty を保持し、次のイベントか close で再送する。拒否し続ける
+            // チャネルへ一定間隔で送り続けないよう、タイマーでは再送しない。
             display.dirty = !succeeded;
+            display.deferred_until = None;
         } else {
             display.dirty = true;
+            display.deferred_until = Some(due_at);
         }
     }
 
@@ -234,16 +253,21 @@ impl CoordinatorState {
 /// 表示中の進捗メッセージハンドルと編集間引き状態。
 struct ActiveDisplay {
     handle: Box<dyn ToolProgressHandle>,
-    last_edit: Option<Instant>,
+    /// 最後に本文を送った時刻。初回表示も 1 回の送信として数える。
+    last_edit: Instant,
+    /// 表示中の本文が累積ログより古いか。
     dirty: bool,
+    /// 間引いた変更を反映する時刻。
+    deferred_until: Option<Instant>,
 }
 
 impl ActiveDisplay {
     fn new(handle: Box<dyn ToolProgressHandle>) -> Self {
         Self {
             handle,
-            last_edit: None,
+            last_edit: Instant::now(),
             dirty: false,
+            deferred_until: None,
         }
     }
 }
@@ -759,38 +783,61 @@ mod tests {
         assert_eq!(snapshot.closes, 1);
     }
 
-    #[tokio::test]
-    async fn coordinator_throttles_updates_within_interval() {
-        // Arrange: long throttle window so a rapid burst cannot sneak in a second edit.
+    #[tokio::test(start_paused = true)]
+    async fn coordinator_shows_throttled_updates_once_the_interval_passes() {
+        // Arrange
+        let interval = Duration::from_millis(600);
+        let (sink, calls, notify) = mock_sink();
+        let (tx, handle) = spawn_coordinator(Some(sink), Duration::from_millis(20), interval);
+        tx.send(tool_start("bash", "bash")).unwrap();
+        notify.notified().await;
+
+        // Act: a burst right after the message appeared, then a long tool.
+        tx.send(tool_result("bash", "bash", false, 100)).unwrap();
+        tx.send(tool_start("read", "read")).unwrap();
+        tokio::time::sleep(interval / 2).await;
+        let within_interval = drain_calls(&calls);
+        tokio::time::sleep(interval).await;
+        let after_interval = drain_calls(&calls);
+        tokio::time::sleep(interval * 10).await;
+        drop(tx);
+        let () = handle.await.unwrap();
+        let rest = drain_calls(&calls);
+
+        // Assert: the burst becomes one edit, which neither the timer nor the
+        // close repeats.
+        assert_eq!(within_interval.begins.len(), 1);
+        assert!(within_interval.updates.is_empty());
+        assert_eq!(after_interval.updates.len(), 1);
+        assert!(after_interval.updates[0].contains("✓ bash (0.1s)"));
+        assert!(after_interval.updates[0].contains("... read"));
+        assert!(rest.updates.is_empty());
+        assert_eq!(rest.closes, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coordinator_flushes_a_deferred_update_once_when_the_turn_ends() {
+        // Arrange
         let (sink, calls, notify) = mock_sink();
         let (tx, handle) = spawn_coordinator(
             Some(sink),
             Duration::from_millis(20),
             Duration::from_millis(600),
         );
-
-        // Act: begin, then a rapid burst of state-changing events.
         tx.send(tool_start("bash", "bash")).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), notify.notified())
-            .await
-            .expect("begin");
+        notify.notified().await;
+
+        // Act: the turn ends while the edit is still deferred.
         tx.send(tool_result("bash", "bash", false, 100)).unwrap();
-        tx.send(tool_start("read", "read")).unwrap();
-        tx.send(tool_result("read", "read", false, 50)).unwrap();
-        // Keep the burst well inside the throttle window before observing.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let mid = drain_calls(&calls);
-
-        // Assert: only one edit reflects the whole burst (the first post-begin update)
-        assert_eq!(mid.begins.len(), 1, "begin posted once");
-        assert_eq!(mid.updates.len(), 1, "rapid burst coalesced into one edit");
-
-        // Cleanup: close flushes the final dirty state.
         drop(tx);
         let () = handle.await.unwrap();
-        let tail = drain_calls(&calls);
-        assert_eq!(tail.updates.len(), 1, "close flushes the deferred state");
-        assert_eq!(tail.closes, 1);
+        tokio::time::sleep(Duration::from_secs(10)).await;
+
+        // Assert
+        let snapshot = drain_calls(&calls);
+        assert_eq!(snapshot.updates.len(), 1);
+        assert!(snapshot.updates[0].contains("✓ bash (0.1s)"));
+        assert_eq!(snapshot.closes, 1);
     }
 
     #[tokio::test]

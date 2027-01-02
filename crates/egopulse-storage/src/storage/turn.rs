@@ -18,6 +18,7 @@
 //! acceptance time; recovery treats it as "cannot verify config integrity"
 //! and conservatively stops.
 
+use chrono::{DateTime, Utc};
 use rusqlite::OptionalExtension;
 use rusqlite::TransactionBehavior;
 use rusqlite::params;
@@ -25,7 +26,7 @@ use rusqlite::params;
 use crate::storage::{
     DURABLE_PAYLOAD_INVALID_ERROR_KIND, DURABLE_PAYLOAD_INVALID_ERROR_MESSAGE, Database,
     DurablePendingTurn, FailureEntry, MAX_DURABLE_PENDING_PER_SCOPE,
-    MAX_DURABLE_PENDING_PER_SESSION, RecoverySource, StoredMessage, TurnRunState,
+    MAX_DURABLE_PENDING_PER_SESSION, RecoverySource, StoredMessage, TurnRunState, rfc3339_column,
 };
 use egopulse_core::conversation::SystemEventKind;
 use egopulse_core::error::{FailureClass, StorageError};
@@ -127,7 +128,7 @@ pub struct TurnTerminalTransition {
     pub state: TurnRunState,
 }
 
-/// Per-origin execution count rehydrated from `turn_runs` after a restart.
+/// Per-origin turn counts rehydrated from `turn_runs` after a restart.
 /// The in-memory `TurnTracker` is
 /// rebuilt from these so a chain that already consumed turns before a crash
 /// keeps its per-chain turn limit instead of resetting to zero. `terminal_reason`
@@ -137,6 +138,11 @@ pub struct TurnTerminalTransition {
 pub struct RecoveredOrigin {
     pub origin_id: String,
     pub executed_turn_count: usize,
+    /// Turns the dispatcher will start or resume after the restart.
+    pub pending_turn_count: usize,
+    /// Acceptance time of the origin's latest turn, which dates its last
+    /// activity.
+    pub last_accepted_at: DateTime<Utc>,
     /// Durable terminal stop reason restored from `turn_origins`, if the chain
     /// terminated before the crash. Stored as the canonical `Display` string and
     /// parsed back by the tracker on rehydration.
@@ -1370,17 +1376,19 @@ impl Database {
         Ok(recovered)
     }
 
-    /// Aggregates per-origin execution counts from `turn_runs` so the in-memory
+    /// Aggregates per-origin turn counts from `turn_runs` so the in-memory
     /// `TurnTracker` can be rehydrated after a restart.
     ///
     /// Only turns whose `accepted_at` is within `ttl_secs` of now are considered
     /// (stale chains have been pruned from the live tracker and must not
     /// resurface). Every turn that has left `accepted` / `input_committed`
-    /// counts toward its origin, because those are exactly the states the turn
-    /// dispatcher re-executes live after startup; counting them here would
-    /// double-count. Once a turn has begun execution it has consumed a slot via
+    /// counts as executed: those two are exactly the states the turn dispatcher
+    /// re-executes live after startup, so counting them here would double-count.
+    /// Once a turn has begun execution it has consumed a slot via
     /// `TurnTracker::try_begin_execution`,
-    /// regardless of how it later terminated.
+    /// regardless of how it later terminated. Turns the dispatcher will pick up
+    /// are reported as pending; a `tools_completed` turn is both, because it
+    /// resumes an execution that already consumed its slot.
     ///
     /// # Errors
     ///
@@ -1391,12 +1399,17 @@ impl Database {
     ) -> Result<Vec<RecoveredOrigin>, StorageError> {
         let conn = self.get_conn()?;
         let mut stmt = conn.prepare(
-            "SELECT t.origin_id, COUNT(*),
+            "SELECT t.origin_id,
+                    SUM(t.state NOT IN ('accepted', 'input_committed')),
+                    SUM(t.scheduled_request_json IS NOT NULL
+                        AND t.state IN ('accepted', 'input_committed', 'tools_completed')),
+                    MAX(t.accepted_at),
                     (SELECT o.terminal_reason FROM turn_origins o
                      WHERE o.origin_id = t.origin_id)
               FROM turn_runs t
               WHERE t.origin_id IS NOT NULL
-                AND t.state NOT IN ('accepted', 'input_committed')
+                AND (t.state NOT IN ('accepted', 'input_committed')
+                     OR t.scheduled_request_json IS NOT NULL)
                 AND datetime(t.accepted_at) > datetime('now', ?1)
               GROUP BY t.origin_id",
         )?;
@@ -1404,7 +1417,9 @@ impl Database {
             Ok(RecoveredOrigin {
                 origin_id: row.get(0)?,
                 executed_turn_count: row.get::<_, i64>(1)? as usize,
-                terminal_reason: row.get::<_, Option<String>>(2)?,
+                pending_turn_count: row.get::<_, i64>(2)? as usize,
+                last_accepted_at: rfc3339_column(row, 3)?,
+                terminal_reason: row.get::<_, Option<String>>(4)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -3288,9 +3303,10 @@ mod tests {
 
     #[test]
     fn recover_origin_tracker_counts_executed_turns_within_ttl() {
-        // Arrange: ORIG1 has one accepted (excluded), one model_pending and one
-        // failed (both counted), plus a stale completed turn outside the TTL
-        // window (excluded). ORIG2 has a single completed turn (counted).
+        // Arrange: ORIG1 has one unroutable accepted turn (excluded), one
+        // model_pending and one failed (both counted), plus a stale completed
+        // turn outside the TTL window (excluded). ORIG2 has a single completed
+        // turn (counted).
         let (db, _dir) = test_db();
         let now = chrono::Utc::now().to_rfc3339();
         let o1a = accept(&db, "o1a").turn_id;
@@ -3360,5 +3376,49 @@ mod tests {
 
         // Assert
         assert!(recovered.is_empty());
+    }
+
+    #[test]
+    fn recover_origin_tracker_reports_pending_turns_and_last_acceptance() {
+        // Arrange: a chain whose root completed and whose two routed follow-ups
+        // are still waiting, one of them at a resumable Tool boundary.
+        let (db, _dir) = test_db();
+        let now = Utc::now();
+        for (request_key, turn_state, age_minutes, payload) in [
+            ("root", "completed", 30, None),
+            ("resumable", "tools_completed", 20, Some("{}")),
+            ("queued", "accepted", 10, Some("{}")),
+        ] {
+            let turn_id = accept(&db, request_key).turn_id;
+            db.get_conn()
+                .expect("conn")
+                .execute(
+                    "UPDATE turn_runs SET origin_id = 'ORIG1', state = ?2, accepted_at = ?3,
+                            scheduled_request_json = ?4
+                     WHERE turn_id = ?1",
+                    params![
+                        turn_id,
+                        turn_state,
+                        (now - chrono::Duration::minutes(age_minutes)).to_rfc3339(),
+                        payload
+                    ],
+                )
+                .expect("seed turn");
+        }
+
+        // Act
+        let recovered = db.recover_origin_tracker(3600).expect("recover origins");
+
+        // Assert
+        assert_eq!(
+            recovered,
+            vec![RecoveredOrigin {
+                origin_id: "ORIG1".to_string(),
+                executed_turn_count: 2,
+                pending_turn_count: 2,
+                last_accepted_at: now - chrono::Duration::minutes(10),
+                terminal_reason: None,
+            }]
+        );
     }
 }

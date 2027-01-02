@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use r2d2::ManageConnection;
 use rusqlite::Connection;
 
@@ -25,9 +26,6 @@ pub(crate) const MAX_DURABLE_PENDING_PER_SESSION: i64 =
 /// bounds each scope independently rather than pooling both scopes together.
 pub(crate) const MAX_DURABLE_PENDING_PER_SCOPE: i64 =
     egopulse_core::turn_contract::MAX_GLOBAL_QUEUED_TURNS as i64;
-/// Upper bound on how many durable-pending turns the dispatcher re-enqueues per
-/// scan, so a large backlog cannot turn each 5s tick into a full-table walk.
-pub const DISPATCHER_BATCH_LIMIT: i64 = 256;
 /// Stable failure classification for a durable scheduled-turn payload that
 /// cannot be reconstructed by the running binary.
 pub const DURABLE_PAYLOAD_INVALID_ERROR_KIND: &str = "durable_payload_invalid";
@@ -161,7 +159,19 @@ pub struct TerminalStagedMessage {
     pub scheduled_request_json: Option<String>,
 }
 
+/// How long a connection waits for a lock held by another connection or process
+/// before the statement fails.
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Connections to the normal database. WAL readers do not block each other, so
+/// the pool leaves room for turns, background workers and the Web API to read
+/// at the same time.
+const NORMAL_POOL_MAX_SIZE: u32 = 8;
+const NORMAL_POOL_MIN_IDLE: u32 = 2;
+
+/// Connections to the secret database, which serves secret conversations only.
+const SECRET_POOL_MAX_SIZE: u32 = 4;
+const SECRET_POOL_MIN_IDLE: u32 = 1;
 
 /// Connection factory that opens a SQLite database file with connection-local
 /// SQLite settings. Database-file settings such as WAL mode are initialized
@@ -210,6 +220,20 @@ fn status_filter_sql(count: usize) -> String {
     format!(" AND status IN ({})", placeholders(count))
 }
 
+/// Reads an RFC 3339 timestamp column.
+fn rfc3339_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<DateTime<Utc>> {
+    let value: String = row.get(index)?;
+    DateTime::parse_from_rfc3339(&value)
+        .map(|timestamp| timestamp.with_timezone(&Utc))
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                index,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+}
+
 fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch("PRAGMA foreign_keys=ON;")?;
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
@@ -233,7 +257,7 @@ fn initialize_database_file(db_path: &Path) -> Result<(), StorageError> {
 ///
 /// The database file is initialized in WAL mode before pooling starts, and
 /// each pooled connection receives connection-local settings such as
-/// `busy_timeout = 5 s`.
+/// the busy timeout.
 pub struct Database {
     pool: Pool,
     /// Cached `db_meta.installation_id`; loaded on first use.
@@ -971,7 +995,7 @@ impl Database {
             }
         }
         initialize_database_file(db_path)?;
-        let pool = build_pool_and_migrate(db_path)?;
+        let pool = build_normal_pool(db_path)?;
         Ok(Self::from_pool(pool))
     }
 
@@ -997,7 +1021,7 @@ impl Database {
             });
         }
         initialize_database_file(db_path)?;
-        let pool = build_secret_pool_and_migrate(db_path)?;
+        let pool = build_secret_pool(db_path)?;
         Ok(Self::from_pool(pool))
     }
 
@@ -1037,10 +1061,19 @@ fn prepare_db_path(db_path: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn build_pool_and_migrate(db_path: &Path) -> Result<Pool, StorageError> {
+/// Builds the connection pool for `db_path` and migrates the database through
+/// it. At least `min_idle` connections are kept open so routine queries do not
+/// wait for a file open.
+fn build_pool(
+    db_path: &Path,
+    max_size: u32,
+    min_idle: u32,
+    migrate: fn(&Connection) -> Result<(), StorageError>,
+) -> Result<Pool, StorageError> {
     let manager = SqliteConnectionManager::new(db_path.to_path_buf());
     let pool = r2d2::Pool::builder()
-        .max_size(4)
+        .max_size(max_size)
+        .min_idle(Some(min_idle))
         .build(manager)
         .map_err(|e| StorageError::PoolUnavailable {
             detail: e.to_string(),
@@ -1050,27 +1083,27 @@ fn build_pool_and_migrate(db_path: &Path) -> Result<Pool, StorageError> {
         let conn = pool.get().map_err(|e| StorageError::PoolUnavailable {
             detail: e.to_string(),
         })?;
-        migration::run_migrations(&conn)?;
+        migrate(&conn)?;
     }
     Ok(pool)
 }
 
-fn build_secret_pool_and_migrate(db_path: &Path) -> Result<Pool, StorageError> {
-    let manager = SqliteConnectionManager::new(db_path.to_path_buf());
-    let pool = r2d2::Pool::builder()
-        .max_size(4)
-        .build(manager)
-        .map_err(|e| StorageError::PoolUnavailable {
-            detail: e.to_string(),
-        })?;
+fn build_normal_pool(db_path: &Path) -> Result<Pool, StorageError> {
+    build_pool(
+        db_path,
+        NORMAL_POOL_MAX_SIZE,
+        NORMAL_POOL_MIN_IDLE,
+        migration::run_migrations,
+    )
+}
 
-    {
-        let conn = pool.get().map_err(|e| StorageError::PoolUnavailable {
-            detail: e.to_string(),
-        })?;
-        migration::run_secret_migrations(&conn)?;
-    }
-    Ok(pool)
+fn build_secret_pool(db_path: &Path) -> Result<Pool, StorageError> {
+    build_pool(
+        db_path,
+        SECRET_POOL_MAX_SIZE,
+        SECRET_POOL_MIN_IDLE,
+        migration::run_secret_migrations,
+    )
 }
 
 #[cfg(test)]
