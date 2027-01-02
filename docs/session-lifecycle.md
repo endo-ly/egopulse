@@ -281,7 +281,7 @@ compaction 発火時（および Sleep Batch クリア前）に、既存 checkpo
 | `model_pending` / `model_completed` / `tools_pending` / `tools_completed`（永続要求なし） | `uncertain` |
 | 端末 4 状態 | 変更しない |
 
-Turn の受理時に即時起床し、定期 scan（既定 **5 秒**、Normal / Secret 両 DB）を保険として併用する。次の順で処理する。
+容量不足で保留した Turn がある状態で実行枠が空いたときと、Turn が失敗したときに即時起床し、定期 scan（既定 **5 秒**、Normal / Secret 両 DB）を併用する。次の順で処理する。
 
 1. **terminal staged promotion**: 端末 Turn に残った `seq IS NULL` の human message の sender・本文・message ID・受信 timestamp を新 root Turn へ昇格（新 Turn の受理後にだけ旧 staged 行を削除するため、accept 後再起動でも同一 `request_key` を再利用できる）。
 2. **durable Turn 再投入**: `accepted` / `input_committed` / `tools_completed` を当プロセスで 1 回再投入（CAS で重複防止）。

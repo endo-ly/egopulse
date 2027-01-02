@@ -12,9 +12,9 @@ use std::sync::RwLock;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-/// Default capacity for the recent-errors ring buffer.
+/// Capacity of the recent-errors ring buffer.
 const RECENT_ERRORS_CAPACITY: usize = 100;
-/// Default capacity for the recent-turns ring buffer.
+/// Capacity of the recent-turns ring buffer.
 const RECENT_TURNS_CAPACITY: usize = 100;
 
 // ---------------------------------------------------------------------------
