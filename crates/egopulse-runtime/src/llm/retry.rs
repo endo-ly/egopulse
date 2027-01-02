@@ -15,11 +15,15 @@ use egopulse_core::error::LlmError;
 
 use super::MessagesResponse;
 
-/// Base backoff (milliseconds) for exponential LLM retry.
-const BASE_BACKOFF_MS: u64 = 500;
+/// Longest wait before the first retry; each further retry doubles it.
+const BASE_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Attempts per logical request, including the first.
-pub const MAX_ATTEMPTS: usize = 3;
+pub(crate) const MAX_ATTEMPTS: usize = 3;
+
+/// Longest `Retry-After` honored while someone waits for the answer. A provider
+/// that asks for more is out of quota, and reporting that beats silence.
+const MAX_INTERACTIVE_RETRY_AFTER: Duration = Duration::from_secs(300);
 
 /// Limits for retrying one logical LLM request.
 pub struct RetryPolicy {
@@ -40,7 +44,7 @@ pub struct RetryPolicy {
 
 impl RetryPolicy {
     /// Creates a policy with the shared attempt cap and no caller limits.
-    pub fn new(deadline: Instant) -> Self {
+    pub(crate) fn new(deadline: Instant) -> Self {
         Self {
             deadline,
             max_attempts: MAX_ATTEMPTS,
@@ -49,11 +53,19 @@ impl RetryPolicy {
             max_retry_after: None,
         }
     }
+
+    /// Creates a policy for a request whose answer someone is waiting for.
+    pub fn interactive(deadline: Instant) -> Self {
+        Self {
+            max_retry_after: Some(MAX_INTERACTIVE_RETRY_AFTER),
+            ..Self::new(deadline)
+        }
+    }
 }
 
 /// Why a request stopped instead of retrying.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RetryStop {
+pub(crate) enum RetryStop {
     /// The failure is deterministic or the provider already produced output
     /// that must not be discarded.
     NotRetryable,
@@ -71,7 +83,7 @@ pub enum RetryStop {
 
 /// What the caller should do after an attempt failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RetryDecision {
+pub(crate) enum RetryDecision {
     Retry(Duration),
     Stop(RetryStop),
 }
@@ -79,25 +91,27 @@ pub enum RetryDecision {
 /// Calculates the delay before the next LLM transport retry.
 ///
 /// A server-supplied `Retry-After` is honored verbatim. Otherwise the delay is
-/// exponentially backed off and randomized: several callers can hit the same
-/// rate limit at once, and a fixed delay would retry them in lockstep.
+/// exponentially backed off and its upper half randomized: several callers can
+/// hit the same rate limit at once, and a fixed delay would retry them in
+/// lockstep. The fixed lower half keeps a lucky draw from spending the few
+/// attempts within moments.
 ///
 /// `attempt` is 1-based: the first retry passes 1 and waits at most
-/// [`BASE_BACKOFF_MS`].
+/// [`BASE_BACKOFF`].
 fn backoff(attempt: usize, retry_after_secs: Option<u64>) -> Duration {
     if let Some(secs) = retry_after_secs {
         return Duration::from_secs(secs);
     }
     let exponent = attempt.saturating_sub(1) as u32;
-    let ceiling_ms = BASE_BACKOFF_MS.saturating_mul(2u64.saturating_pow(exponent));
-    Duration::from_millis(rand::random_range(0..=ceiling_ms))
+    let ceiling = BASE_BACKOFF.saturating_mul(2u32.saturating_pow(exponent));
+    rand::random_range(ceiling / 2..=ceiling)
 }
 
 /// Decides whether `error` from `attempt` may be retried under `policy`.
 ///
 /// The caller still owns the loop: it can record the attempt, publish state, or
 /// stop for a reason not represented here before sleeping.
-pub fn decide(error: &LlmError, attempt: usize, policy: &RetryPolicy) -> RetryDecision {
+pub(crate) fn decide(error: &LlmError, attempt: usize, policy: &RetryPolicy) -> RetryDecision {
     if !error.is_retryable() {
         return RetryDecision::Stop(RetryStop::NotRetryable);
     }
@@ -302,6 +316,25 @@ mod tests {
             decide(&rate_limited, 1, &capped),
             RetryDecision::Stop(RetryStop::BackoffTooLong)
         );
+    }
+
+    #[test]
+    fn backoff_grows_and_never_collapses_to_an_immediate_retry() {
+        // Arrange
+        let ceilings = [BASE_BACKOFF, BASE_BACKOFF * 2];
+
+        for (attempt, ceiling) in (1..).zip(ceilings) {
+            for _ in 0..200 {
+                // Act
+                let delay = backoff(attempt, None);
+
+                // Assert
+                assert!(
+                    (ceiling / 2..=ceiling).contains(&delay),
+                    "attempt {attempt} waited {delay:?}"
+                );
+            }
+        }
     }
 
     #[test]

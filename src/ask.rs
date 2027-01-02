@@ -3,7 +3,6 @@
 use std::future::Future;
 use std::io::{self, IsTerminal, Write};
 use std::sync::Arc;
-use std::time::Duration;
 
 use egopulse_core::config::Config;
 use egopulse_core::conversation::{ConversationScope, SurfaceContext};
@@ -11,7 +10,7 @@ use egopulse_core::error::{ClassifiedError, EgoPulseError};
 use egopulse_core::messages::Message;
 use egopulse_runtime::agent_loop::process_turn;
 use egopulse_runtime::llm::{
-    HeaderContext, RetryFailure, RetryPolicy, complete_response, create_provider,
+    HeaderContext, REQUEST_TIMEOUT, RetryFailure, RetryPolicy, complete_response, create_provider,
 };
 use egopulse_storage::storage::call_blocking;
 use thiserror::Error;
@@ -116,9 +115,6 @@ async fn ask_in_session(
 }
 
 async fn ask_model(config: &Config, prompt: &str) -> Result<Option<String>, EgoPulseError> {
-    /// Covers the whole request, so retries never extend the worst case.
-    const DEADLINE: Duration = Duration::from_secs(300);
-
     let llm = create_provider(
         &config.resolve_global_llm(),
         &HeaderContext::process_global(),
@@ -126,7 +122,7 @@ async fn ask_model(config: &Config, prompt: &str) -> Result<Option<String>, EgoP
     let messages = Arc::new(vec![Message::user(prompt)]);
     until_interrupted(async {
         let response = complete_response(
-            RetryPolicy::new(tokio::time::Instant::now() + DEADLINE),
+            RetryPolicy::interactive(tokio::time::Instant::now() + REQUEST_TIMEOUT),
             || llm.send_message("", Arc::clone(&messages), None),
             |attempt, delay, error| {
                 let delay_ms = delay.as_millis() as u64;

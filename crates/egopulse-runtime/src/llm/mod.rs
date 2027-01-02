@@ -29,12 +29,12 @@ use egopulse_core::messages::{
 
 pub use cache::{PROVIDER_CACHE_CAP, ProviderCache};
 pub use headers::{HeaderContext, rendered_config};
+pub use openai::REQUEST_TIMEOUT;
 pub(crate) use openai::*;
 #[allow(unused_imports)]
 pub(crate) use responses::*;
-pub use retry::{
-    MAX_ATTEMPTS, RetryDecision, RetryFailure, RetryPolicy, RetryStop, complete_response, decide,
-};
+pub(crate) use retry::{MAX_ATTEMPTS, RetryDecision, RetryStop, decide};
+pub use retry::{RetryFailure, RetryPolicy, complete_response};
 #[allow(unused_imports)]
 pub(crate) use translation::*;
 

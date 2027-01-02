@@ -74,8 +74,8 @@ struct PreparedScheduledTurn {
 }
 
 /// Long-lived turn dispatcher loop: scans both databases for durably accepted
-/// turns and due recoveries until shutdown, whenever it is woken and at least
-/// every [`DISPATCHER_POLL_INTERVAL`].
+/// turns and due recoveries until shutdown, whenever it is woken and at a fixed
+/// interval.
 pub async fn run_turn_dispatcher(
     state: Arc<TurnContext>,
     shutdown: CancellationToken,

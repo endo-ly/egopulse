@@ -11,9 +11,12 @@ use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long an edit must stay unchanged before it is applied.
 const DEBOUNCE: Duration = Duration::from_millis(500);
+
+// The poll after the one that saw an edit must be able to apply it.
+const _: () = assert!(DEBOUNCE.as_millis() < POLL_INTERVAL.as_millis());
 
 /// Applies stable edits of the file at `path` through `config_manager`.
 ///
@@ -24,30 +27,67 @@ pub(super) async fn run_config_reload_loop(
     config_manager: Arc<ConfigManager>,
     shutdown: CancellationToken,
 ) -> Result<(), EgoPulseError> {
-    let active = config_manager.current_blocking().fingerprint.clone();
-    let mut debouncer = ReloadDebouncer::new(active);
+    let mut watcher = ConfigWatcher::new(path, config_manager);
     let mut interval = tokio::time::interval(POLL_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => {
-                info!("config reload watcher: shutdown requested, exiting loop");
-                return Ok(());
-            }
-            _ = interval.tick() => {}
+    let poll_forever = async {
+        loop {
+            interval.tick().await;
+            let polled = tokio::task::spawn_blocking(move || {
+                watcher.poll();
+                watcher
+            });
+            watcher = match polled.await {
+                Ok(watcher) => watcher,
+                Err(error) => match error.try_into_panic() {
+                    Ok(panic) => std::panic::resume_unwind(panic),
+                    // Only a runtime that is already shutting down cancels it.
+                    Err(_) => return,
+                },
+            };
         }
+    };
+    // A poll can run a secret command for long, so shutdown does not wait for it.
+    tokio::select! {
+        () = shutdown.cancelled() => {}
+        () = poll_forever => {}
+    }
+    info!("config reload watcher: shutdown requested, exiting loop");
+    Ok(())
+}
 
-        match source_fingerprint(&path) {
+/// Observes the configuration source and reloads it. All methods block.
+struct ConfigWatcher {
+    path: PathBuf,
+    config_manager: Arc<ConfigManager>,
+    debouncer: ReloadDebouncer,
+}
+
+impl ConfigWatcher {
+    fn new(path: PathBuf, config_manager: Arc<ConfigManager>) -> Self {
+        let active = config_manager.current_blocking().fingerprint.clone();
+        Self {
+            path,
+            config_manager,
+            debouncer: ReloadDebouncer::new(active),
+        }
+    }
+
+    fn poll(&mut self) {
+        match source_fingerprint(&self.path) {
             Ok(fingerprint) => {
                 let now = Instant::now();
-                let active = config_manager.current_blocking();
-                if debouncer.observe(&active.fingerprint, &fingerprint, now) {
-                    reload(&config_manager, &mut debouncer, &fingerprint, now);
+                let active = self.config_manager.current_blocking();
+                if self
+                    .debouncer
+                    .observe(&active.fingerprint, &fingerprint, now)
+                {
+                    reload(&self.config_manager, &mut self.debouncer, &fingerprint, now);
                 }
             }
             Err(error) => {
-                if debouncer.source_unavailable() {
+                if self.debouncer.source_unavailable() {
                     warn!(%error, "config reload watcher: source became unavailable");
                 }
             }
@@ -94,9 +134,7 @@ fn is_retryable(error: &EgoPulseError) -> bool {
     matches!(
         error,
         EgoPulseError::Config(
-            ConfigError::ConfigReadFailed { .. }
-                | ConfigError::ConfigSourceChangedDuringReload
-                | ConfigError::ConfigLockFailed { .. }
+            ConfigError::ConfigReadFailed { .. } | ConfigError::ConfigLockFailed { .. }
         )
     )
 }
@@ -156,6 +194,36 @@ mod tests {
 
     fn debouncer() -> ReloadDebouncer {
         ReloadDebouncer::new(ACTIVE.to_string())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_a_poll_in_progress() {
+        // Arrange: reading a FIFO blocks until someone opens it for writing.
+        let root = tempfile::tempdir().expect("tempdir");
+        let source = root.path().join("egopulse.config.yaml");
+        let created = std::process::Command::new("mkfifo").arg(&source).status();
+        assert!(created.expect("mkfifo").success());
+        let config =
+            egopulse_core::test_support::test_config(root.path().to_str().expect("utf8 path"));
+        let shutdown = CancellationToken::new();
+        let watching = tokio::spawn(run_config_reload_loop(
+            source.clone(),
+            Arc::new(ConfigManager::new(config, None)),
+            shutdown.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Act
+        shutdown.cancel();
+        let stopped = tokio::time::timeout(Duration::from_secs(1), watching).await;
+        drop(std::fs::File::options().write(true).open(&source));
+
+        // Assert
+        stopped
+            .expect("shutdown must not wait for the read")
+            .expect("join watcher")
+            .expect("clean stop");
     }
 
     #[test]

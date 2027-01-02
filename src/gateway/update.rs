@@ -19,6 +19,12 @@ const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const CHECKSUM_MANIFEST: &str = "SHA256SUMS.txt";
 const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CHECKSUM_MANIFEST_BYTES: u64 = 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest silence while receiving. The archive has no total limit, because a
+/// slow line that keeps making progress still finishes.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total limit for the small release and checksum documents.
+const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Replaces the installed binary with the latest GitHub release and restarts the
 /// service when it is installed.
@@ -35,7 +41,8 @@ pub(crate) async fn run_update() -> Result<(), GatewayError> {
 
     let client = reqwest::Client::builder()
         .user_agent(format!("egopulse/{VERSION}"))
-        .timeout(Duration::from_secs(120))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
         .build()
         .map_err(|source| GatewayError::HttpClientBuild { source })?;
     let installed = updatable_binary()?;
@@ -99,6 +106,7 @@ impl Release {
         let url = format!("https://api.github.com/repos/{repository}/releases/latest");
         let release: Value = client
             .get(url)
+            .timeout(METADATA_TIMEOUT)
             .send()
             .await
             .map_err(|source| GatewayError::ReleaseFetchFailed { source })?
@@ -233,6 +241,7 @@ async fn fetch_checksum_manifest_limit(
 ) -> Result<String, GatewayError> {
     let response = client
         .get(url)
+        .timeout(METADATA_TIMEOUT)
         .send()
         .await
         .map_err(|source| GatewayError::ChecksumFetchFailed { source })?

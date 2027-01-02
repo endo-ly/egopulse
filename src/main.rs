@@ -7,6 +7,7 @@ mod setup;
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use chrono::{DateTime, Days, NaiveDate, NaiveTime, ParseError, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -24,14 +25,21 @@ use crate::app::AppState;
 use crate::ask::{AskError, SessionTarget, run_ask};
 use crate::gateway::{GatewayAction, GatewayError};
 
-#[tokio::main]
-async fn main() {
+/// How long a finished command waits for blocking calls that cannot be aborted,
+/// such as a secret command still running for a config reload. It is part of the
+/// service's stop budget.
+const BLOCKING_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn main() {
     install_crypto_provider();
-    if let Err(error) = run(Cli::parse_or_exit()).await {
+    let cli = Cli::parse_or_exit();
+    let runtime = tokio::runtime::Runtime::new().expect("start the Tokio runtime");
+    if let Err(error) = runtime.block_on(run(cli)) {
         eprintln!("{}", error.report());
         // Returning instead would make the Tokio runtime wait for blocking tasks.
         std::process::exit(error.exit_code());
     }
+    runtime.shutdown_timeout(BLOCKING_DRAIN_TIMEOUT);
 }
 
 /// Selects aws-lc-rs as the process-level rustls crypto provider.

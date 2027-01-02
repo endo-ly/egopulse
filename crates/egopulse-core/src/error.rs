@@ -500,10 +500,6 @@ pub enum ConfigError {
     /// the current snapshot and retry the update with its fingerprint.
     #[error("config_conflict: expected_fingerprint={expected} current_fingerprint={current}")]
     ConfigConflict { expected: String, current: String },
-    /// The source changed while it was being loaded for hot reload. Wait for
-    /// the file to become stable and let the watcher retry.
-    #[error("config_source_changed_during_reload")]
-    ConfigSourceChangedDuringReload,
     /// YAML and `.env` were written from different persistence generations.
     #[error("config_source_generation_mismatch: yaml={yaml:?} dotenv={dotenv:?}")]
     ConfigSourceGenerationMismatch {
@@ -1133,7 +1129,6 @@ impl ClassifiedError for ConfigError {
             Self::ConfigRollbackRemoveFailed { .. } => "config_rollback_remove_failed",
             Self::ConfigPersistRollbackFailed { .. } => "config_persist_rollback_failed",
             Self::ConfigConflict { .. } => "config_conflict",
-            Self::ConfigSourceChangedDuringReload => "config_source_changed_during_reload",
             Self::ConfigSourceGenerationMismatch { .. } => "config_source_generation_mismatch",
             Self::ConfigSecretConflict { .. } => "config_secret_conflict",
             Self::ConfigReloadForbidden { .. } => "config_reload_forbidden",

@@ -11,6 +11,11 @@ const MIN_FACTOR: f64 = 0.5;
 /// Japanese text needs up to about 4.8 provider tokens per raw estimate unit.
 const MAX_FACTOR: f64 = 5.0;
 
+/// Newest observations per key that a restart needs to replay.
+///
+/// The weight of anything older is below `(1 - EMA_ALPHA)^30`, about 0.002%.
+pub const REPLAY_LIMIT_PER_KEY: usize = 30;
+
 /// Request kind of model steps that belong to an Agent Loop.
 ///
 /// Requests and compaction must use the same bucket, so the compaction
@@ -320,6 +325,30 @@ mod tests {
             replayed.factor(&target).await,
             incremental.factor(&target).await
         );
+    }
+
+    #[tokio::test]
+    async fn replaying_the_newest_observations_restores_the_full_history_factor() {
+        // Arrange: the model's density changed from one bound to the other.
+        let recent: Vec<_> = (0..REPLAY_LIMIT_PER_KEY)
+            .map(|_| observation("agent_loop", true, 100, 450))
+            .collect();
+        let full: Vec<_> = (0..REPLAY_LIMIT_PER_KEY)
+            .map(|_| observation("agent_loop", true, 100, 50))
+            .chain(recent.iter().cloned())
+            .collect();
+        let target = key("agent_loop", true);
+        let (from_full, from_recent) = (UsageCalibrator::new(), UsageCalibrator::new());
+
+        // Act
+        from_full.replay(&full).await;
+        from_recent.replay(&recent).await;
+
+        // Assert
+        let full_factor = from_full.factor(&target).await;
+        let recent_factor = from_recent.factor(&target).await;
+        assert!((full_factor - recent_factor).abs() < 0.001);
+        assert!((recent_factor - 4.5).abs() < 0.001);
     }
 
     #[tokio::test]

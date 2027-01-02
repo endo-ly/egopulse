@@ -23,6 +23,7 @@ use egopulse_core::observability::status::RuntimeStatus;
 use egopulse_core::ports::TurnSupervisor;
 use fs2::FileExt;
 use futures_util::future::FutureExt;
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -124,6 +125,12 @@ impl fmt::Display for TaskExit {
     }
 }
 
+// Both limits are part of the stop budget behind the unit's `TimeoutStopSec`.
+/// Leaves room for a turn's own cleanup, which flushes its tool progress and may
+/// refresh a token.
+const TURN_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const TASK_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// How long shutdown waits for work to finish before aborting it.
 #[derive(Clone, Copy, Debug)]
 struct DrainDeadlines {
@@ -134,9 +141,18 @@ struct DrainDeadlines {
 impl Default for DrainDeadlines {
     fn default() -> Self {
         Self {
-            turns: Duration::from_secs(30),
-            tasks: Duration::from_secs(15),
+            turns: TURN_DRAIN_TIMEOUT,
+            tasks: TASK_DRAIN_TIMEOUT,
         }
+    }
+}
+
+/// Signals the end of a task however it ends.
+struct SignalOnDrop(mpsc::UnboundedSender<()>);
+
+impl Drop for SignalOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
     }
 }
 
@@ -144,6 +160,11 @@ impl Default for DrainDeadlines {
 pub(super) struct RuntimeSupervisor {
     runtime_status: Arc<RuntimeStatus>,
     tasks: Mutex<JoinSet<TaskExit>>,
+    /// Receives one signal per task that ends, so waiting needs no polling.
+    task_ended: (
+        mpsc::UnboundedSender<()>,
+        tokio::sync::Mutex<mpsc::UnboundedReceiver<()>>,
+    ),
     turns: Mutex<JoinSet<()>>,
     accepting_inputs: AtomicBool,
     shutdown_started: AtomicBool,
@@ -157,9 +178,11 @@ pub(super) struct RuntimeSupervisor {
 
 impl RuntimeSupervisor {
     pub(super) fn new(runtime_status: Arc<RuntimeStatus>, instance_guard: InstanceGuard) -> Self {
+        let (ended, ended_signals) = mpsc::unbounded_channel();
         Self {
             runtime_status,
             tasks: Mutex::default(),
+            task_ended: (ended, tokio::sync::Mutex::new(ended_signals)),
             turns: Mutex::default(),
             accepting_inputs: AtomicBool::new(true),
             shutdown_started: AtomicBool::new(false),
@@ -183,10 +206,12 @@ impl RuntimeSupervisor {
     {
         let name = name.into();
         let status = Arc::clone(&self.runtime_status);
+        let ended = SignalOnDrop(self.task_ended.0.clone());
         self.tasks
             .lock()
             .expect("supervisor tasks lock")
             .spawn(async move {
+                let _ended = ended;
                 let result = match AssertUnwindSafe(task).catch_unwind().await {
                     Ok(Ok(())) => TaskResult::Completed,
                     Ok(Err(error)) => TaskResult::Failed(error.to_string()),
@@ -199,26 +224,31 @@ impl RuntimeSupervisor {
         self.sync_owned_count();
     }
 
-    /// Reaps finished tasks and returns the first critical one, if any.
-    pub(super) fn reap_critical_exit(&self) -> Option<TaskExit> {
-        let mut critical_exit = None;
-        {
-            let mut tasks = self.tasks.lock().expect("supervisor tasks lock");
-            while let Some(joined) = tasks.try_join_next() {
-                match joined {
-                    Ok(exit) if exit.kind.is_critical() => {
-                        critical_exit.get_or_insert(exit);
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        warn!(%error, "long-lived task join failed");
-                        metrics::inc_runtime_task_failures("join_error");
-                    }
+    /// Reaps tasks as they end and resolves when a critical one does.
+    ///
+    /// Never resolves for the tasks that [`Self::shutdown`] drains: their end is
+    /// expected.
+    pub(super) async fn wait_critical_exit(&self) -> TaskExit {
+        let mut ended = self.task_ended.1.lock().await;
+        loop {
+            ended.recv().await.expect("supervisor keeps a sender");
+            // The signal precedes the end of its task by a moment, so this waits
+            // for one. The set is empty only when shutdown took the tasks.
+            let joined = std::future::poll_fn(|context| {
+                let mut tasks = self.tasks.lock().expect("supervisor tasks lock");
+                tasks.poll_join_next(context)
+            })
+            .await;
+            self.sync_owned_count();
+            match joined {
+                Some(Ok(exit)) if exit.kind.is_critical() => return exit,
+                Some(Err(error)) => {
+                    warn!(%error, "long-lived task join failed");
+                    metrics::inc_runtime_task_failures("join_error");
                 }
+                Some(Ok(_)) | None => {}
             }
         }
-        self.sync_owned_count();
-        critical_exit
     }
 
     fn sync_owned_count(&self) {
@@ -378,6 +408,12 @@ mod tests {
         RuntimeSupervisor::new(Arc::new(RuntimeStatus::new()), guard)
     }
 
+    async fn critical_exit(supervisor: &RuntimeSupervisor) -> Option<TaskExit> {
+        tokio::time::timeout(SETTLE, supervisor.wait_critical_exit())
+            .await
+            .ok()
+    }
+
     fn flag() -> (Arc<AtomicBool>, Arc<AtomicBool>) {
         let flag = Arc::new(AtomicBool::new(false));
         (Arc::clone(&flag), flag)
@@ -407,8 +443,7 @@ mod tests {
         supervisor.spawn_task(TaskKind::Channel, "web", async {
             Err(EgoPulseError::Internal("channel died".to_string()))
         });
-        tokio::time::sleep(SETTLE).await;
-        let exit = supervisor.reap_critical_exit().expect("critical exit");
+        let exit = critical_exit(&supervisor).await.expect("critical exit");
 
         // Assert
         let summary = "critical task 'web' (channel) failed: internal_error: channel died";
@@ -424,8 +459,7 @@ mod tests {
 
         // Act
         supervisor.spawn_task(TaskKind::Channel, "web", async { Ok(()) });
-        tokio::time::sleep(SETTLE).await;
-        let exit = supervisor.reap_critical_exit().expect("critical exit");
+        let exit = critical_exit(&supervisor).await.expect("critical exit");
 
         // Assert
         assert_eq!(exit.result, TaskResult::Completed);
@@ -440,10 +474,10 @@ mod tests {
         supervisor.spawn_task(TaskKind::BackupScheduler, "backup-scheduler", async {
             Err(EgoPulseError::Internal("backup failed".to_string()))
         });
-        tokio::time::sleep(SETTLE).await;
+        let exit = critical_exit(&supervisor).await;
 
         // Assert
-        assert!(supervisor.reap_critical_exit().is_none());
+        assert!(exit.is_none());
         let snapshot = supervisor.runtime_status.snapshot();
         assert!(snapshot.critical_task_failure.is_none());
         assert!(
@@ -452,6 +486,42 @@ mod tests {
                 .iter()
                 .any(|error| error.error_kind == "task_failure")
         );
+    }
+
+    #[tokio::test]
+    async fn critical_exit_is_found_after_other_tasks_ended_and_were_replaced() {
+        // Arrange: the last running task has ended.
+        let supervisor = supervisor();
+        supervisor.spawn_task(TaskKind::McpReconnect, "mcp-reconnect", async { Ok(()) });
+        assert!(critical_exit(&supervisor).await.is_none());
+        assert_eq!(supervisor.runtime_status.snapshot().owned_task_count, 0);
+
+        // Act
+        supervisor.spawn_task(TaskKind::BackupScheduler, "backup-scheduler", async {
+            Ok(())
+        });
+        supervisor.spawn_task(TaskKind::Channel, "web", async { Ok(()) });
+        let exit = critical_exit(&supervisor).await.expect("critical exit");
+
+        // Assert
+        assert_eq!(exit.name(), "web");
+    }
+
+    #[tokio::test]
+    async fn critical_task_stopped_by_shutdown_is_not_an_unexpected_exit() {
+        // Arrange
+        let supervisor = supervisor();
+        let stop = supervisor.shutdown_token();
+        supervisor.spawn_task(TaskKind::Channel, "web", async move {
+            stop.cancelled().await;
+            Ok(())
+        });
+
+        // Act
+        let (exit, ()) = tokio::join!(critical_exit(&supervisor), supervisor.shutdown());
+
+        // Assert
+        assert!(exit.is_none());
     }
 
     #[tokio::test]

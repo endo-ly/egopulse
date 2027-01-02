@@ -6,7 +6,6 @@ use std::sync::{LazyLock, Mutex};
 use fs2::FileExt;
 use serde::Serialize;
 
-use super::MAX_CONFIG_FILE_BYTES;
 use super::ModelConfig;
 use super::ProviderHeaderValue;
 use super::secret_ref::{
@@ -14,7 +13,6 @@ use super::secret_ref::{
 };
 use super::{Config, TtsProviderConfig};
 use crate::error::{ConfigError, EgoPulseError};
-use crate::util::fs::read_to_string_bounded;
 use crate::util::write_atomic_private;
 
 static CONFIG_WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
@@ -188,12 +186,7 @@ struct SerializableRetry {
 
 #[derive(Serialize)]
 struct SerializablePulse {
-    #[serde(skip_serializing_if = "is_default_pulse_tick_interval")]
     tick_interval: String,
-}
-
-fn is_default_pulse_tick_interval(value: &str) -> bool {
-    value == "1m"
 }
 
 fn format_duration_secs(seconds: u64) -> String {
@@ -599,7 +592,7 @@ impl From<&Config> for SerializableConfig {
             },
             pulse: {
                 let pulse = &config.pulse;
-                if pulse.tick_interval_secs == 60 {
+                if *pulse == super::PulseConfig::default() {
                     None
                 } else {
                     Some(SerializablePulse {
@@ -872,48 +865,6 @@ fn save_config_sources_locked(
             ));
         }
         return Err(EgoPulseError::Config(error));
-    }
-
-    Ok(())
-}
-
-fn read_source_generation(path: &Path, allow_missing: bool) -> Result<Option<String>, ConfigError> {
-    let contents = match read_to_string_bounded(path, MAX_CONFIG_FILE_BYTES) {
-        Ok(contents) => contents,
-        Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(source) => {
-            return Err(ConfigError::ConfigReadFailed {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
-
-    Ok(contents.lines().find_map(|line| {
-        line.strip_prefix(CONFIG_SOURCE_GENERATION_PREFIX)
-            .map(str::to_owned)
-    }))
-}
-
-pub(crate) fn validate_source_generation(yaml_path: &Path) -> Result<(), ConfigError> {
-    let yaml_generation = read_source_generation(yaml_path, false)?;
-    let dotenv_path = DotenvFile::for_config(Some(yaml_path))
-        .path()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| ConfigError::ConfigNotFound {
-            path: yaml_path.to_path_buf(),
-        })?;
-    let dotenv_generation = read_source_generation(&dotenv_path, true)?;
-
-    if yaml_generation != dotenv_generation
-        && (yaml_generation.is_some() || dotenv_generation.is_some())
-    {
-        return Err(ConfigError::ConfigSourceGenerationMismatch {
-            yaml: yaml_generation,
-            dotenv: dotenv_generation,
-        });
     }
 
     Ok(())
@@ -1311,7 +1262,7 @@ mod tests {
             .find(|line| line.starts_with(CONFIG_SOURCE_GENERATION_PREFIX))
             .expect("dotenv generation marker");
         assert_eq!(yaml_marker, dotenv_marker);
-        validate_source_generation(&path).expect("matching generations");
+        crate::config::manager::source_fingerprint(&path).expect("matching generations");
     }
 
     #[test]

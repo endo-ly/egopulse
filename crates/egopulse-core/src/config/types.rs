@@ -612,7 +612,7 @@ impl SleepBatchConfig {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PulseConfig {
     pub tick_interval_secs: u64,
 }
@@ -906,12 +906,12 @@ impl Config {
 
     /// Load configuration, requiring an API key for remote endpoints.
     pub fn load(config_path: Option<&Path>) -> Result<Self, ConfigError> {
-        super::loader::build_config(config_path, false)
+        super::loader::load_config(config_path, false)
     }
 
     /// Load configuration, allowing a missing API key (used by setup/config editing).
     pub fn load_allow_missing_api_key(config_path: Option<&Path>) -> Result<Self, ConfigError> {
-        super::loader::build_config(config_path, true)
+        super::loader::load_config(config_path, true)
     }
 
     /// Returns the configured display label for `agent_id`, falling back to the
