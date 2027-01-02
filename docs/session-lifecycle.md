@@ -224,7 +224,7 @@ compaction 発火時（および Sleep Batch クリア前）に、既存 checkpo
 |---|---|
 | Discord / Telegram | channel / thread / platform message ID |
 | Web | client request ID または user message ID |
-| Webhook | receiver ID / `event_id`・`id`・`message_id`（なければ正規化した payload JSON の SHA-256［全 64 hex］） |
+| Webhook | receiver ID / `event_id`・`id`・`message_id`（なければ payload JSON の SHA-256） |
 | CLI / TUI | 明示入力ごとの UUID |
 | Agent 間 Turn | origin ID / 派生元 Turn ID / 派生 sequence |
 

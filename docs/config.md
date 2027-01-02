@@ -235,7 +235,7 @@ speech:
 | `max_history_messages` | `usize` | — | `50` | セッション復元時のフォールバック取得件数 |
 | `compaction.enabled` | `bool` | — | `true` | 自動 compaction の有効化（`false` でも手動 `/compact` は実行可能） |
 | `compaction.reserve_tokens` | `usize` | — | `16384` | 出力・tool schema・安全マージン用に確保する token 数（0 以上。context window 以上でもエラーにせず使用可能量 0 扱い） |
-| `compaction.keep_recent_tokens` | `usize` | — | `20000` | 原文のまま保持する直近履歴の目安 token 数（0 以上）。実行時は使用可能量（context window − `reserve_tokens`）の半分を上限に丸め、実使用量から学習した補正係数を適用した token 数で判定する |
+| `compaction.keep_recent_tokens` | `usize` | — | `20000` | 原文のまま保持する直近履歴の目安 token 数（0 以上） |
 | `compaction.model_overrides` | `map` | — | `{}` | `provider/model` 完全一致で `reserve_tokens` / `keep_recent_tokens` を個別上書き（`enabled` は全体設定を使用） |
 
 ### 3.2 プロバイダー定義（`providers.<id>`）
@@ -254,9 +254,9 @@ speech:
 | フィールド | 型 | デフォルト | 説明 |
 |---|---|---|---|
 | `context_window_tokens` | `usize` | カタログ → `128000` | コンテキスト上限（明示設定が最優先） |
-| `max_output_tokens` | `usize` | カタログ → `16384` | 最大出力トークン（入力 token 数を差し引いて context window に収まるようリクエスト時に切り下げ。打ち切り判定は本値を基準にする） |
+| `max_output_tokens` | `usize` | カタログ → `16384` | 最大出力トークン（context window に収まるようリクエスト時に切り下げ。打ち切り判定は本値を基準にする） |
 | `model_instructions` | `string` | なし | インラインのモデル固有指示（`<model-instructions>` として注入）。`model_instructions_file` と排他 |
-| `model_instructions_file` | `string` | なし | モデル固有指示ファイル（相対パスは設定ファイル基準、上限 64 KiB）。`model_instructions` と排他 |
+| `model_instructions_file` | `string` | なし | モデル固有指示ファイル（相対パスは設定ファイル基準）。`model_instructions` と排他 |
 
 - **メタデータ解決順**: 明示設定 → 同梱モデルカタログ（`provider/model` 完全一致。プロバイダー ID の別名を吸収し、ルーティングモデルや提供終了モデルは未登録扱い）→ 未知モデル既定値（`128000` / `16384`）。
 - **出力上限**: 接続先の API 形式に合わせて上限パラメータを自動選択する（公式 OpenAI / Azure は `max_completion_tokens`、その他 OpenAI 互換は `max_tokens`、Responses API は `max_output_tokens`）。

@@ -51,7 +51,7 @@ Axum HTTP サーバーが `channels.web.host:port` で待ち受け、WebSocket�
 | 履歴ページング | 300 行単位で `seq` カーソルにより取得する |
 | Pulse 表示 | 履歴には最終応答に加えて Activation の経過（合成入力・途中発話・ツールカード）も保存され、UI は `pulse` メタデータで折りたたむ |
 | コマンドパレット検索 | 読み込み済みの履歴だけが対象で、折りたたまれた Pulse の経過は含まない |
-| 再接続リプレイ | SSE（`last_event_id`）と WS（`run.subscribe`）は最大 512 イベント・完了後 5 分 TTL で保持する。期限切れ時は `run_not_found` を返すため履歴から再構築する。WS の配信が遅延して実行イベントを取りこぼすとサーバーが接続を閉じ、クライアントは再接続して再購読する |
+| 再接続リプレイ | SSE（`last_event_id`）と WS（`run.subscribe`）は最大 512 イベント・完了後 5 分 TTL で保持する。期限切れ時は `run_not_found` を返すため履歴から再構築する |
 | メッセージ読み上げ | 声を持つ Agent の保存済み応答を、利用者の操作で合成して再生する |
 | 添付ファイル | `send_attachment` と `speak` が `runtime/attachments/`（workspace 外）に保存し、`GET /api/attachments/{id}` を Bearer 認証で配信する。1 ファイル 50 MiB 上限・無期限保持・DB バックアップ対象外 |
 | 対象 agent | 既存の `chat:{id}` 再開時は保存済み `chats.agent_id` を使い、新規 Web セッションだけ `default_agent` を使う |
@@ -67,8 +67,7 @@ Axum HTTP サーバーが `channels.web.host:port` で待ち受け、WebSocket�
 ### 制約
 
 - 認証トークン未設定時は `/api/*` へアクセスできない。
-- WebSocket 最大接続数は 64。1 フレームの上限は 2 MiB で、超過すると接続を切断する。
-- メッセージ本文の上限は 512 KiB（REST / WebSocket 共通）で、超過した入力はエラー応答で拒否する。
+- WebSocket 最大接続数は 64。フレームおよびメッセージ本文にはサイズ上限がある。
 - 同一セッションの通常入力は FIFO で直列化される。Tool 実行中の入力は既存 Turn の follow-up として永続ステージングされ、Tool 結果後に同じ interaction へ引き継がれる。
 - ACK 不明時の明示的な再送は、未変更の同じ draft に限り同じ `messageId`（`request_key`）と新しい WS RPC ID を使う。別本文での再利用は `409 Conflict` で拒否される。
 - スラッシュコマンドは未完了 Turn を持つセッションでは `busy` となり、完了まで通常入力と排他になる。
@@ -95,7 +94,7 @@ Axum HTTP サーバーが `channels.web.host:port` で待ち受け、WebSocket�
 - **受信判定**: 人間発言は `require_mention` に従い、受理されると該当チャンネル/スレッドのボット間チェーン状態をリセットする。他 Bot からの発言は `require_mention` に関わらず自 Bot への明示的な @mention が必須で、チェーン上限超過時は拒否する。自 Bot の発言は常に無視する。
 - **ボット間チェーンガード**: チャンネル/スレッド単位で最大深さ 5・TTL 300 秒。
 - **応答と制約**:
-  - 1 メッセージ 2000 文字で自動分割する。HTTP タイムアウトは 10 秒、429（Rate Limit）は `Retry-After`（不在時は 2 秒）だけ待って最大 3 回リトライする。待機時間が 300 秒を超える場合は待たずに送信失敗とする。
+  - 1 メッセージ 2000 文字で自動分割する。HTTP タイムアウトは 10 秒、429（Rate Limit）は `Retry-After` に従って最大 3 回リトライする。
   - 本文中のユーザー mention（`<@user_id>`）だけを `allowed_mentions.users` に指定し、role / everyone mention は許可しない。
   - 入力中表示（`/typing`）はキュー待機中ではなく、ターン実行中だけ更新する。
   - `channels` マップに含まれるチャンネルだけに応答する（マップが空ならギルドメッセージは全拒否、DM は常に許可）。
@@ -150,7 +149,6 @@ Axum HTTP サーバーが `channels.web.host:port` で待ち受け、WebSocket�
 - `channels` マップに含まれるチャットだけに応答し、チャネル（Channel）メッセージは無視する。
 - `require_mention` は既定 `false`（即応答）、`true` のときは `@mention` または `/command@botname` が必須。
 - 1 メッセージ 4096 文字で自動分割する。
-- Bot API を直接呼ぶ進捗・添付・音声送信の 429 リトライは Discord と同じ契約に従い、`Retry-After` ヘッダがない場合は応答本文の `parameters.retry_after` を待機時間に使う。
 
 ### ツール進捗表示
 
@@ -242,6 +240,6 @@ Ratatui の Inline viewport で動作し、Runtime の Unix ソケット（`<sta
 
 Webhook は会話チャネルではなく、外部イベントで target channel（Discord / Telegram / Web）上のエージェントターンを起動する trigger である。エンドポイントの認証・payload 整形・エラーコードは [api.md §8.2](./api.md#82-webhook) を参照。
 
-- **受付契約**: `POST /api/webhooks/{receiver_id}` は、ターン受付の永続化完了後に `202 Accepted` を返す。永続化後のメモリ上スケジューラ容量不足は拒否せず deferred で再投入する。永続化前の拒否は、容量不足・停止中が `429 Too Many Requests`、同一イベント ID の別本文再利用が `409 Conflict`、永続化の失敗が `500 Internal Server Error` を返す。
+- **受付契約**: `POST /api/webhooks/{receiver_id}` は、ターン受付の永続化完了後に `202 Accepted` を返す。永続化後のメモリ上スケジューラ容量不足は拒否せず deferred で再投入する。永続化前の拒否は理由に応じて `429` / `409` / `500` を返す。
 - **スコープと配送先**: `channel` と `scope`（`Normal` / `Secret`）は target channel の設定から決まり、応答は target channel の通常配送経路へ送られる。
 - **履歴**: payload は Channel Log には保存せず、target セッションの通常の入力履歴として保存する。

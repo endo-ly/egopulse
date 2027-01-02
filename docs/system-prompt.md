@@ -38,8 +38,6 @@ system prompt は次の順序で組み立てられ、各セクション間は `\
 | ④ | `# Long-term Memory` | 記憶ファイルが存在 | エピソード記憶・意味記憶の XML ブロック |
 | ⑤ | `# Agent Skills` | スキルが存在 | `activate_skill` 案内 + `<available_skills>` カタログ |
 
-プロンプトファイル（`SOUL.md` / `AGENTS.md` / `SECRET.md`）は 1 ファイル 256 KiB まで。超過したファイルは読み込まず、`warn` ログを出力して存在しないものとして扱う。
-
 ---
 
 ## 2. SOUL.md 読み込み
@@ -147,10 +145,7 @@ Older memories and details not shown here can be recalled with the `memory_recal
 The following skills are available. When a task matches a skill, use the `activate_skill` tool to load its full instructions before proceeding.
 ```
 
-直後に `<available_skills>` XML カタログが続く。
-
-- 全スキルの名前を必ず掲載し、説明は 1 件最大 240 文字で付ける。
-- カタログ全体の目安は 12,000 文字。名前順に説明を追加し、残り予算に収まらない説明だけを省略して、末尾に省略件数と `activate_skill` の案内を記載する。
+直後に `<available_skills>` XML カタログが続く。全スキルの名前を掲載し、プロンプト予算に収まらない場合のみ一部スキルの説明を省略する。
 
 ---
 
@@ -163,7 +158,7 @@ Tool 定義（`name` / `description` / `parameters` JSON Schema）は system pro
 - built-in tool は次の 13 個を常に公開する: `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `activate_skill`, `web_fetch`, `send_attachment`, `agent_send`, `pulse`, `memory_recall`。
 - `speak` は声を持つ Agent にだけ公開する。
 - MCP tool（`mcp_{server}_{tool}`）は Agent の `mcp_servers` 設定で公開範囲が絞られる。
-- 通常 Turn と Pulse Activation は tool loop の 48 回目に終了警告を、49〜50 回目に最終回答を優先する指示を追加する。最終回の 50 回目は Tool 定義を渡さず、テキストで回答させる。
+- 通常 Turn と Pulse Activation は tool loop の終盤で終了警告と最終回答優先の指示を追加し、最終回は Tool を無効化してテキスト回答を促す。
 
 ### 5.2 Channel Context（Multi-Agent Room）
 
@@ -182,8 +177,6 @@ Only respond to the Direct Input below.
 Message content...
 </shared-context>
 ```
-
-注入量は直近 30 件かつ合計 32,000 文字以内。新しいメッセージから順に予算へ収まる分を採用し、時系列順に並べる。最新の 1 件だけで予算を超える場合は切り詰めて注入する。
 
 セッションの保存済み履歴には残さず、停止理由記録用の `system_event` も注入対象から除外する。
 
@@ -209,8 +202,6 @@ Pulse 固有の指示（`src/pulse/pulse_core_contract.md` を含む Pulse Capsu
 | user message | ユーザー発言 | Pulse Capsule |
 | Long-term Memory | system prompt に含む | 同じく system prompt に含む（Capsule には含めない） |
 | Tool 利用 | あり | あり（Core Contract が破壊的操作を禁止） |
-
-Capsule には Home Surface の直近 10 件を、Channel Context と同じ 32,000 文字の予算と選択規則で含める。
 
 ### 6.2 Sleep Batch
 
