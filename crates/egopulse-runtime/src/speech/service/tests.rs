@@ -821,6 +821,49 @@ async fn concatenated_synthesis_starts_chunks_in_parallel_without_continuation()
     synthesis.await.expect("join").expect("synthesis");
 }
 
+#[test]
+fn voice_hash_cache_evicts_one_entry_and_keeps_others_on_update() {
+    // Arrange: fill the cache to its limit with distinct files.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = Mutex::new(LruCache::new(VOICE_HASH_CACHE_LIMIT));
+    let paths: Vec<PathBuf> = (0..VOICE_HASH_CACHE_LIMIT)
+        .map(|index| {
+            let path = dir.path().join(format!("voice-{index}.bin"));
+            std::fs::write(&path, format!("voice {index}")).expect("write voice");
+            path
+        })
+        .collect();
+    for path in &paths {
+        hash_voice_file(path, &cache).expect("hash voice");
+    }
+
+    // Act: touch the first entry, update the second, then insert a new file.
+    hash_voice_file(&paths[0], &cache).expect("refresh first");
+    std::fs::write(&paths[1], "updated voice contents").expect("update voice");
+    hash_voice_file(&paths[1], &cache).expect("rehash updated voice");
+    assert_eq!(
+        cache.lock().expect("voice hash cache lock").len(),
+        VOICE_HASH_CACHE_LIMIT,
+        "updating an existing key must not clear the cache"
+    );
+    let extra = dir.path().join("voice-extra.bin");
+    std::fs::write(&extra, "extra voice").expect("write extra");
+    hash_voice_file(&extra, &cache).expect("hash extra");
+
+    // Assert
+    let mut cache = cache.lock().expect("voice hash cache lock");
+    assert_eq!(cache.len(), VOICE_HASH_CACHE_LIMIT);
+    assert!(
+        cache.get(&paths[0]).is_some(),
+        "recently used entry must survive"
+    );
+    assert!(
+        cache.get(&paths[2]).is_none(),
+        "least recently used entry must be evicted"
+    );
+    assert!(cache.get(&paths[1]).is_some());
+}
+
 #[tokio::test]
 async fn concatenated_synthesis_continues_the_previous_chunk() {
     let dir = tempfile::tempdir().expect("tempdir");

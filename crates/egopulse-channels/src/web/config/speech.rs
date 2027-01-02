@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 
 use egopulse_core::config::{
     AgentId, AgentVoiceConfig, Config, DEFAULT_TTS_IDLE_TIMEOUT_SECS, DEFAULT_TTS_RESPONSE_FORMAT,
-    DEFAULT_TTS_TIMEOUT_SECS, TtsConfig, TtsProviderConfig, TtsProviderId,
+    DEFAULT_TTS_TIMEOUT_SECS, TTS_CACHE_MIN_BYTES, TTS_MAX_CHUNK_CHARS_RANGE,
+    TTS_MAX_CONCURRENCY_RANGE, TtsConfig, TtsProviderConfig, TtsProviderId,
 };
 use egopulse_core::speech::media::AUDIO_MEDIA_TYPES;
 
@@ -42,6 +43,24 @@ pub(super) fn tts_payload(config: &Config) -> Value {
             "response_format": DEFAULT_TTS_RESPONSE_FORMAT,
         },
         "audio_formats": audio_formats(),
+        "limits": limits_payload(),
+    })
+}
+
+/// The accepted bounds for the numeric TTS settings.
+fn limits_payload() -> Value {
+    json!({
+        "max_concurrency": {
+            "min": *TTS_MAX_CONCURRENCY_RANGE.start(),
+            "max": *TTS_MAX_CONCURRENCY_RANGE.end(),
+        },
+        "max_chunk_chars": {
+            "min": *TTS_MAX_CHUNK_CHARS_RANGE.start(),
+            "max": *TTS_MAX_CHUNK_CHARS_RANGE.end(),
+        },
+        "cache_max_bytes": {
+            "min": TTS_CACHE_MIN_BYTES,
+        },
     })
 }
 

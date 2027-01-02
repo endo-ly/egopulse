@@ -22,6 +22,7 @@ use tracing::{error, info, warn};
 
 use crate::bot_chain::BotChainState;
 use crate::http_retry::send_with_rate_limit_retry;
+use crate::media::{MEDIA_CONNECT_TIMEOUT, MEDIA_TRANSFER_TIMEOUT};
 use egopulse_core::attachment::{MAX_ATTACHMENT_BYTES, format_attachment_size_limit_error};
 use egopulse_core::config::DiscordChannelConfig;
 use egopulse_core::config::manager::ConfigSnapshot;
@@ -35,6 +36,9 @@ use egopulse_runtime::turn::intake::{ChannelLogKey, HumanChannelLogMessage};
 
 /// Discord API リクエストのタイムアウト (秒)。
 const DISCORD_REQUEST_TIMEOUT_SECS: u64 = 10;
+
+/// Time allowed between reads while downloading an inbound attachment.
+const DISCORD_ATTACHMENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Discord メッセージ長制限 (文字数)。
 const DISCORD_MAX_MESSAGE_LEN: usize = 2000;
@@ -174,7 +178,10 @@ impl DiscordAdapter {
     }
 
     fn from_tokens(tokens: Arc<DiscordTokenResolver>) -> Self {
-        let http_client = reqwest::Client::new();
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(MEDIA_CONNECT_TIMEOUT)
+            .build()
+            .expect("valid Discord HTTP client configuration");
         let sink: Arc<dyn ToolProgressSink> = Arc::new(DiscordToolProgressSink::new(
             Arc::clone(&tokens),
             http_client.clone(),
@@ -298,7 +305,7 @@ impl ChannelAdapter for DiscordAdapter {
 
             client
                 .post(&url)
-                .timeout(Duration::from_secs(30))
+                .timeout(MEDIA_TRANSFER_TIMEOUT)
                 .header(reqwest::header::AUTHORIZATION, format!("Bot {token}"))
                 .multipart(form)
         })
@@ -459,7 +466,7 @@ struct Handler {
     bot_id: String,
     bot_user_id: OnceLock<UserId>,
     chain_state: Arc<BotChainState<u64>>,
-    http_client: reqwest::Client,
+    attachment_client: reqwest::Client,
 }
 
 /// ルーティングとディスパッチに必要な受信メッセージの項目。
@@ -770,7 +777,12 @@ impl Handler {
                 );
                 continue;
             }
-            match self.http_client.get(attachment.url.as_str()).send().await {
+            match self
+                .attachment_client
+                .get(attachment.url.as_str())
+                .send()
+                .await
+            {
                 Ok(resp) => match resp.error_for_status() {
                     Ok(resp) => match read_limited_body(resp, max_bytes).await {
                         Ok(bytes) => match crate::media::save_inbound_file(
@@ -1225,11 +1237,13 @@ pub async fn start_discord_bot_for_bot(
         bot_id.as_str(),
     );
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(DISCORD_REQUEST_TIMEOUT_SECS))
+    let attachment_client = reqwest::Client::builder()
+        .connect_timeout(MEDIA_CONNECT_TIMEOUT)
+        .read_timeout(DISCORD_ATTACHMENT_READ_TIMEOUT)
+        .timeout(MEDIA_TRANSFER_TIMEOUT)
         .build()
         .map_err(|e| {
-            error!("failed to build Discord HTTP client: {e}");
+            error!("failed to build Discord attachment HTTP client: {e}");
             e
         })?;
 
@@ -1238,7 +1252,7 @@ pub async fn start_discord_bot_for_bot(
         bot_id: bot_id.to_string(),
         bot_user_id: OnceLock::new(),
         chain_state,
-        http_client,
+        attachment_client,
     };
 
     let token: Token = token
@@ -1314,7 +1328,7 @@ mod tests {
             bot_id: "main".to_string(),
             bot_user_id: OnceLock::new(),
             chain_state: Arc::new(BotChainState::new()),
-            http_client: reqwest::Client::new(),
+            attachment_client: reqwest::Client::new(),
         }
     }
 
@@ -1329,7 +1343,7 @@ mod tests {
             bot_id: "main".to_string(),
             bot_user_id: lock,
             chain_state: Arc::new(BotChainState::new()),
-            http_client: reqwest::Client::new(),
+            attachment_client: reqwest::Client::new(),
         }
     }
 
@@ -1345,7 +1359,7 @@ mod tests {
             bot_id: "bot_a".to_string(),
             bot_user_id: lock,
             chain_state,
-            http_client: reqwest::Client::new(),
+            attachment_client: reqwest::Client::new(),
         }
     }
 
@@ -1486,7 +1500,7 @@ mod tests {
             bot_id: bot_id.to_string(),
             bot_user_id: lock,
             chain_state: Arc::new(BotChainState::new()),
-            http_client: reqwest::Client::new(),
+            attachment_client: reqwest::Client::new(),
         }
     }
 

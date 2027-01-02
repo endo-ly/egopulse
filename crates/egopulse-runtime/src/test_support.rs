@@ -12,8 +12,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_loop::prompt::SoulAgentsLoader;
+use crate::llm::ProviderCache;
 use crate::llm::calibration::UsageCalibrator;
-use crate::llm::{PROVIDER_CACHE_CAP, ProviderCache};
 use crate::tools::ToolRegistry;
 use crate::turn::TurnContext;
 use crate::turn::observer::TurnObserverRegistry;
@@ -246,7 +246,7 @@ pub fn build_state_with_config(
         config_manager,
         config_path,
         llm_override,
-        llm_cache: Arc::new(Mutex::new(ProviderCache::new(PROVIDER_CACHE_CAP))),
+        llm_cache: Arc::new(Mutex::new(ProviderCache::default())),
         tools: Arc::new(ToolRegistry::new(
             &config,
             Arc::clone(&skills),

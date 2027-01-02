@@ -9,6 +9,7 @@ use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 use egopulse_core::attachment::AttachmentInfo;
@@ -29,6 +30,8 @@ use egopulse_storage::storage::{TurnRun, TurnRunState, call_blocking};
 
 /// Largest chat message accepted over REST and WebSocket.
 const MAX_WEB_MESSAGE_BYTES: usize = 512 * 1024;
+/// How often an idle SSE stream sends a keep-alive comment.
+const SSE_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Serialize)]
 struct StatusPayload {
@@ -242,7 +245,7 @@ pub(super) async fn api_stream(
 
     Ok(Sse::new(stream).keep_alive(
         KeepAlive::new()
-            .interval(std::time::Duration::from_secs(15))
+            .interval(SSE_KEEP_ALIVE_INTERVAL)
             .text("keepalive"),
     ))
 }

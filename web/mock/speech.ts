@@ -38,6 +38,11 @@ interface Tts {
 
 const DEFAULTS = { max_concurrency: 1, max_chunk_chars: 220, cache_max_bytes: 536_870_912 };
 const PROVIDER_DEFAULTS = { timeout_secs: 60, idle_timeout_secs: 300, response_format: "wav" };
+const LIMITS = {
+  max_concurrency: { min: 1, max: 32 },
+  max_chunk_chars: { min: 20, max: 4096 },
+  cache_max_bytes: { min: 1_048_576 },
+};
 const AUDIO_FORMATS = ["wav", "mp3", "ogg", "oga", "opus", "m4a", "aac", "flac", "webm"];
 const NO_SECRET: Secret = { kind: null, ref: null, origin: null, configured: false };
 
@@ -87,6 +92,7 @@ export function speechConfigPayload() {
         .map(([id, provider]) => ({ id, ...provider, used_by: usersOf(id) })),
       defaults: PROVIDER_DEFAULTS,
       audio_formats: AUDIO_FORMATS,
+      limits: LIMITS,
     },
   };
 }

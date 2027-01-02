@@ -92,6 +92,11 @@ export function runtimeConfig(): RuntimeConfig {
         providers: [],
         defaults: { timeout_secs: 60, idle_timeout_secs: 300, response_format: "wav" },
         audio_formats: ["wav", "mp3", "ogg", "oga", "opus", "m4a", "aac", "flac", "webm"],
+        limits: {
+          max_concurrency: { min: 1, max: 32 },
+          max_chunk_chars: { min: 20, max: 4096 },
+          cache_max_bytes: { min: 1_048_576 },
+        },
       },
     },
     channels: {

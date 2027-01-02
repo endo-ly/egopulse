@@ -27,7 +27,7 @@ use egopulse_core::messages::{
     Message, MessageContent, MessageContentPart, ToolCall, ToolDefinition, TruncationReason,
 };
 
-pub use cache::{PROVIDER_CACHE_CAP, ProviderCache};
+pub use cache::ProviderCache;
 pub use headers::{HeaderContext, rendered_config};
 pub use openai::REQUEST_TIMEOUT;
 pub(crate) use openai::*;

@@ -13,6 +13,7 @@ use super::secret_ref::{
 use super::source::ConfigSource;
 use super::types::{
     DEFAULT_TTS_IDLE_TIMEOUT_SECS, DEFAULT_TTS_RESPONSE_FORMAT, DEFAULT_TTS_TIMEOUT_SECS,
+    TTS_CACHE_MIN_BYTES, TTS_MAX_CHUNK_CHARS_RANGE, TTS_MAX_CONCURRENCY_RANGE,
 };
 use super::{
     AgentConfig, AgentId, AgentVoiceConfig, BotId, ChannelConfig, ChannelName, CompactionConfig,
@@ -1785,20 +1786,24 @@ fn env_var_name(literal: &str) -> Option<&str> {
 
 fn validate_speech_config(config: &Config) -> Result<(), ConfigError> {
     if let Some(tts) = &config.speech.tts {
-        if !(1..=32).contains(&tts.max_concurrency) {
-            return Err(invalid_speech(
-                "speech.tts.max_concurrency must be between 1 and 32",
-            ));
+        if !TTS_MAX_CONCURRENCY_RANGE.contains(&tts.max_concurrency) {
+            return Err(invalid_speech(&format!(
+                "speech.tts.max_concurrency must be between {} and {}",
+                TTS_MAX_CONCURRENCY_RANGE.start(),
+                TTS_MAX_CONCURRENCY_RANGE.end()
+            )));
         }
-        if !(20..=2000).contains(&tts.max_chunk_chars) {
-            return Err(invalid_speech(
-                "speech.tts.max_chunk_chars must be between 20 and 2000",
-            ));
+        if !TTS_MAX_CHUNK_CHARS_RANGE.contains(&tts.max_chunk_chars) {
+            return Err(invalid_speech(&format!(
+                "speech.tts.max_chunk_chars must be between {} and {}",
+                TTS_MAX_CHUNK_CHARS_RANGE.start(),
+                TTS_MAX_CHUNK_CHARS_RANGE.end()
+            )));
         }
-        if tts.cache_max_bytes < 1_048_576 {
-            return Err(invalid_speech(
-                "speech.tts.cache_max_bytes must be at least 1048576",
-            ));
+        if tts.cache_max_bytes < TTS_CACHE_MIN_BYTES {
+            return Err(invalid_speech(&format!(
+                "speech.tts.cache_max_bytes must be at least {TTS_CACHE_MIN_BYTES}"
+            )));
         }
         if let Some(default_provider) = &tts.default_provider
             && !tts.providers.contains_key(default_provider)

@@ -4526,7 +4526,7 @@ fn speech_config_rejects_invalid_sections() {
             "plain file name",
         ),
         (
-            "speech:\n  tts:\n    max_chunk_chars: 2001\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string(),
+            "speech:\n  tts:\n    max_chunk_chars: 4097\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string(),
             "max_chunk_chars",
         ),
         (
@@ -4559,6 +4559,21 @@ fn speech_config_rejects_invalid_sections() {
             "expected {expected:?} in error, got {error}"
         );
     }
+}
+
+#[test]
+fn speech_config_accepts_the_maximum_chunk_length() {
+    // Arrange
+    let dir = tempfile::tempdir().expect("tempdir");
+    let _tts_key = EnvVarGuard::set("TTS_API_KEY", "tts-secret-value");
+    let body = "speech:\n  tts:\n    max_chunk_chars: 4096\n    providers:\n      cli_tts:\n        kind: command\n        command: [say]".to_string();
+    let path = write_config(&dir, &speech_sample(&body));
+
+    // Act
+    let loaded = Config::load(Some(&path)).expect("load maximum chunk length");
+
+    // Assert
+    assert_eq!(loaded.speech.tts.expect("tts").max_chunk_chars, 4096);
 }
 
 #[test]

@@ -24,8 +24,8 @@ use egopulse_core::ports::{CalibrationObservation, TurnSupervisor};
 use egopulse_core::skills::SkillManager;
 use egopulse_core::turn_contract::{RejectReason, ScheduledTurn, SubmitOutcome, TurnSubmitter};
 use egopulse_runtime::agent_loop::prompt::SoulAgentsLoader;
+use egopulse_runtime::llm::ProviderCache;
 use egopulse_runtime::llm::calibration::{CalibrationKey, REPLAY_LIMIT_PER_KEY, UsageCalibrator};
-use egopulse_runtime::llm::{PROVIDER_CACHE_CAP, ProviderCache};
 use egopulse_runtime::speech::SpeechService;
 use egopulse_runtime::tools::mcp::{self, McpManager};
 use egopulse_runtime::tools::{
@@ -204,7 +204,7 @@ impl Foundation {
             config_manager: self.config_manager,
             config_path: self.config_path,
             llm_override: None,
-            llm_cache: Arc::new(Mutex::new(ProviderCache::new(PROVIDER_CACHE_CAP))),
+            llm_cache: Arc::new(Mutex::new(ProviderCache::default())),
             skills: self.skills,
             soul_agents: self.soul_agents,
             memory_loader: self.memory_loader,

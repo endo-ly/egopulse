@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 use secrecy::SecretString;
@@ -328,11 +329,18 @@ impl Default for TtsConfig {
             default_provider: None,
             max_concurrency: 1,
             max_chunk_chars: 220,
-            cache_max_bytes: 536_870_912,
+            cache_max_bytes: 512 * 1024 * 1024,
             providers: HashMap::new(),
         }
     }
 }
+
+/// Allowed values for `speech.tts.max_concurrency`.
+pub const TTS_MAX_CONCURRENCY_RANGE: RangeInclusive<usize> = 1..=32;
+/// Allowed values for `speech.tts.max_chunk_chars`.
+pub const TTS_MAX_CHUNK_CHARS_RANGE: RangeInclusive<usize> = 20..=4096;
+/// Minimum size of the synthesized audio cache.
+pub const TTS_CACHE_MIN_BYTES: u64 = 1024 * 1024;
 
 /// Synthesis timeout applied when a provider does not set one.
 pub const DEFAULT_TTS_TIMEOUT_SECS: u64 = 60;

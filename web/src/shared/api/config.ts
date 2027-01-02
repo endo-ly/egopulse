@@ -106,6 +106,12 @@ export interface SpeechTtsConfig {
   };
   /** Audio formats a provider's `response_format` accepts. */
   audio_formats: string[];
+  /** Accepted bounds for the numeric TTS settings. */
+  limits: {
+    max_concurrency: { min: number; max: number };
+    max_chunk_chars: { min: number; max: number };
+    cache_max_bytes: { min: number };
+  };
 }
 
 export interface ProviderConfigEntry {
