@@ -663,9 +663,7 @@ fn agent_status(event: &TurnEvent) -> String {
 #[cfg(test)]
 mod tests {
     use super::transcript::{Block, Transcript};
-    use super::{
-        completion_candidates, inline_viewport_height, queue_prompt, report_followup_error,
-    };
+    use super::{completion_candidates, queue_prompt, report_followup_error};
     use egopulse_core::error::{EgoPulseError, LocalApiError};
 
     #[test]
