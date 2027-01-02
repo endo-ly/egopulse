@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use chrono::Utc;
-use egopulse_core::speech::media::audio_format_for_extension;
+use egopulse_core::speech::media::{audio_format_for_extension, audio_mime_for_extension};
 #[cfg(any(feature = "channel-discord", feature = "channel-telegram"))]
 use thiserror::Error;
 
@@ -125,15 +125,12 @@ pub(crate) fn outbound_media_kind(filename: &str) -> (&'static str, &'static str
 
 /// 保存済み添付の拡張子から Content-Type を返す。
 ///
-/// [`outbound_media_kind`] が返す正規形の拡張子だけを受け付け、大文字などの
-/// 表記揺れは拒否する。
+/// 登録済みの音声形式と [`FALLBACK_MEDIA_EXTENSION`] だけを受け付ける。
 pub(crate) fn attachment_content_type(extension: &str) -> Option<&'static str> {
-    if extension == FALLBACK_MEDIA_EXTENSION {
+    if extension.eq_ignore_ascii_case(FALLBACK_MEDIA_EXTENSION) {
         return Some(FALLBACK_MEDIA_CONTENT_TYPE);
     }
-    audio_format_for_extension(extension)
-        .filter(|(canonical, _)| *canonical == extension)
-        .map(|(_, content_type)| content_type)
+    audio_mime_for_extension(extension)
 }
 
 /// ファイル名を検証・サニタイズする。
@@ -360,13 +357,5 @@ mod media_kind_tests {
         );
         assert_eq!(attachment_content_type("html"), None);
         assert_eq!(attachment_content_type(""), None);
-    }
-
-    #[test]
-    fn attachment_content_type_rejects_non_canonical_case() {
-        // Arrange / Act / Assert
-        assert_eq!(attachment_content_type("MP3"), None);
-        assert_eq!(attachment_content_type("Mp3"), None);
-        assert_eq!(attachment_content_type("BIN"), None);
     }
 }

@@ -157,6 +157,7 @@ POST /api/send_stream
 | 同一 session の入力 | FIFO で直列化。Tool 実行中の入力は既存 Turn の follow-up としてステージング |
 | 同一 `messageId` + 同一本文の再送 | 同じ `run_id` を返す（重複生成しない）。完了済み Turn なら保存済み結果を replay |
 | `messageId` を別本文で再利用 | `409 Conflict` |
+| `message` が 512 KiB を超過 | `413 Payload Too Large` |
 | `secret: true` の Discord / Telegram 会話への送信 | `403 Forbidden` |
 | slash command | 通常入力と排他で実行。未完了 Turn がある場合は `429` |
 
@@ -279,6 +280,12 @@ GET /api/speech/plans/{plan_id}/chunks/{index}
 
 成功時は `protocol`、`server`（`version`, `connId`）、`features`（利用可能 `methods`: `connect`, `chat.send`, `run.subscribe` / `events`: `connect.challenge`, `chat`, `session_updated`, `tool_start`, `tool_result`, `user_input`, `assistant_discarded`）を返す。
 
+| 接続の制約 | 値 |
+|---|---|
+| 認証期限 | 接続開始から 10 秒以内に `connect` を完了しなければ切断する |
+| フレーム上限 | 1 フレーム 2 MiB。超過時は切断する |
+| 送信待ち上限 | 1 フレームの送信が 30 秒以内に完了しなければ切断する |
+
 ### `chat.send`
 
 ```json
@@ -301,6 +308,7 @@ GET /api/speech/plans/{plan_id}/chunks/{index}
 - **直列化と follow-up**: 同一 `sessionKey` は FIFO で処理する。Tool 実行中の入力は永続ステージングされ、親 Turn の `runId` で `queued` ACK を返した後、Tool 結果後に `user_input` event（`messageId`, `senderId`, `text`, `timestamp`）を同じ stream へ送る。
 - **複数 Turn interaction**: 途中の `done` / `error` は `terminal: false`、最後の Turn だけが `terminal: true`。
 - **slash command**: 未完了 Turn があるセッションでは `busy` を返す。別セッションでは実行できる。
+- **本文上限**: `message` が 512 KiB を超える場合は、元の `req.id` を付けて `message_too_large` を返す。接続は維持する。
 
 ### イベント受信
 
@@ -329,6 +337,7 @@ GET /api/speech/plans/{plan_id}/chunks/{index}
 
 - 同一接続で既に配信中の run は二重転送を避けるため `replayed: 0`。
 - `replayTruncated: true`（バッファ退避による欠落あり）のときは、該当 run の live 表示を破棄して履歴から再構築しつつ live 購読を継続する。
+- 配信の遅延で実行イベントを取りこぼした場合、サーバーは接続を閉じる。クライアントは再接続後に `lastSeq` から再購読する。
 - 期限切れや再起動で run が見つからない場合は `run_not_found` を返す。クライアントは `GET /api/history` から再構築する。
 
 ---
@@ -734,7 +743,7 @@ Content-Type: application/json
 
 - 成功時は永続化完了後に `202 Accepted` を返す。永続化後のスケジューラ容量不足は拒否せず deferred で再投入する。
 - 再起動後の自動再開は受付済み・入力確定済みの状態に限り、モデル反復開始後は再実行しない。
-- 永続化前の拒否は `429`、同一 `request_key` の別本文再送は `409`（`request_conflict`）、未設定 `receiver_id` は `404`（`webhook_receiver_not_found`）。コード一覧は [§9](#9-エラーレスポンス)。
+- 永続化前の拒否は `429`、永続化の失敗は `500`（`internal`）、同一 `request_key` の別本文再送は `409`（`request_conflict`）、payload の上限超過は `413`（`payload_too_large`）、未設定 `receiver_id` は `404`（`webhook_receiver_not_found`）。コード一覧は [§9](#9-エラーレスポンス)。
 
 #### Target 解決
 
@@ -751,7 +760,7 @@ Content-Type: application/json
 
 - **EgoGraph Pipelines**: `source == "urn:egograph:pipelines"` または `type == "egograph.pipelines.workflow_failed"` のときは `type / workflow_id / run_id / error_message / custom_message` を抽出して整形する。
 - **Generic JSON**: 上記以外は receiver id と整形済み JSON をそのまま渡す。
-- **検証条件**: 定義済み `receiver_id`、token 一致、payload 64KB 以下、`target.channel` が登録済みかつ `voice` 以外、解決後 agent が存在、非 Web target の `target.thread` が空でない、Discord / Telegram の `target.thread` が `channels.<channel>` の登録エントリに解決できること（未解決は拒否）。
+- **検証条件**: 定義済み `receiver_id`、token 一致、payload 64 KiB 以下、`target.channel` が登録済みかつ `voice` 以外、解決後 agent が存在、非 Web target の `target.thread` が空でない、Discord / Telegram の `target.thread` が `channels.<channel>` の登録エントリに解決できること（未解決は拒否）。
 
 ---
 
@@ -778,7 +787,7 @@ Content-Type: application/json
 | `config_conflict` | `409` | `expected_fingerprint` 不一致 |
 | `config_reload_forbidden` | `400` | 再起動必須フィールドの実行中変更 |
 | `webhook_receiver_not_found` | `404` | receiver が未定義 |
-| `payload_too_large` | `413` | payload が 64KB を超過 |
+| `payload_too_large` | `413` | リクエスト本文が上限を超過（Webhook 64 KiB、アバター 1 MiB、Voice 2 MiB） |
 | `invalid_target` | `400` | Webhook target channel 未登録・`voice`・agent 不在・thread 空 |
 | `invalid_target_scope` | `400` | Webhook の Discord / Telegram target thread が channel map に解決できない |
 | `session_queue_full` | `429` | 対象セッションの未完了 Turn が上限（32）に達した（拒否時は永続化されない） |

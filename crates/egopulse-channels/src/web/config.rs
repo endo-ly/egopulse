@@ -18,13 +18,13 @@ use serde_json::{Value, json};
 
 use egopulse_core::config::loader::active_env_overrides;
 use egopulse_core::config::manager::ConfigSnapshot;
-use egopulse_core::config::resolve::default_compaction_config;
 use egopulse_core::config::secret_ref::{
     EnvOrigin, ResolvedValue, env_resolved_value, provider_api_key_env_name,
 };
 use egopulse_core::config::{
-    AgentId, AgentVoiceConfig, BotId, Config, DEFAULT_MAX_HISTORY_MESSAGES, LlmSettingSource,
-    ModelConfig, ProviderId, default_config_path, parse_duration,
+    AgentId, AgentVoiceConfig, BotId, CompactionConfig, Config, DEFAULT_MAX_HISTORY_MESSAGES,
+    LlmSettingSource, MAX_CONFIG_FILE_BYTES, ModelConfig, ProviderId, default_config_path,
+    parse_duration,
 };
 use egopulse_core::error::{ConfigError, EgoPulseError};
 use egopulse_runtime::tools::mcp::{McpServerConfig, configured_server_definitions};
@@ -121,7 +121,7 @@ fn secret_payload(value: Option<&ResolvedValue>) -> Value {
 }
 
 fn general_payload(config: &Config) -> Value {
-    let default_compaction = default_compaction_config();
+    let default_compaction = CompactionConfig::default();
     json!({
         "default_agent": config.default_agent.as_str(),
         "default_provider": config.default_provider.as_str(),
@@ -545,15 +545,12 @@ fn format_duration(seconds: u64) -> String {
 /// # Errors
 ///
 /// Returns `500` when the file cannot be read or parsed.
-/// Upper bound for reading the config YAML into the Web UI endpoint (4 MiB).
-const MAX_CONFIG_YAML_BYTES: u64 = 4 * 1024 * 1024;
-
 pub(super) async fn api_get_config_yaml(State(state): State<WebState>) -> ApiResult {
     let path = config_path(&state)?;
     let snapshot = state.turn.config_manager.current_blocking();
     let read_path = path.clone();
     let raw = tokio::task::spawn_blocking(move || {
-        egopulse_core::util::fs::read_to_string_bounded(&read_path, MAX_CONFIG_YAML_BYTES)
+        egopulse_core::util::fs::read_to_string_bounded(&read_path, MAX_CONFIG_FILE_BYTES)
     })
     .await
     .map_err(|error| {

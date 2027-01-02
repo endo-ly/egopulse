@@ -122,8 +122,10 @@ pub(crate) async fn require_voice_auth(
 /// Handles the asynchronous Voice API entry point.
 ///
 /// `state` supplies the shared `WebState`; `request` is a JSON
-/// [`VoiceTurnRequest`]. JSON extraction failures return `400 Bad Request` with
-/// the `invalid_params` code and `JsonRejection::body_text()`. Valid input is
+/// [`VoiceTurnRequest`]. A body over the size limit returns `413 Payload Too
+/// Large` with the `payload_too_large` code; other JSON extraction failures
+/// return `400 Bad Request` with the `invalid_params` code. Both carry
+/// `JsonRejection::body_text()`. Valid input is
 /// delegated to `process_request`, returning its JSON success response or
 /// forwarding its error response unchanged. Processing records conversation
 /// history and runtime telemetry through the agent runtime.
@@ -134,11 +136,11 @@ pub(crate) async fn turn(
     let Json(request) = match request {
         Ok(request) => request,
         Err(rejection) => {
-            return error(
-                StatusCode::BAD_REQUEST,
-                "invalid_params",
-                &rejection.body_text(),
-            );
+            let (status, code) = match rejection.status() {
+                status @ StatusCode::PAYLOAD_TOO_LARGE => (status, "payload_too_large"),
+                _ => (StatusCode::BAD_REQUEST, "invalid_params"),
+            };
+            return error(status, code, &rejection.body_text());
         }
     };
     let turn = state.turn.clone();

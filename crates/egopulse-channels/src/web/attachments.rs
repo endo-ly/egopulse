@@ -345,14 +345,4 @@ mod tests {
             None
         );
     }
-
-    #[test]
-    fn parse_attachment_id_rejects_non_canonical_extension_case() {
-        // Arrange
-        let stem = "00000000-0000-4000-8000-000000000000";
-
-        // Act / Assert
-        assert_eq!(parse_attachment_id(&format!("{stem}.MP3")), None);
-        assert_eq!(parse_attachment_id(&format!("{stem}.BIN")), None);
-    }
 }

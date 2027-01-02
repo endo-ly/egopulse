@@ -1,4 +1,5 @@
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -8,6 +9,7 @@ use crate::web::WebState;
 use crate::web::auth::constant_time_eq;
 use egopulse_core::config::{Config, WebhookReceiverId};
 use egopulse_core::conversation::{ConversationScope, SurfaceContext};
+use egopulse_core::turn_contract::{RejectReason, SubmitOutcome};
 
 pub(super) fn webhook_error(status: StatusCode, code: &str, message: &str) -> Response {
     (
@@ -27,7 +29,7 @@ pub(crate) async fn receive_webhook(
     State(state): State<WebState>,
     Path(raw_receiver_id): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let receiver_id = WebhookReceiverId::new(&raw_receiver_id);
     let snapshot = state.turn.config_manager.current_blocking();
@@ -95,6 +97,23 @@ pub(crate) async fn receive_webhook(
         );
     }
 
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            return webhook_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                &format!("payload exceeds {MAX_WEBHOOK_PAYLOAD_BYTES} bytes"),
+            );
+        }
+        Err(rejection) => {
+            return webhook_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_params",
+                &rejection.body_text(),
+            );
+        }
+    };
     let payload: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
@@ -110,7 +129,7 @@ pub(crate) async fn receive_webhook(
 
     let context = match build_webhook_context(config, &receiver_id, receiver) {
         Ok(mut context) => {
-            context.request_key = webhook_request_key(&receiver_id, &payload, &context.origin_id);
+            context.request_key = webhook_request_key(&receiver_id, &payload);
             context
         }
         Err(code) => {
@@ -119,12 +138,8 @@ pub(crate) async fn receive_webhook(
     };
 
     let outcome = egopulse_runtime::turn::submit_agent_turn(&state.turn, context, input).await;
-    if let egopulse_core::turn_contract::SubmitOutcome::Rejected(reason) = outcome {
-        return webhook_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            reason.as_str(),
-            reason.message(),
-        );
+    if let SubmitOutcome::Rejected(reason) = outcome {
+        return webhook_error(rejection_status(reason), reason.as_str(), reason.message());
     }
 
     (
@@ -194,17 +209,28 @@ fn build_webhook_context(
     Ok(context)
 }
 
+/// Maps a turn rejection to its HTTP status. Capacity and lifecycle rejections
+/// are `429` so the sender retries later.
+fn rejection_status(reason: RejectReason) -> StatusCode {
+    match reason {
+        RejectReason::RequestConflict => StatusCode::CONFLICT,
+        RejectReason::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        RejectReason::SessionQueueFull
+        | RejectReason::GlobalQueueFull
+        | RejectReason::OriginTrackerFull
+        | RejectReason::ChainTerminated
+        | RejectReason::Shutdown => StatusCode::TOO_MANY_REQUESTS,
+    }
+}
+
 /// Derives a stable request key for a webhook delivery.
 ///
-/// Prefers an explicit event id inside the payload (so a sender retrying the
-/// same event deduplicates). Falls back to a SHA-256 of the raw payload bytes
-/// so identical bodies still dedup. When neither is available, the per-call
-/// origin id is used (no dedup possible — documented limitation).
-fn webhook_request_key(
-    receiver_id: &WebhookReceiverId,
-    payload: &serde_json::Value,
-    origin_id: &str,
-) -> String {
+/// Prefers an explicit event id inside the payload, so a sender retrying the
+/// same event deduplicates. Falls back to the SHA-256 of the normalized JSON
+/// payload, so equivalent bodies without an id deduplicate as well.
+fn webhook_request_key(receiver_id: &WebhookReceiverId, payload: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+
     let event_id = payload
         .get("event_id")
         .or_else(|| payload.get("id"))
@@ -214,19 +240,9 @@ fn webhook_request_key(
     match event_id {
         Some(id) => format!("webhook:{receiver_id}:{id}"),
         None => {
-            // No explicit event id: fall back to a content hash so identical
-            // bodies still dedup.
-            use sha2::{Digest, Sha256};
-            let mut hasher = Sha256::new();
-            hasher.update(payload.to_string().as_bytes());
-            let digest = hasher.finalize();
-            let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-            if hex.chars().all(|c| c == '0') {
-                // Empty/invalid JSON that hashed to zeros — no dedup possible.
-                format!("webhook:{receiver_id}:{origin_id}")
-            } else {
-                format!("webhook:{receiver_id}:{hex}")
-            }
+            let digest = Sha256::digest(payload.to_string().as_bytes());
+            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("webhook:{receiver_id}:{hex}")
         }
     }
 }
@@ -387,6 +403,30 @@ mod tests {
         let normal_context =
             build_webhook_context(&normal_config, &receiver_id, &receiver).expect("normal context");
         assert_eq!(normal_context.scope, ConversationScope::Normal);
+    }
+
+    #[test]
+    fn webhook_request_key_uses_full_payload_digest_without_event_id() {
+        // Arrange
+        let receiver_id = WebhookReceiverId::new("egograph");
+
+        // Act
+        let key = webhook_request_key(&receiver_id, &serde_json::json!({}));
+
+        // Assert: SHA-256 of `{}`.
+        assert_eq!(
+            key,
+            "webhook:egograph:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        );
+    }
+
+    #[test]
+    fn durable_accept_failure_is_a_server_error() {
+        // Arrange / Act / Assert
+        assert_eq!(
+            rejection_status(RejectReason::Internal),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
     }
 
     #[test]

@@ -27,6 +27,9 @@ use super::{RUN_TTL_SECONDS, RunHub, RunLookupError, WEB_ACTOR, WebState, web_se
 use egopulse_runtime::agent_loop::event::AgentEvent;
 use egopulse_storage::storage::{TurnRun, TurnRunState, call_blocking};
 
+/// Largest chat message accepted over REST and WebSocket.
+const MAX_WEB_MESSAGE_BYTES: usize = 512 * 1024;
+
 #[derive(Debug, Serialize)]
 struct StatusPayload {
     message: String,
@@ -302,6 +305,12 @@ pub(super) async fn resolve_send_request(
     let message = request.message.trim().to_string();
     if message.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "message is required".to_string()));
+    }
+    if message.len() > MAX_WEB_MESSAGE_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("message exceeds {MAX_WEB_MESSAGE_BYTES} bytes"),
+        ));
     }
 
     let raw_session_key = request.session_key.as_deref().unwrap_or("main");
@@ -1051,6 +1060,32 @@ mod tests {
                 )
                 .expect("lookup created chat")
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn web_message_size_limit_is_inclusive() {
+        // Arrange
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = test_web_state_with_agents(&dir);
+        let request = |bytes: usize| SendRequest {
+            session_key: Some("large-message".to_string()),
+            message: "a".repeat(bytes),
+            agent_id: Some("default".to_string()),
+            message_id: Some("web:eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee".to_string()),
+        };
+
+        // Act
+        let at_limit =
+            resolve_send_request(&state, &request(MAX_WEB_MESSAGE_BYTES), WEB_ACTOR).await;
+        let over_limit =
+            resolve_send_request(&state, &request(MAX_WEB_MESSAGE_BYTES + 1), WEB_ACTOR).await;
+
+        // Assert
+        assert!(at_limit.is_ok(), "{at_limit:?}");
+        assert_eq!(
+            over_limit.expect_err("over the limit").0,
+            StatusCode::PAYLOAD_TOO_LARGE
         );
     }
 

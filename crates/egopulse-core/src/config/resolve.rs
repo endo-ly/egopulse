@@ -660,10 +660,6 @@ pub(super) fn default_web_port() -> u16 {
 /// the fallback when a session is restored.
 pub const DEFAULT_MAX_HISTORY_MESSAGES: usize = 50;
 
-pub fn default_compaction_config() -> super::CompactionConfig {
-    super::CompactionConfig::default()
-}
-
 // 64KB ceiling: `model_instructions_file` is re-read on every turn and every
 // Pulse activation, so an unbounded file would degrade latency and memory.
 // Roughly 16k tokens, ample for any system-prompt-level directive.

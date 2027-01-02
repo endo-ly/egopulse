@@ -15,14 +15,19 @@ const MAX_RATE_LIMIT_RETRIES: u32 = 3;
 /// API が待機時間を示さない場合の待機時間（秒）。
 const RETRY_AFTER_FALLBACK_SECS: u64 = 2;
 
-/// API が示す待機時間の上限（秒）。異常に長い値で送信が止まり続けることを防ぐ。
-const MAX_RETRY_AFTER_SECS: u64 = 60;
+/// 待機してリトライする `Retry-After` の上限（秒）。
+///
+/// 早すぎる再送はレート制限を悪化させるため、上限を超える場合は待機を短縮せず
+/// リトライを打ち切る。
+const MAX_RETRY_AFTER_SECS: u64 = 300;
 
 /// エラー文言に含めるレスポンス本文の最大文字数。
 const ERROR_BODY_PREVIEW_CHARS: usize = 300;
 
 /// エラーレスポンス本文の最大読み取りバイト数。
-const ERROR_BODY_READ_LIMIT_BYTES: usize = 4 * 1024;
+///
+/// 429 本文の JSON から待機時間を取り出せるよう、表示用の文字数より大きく取る。
+const ERROR_BODY_READ_LIMIT_BYTES: usize = 8 * 1024;
 
 /// リクエストを送信し、429 を自動リトライして成功時のレスポンスを返す。
 ///
@@ -31,7 +36,8 @@ const ERROR_BODY_READ_LIMIT_BYTES: usize = 4 * 1024;
 /// # Errors
 ///
 /// 送信に失敗した場合、または成功以外のステータスが確定した場合にエラー文言を返す。
-/// URL に認証情報を含む API があるため、送信失敗の文言に `reqwest::Error` は含めない。
+/// 429 の待機時間が [`MAX_RETRY_AFTER_SECS`] を超える場合は、待機せずに失敗を返す。
+/// URL に認証情報を含む API があるため、送信失敗の文言から URL を取り除く。
 pub(crate) async fn send_with_rate_limit_retry<F>(
     api_name: &'static str,
     client: &reqwest::Client,
@@ -42,30 +48,41 @@ where
 {
     let mut retries = 0;
     loop {
-        let response = build_request(client)
-            .send()
-            .await
-            .map_err(|_| format!("{api_name} API request failed"))?;
+        let response = build_request(client).send().await.map_err(|error| {
+            format!(
+                "{api_name} API request failed: {}",
+                error_chain(&error.without_url())
+            )
+        })?;
 
         let status = response.status();
         if status.is_success() {
             return Ok(response);
         }
 
+        let header_retry_after_secs = retry_after_from_headers(response.headers());
+        let body = read_response_text_lossy_prefix(response, ERROR_BODY_READ_LIMIT_BYTES).await;
+
         if status == StatusCode::TOO_MANY_REQUESTS && retries < MAX_RATE_LIMIT_RETRIES {
-            retries += 1;
-            let retry_after_secs = resolve_retry_after_secs(response).await;
-            tracing::debug!(
+            let retry_after_secs = resolve_retry_after_secs(header_retry_after_secs, &body);
+            if retry_after_secs <= MAX_RETRY_AFTER_SECS {
+                retries += 1;
+                tracing::debug!(
+                    api_name,
+                    attempt = retries,
+                    retry_after_secs,
+                    "API rate limited, retrying"
+                );
+                tokio::time::sleep(Duration::from_secs(retry_after_secs)).await;
+                continue;
+            }
+            tracing::warn!(
                 api_name,
-                attempt = retries,
                 retry_after_secs,
-                "API rate limited, retrying"
+                "API rate limit wait exceeds the retry limit"
             );
-            tokio::time::sleep(Duration::from_secs(retry_after_secs)).await;
-            continue;
         }
 
-        let body = read_response_text_lossy_prefix(response, ERROR_BODY_READ_LIMIT_BYTES).await;
         return Err(format!(
             "{api_name} API error: HTTP {status} {}",
             truncate_by_chars(&body, ERROR_BODY_PREVIEW_CHARS)
@@ -73,17 +90,20 @@ where
     }
 }
 
-/// 429 レスポンスから待機秒数を決める。`Retry-After` ヘッダ、本文の順に参照する。
-async fn resolve_retry_after_secs(response: reqwest::Response) -> u64 {
-    let secs = match retry_after_from_headers(response.headers()) {
-        Some(secs) => Some(secs),
-        None => {
-            let body = read_response_text_lossy_prefix(response, ERROR_BODY_READ_LIMIT_BYTES).await;
-            retry_after_from_body(&body)
-        }
-    };
-    secs.unwrap_or(RETRY_AFTER_FALLBACK_SECS)
-        .min(MAX_RETRY_AFTER_SECS)
+/// エラーとその原因を連結する。reqwest は接続失敗の原因（DNS・TCP・TLS・timeout）を
+/// source にだけ保持する。
+fn error_chain(error: &dyn std::error::Error) -> String {
+    std::iter::successors(Some(error), |error| error.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
+/// 429 の待機秒数を決める。`Retry-After` ヘッダ、本文の順に参照する。
+fn resolve_retry_after_secs(header_secs: Option<u64>, body: &str) -> u64 {
+    header_secs
+        .or_else(|| retry_after_from_body(body))
+        .unwrap_or(RETRY_AFTER_FALLBACK_SECS)
 }
 
 /// `Retry-After` ヘッダの秒数を返す。小数秒は切り上げ、負値は 0 とする。
@@ -115,16 +135,6 @@ mod tests {
         server
     }
 
-    async fn resolved_wait(template: ResponseTemplate) -> u64 {
-        let server = server_responding(template).await;
-        let response = reqwest::Client::new()
-            .post(server.uri())
-            .send()
-            .await
-            .expect("response");
-        resolve_retry_after_secs(response).await
-    }
-
     fn telegram_rate_limit_body(retry_after: u64) -> serde_json::Value {
         serde_json::json!({
             "ok": false,
@@ -134,71 +144,93 @@ mod tests {
         })
     }
 
-    #[tokio::test]
-    async fn retry_after_header_accepts_fractions_and_clamps_abnormal_values() {
+    #[test]
+    fn retry_after_header_rounds_up_fractions_and_floors_negatives() {
         for (header, expected) in [
-            ("7", 7),
-            ("0.5", 1),
-            ("1.25", 2),
-            ("0", 0),
-            ("-3", 0),
-            ("86400", MAX_RETRY_AFTER_SECS),
+            ("7", Some(7)),
+            ("0.5", Some(1)),
+            ("1.25", Some(2)),
+            ("0", Some(0)),
+            ("-3", Some(0)),
+            ("NaN", None),
+            ("soon", None),
         ] {
             // Arrange
-            let template = ResponseTemplate::new(429).insert_header("Retry-After", header);
+            let headers = HeaderMap::from_iter([(RETRY_AFTER, header.parse().expect("header"))]);
 
             // Act
-            let wait = resolved_wait(template).await;
+            let secs = retry_after_from_headers(&headers);
 
             // Assert
-            assert_eq!(wait, expected, "Retry-After: {header}");
+            assert_eq!(secs, expected, "Retry-After: {header}");
+        }
+    }
+
+    #[test]
+    fn wait_prefers_header_then_body_then_fallback() {
+        // Arrange
+        let body = telegram_rate_limit_body(90).to_string();
+
+        // Act
+        let from_header = resolve_retry_after_secs(Some(3), &body);
+        let from_body = resolve_retry_after_secs(None, &body);
+        let without_hint = resolve_retry_after_secs(None, "slow down");
+
+        // Assert
+        assert_eq!(from_header, 3);
+        assert_eq!(from_body, 90);
+        assert_eq!(without_hint, RETRY_AFTER_FALLBACK_SECS);
+    }
+
+    #[tokio::test]
+    async fn excessive_retry_after_fails_without_retrying() {
+        for template in [
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", (MAX_RETRY_AFTER_SECS + 1).to_string())
+                .set_body_string("slow down"),
+            ResponseTemplate::new(429).set_body_json(telegram_rate_limit_body(86_400)),
+        ] {
+            // Arrange
+            let server = server_responding(template).await;
+            let client = reqwest::Client::new();
+
+            // Act
+            let error = tokio::time::timeout(
+                Duration::from_secs(10),
+                send_with_rate_limit_retry("Test", &client, |client| client.post(server.uri())),
+            )
+            .await
+            .expect("must not wait")
+            .expect_err("wait is over the limit");
+
+            // Assert
+            assert!(error.starts_with("Test API error: HTTP 429"), "{error}");
+            let requests = server.received_requests().await.expect("requests");
+            assert_eq!(requests.len(), 1);
         }
     }
 
     #[tokio::test]
-    async fn retry_after_header_takes_precedence_over_body() {
+    async fn legitimate_long_retry_after_is_waited_out() {
         // Arrange
-        let template = ResponseTemplate::new(429)
-            .insert_header("Retry-After", "3")
-            .set_body_json(telegram_rate_limit_body(9));
+        let server = server_responding(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", MAX_RETRY_AFTER_SECS.to_string()),
+        )
+        .await;
+        let client = reqwest::Client::new();
 
         // Act
-        let wait = resolved_wait(template).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            send_with_rate_limit_retry("Test", &client, |client| client.post(server.uri())),
+        )
+        .await;
 
-        // Assert
-        assert_eq!(wait, 3);
-    }
-
-    #[tokio::test]
-    async fn retry_after_uses_telegram_body_without_usable_header() {
-        // Arrange
-        let missing = ResponseTemplate::new(429).set_body_json(telegram_rate_limit_body(9));
-        let unusable = ResponseTemplate::new(429)
-            .insert_header("Retry-After", "NaN")
-            .set_body_json(telegram_rate_limit_body(9));
-        let abnormal = ResponseTemplate::new(429).set_body_json(telegram_rate_limit_body(86_400));
-
-        // Act
-        let missing = resolved_wait(missing).await;
-        let unusable = resolved_wait(unusable).await;
-        let abnormal = resolved_wait(abnormal).await;
-
-        // Assert
-        assert_eq!(missing, 9);
-        assert_eq!(unusable, 9);
-        assert_eq!(abnormal, MAX_RETRY_AFTER_SECS);
-    }
-
-    #[tokio::test]
-    async fn retry_after_falls_back_when_response_has_no_hint() {
-        // Arrange
-        let template = ResponseTemplate::new(429).set_body_string("slow down");
-
-        // Act
-        let wait = resolved_wait(template).await;
-
-        // Assert
-        assert_eq!(wait, RETRY_AFTER_FALLBACK_SECS);
+        // Assert: still waiting after the first attempt.
+        assert!(result.is_err(), "{result:?}");
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1);
     }
 
     #[tokio::test]
@@ -282,7 +314,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transport_error_does_not_expose_token_in_url() {
+    async fn transport_error_keeps_the_cause_without_the_url() {
         // Arrange: nothing listens on the port once the listener is dropped.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -297,6 +329,10 @@ mod tests {
 
         // Assert
         assert!(!error.contains("secret-token"), "{error}");
-        assert_eq!(error, "Test API request failed");
+        assert!(error.starts_with("Test API request failed: "), "{error}");
+        assert!(
+            error.to_ascii_lowercase().contains("connection refused"),
+            "{error}"
+        );
     }
 }
