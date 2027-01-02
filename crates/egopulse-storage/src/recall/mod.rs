@@ -18,8 +18,9 @@ use crate::storage::{
 };
 use egopulse_core::error::StorageError;
 
+pub use crate::storage::{MAX_RIPPLE, MIN_RIPPLE};
 use query::ValidatedSearch;
-pub use query::{DEFAULT_LIMIT, MAX_LIMIT, MAX_RIPPLE, MIN_RIPPLE};
+pub use query::{DEFAULT_LIMIT, MAX_LIMIT};
 
 const MAX_SOURCE_REFS: usize = 3;
 const APPROXIMATE_CONTEXT_MINUTES: i64 = 30;

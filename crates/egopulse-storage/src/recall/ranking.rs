@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 
 use crate::storage::SearchTokens;
 
-use super::query::{MAX_RIPPLE, MIN_RIPPLE};
+use super::{MAX_RIPPLE, MIN_RIPPLE};
 
 const SNIPPET_MAX_CHARS: usize = 400;
 const SNIPPET_LEAD_CHARS: usize = 80;

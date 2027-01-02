@@ -107,6 +107,7 @@ mod tool;
 mod turn;
 
 pub use backup::BackupSettings;
+pub use episode::{MAX_RIPPLE, MIN_RIPPLE};
 pub use metrics::{
     AgentActivity, FailureRecord, FailureSource, PulseIntentionUsage, SleepRunCount,
     SleepUsageMinute, ToolCallCount, TurnFact, UsageMinute,

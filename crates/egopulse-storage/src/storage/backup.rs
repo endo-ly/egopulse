@@ -287,10 +287,10 @@ pub struct BackupSchedule<'a> {
 
 /// Returns the next UTC instant at which the periodic backup should run.
 ///
-/// When `last_run_at` is `None`, the candidate is the next `time` occurrence
-/// (today if still in the future, otherwise tomorrow). When `last_run_at` is
-/// `Some`, the candidate is `last_run_at + interval_days` at `time`; if that
-/// has already passed, later days are probed up to `interval_days + 1` times.
+/// The base date is today on the first run, or `last_run_at + interval_days`
+/// afterwards. Probing starts no earlier than today so a long shutdown still
+/// resumes at the next occurrence of `time`, searching today through two days
+/// ahead (DST gaps can make the chosen local time nonexistent).
 ///
 /// Returns `None` when the config is disabled, the timezone is invalid, or
 /// the `time` string cannot be parsed as `HH:MM`. DST gaps and folds are
@@ -317,14 +317,9 @@ pub fn compute_next_backup_run(
         }
     };
 
-    if let Some(instant) = try_date(tz, base_date, time, &local_now) {
-        return Some(instant);
-    }
-
-    let cap = schedule.interval_days.max(1) as i64 + 1;
-    let mut candidate = base_date;
-    for _ in 0..cap {
-        candidate += Duration::days(1);
+    let start_date = base_date.max(local_now.date_naive());
+    for offset in 0..=2 {
+        let candidate = start_date + Duration::days(offset);
         if let Some(instant) = try_date(tz, candidate, time, &local_now) {
             return Some(instant);
         }
@@ -744,6 +739,48 @@ mod tests {
         // Assert
         assert!(next_25_99.is_none(), "25:99 should be rejected");
         assert!(next_abc.is_none(), "abc should be rejected");
+    }
+
+    #[test]
+    fn compute_next_backup_run_resumes_after_long_gap() {
+        // Arrange: weekly cadence with a last run 100 days ago.
+        let config = backup_config(7, "03:00");
+        let tz = "UTC";
+        let last_run: DateTime<Utc> = "2026-01-04T03:00:00Z".parse().unwrap();
+        let before: DateTime<Utc> = "2026-04-14T02:00:00Z".parse().unwrap();
+        let after: DateTime<Utc> = "2026-04-14T04:00:00Z".parse().unwrap();
+
+        // Act
+        let next_before = compute_next_backup_run(&config, tz, before, Some(last_run)).unwrap();
+        let next_after = compute_next_backup_run(&config, tz, after, Some(last_run)).unwrap();
+
+        // Assert
+        assert_eq!(
+            next_before,
+            "2026-04-14T03:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+        assert_eq!(
+            next_after,
+            "2026-04-15T03:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
+    }
+
+    #[test]
+    fn compute_next_backup_run_handles_dst_gap_after_long_gap() {
+        // Arrange: last run 100 days ago and the resumed day has a DST gap.
+        let config = backup_config(1, "02:30");
+        let tz = "America/New_York";
+        let last_run: DateTime<Utc> = "2025-11-28T07:30:00Z".parse().unwrap();
+        let now: DateTime<Utc> = "2026-03-08T06:00:00Z".parse().unwrap();
+
+        // Act
+        let next = compute_next_backup_run(&config, tz, now, Some(last_run)).unwrap();
+
+        // Assert: 03:00 EDT = 07:00 UTC
+        assert_eq!(
+            next,
+            "2026-03-08T07:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
     }
 
     #[test]
